@@ -106,48 +106,10 @@ mod csharp_extraction_tests {
         .expect("mixed ephemeral workspace should build");
         assert!(!workspace.query_indexes_warm());
 
-        let frozen_project = super::super::declaration_candidates::image_project_at(
-            fixture.root(),
-            &[
-                ("src/lib.rs", scheduled_source),
-                ("src/JavaWorker.java", "class JavaWorker {}\n"),
-                ("src/KotlinWorker.kt", "class KotlinWorker\n"),
-                ("src/ScalaWorker.scala", "class ScalaWorker\n"),
-                ("src/CSharpWorker.cs", "class CSharpWorker {}\n"),
-            ],
-        );
-        let warm_snapshot = workspace.clone_for_index_warm(frozen_project);
-        assert!(!warm_snapshot.query_indexes_warm());
-        warm_snapshot.warm_query_indexes();
-        assert!(warm_snapshot.query_indexes_warm());
+        workspace.warm_query_indexes();
         assert!(
             workspace.query_indexes_warm(),
-            "warming the frozen clone must publish into every live generation-owned cell"
-        );
-
-        rust_file
-            .write("pub trait Later {}\npub struct Worker;\nimpl Later for Worker {}\n")
-            .expect("write later Rust source");
-        assert_eq!(
-            warm_snapshot
-                .analyzer()
-                .project()
-                .read_source(&rust_file)
-                .unwrap(),
-            scheduled_source
-        );
-        let WorkspaceAnalyzer::Multi(multi) = &warm_snapshot else {
-            panic!("five-language workspace must have delegates");
-        };
-        assert_eq!(
-            multi
-                .build_context()
-                .expect("workspace build context")
-                .project()
-                .read_source(&rust_file)
-                .unwrap(),
-            scheduled_source,
-            "future delegate construction must retain the frozen source view"
+            "warming the workspace must warm every delegate"
         );
     }
 }

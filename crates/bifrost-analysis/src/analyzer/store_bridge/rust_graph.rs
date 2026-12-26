@@ -6,7 +6,7 @@ use crate::CancellationToken;
 use crate::analyzer::IAnalyzer;
 use crate::analyzer::ProjectFile;
 use crate::analyzer::operation::stage::{
-    GraphStageOperation, GraphStageOperationExt, RustGraphDefinitionProjection,
+    GraphStageOperation, GraphStageOperationExt, RustGraphDefinition,
 };
 use crate::analyzer::resolution::*;
 use crate::analyzer::resolution::{FactReferenceEdgeBatch, NativeReferenceEdgeBatchProjector};
@@ -242,13 +242,13 @@ fn stage_rust_reference_edge_batches_in_files(
         cancellation,
         context_metrics,
         &mut projector,
-        |edge_projector, definitions, _session, unprojected_definitions| {
+        |edge_projector, definitions, _session| {
             project_rust_graph_definitions(
                 operation,
                 edge_projector,
+                crate_keys,
                 definitions,
                 cancellation,
-                unprojected_definitions,
             )
         },
         |_file, _batch, projected, _projector| {
@@ -345,6 +345,7 @@ impl GraphUnitRules for RustGraphUnitRules<'_> {
         sink: &mut dyn FnMut(&FactReferenceBatchAnswer) -> Result<()>,
     ) -> Result<FactResolutionBatchSummary> {
         operation.stage_rust_workspace_reference_batches(
+            self.crate_keys,
             blueprint,
             lexical,
             typed,
@@ -358,56 +359,27 @@ impl GraphUnitRules for RustGraphUnitRules<'_> {
 fn project_rust_graph_definitions(
     operation: &dyn GraphStageOperation<'_>,
     edge_projector: &mut NativeReferenceEdgeBatchProjector<'_>,
+    crate_keys: &[[u8; 32]],
     definitions: &[SemanticId],
     cancellation: &CancellationToken,
-    unprojected_definitions: &mut Vec<SemanticId>,
 ) -> Result<bool> {
-    match operation.project_rust_graph_definitions(
+    let Some(definitions) = operation.project_rust_graph_definitions(
+        crate_keys,
         definitions,
         cancellation,
         &ResolutionSession::unbounded(),
-    )? {
-        RustGraphDefinitionProjection::Complete(definitions) => {
-            for (semantic, unit) in definitions {
-                match unit {
-                    Some(unit) => edge_projector
-                        .catalog_mut()
-                        .insert_graph_declaration(semantic, unit)?,
-                    // A lexical binding has no `CodeUnit`, and
-                    // neither has an item the parser could not
-                    // name. The graph's nodes are `CodeUnit`s,
-                    // so both are edge endpoints the graph
-                    // cannot draw, not failures of the request.
-                    // A language universe entry (`i64`) is the
-                    // same kind of endpoint: it declares no
-                    // `CodeUnit` anywhere in the workspace.
-                    None => edge_projector
-                        .catalog_mut()
-                        .insert_out_of_graph_declaration(semantic),
-                }
-                edge_projector.mark_projected(semantic);
-            }
+    )?
+    else {
+        return Ok(false);
+    };
+    for (semantic, definition) in definitions {
+        let catalog = edge_projector.catalog_mut();
+        match definition {
+            RustGraphDefinition::Unit(unit) => catalog.insert_graph_declaration(semantic, unit)?,
+            RustGraphDefinition::OutOfGraph => catalog.insert_out_of_graph_declaration(semantic),
+            RustGraphDefinition::Unprojected => catalog.insert_unprojected_declaration(semantic),
         }
-        // A batch the projection cannot answer is one the graph
-        // cannot draw those endpoints for. It is a hole in this
-        // answer, not a reason to fail the request: a whole
-        // workspace graph over tract died on one such batch and
-        // published nothing at all, where 13,370 nodes and
-        // 14,985 edges were available. Each definition becomes
-        // an endpoint the graph does not draw, and the request
-        // says so.
-        RustGraphDefinitionProjection::Unavailable => {
-            for &semantic in definitions {
-                edge_projector
-                    .catalog_mut()
-                    .insert_out_of_graph_declaration(semantic);
-                edge_projector.mark_projected(semantic);
-                unprojected_definitions.push(semantic);
-            }
-        }
-        RustGraphDefinitionProjection::Cancelled => {
-            return Ok(false);
-        }
+        edge_projector.mark_projected(semantic);
     }
     Ok(true)
 }

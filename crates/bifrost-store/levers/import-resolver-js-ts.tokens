@@ -5,3 +5,5 @@
 21621-jsts-folded-module-path-authority
 22125-jsts-resolution-inputs-blocker-and-hosted-fold
 22124-pr2-jsts-covered-prefix-guard
+22101-pr2-js-ts-path-equivalence
+22308-pr4-jsts-unavailable-config-probe

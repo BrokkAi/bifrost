@@ -643,6 +643,27 @@ impl RqlEngine for RqlEngineImpl {
         )
     }
 
+    fn execute_exact_call_reachability_workspace(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        flow_state: SemanticFlowResources,
+        file: &ProjectFile,
+        procedure: &crate::analyzer::semantic::ProcedureHandle,
+        query: &CodeQuery,
+        limits: CodeQueryExecutionLimits,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<DetailedCodeQueryResult> {
+        crate::structural::search::execute_exact_call_reachability_workspace(
+            workspace,
+            flow_state,
+            file,
+            procedure,
+            query,
+            limits,
+            cancellation,
+        )
+    }
+
     fn execute_code_query_selector_rows(
         &self,
         workspace: &WorkspaceAnalyzer,

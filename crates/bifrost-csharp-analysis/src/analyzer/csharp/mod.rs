@@ -389,26 +389,6 @@ impl CSharpAnalyzer {
         self.inner.store_context.build_tier_access = observer;
     }
 
-    pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        let clone = self.clone_for_index_warm(project);
-        Self::assemble(
-            clone.inner,
-            Arc::new(CSharpMemoCaches::new(
-                self.inner.analyzer_store().retention_budget(),
-                self.memo_caches.budget_bytes(),
-            )),
-            clone.csharp_config,
-            Self::empty_external_index(self.inner.analyzer_store().retention_budget()),
-            CSharpExternalCarry::default(),
-        )
-    }
-
-    pub(crate) fn clone_for_index_warm(&self, project: Arc<dyn Project>) -> Self {
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        clone
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(project: Arc<dyn Project>) -> Self {
         Self::new_with_config(project, AnalyzerConfig::default())
@@ -1954,6 +1934,9 @@ impl IAnalyzer for CSharpAnalyzer {
         end_query,
         ensure_resolution_for_tool,
         find_nearest_declaration,
+        indexed_source_files_of,
+        selected_generation_ignore_rules,
+        selected_generation_source,
         generation_membership,
         import_statements,
         in_test_region,
@@ -3379,20 +3362,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for CSha
         self
     }
 
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(CSharpAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(CSharpAnalyzer::clone_for_index_warm(self, project))
-    }
-
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
         Some(self)
     }
@@ -3622,8 +3591,41 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for CSharpSup
         files: &std::collections::BTreeSet<ProjectFile>,
         inputs: &mut std::collections::BTreeSet<ProjectFile>,
     ) -> std::io::Result<()> {
-        compilation::capture_ancestor_configuration_paths(project, files, inputs)?;
-        Ok(())
+        // Strict callers never capture unavailable evidence and hash only
+        // `inputs`, so an unavailable ancestor fails closed with its typed
+        // error and an absent one adds nothing.
+        compilation::capture_ancestor_configuration_paths(project, files, inputs)
+    }
+
+    fn captures_unavailable_configuration_inputs(&self) -> bool {
+        true
+    }
+
+    fn configuration_input_max_bytes(&self, rel_path: &std::path::Path) -> Option<usize> {
+        // Configuration files larger than this are recorded as unavailable
+        // (oversized) instead of being retained or hashed; smaller inputs
+        // above the store's retained-file cap stay `Capped`.
+        const CSHARP_CONFIGURATION_INPUT_MAX_BYTES: usize = 4 * 1024 * 1024;
+        self.is_configuration_input_path(rel_path)
+            .then_some(CSHARP_CONFIGURATION_INPUT_MAX_BYTES)
+    }
+
+    fn include_native_metadata_paths_capturing_unavailable(
+        &self,
+        project: &dyn Project,
+        files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+        unavailable: &mut std::collections::BTreeMap<
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+        >,
+    ) -> std::io::Result<()> {
+        compilation::capture_ancestor_configuration_paths_capturing_unavailable(
+            project,
+            files,
+            inputs,
+            unavailable,
+        )
     }
 
     fn configuration_paths_from_retained_inputs(
@@ -3849,6 +3851,17 @@ mod dead_code_cache_tests {
             .expect("original source")
             .oid();
         assert_eq!(refusals.get("Only.cs"), Some(&original_oid));
+        assert_eq!(
+            analyzer.inner.indexed_live_snapshot.oid_for_path(&file),
+            Some(original_oid)
+        );
+        let before_source = analyzer.inner.file_source(&file);
+        if let Some(source) = &before_source {
+            assert_eq!(
+                git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap(),
+                original_oid
+            );
+        }
 
         {
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
@@ -3871,12 +3884,18 @@ mod dead_code_cache_tests {
             snapshot,
             "the selected snapshot stays fixed across the disk edit"
         );
-        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-        assert_eq!(analyzer.selected_parse_variant(&file), None);
-        assert!(
-            scope.read_completion().is_err(),
-            "a refusal for old bytes cannot authorize missing source facts"
-        );
+        {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            assert_eq!(analyzer.selected_parse_variant(&file), None);
+            // #22364: the refusal belongs to the selected OID, which remains
+            // unchanged when only the working tree changes.
+            assert!(scope.read_completion().is_ok());
+        }
+        // #22364: the refused uncommitted blob was not retained and is not
+        // in the ODB. The old selection therefore stays unavailable; the
+        // replacement is never admitted as its source.
+        assert!(before_source.is_some());
+        assert!(analyzer.inner.file_source(&file).is_none());
     }
 
     #[test]
@@ -3902,7 +3921,6 @@ mod dead_code_cache_tests {
             |analyzer| analyzer.memo_caches.dead_code_usage_edges.read(&memo_attribution(analyzer), |cache| cache, |_| AuthorityInputs::Unnamed),
             |analyzer| analyzer.update(&std::collections::BTreeSet::new()),
             |analyzer| analyzer.update_all(),
-            |analyzer| analyzer.clone_with_project(fixture.project_dyn()),
         );
     }
 }
@@ -4505,14 +4523,14 @@ mod global_using_enumeration_tests {
             .file("Collision.cs", &source)
             .build();
         let file = fixture.file("Collision.cs");
-        let captured = fixture.project().read_source_snapshot(&file).unwrap().oid();
+        let decoded_oid = fixture.project().read_source_snapshot(&file).unwrap().oid();
         std::fs::write(file.abs_path(), raw).unwrap();
-        let selected = fixture.project().read_source_snapshot(&file).unwrap().oid();
-        assert_ne!(captured, selected);
+        let captured = fixture.project().read_source_snapshot(&file).unwrap().oid();
+        assert_ne!(captured, decoded_oid);
         let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
         assert_eq!(
             analyzer.inner.content_oid_of(&file, &source),
-            Some(selected)
+            Some(captured)
         );
         let variant = analyzer.selected_parse_variant(&file).unwrap();
         let state = analyzer
@@ -5808,7 +5826,7 @@ mod dead_code_unsafe_using_tests {
     fn a_selected_view_only_unsafe_using_form_routes_precisely() {
         let fixture = fixture();
         let analyzer = CSharpAnalyzer::from_project(fixture.project().clone());
-        let request = analyzer.clone_with_project(revision_project(
+        let request = CSharpAnalyzer::new(revision_project(
             fixture.root(),
             &[
                 ("Svc.cs", "namespace N { class Svc { void M() {} } }"),

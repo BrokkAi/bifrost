@@ -108,6 +108,21 @@ impl GoBuildDocument {
     pub fn complete(&self) -> bool {
         self.issues.is_empty()
     }
+
+    /// The module's Go language version; a `go.mod` without a `go` line reads
+    /// as Go 1.16. `None` when an admitted spelling, such as `1.23.0rc1` or a
+    /// number beyond `u64`, has no Go release ordering.
+    pub fn go_language_version(&self) -> Option<crate::version::GoToolchainVersion> {
+        let text = self
+            .entries
+            .iter()
+            .find_map(|entry| match &entry.directive {
+                GoDirective::Go(version) => Some(version.value.as_str()),
+                _ => None,
+            })
+            .unwrap_or("1.16");
+        crate::version::GoToolchainVersion::parse(text).ok()
+    }
 }
 
 #[derive(Debug)]
@@ -169,14 +184,20 @@ pub(crate) fn lex(
                 GoModToken::RightParen
             }
             '"' | '`' => quoted_atom(contents, &mut offset, cancelled)?,
+            '[' | ']' | '{' | '}' | ',' => {
+                offset += 1;
+                GoModToken::Identifier(character.to_string())
+            }
             _ => {
                 while offset < contents.len() {
                     if cancelled() {
                         return Err(issue(BuildFileIssueKind::Cancelled, start..offset));
                     }
                     let character = contents[offset..].chars().next().expect("in-bounds UTF-8");
-                    if matches!(character, ' ' | '\t' | '\r' | '\n' | '(' | ')')
-                        || contents[offset..].starts_with("//")
+                    if matches!(
+                        character,
+                        ' ' | '\t' | '\r' | '\n' | '(' | ')' | '[' | ']' | '{' | '}' | ','
+                    ) || contents[offset..].starts_with("//")
                     {
                         break;
                     }
@@ -322,7 +343,13 @@ pub fn parse_go_mod(
     limits: &BuildFileLimits,
     cancelled: impl Fn() -> bool,
 ) -> GoBuildDocument {
-    let mut document = parse_directives(source, limits, &cancelled, module_directive);
+    let mut document = parse_directives(
+        source,
+        limits,
+        &cancelled,
+        Grammar::Module,
+        strict_directive,
+    );
     if !document
         .entries
         .iter()
@@ -341,17 +368,79 @@ pub fn parse_go_work(
     limits: &BuildFileLimits,
     cancelled: impl Fn() -> bool,
 ) -> GoBuildDocument {
-    parse_directives(source, limits, &cancelled, workspace_directive)
+    parse_directives(
+        source,
+        limits,
+        &cancelled,
+        Grammar::Workspace,
+        strict_directive,
+    )
 }
 
-type DirectiveDecoder =
-    fn(&str, &[SpannedToken], Option<Range<usize>>) -> Result<GoDirective, BuildFileIssueKind>;
+/// Every `replace` and `use` of a `go.mod` or `go.work`, or the issues that
+/// may hide one.
+///
+/// Skip known non-path directives in either grammar without interpreting
+/// their arguments. Future directives may name directories, so refuse them.
+pub fn parse_go_local_paths(
+    source: &str,
+    limits: &BuildFileLimits,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<GoDirectiveEntry>, Vec<BuildFileIssue>> {
+    let mut document = parse_directives(
+        source,
+        limits,
+        &cancelled,
+        Grammar::Either,
+        local_path_directive,
+    );
+    // A duplicate keeps its entry.
+    document
+        .issues
+        .retain(|issue| issue.kind != BuildFileIssueKind::Duplicate);
+    if document.issues.is_empty() {
+        Ok(document.entries)
+    } else {
+        Err(document.issues)
+    }
+}
+
+enum Grammar {
+    Module,
+    Workspace,
+    Either,
+}
+
+impl Grammar {
+    fn check_verb(&self, keyword: &str, block: bool) -> Result<(), BuildFileIssueKind> {
+        match keyword {
+            "go" | "toolchain" if block => Err(BuildFileIssueKind::Malformed),
+            "go" | "toolchain" | "godebug" | "replace" => Ok(()),
+            "use" if !matches!(self, Self::Module) => Ok(()),
+            "module" | "require" | "exclude" | "retract" | "tool"
+                if !matches!(self, Self::Workspace) =>
+            {
+                Ok(())
+            }
+            // Static package discovery does not honor ignored directories, so
+            // only the local-path view, which reads none, admits `ignore`.
+            "ignore" if matches!(self, Self::Either) => Ok(()),
+            _ => Err(BuildFileIssueKind::Unsupported),
+        }
+    }
+}
 
 fn parse_directives(
     source: &str,
     limits: &BuildFileLimits,
     cancelled: &impl Fn() -> bool,
-    decode: DirectiveDecoder,
+    grammar: Grammar,
+    // `Ok(None)` skips a line without an entry or an issue.
+    decode: impl Fn(
+        &str,
+        &[SpannedToken],
+        Option<Range<usize>>,
+    ) -> Result<Option<GoDirective>, BuildFileIssueKind>,
 ) -> GoBuildDocument {
     let mut document = GoBuildDocument {
         entries: Vec::new(),
@@ -365,7 +454,7 @@ fn parse_directives(
         }
     };
     let mut cursor = 0;
-    let mut block: Option<(&str, Range<usize>)> = None;
+    let mut block: Option<(Option<&str>, Range<usize>)> = None;
     let mut seen = HashSet::new();
     let mut lines = 0;
     while cursor < tokens.len() {
@@ -406,7 +495,8 @@ fn parse_directives(
             continue;
         }
         let (keyword, keyword_range, args) = if let Some((keyword, span)) = &block {
-            (*keyword, span.clone(), line)
+            let Some(keyword) = *keyword else { continue };
+            (keyword, span.clone(), line)
         } else {
             let GoModToken::Identifier(keyword) = &line[0].kind else {
                 document
@@ -414,22 +504,27 @@ fn parse_directives(
                     .push(issue(BuildFileIssueKind::Malformed, range));
                 continue;
             };
-            if line.len() == 2 && matches!(line[1].kind, GoModToken::LeftParen) {
-                if matches!(
-                    decode(keyword, &[], None),
-                    Err(BuildFileIssueKind::Unsupported)
-                ) {
-                    document
-                        .issues
-                        .push(issue(BuildFileIssueKind::Unsupported, range));
+            let head = matches!(line.last().unwrap().kind, GoModToken::LeftParen);
+            let empty = line.len() == 3
+                && matches!(line[1].kind, GoModToken::LeftParen)
+                && matches!(line[2].kind, GoModToken::RightParen);
+            let check = if line.len() == 1 || (head && line.len() != 2) {
+                Err(BuildFileIssueKind::Malformed)
+            } else {
+                grammar.check_verb(keyword, head || empty)
+            };
+            if let Err(kind) = check {
+                document.issues.push(issue(kind, range));
+                if head {
+                    block = Some((None, line[0].range.clone()));
                 }
-                block = Some((keyword.as_str(), line[0].range.clone()));
                 continue;
             }
-            if line.len() == 1 {
-                document
-                    .issues
-                    .push(issue(BuildFileIssueKind::Malformed, range));
+            if head {
+                block = Some((Some(keyword.as_str()), line[0].range.clone()));
+                continue;
+            }
+            if empty {
                 continue;
             }
             (keyword.as_str(), line[0].range.clone(), &line[1..])
@@ -440,7 +535,8 @@ fn parse_directives(
                 .is_some_and(|comment| comment.trim() == "indirect")
         });
         match decode(keyword, args, indirect) {
-            Ok(directive) => {
+            Ok(None) => {}
+            Ok(Some(directive)) => {
                 let identity = match &directive {
                     GoDirective::Module(_) | GoDirective::Go(_) | GoDirective::Toolchain(_) => {
                         String::new()
@@ -499,6 +595,11 @@ fn atom(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKind> {
 }
 
 fn module_atom(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKind> {
+    // Go reads `replace[` as a `replace` of the module path `[`, which
+    // ordinary module path validation does not describe.
+    if punctuation(token) {
+        return Err(BuildFileIssueKind::Unsupported);
+    }
     let value = atom(token)?;
     if !valid_go_module_path(&value.value) {
         return Err(BuildFileIssueKind::Malformed);
@@ -506,12 +607,93 @@ fn module_atom(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKind
     Ok(value)
 }
 
-fn module_directive(
+/// A one-character token that Go lexes on its own. A path or argument may
+/// still be such a token, as in `use [`.
+fn punctuation(token: &SpannedToken) -> bool {
+    bare(token).is_some_and(|text| matches!(text, "[" | "]" | "{" | "}" | ","))
+}
+
+/// A string operand as Go's modfile `parseString` reads it: a bare token may
+/// not contain a quote character, while a quoted token is already decoded.
+fn string_operand(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKind> {
+    if bare(token).is_some_and(|text| text.contains(['"', '\'', '`'])) {
+        return Err(BuildFileIssueKind::Malformed);
+    }
+    atom(token)
+}
+
+fn bare(token: &SpannedToken) -> Option<&str> {
+    match &token.kind {
+        GoModToken::Identifier(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn strict_directive(
     keyword: &str,
     args: &[SpannedToken],
     indirect: Option<Range<usize>>,
-) -> Result<GoDirective, BuildFileIssueKind> {
-    match (keyword, args) {
+) -> Result<Option<GoDirective>, BuildFileIssueKind> {
+    let directive = match (keyword, args) {
+        ("godebug", [token])
+            if bare(token).is_some_and(|text| {
+                text.contains('=') && !text.contains(['"', '`', '\'', ','])
+            }) =>
+        {
+            let text = bare(token).expect("guard matched a bare token");
+            if !plain_name(text) {
+                return Err(BuildFileIssueKind::Unsupported);
+            }
+            // cmd/go checks keys and other values against the running
+            // toolchain at load; `default` must name a Go version.
+            if let Some(version) = text.strip_prefix("default=")
+                && !version.strip_prefix("go").is_some_and(|version| {
+                    crate::version::GoToolchainVersion::parse(version).is_ok()
+                })
+            {
+                return Err(BuildFileIssueKind::Unsupported);
+            }
+            return Ok(None);
+        }
+        ("tool", [path]) => {
+            // Go checks a tool with module.CheckImportPath. Module path rules
+            // are stricter except for a leading dash, which Go also rejects,
+            // so a path that fails either is Unsupported.
+            let path = string_operand(path)?.value;
+            if path.starts_with('-') || !valid_go_module_path(&path) {
+                return Err(BuildFileIssueKind::Unsupported);
+            }
+            return Ok(None);
+        }
+        ("retract", _) => {
+            // Loading the main module resolves any noncanonical endpoint, such
+            // as `v1.2` or `v1.2.3+build`, through the module proxy, so only a
+            // canonical endpoint depends on nothing outside this file. In a
+            // gopkg.in module Go also rewrites a `-gopkgin-` version and
+            // queries the rest.
+            let check = |token: &SpannedToken| {
+                let version = string_operand(token)?.value;
+                if is_canonical_go_module_version(&version) && !version.contains("-gopkgin-") {
+                    Ok(())
+                } else {
+                    Err(BuildFileIssueKind::Unsupported)
+                }
+            };
+            match args {
+                // Go reads an interval only when the first token is `[`.
+                [left, low, comma, high, right]
+                    if bare(left) == Some("[")
+                        && bare(comma) == Some(",")
+                        && bare(right) == Some("]") =>
+                {
+                    check(low)?;
+                    check(high)?;
+                }
+                [version] if bare(version) != Some("[") => check(version)?,
+                _ => return Err(BuildFileIssueKind::Malformed),
+            }
+            return Ok(None);
+        }
         ("module", [path]) => Ok(GoDirective::Module(module_atom(path)?)),
         ("require", [path, version]) => Ok(GoDirective::Require {
             module: module_atom(path)?,
@@ -522,24 +704,23 @@ fn module_directive(
             module: module_atom(path)?,
             version: version_atom(version)?,
         }),
-        ("replace", _) => replacement(args),
+        ("replace" | "use", _) => return local_path_directive(keyword, args, indirect),
         ("go" | "toolchain", _) => toolchain_directive(keyword, args),
-        ("module" | "require" | "exclude", _) => Err(BuildFileIssueKind::Malformed),
-        _ => Err(BuildFileIssueKind::Unsupported),
-    }
+        _ => Err(BuildFileIssueKind::Malformed),
+    };
+    directive.map(Some)
 }
 
-fn workspace_directive(
+fn local_path_directive(
     keyword: &str,
     args: &[SpannedToken],
     _indirect: Option<Range<usize>>,
-) -> Result<GoDirective, BuildFileIssueKind> {
+) -> Result<Option<GoDirective>, BuildFileIssueKind> {
     match (keyword, args) {
-        ("use", [path]) => Ok(GoDirective::Use(atom(path)?)),
-        ("replace", _) => replacement(args),
-        ("go" | "toolchain", _) => toolchain_directive(keyword, args),
+        ("replace", _) => replacement(args).map(Some),
+        ("use", [path]) => Ok(Some(GoDirective::Use(atom(path)?))),
         ("use", _) => Err(BuildFileIssueKind::Malformed),
-        _ => Err(BuildFileIssueKind::Unsupported),
+        _ => Ok(None),
     }
 }
 
@@ -550,19 +731,25 @@ fn toolchain_directive(
     let [token] = args else {
         return Err(BuildFileIssueKind::Malformed);
     };
+    let text = bare(token).ok_or(BuildFileIssueKind::Malformed)?;
     let value = atom(token)?;
     match keyword {
         "go" => {
             if !valid_go_release(&value.value) {
                 return Err(BuildFileIssueKind::Malformed);
             }
+            // No Go toolchain can load another major version.
+            if value.value.split('.').next() != Some("1") {
+                return Err(BuildFileIssueKind::Unsupported);
+            }
             Ok(GoDirective::Go(value))
         }
         "toolchain" => {
-            if value.value != "default"
-                && !value.value.strip_prefix("go").is_some_and(valid_go_release)
-            {
+            if !matches!(text, "default" | "go1") && !text.starts_with("go1.") {
                 return Err(BuildFileIssueKind::Malformed);
+            }
+            if !plain_name(text) {
+                return Err(BuildFileIssueKind::Unsupported);
             }
             Ok(GoDirective::Toolchain(value))
         }
@@ -570,22 +757,32 @@ fn toolchain_directive(
     }
 }
 
+/// A toolchain name or godebug setting Bifrost can admit: printable ASCII
+/// without a path separator. This also refuses `/*`, which Go's lexer
+/// rejects, and characters Go may not print.
+fn plain_name(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_graphic() && byte != b'/' && byte != b'\\')
+}
+
 fn valid_go_release(value: &str) -> bool {
-    let release = value.split_once("rc").or_else(|| value.split_once("beta"));
-    let base = release.map_or(value, |(base, _)| base);
-    let mut parts = base.split('.');
-    let Some(major) = parts.next() else {
+    // cmd/go GoVersionRE is lexical, with no upper bound on numbers.
+    let base = value.trim_end_matches(|c: char| c.is_ascii_digit());
+    let prefix = base.trim_end_matches(|c: char| c.is_ascii_lowercase());
+    let release = if prefix.len() == base.len() {
+        value
+    } else if base.len() == value.len() {
         return false;
+    } else {
+        prefix
     };
-    let Some(minor) = parts.next() else {
-        return false;
-    };
-    let patch = parts.next();
-    major == "1"
-        && numeric(minor)
-        && patch.is_none_or(numeric)
+    let mut parts = release.split('.');
+    parts
+        .next()
+        .is_some_and(|major| major != "0" && numeric(major))
+        && parts.next().is_some_and(numeric)
+        && parts.next().is_none_or(numeric)
         && parts.next().is_none()
-        && release.is_none_or(|(_, suffix)| numeric(suffix))
 }
 
 fn numeric(value: &str) -> bool {
@@ -594,12 +791,17 @@ fn numeric(value: &str) -> bool {
         && (value.len() == 1 || !value.starts_with('0'))
 }
 
-fn version_atom(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKind> {
-    let value = atom(token)?;
-    // Validate canonical Go module-version syntax without semver coercion;
-    // pseudo-versions and +incompatible remain exact lexical values.
-    let Some(version) = value.value.strip_prefix('v') else {
-        return Err(BuildFileIssueKind::Malformed);
+/// Whether `version` is a canonical Go module version: `v<major>.<minor>.<patch>`
+/// with numeric components without leading zeroes, an optional prerelease
+/// (`-` followed by dot-separated nonempty alphanumeric or hyphen identifiers,
+/// where all-numeric identifiers have no leading zeroes), and an optional
+/// `+incompatible` build suffix only.
+///
+/// Validation is exact lexical syntax without semver coercion; pseudo-versions
+/// and `+incompatible` remain exact values.
+pub fn is_canonical_go_module_version(version: &str) -> bool {
+    let Some(version) = version.strip_prefix('v') else {
+        return false;
     };
     let (version, build) = version
         .split_once('+')
@@ -623,6 +825,14 @@ fn version_atom(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKin
             })
         })
     {
+        return false;
+    }
+    true
+}
+
+fn version_atom(token: &SpannedToken) -> Result<BuildFileAtom, BuildFileIssueKind> {
+    let value = atom(token)?;
+    if !is_canonical_go_module_version(&value.value) {
         return Err(BuildFileIssueKind::Malformed);
     }
     Ok(value)
@@ -759,7 +969,7 @@ mod tests {
             "module example.com/app\nrequire example.com/lib v1.02.0\n",
             "module example.com/app\nrequire example.com/lib v1.0.0-01\n",
             "module example.com/app\nrequire example.com/lib \"v1.0.0\n",
-            "module example.com/app\ngodebug (\n)\n",
+            "module example.com/app\nunknown (\n)\n",
             "module example.com/app\n)\n",
         ] {
             let document = module(source);
@@ -971,20 +1181,189 @@ mod tests {
             vec![BuildFileIssueKind::Malformed]
         );
 
-        let retract = module("module example.com/app\nretract v1.0.0\n");
+        let unknown = module("module example.com/app\nunknown v1.0.0\n");
         assert_eq!(
-            retract.issues.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            unknown.issues.iter().map(|i| i.kind).collect::<Vec<_>>(),
             vec![BuildFileIssueKind::Unsupported]
         );
 
-        let godebug_block = module("module example.com/app\ngodebug (\n)\n");
+        let unknown_block = module("module example.com/app\nunknown (\n)\n");
         assert_eq!(
-            godebug_block
+            unknown_block
                 .issues
                 .iter()
                 .map(|i| i.kind)
                 .collect::<Vec<_>>(),
             vec![BuildFileIssueKind::Unsupported]
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14588: go.mod could name an outside directory as `replace[ => /dir`, and a custom toolchain name hid the local paths"
+    )]
+    fn local_paths_are_all_read_or_the_file_is_refused() {
+        // Accepted and rejected by the go command 1.26.11 as noted.
+        let read = |source: &str| {
+            parse_go_local_paths(source, &BuildFileLimits::default(), || false).map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| match entry.directive {
+                        GoDirective::Replace { source, .. } => source.value,
+                        GoDirective::Use(member) => member.value,
+                        other => panic!("not a local path: {other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        // Go accepts all of these directives.
+        let others = "module example.com/app\ngo 1.24alpha1\ntoolchain go1.24.0-custom\n\
+            godebug default=go1.21\ntool example.com/app/cmd\nignore ./x\n\
+            retract (\n\t[v1.0.0, v1.1.0] // why\n\tv1.2.0\n)\nrequire ()\nreplace ()\n";
+        assert_eq!(read(others), Ok(Vec::new()));
+        assert_eq!(
+            read(&format!(
+                "{others}replace (\n\texample.com/a => /a\n\texample.com/a => /b\n)\nuse /c\n"
+            )),
+            Ok(vec!["/a".into(), "/b".into(), "/c".into()])
+        );
+        for hidden in [
+            // Go accepts these two and reads `/dir`.
+            "require[ v1.0.0\nreplace[ => /dir\n",
+            "replace(\n[ => /dir\n)\n",
+            // Go resolves the version `v0`, which Bifrost does not.
+            "replace example.com/a v0 => /dir\n",
+            "replace (\n\texample.com/a v0 => /dir\n)\n",
+            // Go rejects the rest.
+            "retract (\n\tv1.0.0\n",
+            "retract (\n\tv1.0.0\n) replace example.com/a => /dir\n",
+            "retract v1.0.0 (\nreplace example.com/a => /dir\n)\n",
+            "use\n",
+            "unknown /dir\n",
+            "ignore \"\\q\"\nreplace example.com/a => /dir\n",
+            "ignore \"\\xff\"\nreplace example.com/a => /dir\n",
+        ] {
+            assert!(read(&format!("{others}{hidden}")).is_err(), "{hidden}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22918: valid workspace directives prevented Go discovery"
+    )]
+    fn workspace_directives_keep_use_members() {
+        // Go 1.26.11 accepts these forms and rejects the second group.
+        let accepted = [
+            "godebug default=go1.21",
+            "godebug (\ndefault=go1.21\n)",
+            "toolchain default",
+            "toolchain go1.24.0-custom",
+            "toolchain go1",
+            "toolchain go1.foo",
+            "toolchain go1.24rc1",
+            "go 1.24alpha1",
+            "go 1.24rc1",
+            "go 1.23.0",
+            "replace ()",
+            "use [",
+        ];
+        let rejected = [
+            "go (\n1.23\n)",
+            "toolchain (\ngo1.23\n)",
+            "toolchain local",
+            "toolchain go2.0",
+            "godebug \"default=go1.21\"",
+            "godebug default",
+            "go \"1.23\"",
+            "tool example.com/a",
+            "ignore ./x",
+            "unknown ./x",
+        ];
+        for (cases, valid) in [(&accepted[..], true), (&rejected[..], false)] {
+            for case in cases {
+                let prefix = if case.starts_with("go ") {
+                    ""
+                } else {
+                    "go 1.23\n"
+                };
+                let source = format!("{prefix}{case}\nuse ./a\n");
+                let doc = parse_go_work(&source, &BuildFileLimits::default(), || false);
+                assert_eq!(doc.complete(), valid, "{case}: {doc:?}");
+                let result = crate::package_discovery::go_discovery_domains(
+                    &std::env::temp_dir(),
+                    &[
+                        ("go.work".into(), source),
+                        ("a/go.mod".into(), "module example.com/a\n".into()),
+                    ],
+                );
+                if valid {
+                    let domains = result.unwrap();
+                    assert_eq!(domains.len(), 1);
+                    assert_eq!(domains[0].gowork_path, "go.work");
+                    assert_eq!(domains[0].modules, [("a".into(), "example.com/a".into())]);
+                } else {
+                    assert!(result.is_err(), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22918: valid Go module syntax discarded dependency evidence"
+    )]
+    fn module_metadata_and_version_ordering() {
+        // Go 1.26.11 accepts these directives, including ignore, which our
+        // static package walk cannot yet implement.
+        let parse = |line: &str| module(&format!("module example.com/a\n{line}\n"));
+        for line in [
+            "tool example.com/a/cmd",
+            "tool (\nexample.com/a/cmd\n)",
+            "godebug default=go1.21",
+            "retract v1.0.0",
+            "retract [v1.0.0, v1.1.0] // reason",
+            "retract[v1.0.0,v1.1.0]",
+            "retract \"v1.2.3\"",
+            "tool \"example.com/a/cmd\"",
+            "require ()",
+            "go 1.24alpha1",
+        ] {
+            assert!(parse(line).complete(), "{line}");
+        }
+        for line in [
+            "retract [",
+            "retract [v1.0.0, 'v1.2']",
+            "tool 'example.com/a/cmd'",
+            "tool example.com/a/`cmd",
+        ] {
+            assert!(!parse(line).complete(), "{line}");
+        }
+        // Go resolves a noncanonical retraction through the module proxy and
+        // rejects an invalid tool import path.
+        for line in [
+            "ignore ./x",
+            "ignore ()",
+            "ignore (\n./x\n)",
+            "tool example.com/a@b",
+            "tool -example.com/cmd",
+            "tool example.com/~1",
+            "retract v1.2",
+            "retract v1.2.3+build.1",
+            "retract v1.2.3-gopkgin-main",
+            "toolchain go1.24.0/*custom*/",
+            "toolchain go1.24\u{200b}",
+            "godebug a=/*x*/",
+            "godebug a=\u{7f}",
+            "godebug default=bogus",
+            "godebug default=go1.x",
+            "go 2.0",
+        ] {
+            let kinds: Vec<_> = parse(line).issues.iter().map(|issue| issue.kind).collect();
+            assert_eq!(kinds, [BuildFileIssueKind::Unsupported], "{line}");
+        }
+        assert!(parse("go 1.24alpha1").go_language_version().is_some());
+        let patch_rc = parse("go 1.23.0rc1");
+        assert!(patch_rc.complete());
+        assert!(patch_rc.go_language_version().is_none());
     }
 }

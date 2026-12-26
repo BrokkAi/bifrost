@@ -4368,3 +4368,146 @@ fn incomplete_deferred_derivation_attests_and_reuses() {
     let events = take_s1_events_for_test(store);
     assert!(events.contains(&S1Event::Hit(key)), "{events:?}");
 }
+
+/// A unit's name, partial scope and publication digest.
+type PartialUnitRow = (String, String, Vec<u8>);
+
+/// Every live unit, and whether each roster receipt is complete.
+#[expect(clippy::disallowed_methods, reason = "inspect persisted unit and roster state")]
+fn partial_roster_state(store: &ConcreteAnalyzerStore) -> (Vec<PartialUnitRow>, Vec<(String, bool)>) {
+    let conn = store.read_conn().unwrap();
+    let units = conn.prepare(
+        "SELECT t.crate_name, t.broad_partial_scope, r.digest FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) JOIN resolution_unit_summary_reads r USING(summary_id) WHERE v.lang='rust' AND v.valid_until IS NULL AND r.kind='context_publication' ORDER BY 1"
+    ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    let rosters = conn.prepare(
+        "SELECT roster, discovery_complete FROM rust_unit_manifest_binding_receipts b JOIN workspace_heads h USING(workspace_id,lang,generation,revision) ORDER BY 1"
+    ).unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+    (units, rosters)
+}
+
+/// The names of the units whose exports were solved since the last call.
+#[expect(clippy::disallowed_methods, reason = "name the units behind the derivation events")]
+fn take_solved_units(store: &ConcreteAnalyzerStore) -> BTreeSet<String> {
+    use brokk_bifrost_store::analyzer::store::rust_crates::{S1Event, take_s1_events_for_test};
+    let events = take_s1_events_for_test(store);
+    let conn = store.read_conn().unwrap();
+    events.iter().filter_map(|event| match event {
+        S1Event::ExporterStarted(key) => Some(conn.query_row(
+            "SELECT DISTINCT t.crate_name FROM resolution_unit_summary_versions v JOIN rust_resolution_unit_summary_contexts t USING(summary_id) WHERE v.lang='rust' AND v.unit_key=?1",
+            [key.as_slice()], |row| row.get(0),
+        ).unwrap()),
+        _ => None,
+    }).collect()
+}
+
+/// A workspace whose roster stays partial: `unlisted` belongs to no workspace, so its
+/// inventory is incomplete and unattested, and `probe` names a non-Rust module file.
+fn partial_roster_project(probe_dir: &str, module_file: &str) -> BuiltInlineTestProject {
+    InlineTestProject::new().with_git()
+        .file("Cargo.toml", "[workspace]\nmembers=['crates/app','crates/other']\nresolver='2'\n")
+        .file("crates/app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n")
+        .file("crates/app/src/lib.rs", "pub fn app() {}\n")
+        .file("crates/other/Cargo.toml", "[package]\nname='other'\nversion='0.1.0'\nedition='2021'\n")
+        .file("crates/other/src/lib.rs", "pub fn other() {}\n")
+        .file("fixtures/unlisted/Cargo.toml", "[package]\nname='unlisted'\nversion='0.1.0'\nedition='2021'\n")
+        .file("fixtures/unlisted/src/lib.rs", "pub fn unlisted() {}\n")
+        .file(format!("{probe_dir}/Cargo.toml"), "[package]\nname='probe'\nversion='0.1.0'\nedition='2021'\n")
+        .file(format!("{probe_dir}/src/lib.rs"), format!("#[path = \"{module_file}\"]\nmod gen;\npub fn probe() {{}}\n"))
+        .build()
+}
+
+#[test]
+#[hardwon("#15107: a refresh solved every unattested unit again because one partial crate made the whole roster unknown")]
+fn refresh_over_a_partial_roster_solves_only_the_edited_unit() {
+    let project = partial_roster_project("fixtures/probe", "gen.inc");
+    // A manifest that does not parse keeps the Cargo roster partial as well.
+    std::fs::create_dir_all(project.root().join("fixtures/broken/src")).unwrap();
+    std::fs::write(project.root().join("fixtures/broken/Cargo.toml"), "[package\n").unwrap();
+    std::fs::write(project.root().join("fixtures/broken/src/lib.rs"), "pub fn broken() {}\n").unwrap();
+    let first = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&first);
+    assert_eq!(
+        partial_roster_state(store_of(&first)).1,
+        [("cargo".to_owned(), false), ("detached".to_owned(), false)],
+        "the fixture must publish a partial roster"
+    );
+    assert!(take_solved_units(store_of(&first)).contains("unlisted"));
+
+    let unchanged = first.update_all();
+    prepare_rust_for_test(&unchanged);
+    assert_eq!(take_solved_units(store_of(&unchanged)), BTreeSet::new());
+
+    project.file("crates/app/src/lib.rs").write("pub fn app() {}\npub fn added() {}\n").unwrap();
+    let edited = unchanged.update_all();
+    prepare_rust_for_test(&edited);
+    assert_eq!(take_solved_units(store_of(&edited)), BTreeSet::from(["app".to_owned()]));
+
+    let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    prepare_rust_for_test(&fresh);
+    assert_eq!(partial_roster_state(store_of(&edited)), partial_roster_state(store_of(&fresh)));
+    assert_eq!(export_answers(store_of(&edited)), export_answers(store_of(&fresh)));
+    let paths = ["crates/app/src/lib.rs", "crates/other/src/lib.rs", "fixtures/unlisted/src/lib.rs", "fixtures/probe/src/lib.rs", "fixtures/broken/src/lib.rs"];
+    let render = crate::engine_tests::rust_unit_summaries::tests::rendered_rust_answers;
+    assert_eq!(render(&edited, &paths), render(&fresh, &paths));
+}
+
+/// A non-Rust module file that changes without a file event still reaches its unit.
+#[test]
+fn refresh_over_a_partial_roster_reprobes_non_rust_module_files() {
+    enum Change { Create, Delete, Ignore }
+    // Stored probe keys are case folded and ignore rules need not be, so the spelling
+    // matters. A file named `.rs` has no extension, so it is not a Rust source either.
+    for (probe_dir, module_file) in
+        [("fixtures/Probe", "gen.inc"), ("fixtures/probe", "Gen.inc"), ("fixtures/probe", ".rs")]
+    {
+        for (change, before, after) in [
+            (Change::Create, "manifest", "global"),
+            (Change::Delete, "global", "manifest"),
+            (Change::Ignore, "manifest", "global"),
+        ] {
+            for unrelated_edit in [false, true] {
+                let project = partial_roster_project(probe_dir, module_file);
+                let target = project.root().join(probe_dir).join("src").join(module_file);
+                let label = match change {
+                    Change::Create => "create",
+                    Change::Delete => { std::fs::write(&target, "pub fn gen() {}\n").unwrap(); "delete" }
+                    Change::Ignore => "ignore",
+                };
+                let label = format!("{label} {probe_dir} {module_file}, unrelated edit: {unrelated_edit}");
+                let scope = |store: &ConcreteAnalyzerStore| {
+                    partial_roster_state(store).0.into_iter().find(|(name, ..)| name == "probe").unwrap().1
+                };
+                let first = project.certified_workspace_analyzer(AnalyzerConfig::default());
+                prepare_rust_for_test(&first);
+                assert_eq!(scope(store_of(&first)), before, "{label}");
+                assert!(
+                    partial_roster_state(store_of(&first)).1.contains(&("detached".to_owned(), false)),
+                    "a partial unit alone keeps the roster from being certified: {label}"
+                );
+                take_solved_units(store_of(&first));
+                match change {
+                    Change::Create => std::fs::write(&target, "pub fn gen() {}\n").unwrap(),
+                    Change::Delete => std::fs::remove_file(&target).unwrap(),
+                    Change::Ignore => {
+                        let info = project.root().join(".git/info");
+                        std::fs::create_dir_all(&info).unwrap();
+                        std::fs::write(info.join("exclude"), format!("{module_file}\n")).unwrap();
+                    }
+                }
+                let mut solved = BTreeSet::from(["probe".to_owned()]);
+                if unrelated_edit {
+                    project.file("crates/app/src/lib.rs").write("pub fn app() {}\npub fn added() {}\n").unwrap();
+                    solved.insert("app".to_owned());
+                }
+                let warm = first.update_all();
+                prepare_rust_for_test(&warm);
+                assert_eq!(scope(store_of(&warm)), after, "{label}");
+                assert_eq!(take_solved_units(store_of(&warm)), solved, "{label}");
+                let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+                prepare_rust_for_test(&fresh);
+                assert_eq!(partial_roster_state(store_of(&warm)), partial_roster_state(store_of(&fresh)), "{label}");
+                assert_eq!(export_answers(store_of(&warm)), export_answers(store_of(&fresh)), "{label}");
+            }
+        }
+    }
+}

@@ -176,19 +176,6 @@ impl GoDomainMembershipRows {
     }
 }
 
-/// One item-position macro invocation, as
-/// `AnalyzerStore::rust_item_macro_decisions` reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[doc(hidden)]
-pub struct StoredItemMacroDecision {
-    #[doc(hidden)]
-    pub invocation: u32,
-    #[doc(hidden)]
-    pub name: Option<String>,
-    #[doc(hidden)]
-    pub decided: brokk_bifrost_rust::graph_support::RustItemMacroDecided,
-}
-
 /// A retained configuration input as the store reads it, without the store
 /// capture type, which still needs the store's language-support hooks.
 #[doc(hidden)]

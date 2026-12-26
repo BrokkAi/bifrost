@@ -590,7 +590,8 @@ pub fn lower_common_resolution_facts(
                 match fact.kind {
                     ResolutionNameLookupKind::EmbeddedType
                     | ResolutionNameLookupKind::SupertypeName
-                    | ResolutionNameLookupKind::AliasTarget => ResolutionNamespace::Type,
+                    | ResolutionNameLookupKind::AliasTarget
+                    | ResolutionNameLookupKind::UnderlyingTypeName => ResolutionNamespace::Type,
                     ResolutionNameLookupKind::InterfaceMethod => {
                         member_lookup_namespace(ResolutionMemberKind::Method)
                     }

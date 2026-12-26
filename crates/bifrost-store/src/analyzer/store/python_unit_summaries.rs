@@ -338,14 +338,11 @@ impl PythonEnvironmentSnapshotInputsStoreExt for PythonEnvironmentSnapshotInputs
                         "python_retained_configuration_unavailable: path={path:?} oid={oid:?}"
                     ))
                 })?;
-                let decoded = if Path::new(&path)
-                    .file_name()
-                    .is_some_and(|name| name == "pyproject.toml")
-                {
-                    std::str::from_utf8(&bytes).ok().map(str::to_owned)
-                } else {
-                    brokk_bifrost_core::analyzer::project::decode_source_bytes(bytes).ok()
-                };
+                let decoded = brokk_bifrost_python::declarations::decode_python_packaging_manifest(
+                    Path::new(&path),
+                    bytes,
+                )
+                .ok();
                 match decoded {
                     Some(source) => {
                         result.configuration.insert(PathBuf::from(&path), source);
@@ -358,6 +355,37 @@ impl PythonEnvironmentSnapshotInputsStoreExt for PythonEnvironmentSnapshotInputs
                 }
             }
             result.files.insert(PathBuf::from(path));
+        }
+        // Oversized markers prove file presence without retaining their bytes.
+        // Other unavailable inputs remain unknown to the root algorithm; a
+        // refused `.python-version` is toolchain evidence, not packaging.
+        for gap in super::workspace_inputs::read_selected_unavailable_configuration(conn, snapshot)?
+        {
+            if Path::new(&gap.rel_path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| {
+                    brokk_bifrost_python::declarations::PYTHON_CONFIGURATION_INPUT_NAMES
+                        .contains(&name)
+                })
+            {
+                let is_oversized_marker = gap.cause
+                    == brokk_bifrost_resolution::workspace_inputs::UnavailableConfigurationCause::Oversized
+                    && Path::new(&gap.rel_path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| {
+                            brokk_bifrost_python::declarations::PYTHON_PACKAGE_MARKER_NAMES
+                                .contains(&name)
+                        });
+                if is_oversized_marker {
+                    result.files.insert(PathBuf::from(gap.rel_path));
+                } else {
+                    result
+                        .unavailable_configuration
+                        .insert(PathBuf::from(gap.rel_path));
+                }
+            }
         }
         Ok(result)
     }

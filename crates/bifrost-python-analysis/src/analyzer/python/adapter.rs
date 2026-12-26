@@ -15,9 +15,7 @@ use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::LanguageAdapter;
 
 use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_python::adapter::{PYTHON_COGNITIVE_CONFIG, PYTHON_FILE_EXTENSION};
-use brokk_bifrost_python::declarations::{
-    module_code_unit, parse_python_file, python_module_fq, python_module_name,
-};
+use brokk_bifrost_python::declarations::parse_python_file;
 use brokk_bifrost_python::queries::PYTHON_QUERY_DIRECTORY;
 use brokk_bifrost_python::test_detection::python_tree_contains_tests;
 use tree_sitter::Tree;
@@ -64,13 +62,236 @@ impl PythonAdapter {
     }
 }
 
+/// The package-marker presence one coordinate's selected evidence proves.
+///
+/// A coordinate the selected evidence classifies as a held file stays present
+/// even when its bytes are not retained, so declarations and module naming
+/// agree about an oversized `__init__.py` (#21881). A coordinate it proves
+/// absent is absent. Any other kind proves neither presence nor absence, and
+/// only a coordinate the selected evidence does not decide at all is decided
+/// by its bytes. `read` answers `None` when the read failed, which proves
+/// nothing.
+pub(super) fn selected_marker_presence(
+    path_kind: Option<brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind>,
+    read: impl FnOnce() -> Option<Option<Vec<u8>>>,
+) -> brokk_bifrost_python::declarations::PythonMarkerPresence {
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    use brokk_bifrost_python::declarations::PythonMarkerPresence;
+    match path_kind {
+        Some(WorkspacePathKind::File) => PythonMarkerPresence::Present,
+        Some(WorkspacePathKind::Absent) => PythonMarkerPresence::Absent,
+        Some(_) => PythonMarkerPresence::Unavailable,
+        None => match read() {
+            Some(Some(_)) => PythonMarkerPresence::Present,
+            Some(None) => PythonMarkerPresence::Absent,
+            None => PythonMarkerPresence::Unavailable,
+        },
+    }
+}
+
+/// The one selected-evidence reader behind every Python import-root question.
+///
+/// The declaration adapter and the strict module-naming scan ask the same
+/// question of the same selected inputs, so they share this interpretation
+/// instead of each deciding what a failed read means. Only the two fallible
+/// reads differ: the adapter passes its pinned connection's, the scan passes
+/// connection-free ones.
+///
+/// A read that fails proves nothing. An unavailable-kind failure is recorded in
+/// full, and a byte-read failure is recorded when it carries a store error, so
+/// a transient store failure or a cancellation never reads as an ordinary
+/// unavailable marker.
+pub(super) struct PythonImportRootInputs<'a> {
+    /// The kind the selected evidence decides for one coordinate: a held
+    /// file, a proven absence, or the kind its unavailable evidence reports.
+    /// `None` means the selected evidence does not decide the coordinate and
+    /// the bytes must. The declaration adapter passes its pinned connection's
+    /// unavailable-kind read, which never reports an absence.
+    pub(super) path_kind: &'a dyn Fn(
+        &std::path::Path,
+    ) -> std::io::Result<
+        Option<brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind>,
+    >,
+    /// The selected configuration bytes, or `None` for a proven absence.
+    pub(super) bytes: &'a dyn Fn(&std::path::Path) -> std::io::Result<Option<Vec<u8>>>,
+    /// The error an evidence read raised. A recorded error makes the outcome
+    /// operational, never `Selected`.
+    pub(super) error: std::cell::RefCell<Option<std::io::Error>>,
+}
+
+impl PythonImportRootInputs<'_> {
+    /// The bytes one coordinate's selected evidence proves: `Some(bytes)`,
+    /// `Some(None)` for a proven absence, and `None` when the read failed.
+    fn read(&self, path: &std::path::Path) -> Option<Option<Vec<u8>>> {
+        match (self.bytes)(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => {
+                if error.get_ref().is_some_and(|source| {
+                    source.is::<brokk_bifrost_core::analyzer::store_error::StoreError>()
+                }) {
+                    *self.error.borrow_mut() = Some(error);
+                }
+                None
+            }
+        }
+    }
+}
+
+impl brokk_bifrost_python::declarations::PythonImportRootInputs for PythonImportRootInputs<'_> {
+    fn contains(&self, path: &std::path::Path) -> bool {
+        matches!(
+            self.marker_presence(path),
+            brokk_bifrost_python::declarations::PythonMarkerPresence::Present
+        )
+    }
+    fn marker_presence(
+        &self,
+        path: &std::path::Path,
+    ) -> brokk_bifrost_python::declarations::PythonMarkerPresence {
+        use brokk_bifrost_python::declarations::PythonMarkerPresence;
+        match (self.path_kind)(path) {
+            Ok(path_kind) => selected_marker_presence(path_kind, || self.read(path)),
+            Err(error) => {
+                *self.error.borrow_mut() = Some(error);
+                PythonMarkerPresence::Unavailable
+            }
+        }
+    }
+    fn configuration_source(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<Option<std::borrow::Cow<'_, str>>> {
+        match self.read(path) {
+            Some(Some(bytes)) => {
+                brokk_bifrost_python::declarations::decode_python_packaging_manifest(path, bytes)
+                    .map(|source| Some(std::borrow::Cow::Owned(source)))
+            }
+            Some(None) => Ok(None),
+            None => Err(std::io::Error::other(
+                "selected Python configuration unavailable",
+            )),
+        }
+    }
+    // The explicit status, not the trait default: the default turns a failed
+    // read into `Err`, which the selection treats as a missing manifest.
+    fn configuration_source_status(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<brokk_bifrost_python::declarations::PythonImportRootConfigSource<'_>> {
+        use brokk_bifrost_python::declarations::PythonImportRootConfigSource;
+        Ok(match self.read(path) {
+            Some(Some(bytes)) => {
+                match brokk_bifrost_python::declarations::decode_python_packaging_manifest(
+                    path, bytes,
+                ) {
+                    Ok(source) => {
+                        PythonImportRootConfigSource::Present(std::borrow::Cow::Owned(source))
+                    }
+                    Err(_) => PythonImportRootConfigSource::Unavailable,
+                }
+            }
+            Some(None) => PythonImportRootConfigSource::Absent,
+            None => PythonImportRootConfigSource::Unavailable,
+        })
+    }
+}
+
+/// Run the typed import-root selection over one evidence reader and check the
+/// error cell before accepting `Selected`. `Err` is an operational failure: a
+/// store error or a cancellation an evidence read raised. A deterministic
+/// unknown stays an `Ok(Unknown(..))`.
+pub(super) fn python_import_root_outcome(
+    file: &ProjectFile,
+    inputs: &PythonImportRootInputs<'_>,
+) -> Result<brokk_bifrost_python::declarations::PythonImportRootOutcome, std::io::Error> {
+    let outcome = brokk_bifrost_python::declarations::python_import_root_selection_typed(
+        file.root(),
+        file.rel_path(),
+        inputs,
+    );
+    match inputs.error.borrow_mut().take() {
+        Some(error) => Err(error),
+        None => Ok(outcome),
+    }
+}
+
 impl PythonAdapter {
+    fn module_components(
+        &self,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<Vec<String>> {
+        use brokk_bifrost_python::declarations::{
+            PythonImportRootOutcome, python_module_components_from_name,
+            python_module_components_from_root,
+        };
+        if let Some(name) = self.project().selected_module_name(file)? {
+            return python_module_components_from_name(file, &name).ok_or_else(|| {
+                brokk_bifrost_analysis::analyzer::store::StoreError::corrupt(format!(
+                    "published Python module {name:?} is not a suffix of its mounted path {:?}",
+                    file.rel_path()
+                ))
+            });
+        }
+        match Self::project_import_root_outcome(self.project(), file)? {
+            PythonImportRootOutcome::Selected(selection) => Ok(python_module_components_from_root(
+                file,
+                &selection.canonical,
+            )),
+            PythonImportRootOutcome::Unknown(unknown) => Err(
+                brokk_bifrost_analysis::analyzer::store::StoreError::unresolved_anchor(format!(
+                    "Python import root unavailable: {unknown:?}"
+                )),
+            ),
+        }
+    }
+
+    fn selected_read_store_error(
+        error: std::io::Error,
+    ) -> brokk_bifrost_analysis::analyzer::store::StoreError {
+        error
+            .get_ref()
+            .and_then(|source| {
+                source.downcast_ref::<brokk_bifrost_analysis::analyzer::store::StoreError>()
+            })
+            .cloned()
+            .unwrap_or_else(|| error.into())
+    }
+
+    fn project_import_root_outcome(
+        project: &dyn brokk_bifrost_core::analyzer::project::Project,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        brokk_bifrost_python::declarations::PythonImportRootOutcome,
+    > {
+        let path_kind = |path: &std::path::Path| {
+            use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus;
+            project
+                .selected_configuration_coordinate_status(path)
+                .map(|status| status.map(SelectedCoordinateStatus::path_kind))
+        };
+        let bytes = |path: &std::path::Path| project.selected_configuration_bytes(path);
+        let inputs = PythonImportRootInputs {
+            path_kind: &path_kind,
+            bytes: &bytes,
+            error: Default::default(),
+        };
+        python_import_root_outcome(file, &inputs).map_err(Self::selected_read_store_error)
+    }
+
     fn module_components_with_conn(
         &self,
         conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<Vec<String>> {
-        if let Some(name) = self.project().selected_module_name_with_conn(conn, file)? {
+        Self::project_module_components_with_conn(self.project(), conn, file)
+    }
+
+    pub(super) fn project_module_components_with_conn(
+        project: &dyn brokk_bifrost_core::analyzer::project::Project,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<Vec<String>> {
+        if let Some(name) = project.selected_module_name_with_conn(conn, file)? {
             return brokk_bifrost_python::declarations::python_module_components_from_name(
                 file, &name,
             )
@@ -83,32 +304,34 @@ impl PythonAdapter {
         }
         // Empty package files and unpublished mounts still need the selected
         // packaging inputs. Both paths must use the caller's existing read.
-        struct Inputs<'a> {
-            project: &'a dyn brokk_bifrost_core::analyzer::project::Project,
-            conn: &'a dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
-        }
-        impl brokk_bifrost_python::declarations::PythonImportRootInputs for Inputs<'_> {
-            fn contains(&self, path: &std::path::Path) -> bool {
-                self.project.file_by_rel_path(path).is_some()
+        let path_kind = |path: &std::path::Path| {
+            project.selected_configuration_unavailable_kind_with_conn(conn, path)
+        };
+        let bytes =
+            |path: &std::path::Path| project.selected_configuration_bytes_with_conn(conn, path);
+        let inputs = PythonImportRootInputs {
+            path_kind: &path_kind,
+            bytes: &bytes,
+            error: Default::default(),
+        };
+        match python_import_root_outcome(file, &inputs) {
+            Err(error) => Err(Self::selected_read_store_error(error)),
+            Ok(brokk_bifrost_python::declarations::PythonImportRootOutcome::Selected(
+                selection,
+            )) => Ok(
+                brokk_bifrost_python::declarations::python_module_components_from_root(
+                    file,
+                    &selection.canonical,
+                ),
+            ),
+            Ok(brokk_bifrost_python::declarations::PythonImportRootOutcome::Unknown(unknown)) => {
+                Err(
+                    brokk_bifrost_analysis::analyzer::store::StoreError::unresolved_anchor(
+                        format!("Python import root unavailable: {unknown:?}"),
+                    ),
+                )
             }
-            fn configuration_source(
-                &self,
-                path: &std::path::Path,
-            ) -> std::io::Result<Option<std::borrow::Cow<'_, str>>> {
-                self.project
-                    .configuration_source_with_conn(self.conn, path)
-                    .map(|source| source.map(std::borrow::Cow::Owned))
-            }
         }
-        Ok(
-            brokk_bifrost_python::declarations::python_module_components_with_inputs(
-                file,
-                &Inputs {
-                    project: self.project(),
-                    conn,
-                },
-            )?,
-        )
     }
     fn synthesize_module(
         source: &str,
@@ -222,6 +445,23 @@ impl LanguageAdapter for PythonAdapter {
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAdapter {
+    fn content_only_declaration(&self, unit: &CodeUnit) -> bool {
+        !unit.is_module() && !unit.is_file_scope() && unit.package_segment_count() == 0
+    }
+
+    fn content_only_persisted_unit_fq(
+        &self,
+        unit: &CodeUnit,
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::PersistedUnitFq> {
+        if unit.is_module() || unit.is_file_scope() || unit.package_segment_count() != 0 {
+            return None;
+        }
+        Some(brokk_bifrost_analysis::analyzer::store::PersistedUnitFq {
+            anchor: Some(brokk_bifrost_core::analyzer::model::PackageAnchor::OwnModule { pop: 0 }),
+            package_tail_segments: 0,
+            tail: unit.fq().clone(),
+        })
+    }
     fn source_fact_writer(
         &self,
     ) -> Option<brokk_bifrost_analysis::analyzer::store::SourceFactWriterKind> {
@@ -244,10 +484,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
         _content_qualifier: &str,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<String> {
-        Ok(self
-            .project()
-            .selected_module_name(file)?
-            .unwrap_or_else(|| python_module_name(self.project(), file)))
+        Ok(self.module_components(file)?.join("."))
     }
     fn hydrate_content_qualifier_with_conn(
         &self,
@@ -276,6 +513,15 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
             return Ok(Some(
                 brokk_bifrost_core::analyzer::fq_name::FqName::from_package_components(&components),
             ));
+        }
+        if anchor == (brokk_bifrost_core::analyzer::model::PackageAnchor::OwnModule { pop: 0 }) {
+            return self.module_components(file).map(|components| {
+                Some(
+                    brokk_bifrost_core::analyzer::fq_name::FqName::from_package_components(
+                        &components,
+                    ),
+                )
+            });
         }
         Ok(self.resolve_package_anchor(anchor, qualifier, file))
     }
@@ -307,7 +553,18 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
     ) -> Option<brokk_bifrost_core::analyzer::fq_name::FqName> {
         match anchor {
             brokk_bifrost_core::analyzer::model::PackageAnchor::OwnModule { pop: 0 } => {
-                Some(python_module_fq(self.project(), file))
+                match self.module_components(file) {
+                    Ok(components) => Some(
+                        brokk_bifrost_core::analyzer::fq_name::FqName::from_package_components(
+                            &components,
+                        ),
+                    ),
+                    Err(error) if error.is_unresolved_anchor() => None,
+                    Err(error) => {
+                        tracing::warn!(file = %file.rel_path().display(), %error, "Python package anchor read failed");
+                        None
+                    }
+                }
             }
             _ => None,
         }
@@ -321,11 +578,12 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
         source: &str,
         state: &mut brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
-        Self::synthesize_module(
-            source,
-            state,
-            self.hydrate_path_synthetic_module_unit(file)?,
-        );
+        let module = match self.hydrate_path_synthetic_module_unit(file) {
+            Ok(module) => module,
+            Err(error) if error.is_unresolved_anchor() => None,
+            Err(error) => return Err(error),
+        };
+        Self::synthesize_module(source, state, module);
         Ok(())
     }
     fn synthesize_hydrated_units_with_conn(
@@ -335,12 +593,240 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
         source: &str,
         state: &mut brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<()> {
-        let module = self.hydrate_path_synthetic_module_unit_with_conn(conn, file)?;
+        let module = match self.hydrate_path_synthetic_module_unit_with_conn(conn, file) {
+            Ok(module) => module,
+            Err(error) if error.is_unresolved_anchor() => None,
+            Err(error) => return Err(error),
+        };
         Self::synthesize_module(source, state, module);
         Ok(())
     }
+    fn withheld_module_terminals<'a>(&self, file: &'a ProjectFile) -> [Option<&'a str>; 2] {
+        let path = file.rel_path();
+        let stem = path.file_stem().and_then(|name| name.to_str());
+        let package = (stem == Some("__init__"))
+            .then(|| {
+                path.parent()
+                    .and_then(|dir| dir.file_name())
+                    .and_then(|name| name.to_str())
+            })
+            .flatten();
+        [stem, package]
+    }
+
+    fn withheld_declaration_identity(
+        &self,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_analysis::analyzer::store::Result<
+        Option<brokk_bifrost_analysis::analyzer::store::WithheldDeclarationIdentity>,
+    > {
+        use brokk_bifrost_python::declarations::PythonImportRootOutcome;
+        let PythonImportRootOutcome::Unknown(unknown) =
+            Self::project_import_root_outcome(self.project(), file)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            brokk_bifrost_analysis::analyzer::store::WithheldDeclarationIdentity {
+                input_path: Some(
+                    brokk_bifrost_core::path_utils::workspace_relative_slash_path(
+                        &unknown.manifest,
+                    ),
+                ),
+                detail: Some(format!("{:?}", unknown.cause)),
+            },
+        ))
+    }
+
+    fn withheld_identity_probe<'a>(
+        &'a self,
+    ) -> brokk_bifrost_analysis::analyzer::store::language_adapter::WithheldIdentityProbe<'a> {
+        use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus;
+        use brokk_bifrost_core::hash::HashMap;
+        use brokk_bifrost_python::declarations::{
+            PythonImportRootConfigSource, PythonImportRootOutcome, PythonImportRootUnknownCause,
+            PythonMarkerPresence, decode_python_packaging_manifest, parse_python_packaging_roots,
+            python_import_root_selection_typed,
+        };
+        use std::cell::RefCell;
+        use std::path::{Path, PathBuf};
+
+        enum CachedManifest {
+            Absent,
+            Unavailable,
+            Present(Result<Vec<String>, PythonImportRootUnknownCause>),
+        }
+
+        struct CachedInputs<'a> {
+            project: &'a dyn brokk_bifrost_core::analyzer::project::Project,
+            manifests: &'a RefCell<HashMap<PathBuf, CachedManifest>>,
+            markers: &'a RefCell<HashMap<PathBuf, PythonMarkerPresence>>,
+            error: RefCell<Option<std::io::Error>>,
+        }
+
+        impl CachedInputs<'_> {
+            fn read_bytes(&self, path: &Path) -> Option<Option<Vec<u8>>> {
+                match self.project.selected_configuration_bytes(path) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        if error.get_ref().is_some_and(|source| {
+                            source.is::<brokk_bifrost_analysis::analyzer::store::StoreError>()
+                        }) {
+                            *self.error.borrow_mut() = Some(error);
+                        }
+                        None
+                    }
+                }
+            }
+        }
+
+        impl brokk_bifrost_python::declarations::PythonImportRootInputs for CachedInputs<'_> {
+            fn contains(&self, path: &Path) -> bool {
+                matches!(self.marker_presence(path), PythonMarkerPresence::Present)
+            }
+            fn marker_presence(&self, path: &Path) -> PythonMarkerPresence {
+                if let Some(&presence) = self.markers.borrow().get(path) {
+                    return presence;
+                }
+                let presence = match self
+                    .project
+                    .selected_configuration_coordinate_status(path)
+                    .map(|status| status.map(SelectedCoordinateStatus::path_kind))
+                {
+                    Ok(path_kind) => selected_marker_presence(path_kind, || self.read_bytes(path)),
+                    Err(error) => {
+                        *self.error.borrow_mut() = Some(error);
+                        PythonMarkerPresence::Unavailable
+                    }
+                };
+                if self.error.borrow().is_none() {
+                    self.markers
+                        .borrow_mut()
+                        .insert(path.to_path_buf(), presence);
+                }
+                presence
+            }
+            fn configuration_source(
+                &self,
+                path: &Path,
+            ) -> std::io::Result<Option<std::borrow::Cow<'_, str>>> {
+                match self.read_bytes(path) {
+                    Some(Some(bytes)) => decode_python_packaging_manifest(path, bytes)
+                        .map(|source| Some(std::borrow::Cow::Owned(source))),
+                    Some(None) => Ok(None),
+                    None => Err(std::io::Error::other(
+                        "selected Python configuration unavailable",
+                    )),
+                }
+            }
+            fn configuration_source_status(
+                &self,
+                path: &Path,
+            ) -> std::io::Result<PythonImportRootConfigSource<'_>> {
+                if let Some(entry) = self.manifests.borrow().get(path) {
+                    return Ok(match entry {
+                        CachedManifest::Absent => PythonImportRootConfigSource::Absent,
+                        CachedManifest::Unavailable => PythonImportRootConfigSource::Unavailable,
+                        CachedManifest::Present(_) => {
+                            PythonImportRootConfigSource::Present(std::borrow::Cow::Borrowed(""))
+                        }
+                    });
+                }
+                let entry = match self.read_bytes(path) {
+                    Some(Some(bytes)) => match decode_python_packaging_manifest(path, bytes) {
+                        Ok(source) => {
+                            CachedManifest::Present(parse_python_packaging_roots(path, &source))
+                        }
+                        Err(_) => CachedManifest::Unavailable,
+                    },
+                    Some(None) => CachedManifest::Absent,
+                    None => CachedManifest::Unavailable,
+                };
+                let status = match &entry {
+                    CachedManifest::Absent => PythonImportRootConfigSource::Absent,
+                    CachedManifest::Unavailable => PythonImportRootConfigSource::Unavailable,
+                    CachedManifest::Present(_) => {
+                        PythonImportRootConfigSource::Present(std::borrow::Cow::Borrowed(""))
+                    }
+                };
+                if self.error.borrow().is_none() {
+                    self.manifests
+                        .borrow_mut()
+                        .insert(path.to_path_buf(), entry);
+                }
+                Ok(status)
+            }
+            fn configuration_roots(
+                &self,
+                path: &Path,
+                source: &str,
+            ) -> Result<Vec<String>, PythonImportRootUnknownCause> {
+                if let Some(CachedManifest::Present(roots)) = self.manifests.borrow().get(path) {
+                    return roots.clone();
+                }
+                parse_python_packaging_roots(path, source)
+            }
+        }
+
+        let project = self.project();
+        let manifests = RefCell::new(HashMap::default());
+        let markers = RefCell::new(HashMap::default());
+        let mut by_dir: HashMap<
+            PathBuf,
+            Option<brokk_bifrost_analysis::analyzer::store::WithheldDeclarationIdentity>,
+        > = HashMap::default();
+        Box::new(move |file| {
+            let dir = file.rel_path().parent().unwrap_or_else(|| Path::new(""));
+            if dir.as_os_str().is_empty() {
+                return Ok(None);
+            }
+            if let Some(cached) = by_dir.get(dir) {
+                return Ok(cached.clone());
+            }
+            let inputs = CachedInputs {
+                project,
+                manifests: &manifests,
+                markers: &markers,
+                error: RefCell::new(None),
+            };
+            let outcome = python_import_root_selection_typed(file.root(), file.rel_path(), &inputs);
+            if let Some(error) = inputs.error.into_inner() {
+                return Err(Self::selected_read_store_error(error));
+            }
+            let withheld = match outcome {
+                PythonImportRootOutcome::Selected(_) => None,
+                PythonImportRootOutcome::Unknown(unknown) => Some(
+                    brokk_bifrost_analysis::analyzer::store::WithheldDeclarationIdentity {
+                        input_path: Some(
+                            brokk_bifrost_core::path_utils::workspace_relative_slash_path(
+                                &unknown.manifest,
+                            ),
+                        ),
+                        detail: Some(format!("{:?}", unknown.cause)),
+                    },
+                ),
+            };
+            by_dir.insert(dir.to_path_buf(), withheld.clone());
+            Ok(withheld)
+        })
+    }
+
+    fn missing_path_module_is_unresolved(&self) -> bool {
+        true
+    }
+
     fn path_synthetic_module_unit(&self, file: &ProjectFile) -> Option<CodeUnit> {
-        module_code_unit(self.project(), file)
+        match self.module_components(file) {
+            Ok(components) => brokk_bifrost_python::declarations::module_code_unit_from_components(
+                file,
+                &components,
+            ),
+            Err(error) if error.is_unresolved_anchor() => None,
+            Err(error) => {
+                tracing::warn!(file = %file.rel_path().display(), %error, "Python path module read failed");
+                None
+            }
+        }
     }
     fn path_synthetic_module_from_published_name(
         &self,
@@ -362,7 +848,15 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
     ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<CodeUnit>> {
         match self.project().selected_module_name(file)? {
             Some(name) => self.path_synthetic_module_from_published_name(file, &name),
-            None => Ok(module_code_unit(self.project(), file)),
+            None => match self.module_components(file) {
+                Ok(components) => Ok(
+                    brokk_bifrost_python::declarations::module_code_unit_from_components(
+                        file,
+                        &components,
+                    ),
+                ),
+                Err(error) => Err(error),
+            },
         }
     }
     fn hydrate_path_synthetic_module_unit_with_conn(
@@ -370,8 +864,15 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for PythonAda
         conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<CodeUnit>> {
-        let components = self.module_components_with_conn(conn, file)?;
-        Ok(brokk_bifrost_python::declarations::module_code_unit_from_components(file, &components))
+        match self.module_components_with_conn(conn, file) {
+            Ok(components) => Ok(
+                brokk_bifrost_python::declarations::module_code_unit_from_components(
+                    file,
+                    &components,
+                ),
+            ),
+            Err(error) => Err(error),
+        }
     }
     fn has_path_synthetic_module_units(&self) -> bool {
         true
@@ -576,7 +1077,9 @@ mod published_module_read_tests {
             )
             .unwrap(),
         );
-        let overlay = workspace.clone_with_project(Arc::clone(&image));
+        let overlay_base = fixture.workspace_analyzer(Default::default());
+        file.write("def item(): pass\n").unwrap();
+        let overlay = overlay_base.update(&BTreeSet::from([file.clone()]));
         let fresh_image =
             WorkspaceAnalyzer::build_ephemeral_footgun(image, Default::default()).unwrap();
         let modules = |workspace: &WorkspaceAnalyzer| {
@@ -1194,6 +1697,87 @@ mod published_module_read_tests {
                 diagnostic.contains(field),
                 "missing {field:?}: {diagnostic}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod oversized_held_marker_tests {
+    use super::PythonAdapter;
+    use crate::analyzer::python::PythonAnalyzer;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::CancellationToken;
+    use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
+    use brokk_bifrost_analysis::analyzer::inventory::SelectedMountInventory;
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::{
+        SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+    };
+    use brokk_bifrost_core::analyzer::Language;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: held Python reads preserve oversized marker presence without accepting oversized manifests"
+    )]
+    fn oversized_marker_and_manifest_have_distinct_held_read_meanings() {
+        for oversized_manifest in [false, true] {
+            let fixture = InlineTestProject::with_language(Language::Python)
+                .file(
+                    "src/pkg/__init__.py",
+                    if oversized_manifest {
+                        "# marker".to_owned()
+                    } else {
+                        "#".repeat(4 * 1024 * 1024 + 1)
+                    },
+                )
+                .file("src/pkg/a.py", "class Foo: pass\n")
+                .build();
+            if oversized_manifest {
+                std::fs::write(
+                    fixture.root().join("pyproject.toml"),
+                    vec![b' '; 4 * 1024 * 1024 + 1],
+                )
+                .unwrap();
+            }
+            let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+                fixture.certified_project_dyn(),
+                Default::default(),
+            )
+            .unwrap();
+            crate::prepare_python_workspace_for_test(&workspace);
+            let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+            let selected = workspace.dependency_discovery_project().unwrap();
+            let store = workspace.store().unwrap();
+            let concrete =
+                brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+            let snapshots = python.inner.selected_workspace_snapshots();
+            let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+            let SelectedResolutionMountInventoryOutcome::Ready(inventory) = concrete
+                .open_selected_resolution_mount_inventory(
+                    python.inner.workspace_id(),
+                    snapshots.as_ref(),
+                    &languages,
+                    &[],
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+            else {
+                panic!("Python selected inventory must be ready");
+            };
+            let reader = inventory
+                .pinned_selection_reads()
+                .expect("store inventory has a held reader");
+            let overlay = fixture.file("src/pkg/overlay_only.py");
+            let result = PythonAdapter::project_module_components_with_conn(
+                selected.as_ref(),
+                reader,
+                &overlay,
+            );
+            if oversized_manifest {
+                assert!(result.unwrap_err().is_unresolved_anchor());
+            } else {
+                assert_eq!(result.unwrap(), ["pkg", "overlay_only"]);
+            }
         }
     }
 }

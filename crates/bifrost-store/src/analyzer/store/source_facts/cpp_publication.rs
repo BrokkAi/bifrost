@@ -38,7 +38,10 @@ pub fn cost(facts: &CppSourceFacts) -> (usize, usize) {
         .saturating_add(facts.declarations.len())
         .saturating_add(facts.using_namespaces.len())
         .saturating_add(facts.namespace_aliases.len());
-    let mut bytes = 0usize;
+    let mut bytes = facts
+        .object_macro_probes
+        .as_ref()
+        .map_or(0, |names| names.iter().map(String::len).sum());
     for alias in &facts.namespace_aliases {
         let components = alias.target.iter().flatten().chain(&alias.namespace);
         rows = rows.saturating_add(components.clone().count());
@@ -484,6 +487,12 @@ pub(crate) fn encode_arena(
         Value::Array(using_namespaces),
         Value::Array(namespace_aliases),
         Value::Array(declarations),
+        json!(
+            facts
+                .object_macro_probes
+                .as_ref()
+                .expect("C++ publication requires object-macro probes")
+        ),
     ]))
 }
 

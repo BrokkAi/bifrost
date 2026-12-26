@@ -150,6 +150,22 @@ impl<'store, 'input> PythonSelectedOperation<'input>
             limits,
         )
     }
+    fn python_reverse_exclude_open_sites(
+        &self,
+        environment: &PythonSelectedEnvironment,
+        targets: &[CodeUnit],
+        open_sites: &[(std::path::PathBuf, usize, usize, Box<str>)],
+        cancellation: &CancellationToken,
+    ) -> Result<Option<std::collections::HashSet<CodeUnit>>> {
+        self.require_python_summary_readiness()?;
+        SelectedResolutionOperation::python_reverse_exclude_open_sites(
+            self,
+            environment,
+            targets,
+            open_sites,
+            cancellation,
+        )
+    }
     fn python_selected_external_imports(
         &self,
         summary: i64,

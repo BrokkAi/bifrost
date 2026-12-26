@@ -177,12 +177,19 @@ pub fn kotlin_call_arity(call: Node<'_>) -> usize {
 /// non-extra child before the `=` token. Comment extras never count: a
 /// positional argument followed by a comment is not a named argument.
 pub fn kotlin_named_argument_label(argument: Node<'_>, node: Node<'_>) -> bool {
+    let mut cursor = argument.walk();
+    kotlin_named_argument_label_from_children(argument.children(&mut cursor), node)
+}
+
+pub fn kotlin_named_argument_label_from_children<'tree>(
+    children: impl IntoIterator<Item = Node<'tree>>,
+    node: Node<'tree>,
+) -> bool {
     if node.is_extra() {
         return false;
     }
     let mut label: Option<Node<'_>> = None;
-    let mut cursor = argument.walk();
-    for child in argument.children(&mut cursor) {
+    for child in children {
         if !child.is_named() && child.kind() == "=" {
             return label.is_some_and(|label| label.id() == node.id());
         }

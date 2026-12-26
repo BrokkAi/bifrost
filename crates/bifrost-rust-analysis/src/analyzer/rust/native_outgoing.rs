@@ -10,7 +10,8 @@ use brokk_bifrost_analysis::analyzer::usages::call_relations::{
 
 use crate::analyzer::rust::RustAnalyzer;
 use crate::analyzer::rust::native_points::{
-    RustIncompleteReasonClass, classify_rust_incomplete_reason,
+    RustIncompleteReasonClass, classify_rust_incomplete_reason, external_method_refusal,
+    unproven_method_site,
 };
 use brokk_bifrost_analysis::analyzer::store_bridge::{SelectedStop, open_selected_from_overlays};
 use brokk_bifrost_analysis::analyzer::usages::call_relations::{
@@ -477,7 +478,41 @@ fn outgoing_inner(
                                     BoundaryStatus::ExternalDeclaredUnindexed
                                 )))
                     ) && answer.definitions.is_empty();
-                    if external_leaf {
+                    // A method call names no terminal while the workspace can
+                    // supply the body; see `ExternalMethodRefusal`.
+                    let method_refusal = (external_leaf && unproven_method_site(&answer))
+                        .then(|| {
+                            external_method_refusal(
+                                rust,
+                                facts.source(),
+                                callee_range.start_byte..callee_range.end_byte,
+                                &session,
+                            )
+                        })
+                        .flatten();
+                    if session.is_stopped() {
+                        break;
+                    }
+                    if let Some(refusal) = method_refusal {
+                        result.diagnostics.push(diagnostic(
+                            "native_call_resolution_incomplete",
+                            CallRelationDiagnosticPayload::RustIncomplete {
+                                completion: CallRelationCompletion::from_resolution(
+                                    &answer.resolution.call_target_completion(),
+                                    project,
+                                ),
+                                receivers: CallRelationReceiverDisposition::from_resolution(
+                                    answer.resolution.callable_receiver_dispositions(),
+                                    project,
+                                ),
+                            }
+                            .at(caller.source(), Some(callee_range)),
+                            caller,
+                        ).with_read_causes(
+                            vec![refusal.read_cause()],
+                            rust.analyzer_store().retention_budget(),
+                        ));
+                    } else if external_leaf {
                         result
                             .external_terminal_sites
                             .push((caller.source().clone(), shape.outcome.range));

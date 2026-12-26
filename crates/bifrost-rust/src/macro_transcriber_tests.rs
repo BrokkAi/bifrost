@@ -119,3 +119,22 @@ fn parse_rust_tree_for_test(source: &str) -> Option<tree_sitter::Tree> {
     );
     crate::lexical_scope::parse_rust_tree_with(&caches, source)
 }
+
+#[test]
+#[hardwon("#22745: a comment beside a repetition delimiter panicked macro capture")]
+fn repetition_body_excludes_tokens_outside_its_delimiters() {
+    for repetition in [
+        "$/*n*/(struct $x;)*",
+        "$(struct $x;)/*n*/*",
+        // Error recovery skips the stray bracket.
+        "$ ] (struct $x;)*",
+    ] {
+        let source = format!("macro_rules! m {{ ($($x:ident)*) => {{ {repetition} }}; }}");
+        let tree = parse_rust_tree_for_test(&source).unwrap();
+        assert_eq!(
+            ident_transcriber_role(transcriber(&tree), &source, "x"),
+            MacroIdentRole::Declaration,
+            "{repetition}"
+        );
+    }
+}

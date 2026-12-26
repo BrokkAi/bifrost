@@ -61,6 +61,11 @@ impl EncodedRow {
         self.columns.push(name.to_owned());
         self.values.push(value.into());
     }
+    fn layer_cells(&mut self, (depth, references, mutable): (i64, i64, Option<i64>)) {
+        self.cell("indirection_delta", depth);
+        self.cell("reference_indirection_delta", references);
+        self.cell("mutable_references", mutable);
+    }
     fn semantic(&mut self, name: &str, value: SemanticId) {
         self.semantic_cells(name, semantic_pair(value));
     }
@@ -117,11 +122,7 @@ fn encode_rows(
             "kind",
             code(ALL_RESOLUTION_TYPE_TRANSFER_KINDS, item.kind()),
         );
-        row.cell("indirection_delta", item.rule().indirection_delta());
-        row.cell(
-            "reference_indirection_delta",
-            item.rule().reference_indirection_delta(),
-        );
+        row.layer_cells(typed_rows::encode_change(item.rule().change()));
         row.cell(
             "value_transform",
             typed_rows::value_transform_code(item.rule().value_transform()),
@@ -142,13 +143,6 @@ fn encode_rows(
             code(
                 brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_OPERATORS,
                 item.operator,
-            ),
-        );
-        row.cell(
-            "right_reference",
-            code(
-                brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_REFERENCES,
-                item.right_reference,
             ),
         );
         emit("binary_operations", sequence, row)?;
@@ -192,11 +186,7 @@ fn encode_rows(
         row.semantic("application_slot", item.application());
         row.semantic("argument_slot", item.argument());
         row.cell("ordinal", i64::from(item.ordinal()));
-        row.cell("indirection_delta", item.indirection_delta());
-        row.cell(
-            "reference_indirection_delta",
-            item.reference_indirection_delta(),
-        );
+        row.layer_cells(typed_rows::encode_layers(item.layers()));
         emit("type_arguments", sequence, row)?;
     }
     for (sequence, item) in typed.generic_type_alias_parameters().iter().enumerate() {
@@ -208,11 +198,7 @@ fn encode_rows(
         row.semantic("parameter_definition", item.parameter());
         row.semantic("target_slot", item.target());
         row.cell("ordinal", i64::from(item.ordinal()));
-        row.cell("indirection_delta", item.indirection_delta());
-        row.cell(
-            "reference_indirection_delta",
-            item.reference_indirection_delta(),
-        );
+        row.layer_cells(typed_rows::encode_layers(item.layers()));
         emit("generic_type_alias_parameters", sequence, row)?;
     }
     for (sequence, item) in typed.generic_formals().iter().enumerate() {
@@ -252,19 +238,16 @@ fn encode_rows(
                     .possible_values()
                     .iter()
                     .map(|value| {
-                        let ty = value.ty();
-                        assert_eq!(
-                            ty.unwrap_indirection(),
-                            0,
-                            "query-local unwrap indirection cannot be persisted"
-                        );
-                        json!([
-                            i64::from(value.addressable().is_some()),
-                            codec::encode_semantic(ty.identity()),
-                            ty.indirection(),
-                            ty.reference_indirection(),
-                            i64::from(value.addressable().unwrap_or(false))
-                        ])
+                        Value::Array(
+                            [
+                                i64::from(value.addressable().is_some()),
+                                codec::encode_semantic(value.ty().identity()),
+                            ]
+                            .into_iter()
+                            .chain(typed_rows::encode_slot_layers(*value))
+                            .map(Value::from)
+                            .collect(),
+                        )
                     })
                     .collect(),
             ),
@@ -555,24 +538,15 @@ fn encode_rows(
                 completion_value(item.completion())?,
                 item.result_bindings()
                     .iter()
-                    .map(|binding| json!([
-                        binding.ordinal(),
-                        binding.indirection_delta(),
-                        binding.reference_indirection_delta()
-                    ]))
+                    .copied()
+                    .map(|binding| typed_rows::encode_binding(binding).collect::<Vec<_>>())
                     .collect::<Vec<_>>(),
                 item.receiver()
                     .map(|form| code(ALL_RESOLUTION_CALLABLE_RECEIVER_FORMS, form)),
-                item.result_type_parameter().map(|parameter| json!([
-                    parameter.ordinal(),
-                    parameter.indirection_delta(),
-                    parameter.reference_indirection_delta()
-                ])),
-                item.result_owner_type_parameter().map(|parameter| json!([
-                    parameter.ordinal(),
-                    parameter.indirection_delta(),
-                    parameter.reference_indirection_delta()
-                ])),
+                item.result_type_parameter()
+                    .map(|parameter| typed_rows::encode_binding(parameter).collect::<Vec<_>>()),
+                item.result_owner_type_parameter()
+                    .map(|parameter| typed_rows::encode_binding(parameter).collect::<Vec<_>>()),
                 item.result_types()
                     .iter()
                     .map(|result| json!([result.ordinal(), codec::encode_semantic(result.slot())]))
@@ -823,6 +797,7 @@ pub fn decode_transfer(row: &Row<'_>) -> Result<LoweredTypeTransfer> {
         row.get("kind")?,
         row.get("indirection_delta")?,
         row.get("reference_indirection_delta")?,
+        row.get("mutable_references")?,
         row.get("value_transform")?,
         codec::decode_completion(completion.as_deref())?,
     )
@@ -833,11 +808,6 @@ pub fn decode_binary_operation(row: &Row<'_>) -> Result<LoweredBinaryOperation> 
         output: row_semantic(row, "output_slot")?,
         left: row_semantic(row, "left_slot")?,
         right: row_semantic(row, "right_slot")?,
-        right_reference: from_code(
-            brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_REFERENCES,
-            row.get("right_reference")?,
-            "binary RHS reference",
-        )?,
         operator: from_code(
             brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_OPERATORS,
             row.get("operator")?,
@@ -888,8 +858,11 @@ fn decode_type_argument(row: &Row<'_>) -> Result<LoweredTypeArgument> {
         row_semantic(row, "application_slot")?,
         u32::try_from(row.get::<_, i64>("ordinal")?).expect("stage type argument ordinal fits u32"),
         row_semantic(row, "argument_slot")?,
-        row.get("indirection_delta")?,
-        row.get("reference_indirection_delta")?,
+        typed_rows::decode_argument_layers(
+            row.get("indirection_delta")?,
+            row.get("reference_indirection_delta")?,
+            row.get("mutable_references")?,
+        )?,
     ))
 }
 fn decode_generic_type_alias_parameter(row: &Row<'_>) -> Result<LoweredGenericTypeAliasParameter> {
@@ -899,8 +872,11 @@ fn decode_generic_type_alias_parameter(row: &Row<'_>) -> Result<LoweredGenericTy
             .expect("stage generic alias parameter ordinal fits u32"),
         row_semantic(row, "parameter_definition")?,
         row_semantic(row, "target_slot")?,
-        row.get("indirection_delta")?,
-        row.get("reference_indirection_delta")?,
+        typed_rows::decode_argument_layers(
+            row.get("indirection_delta")?,
+            row.get("reference_indirection_delta")?,
+            row.get("mutable_references")?,
+        )?,
     ))
 }
 fn decode_generic_formal(row: &Row<'_>) -> Result<LoweredGenericFormal> {

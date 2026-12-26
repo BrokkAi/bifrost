@@ -64,6 +64,38 @@ impl NativeWorkspaceGraphProvider for GoNativeWorkspaceGraphProvider {
         build_go_native_workspace_graph_for_files(go, admitted_callers, cancellation)
     }
 
+    fn selected_line_call_edges(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        selected: &BTreeMap<ProjectFile, BTreeSet<usize>>,
+        cancellation: &CancellationToken,
+    ) -> Option<Result<SelectedLineCallEdgesOutcome>> {
+        let Some(go) = resolve_analyzer::<GoAnalyzer>(analyzer) else {
+            return Some(Ok(SelectedLineCallEdgesOutcome::Unavailable(
+                "selected Go analyzer is unavailable".into(),
+            )));
+        };
+        Some(build_go_native_selected_lines_graph(
+            go,
+            selected,
+            cancellation,
+        ))
+    }
+
+    fn ensure_selected_lines(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        build: &CancellationToken,
+        wait: &CancellationToken,
+    ) -> Option<Result<brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome>> {
+        // Without a Go delegate there is nothing to publish, and the projection
+        // reports the missing analyzer itself.
+        let go = resolve_analyzer::<GoAnalyzer>(analyzer)?;
+        Some(super::native_points::GoNativePointRequest::ensure_forward(
+            go, build, wait,
+        ))
+    }
+
     fn excluded_sources(
         &self,
         analyzer: &dyn IAnalyzer,
@@ -111,12 +143,73 @@ impl NativeWorkspaceGraphProvider for GoNativeWorkspaceGraphProvider {
     }
 }
 
+use crate::analyzer::go::native_outgoing::GoSelectedLineCalls;
+use brokk_bifrost_analysis::analyzer::languages::{
+    SelectedLineCallEdges, SelectedLineCallEdgesOutcome,
+};
+use brokk_bifrost_analysis::analyzer::store_bridge::go_graph::GoSelectedStarts;
+use std::collections::BTreeMap;
+
 /// Classify requested Go callers, then project admitted files' outgoing edges
 /// through one selected operation. Rust and other languages are outside this pass.
 #[doc(hidden)]
 pub fn build_go_native_workspace_graph_for_files(
     go: &GoAnalyzer,
     caller_files: &[ProjectFile],
+    cancellation: &CancellationToken,
+) -> Result<SelectedWorkspaceUsageGraphProjectionOutcome> {
+    project_go_native_graph(go, caller_files, None, cancellation)
+}
+
+/// Project only the references that start on the selected one-based lines, and
+/// check every call that starts there. Owner classification reads no type
+/// hierarchy, so the cost follows the selected files, not the workspace.
+#[doc(hidden)]
+pub fn build_go_native_selected_lines_graph(
+    go: &GoAnalyzer,
+    selected: &BTreeMap<ProjectFile, BTreeSet<usize>>,
+    cancellation: &CancellationToken,
+) -> Result<SelectedLineCallEdgesOutcome> {
+    // The external call proofs read models after the graph is staged, so both
+    // must see one publication (#9163).
+    let Ok(_model_scope) =
+        brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::pin_selected_model_snapshot(go)
+    else {
+        return Ok(SelectedLineCallEdgesOutcome::Stale);
+    };
+    let (starts, mut calls) = GoSelectedLineCalls::collect(go, selected)?;
+    let files = selected.keys().cloned().collect::<Vec<_>>();
+    let graph =
+        match project_go_native_graph(go, &files, Some((&starts, &mut calls)), cancellation)? {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Complete(graph)
+            | SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph) => graph,
+            SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled => {
+                return Ok(SelectedLineCallEdgesOutcome::Cancelled);
+            }
+            SelectedWorkspaceUsageGraphProjectionOutcome::Stale => {
+                return Ok(SelectedLineCallEdgesOutcome::Stale);
+            }
+            SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(reason) => {
+                return Ok(SelectedLineCallEdgesOutcome::Unavailable(reason));
+            }
+        };
+    let (rows, open_sites) = calls.into_rows_and_open_sites();
+    Ok(SelectedLineCallEdgesOutcome::Projected(Box::new(
+        SelectedLineCallEdges {
+            graph,
+            rows,
+            open_sites,
+            source_listing_complete: !go.workspace_path_index().has_unlisted_inputs(),
+        },
+    )))
+}
+
+/// The projection that both public scopes share. `selected` restricts the
+/// staged references to its ranges and records what they prove.
+fn project_go_native_graph(
+    go: &GoAnalyzer,
+    caller_files: &[ProjectFile],
+    selected: Option<(&GoSelectedStarts, &mut GoSelectedLineCalls)>,
     cancellation: &CancellationToken,
 ) -> Result<SelectedWorkspaceUsageGraphProjectionOutcome> {
     if cancellation.is_cancelled() {
@@ -168,6 +261,7 @@ pub fn build_go_native_workspace_graph_for_files(
         // stage. Filtering here would lose the requested caller's evidence.
         admitted_callers.insert(file.clone());
     }
+    let (selected_starts, mut selected_calls) = selected.unzip();
     let mut receiver_type_file = None::<(ProjectFile, Box<[(usize, usize)]>)>;
 
     let mut completion = brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete;
@@ -178,11 +272,12 @@ pub fn build_go_native_workspace_graph_for_files(
         go,
         base_profile,
         &admitted_callers,
+        selected_starts,
         brokk_bifrost_resolution::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
         go.inner.analyzer_config().parallelism(),
         cancellation,
         &mut SelectedResolutionContextMetrics,
-        &mut |file, source_batch, edge_batch, _reference_owners| {
+        &mut |file, source_batch, edge_batch, projections| {
             assert_eq!(edge_batch.generation(), generation);
             if receiver_type_file
                 .as_ref()
@@ -224,6 +319,9 @@ pub fn build_go_native_workspace_graph_for_files(
                 }
                 rows.push(row);
             }
+            if let Some(calls) = selected_calls.as_deref_mut() {
+                calls.record_batch(go, operation, file, source_batch, edge_batch, projections, &rows, cancellation);
+            }
             if !builder.stage_batch(go, source_batch, edge_batch, rows, cancellation) {
                 return Ok(());
             }
@@ -236,6 +334,18 @@ pub fn build_go_native_workspace_graph_for_files(
             Ok(staged)
         },
     )?;
+    if let Some(calls) = selected_calls
+        && let SelectedWorkspaceUsageGraphProjectionOutcome::Complete(graph)
+        | SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph) = &projection
+    {
+        match calls.check_calls(go, operation, &graph.skipped_callers, cancellation) {
+            Ok(()) => {}
+            Err(error) if error.is_cancelled() => {
+                return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled);
+            }
+            Err(error) => return Err(error),
+        }
+    }
     let mut domain_failures = BTreeSet::new();
     let mut import_failures = BTreeSet::new();
     for publication in operation.bound_go_context_publications() {
@@ -273,6 +383,37 @@ pub fn build_go_native_workspace_graph_for_files(
                 }
                 // Unknown directive selection cannot certify absent inbound references.
                 graph.unresolved_names = None;
+                SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph)
+            }
+            other => other,
+        }
+    } else {
+        projection
+    };
+    // Listing omissions may hide Go sources, so inbound references from
+    // unlisted files cannot be ruled out: the projection stays incomplete and
+    // names no closed inbound domain. Rooted callers skip the source-inventory
+    // preflight, so this is where they learn of the omission.
+    let index = go.workspace_path_index();
+    let projection = if index.has_unlisted_inputs() {
+        match projection {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Complete(mut graph)
+            | SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(mut graph) => {
+                graph.unresolved_names = None;
+                let reasons = index.opaque_listing_omissions().iter().map(|(path, reason)| {
+                    brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::WorkspaceFileOmission(
+                        brokk_bifrost_core::analyzer::project::WorkspaceFileOmission {
+                            path: path.clone(), reason: *reason, link_target: None,
+                            bounded: None, directory_entries: None,
+                        },
+                    )
+                }).collect::<Vec<_>>();
+                if !reasons.is_empty() {
+                    graph
+                        .incomplete_inventory
+                        .get_or_insert_default()
+                        .extend(reasons);
+                }
                 SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph)
             }
             other => other,
@@ -390,6 +531,144 @@ mod tests {
             SelectedWorkspaceUsageGraphProjectionOutcome::Stale => "stale".into(),
             SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled => "cancelled".into(),
             _ => "projected".into(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21069: rooted Go native usage graph reported Complete when a workspace listing omission hid Go sources"
+    )]
+    fn rooted_go_graph_is_incomplete_when_a_listing_omission_hides_go_sources() {
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let build = |linked_file: (&str, &str)| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            std::fs::create_dir(root.join("real")).unwrap();
+            std::fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+            std::fs::write(
+                root.join("main.go"),
+                "package app\nfunc Main() { Helper() }\n",
+            )
+            .unwrap();
+            std::fs::write(root.join("helper.go"), "package app\nfunc Helper() {}\n").unwrap();
+            std::fs::write(root.join("real").join(linked_file.0), linked_file.1).unwrap();
+            std::os::unix::fs::symlink("real", root.join("linked")).unwrap();
+            let git = std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(git.success());
+            let project: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
+                std::sync::Arc::new(FilesystemProject::new(&root).unwrap());
+            let go = GoAnalyzer::new(std::sync::Arc::clone(&project));
+            crate::analyzer::go::persist_live_go_sources_for_test(&go);
+            // Record a successful build selection, so the only open signal is
+            // the listing omission itself.
+            let discovery = crate::analyzer::go::dependency_discovery::discover_go_packages(
+                &brokk_bifrost_core::analyzer::config::AnalyzerConfig::default().go,
+                project.as_ref(),
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                None,
+            );
+            go.record_build_selection(&discovery).unwrap();
+            let main = ProjectFile::new(&root, "main.go");
+            let outcome =
+                build_go_native_workspace_graph_for_files(&go, &[main], &CancellationToken::new())
+                    .unwrap();
+            (temp, outcome)
+        };
+
+        let (_hiding_dir, hiding) = build(("hidden.go", "package hidden\n"));
+        match hiding {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph) => {
+                assert!(graph.unresolved_names.is_none());
+                assert!(!graph.edges.is_empty(), "the projected edge is retained");
+                assert!(graph.incomplete_inventory.as_ref().unwrap().iter().any(|reason| matches!(reason,
+                    brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::WorkspaceFileOmission(omission)
+                    if omission.path == std::path::Path::new("linked")
+                )));
+            }
+            other => panic!(
+                "a hiding omission must be incomplete: {}",
+                outcome_label(&other)
+            ),
+        }
+
+        let (_docs_dir, docs_only) = build(("README.md", "docs\n"));
+        match docs_only {
+            SelectedWorkspaceUsageGraphProjectionOutcome::Complete(graph) => {
+                assert!(graph.incomplete_inventory.is_none());
+                assert!(!graph.edges.is_empty());
+            }
+            other => panic!(
+                "a docs-only link must stay complete: {}",
+                outcome_label(&other)
+            ),
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22312: bounded and live omissions retain separate native graph reasons"
+    )]
+    fn bounded_and_live_omissions_are_distinct_in_go_projection() {
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason as Reason,
+        };
+        for mixed in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+            std::fs::write(
+                root.join("main.go"),
+                "package app\nfunc Main() { Helper() }\nfunc Helper() {}\n",
+            )
+            .unwrap();
+            let omission = |path: &str, reason| WorkspaceFileOmission {
+                path: path.into(),
+                reason,
+                link_target: None,
+                bounded: None,
+                directory_entries: None,
+            };
+            let mut omissions = vec![omission("", Reason::BoundedTree)];
+            if mixed {
+                omissions.push(omission("lost", Reason::WalkError));
+            }
+            let project: std::sync::Arc<dyn Project> = std::sync::Arc::new(
+                FileSetProject::from_listing(root, ["go.mod".into(), "main.go".into()], omissions),
+            );
+            let go = GoAnalyzer::new(std::sync::Arc::clone(&project));
+            crate::analyzer::go::persist_live_go_sources_for_test(&go);
+            let discovery = crate::analyzer::go::dependency_discovery::discover_go_packages(
+                &brokk_bifrost_core::analyzer::config::AnalyzerConfig::default().go,
+                project.as_ref(),
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                None,
+            );
+            go.record_build_selection(&discovery).unwrap();
+            let outcome = build_go_native_workspace_graph_for_files(
+                &go,
+                &[ProjectFile::new(root, "main.go")],
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            match outcome {
+                SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph) => {
+                    assert!(graph.unresolved_names.is_none());
+                    if mixed {
+                        let reasons = graph.incomplete_inventory.as_ref().unwrap();
+                        assert_eq!(reasons.len(), 1);
+                        assert!(
+                            matches!(&reasons[0], brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::WorkspaceFileOmission(o) if o.path == std::path::Path::new("lost") && o.reason == Reason::WalkError)
+                        );
+                    } else {
+                        assert!(graph.incomplete_inventory.is_none());
+                    }
+                }
+                other => panic!("bounded projection: {}", outcome_label(&other)),
+            }
         }
     }
 }

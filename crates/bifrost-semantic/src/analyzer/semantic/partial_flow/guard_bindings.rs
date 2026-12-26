@@ -11,15 +11,17 @@ use crate::analyzer::semantic::binding_initialization::{
 use crate::analyzer::semantic::cfg_algorithms::{
     self, CfgAlgorithmBudget, CfgAlgorithmRequest, DenseBidirectionalGraph, ReachingSets,
 };
+use crate::analyzer::semantic::workspace_oracle::common::Interruption;
+use crate::analyzer::semantic::workspace_oracle::value_flow::named_member_slots;
 use crate::analyzer::semantic::{
     ActualBorrowKind, AllocationId, BindingOriginIndex, CallSiteId, CallableReferenceKind,
-    CallableValue, CaptureBinding, CaptureSource, GapKey, GuardId, GuardPredicate,
-    LogicalIncompleteSubject, MemoryLocationId, MemoryLocationKind, PointerAccessWidth,
-    PointerByteOffset, PointerInvalidationTarget, PointerOriginKind, ProcedureHandle,
-    ProcedureSemantics, ProgramPointId, SemanticCallSite, SemanticCapability, SemanticEffect,
-    SemanticGapId, SemanticGapKind, SemanticGapSubject, SemanticIncompleteSubject, SemanticLocator,
-    SemanticPlace, SemanticRequest, SemanticValueKind, SynchronizationPayload, ValueFlowEndpoint,
-    ValueFlowKind, ValueId,
+    CallableValue, CaptureBinding, CaptureSource, ControlEdge, GapKey, GuardFact, GuardId,
+    GuardPredicate, LogicalIncompleteSubject, MemoryLocationId, MemoryLocationKind, OracleLimits,
+    PointerAccessWidth, PointerByteOffset, PointerInvalidationTarget, PointerOriginKind,
+    ProcedureHandle, ProcedureSemantics, ProgramPointId, SemanticCallSite, SemanticCapability,
+    SemanticEffect, SemanticGapDischarge, SemanticGapId, SemanticGapKind, SemanticGapSubject,
+    SemanticIncompleteSubject, SemanticLocator, SemanticPlace, SemanticRequest, SemanticValueKind,
+    SynchronizationPayload, ValueFlowEndpoint, ValueFlowKind, ValueId,
 };
 
 /// An affirmative type proof is independent of Copy, Drop, and let mutability.
@@ -187,6 +189,16 @@ pub struct GuardBinding {
     pub establishment: GuardEstablishment,
     pub accepts: bool,
     pub kill: GuardEdgeKill,
+    /// Kills on the same edge for the slots of the operand's members. Only an
+    /// immutable operand has them: its members cannot hold anything the check
+    /// did not see.
+    pub member_kills: Box<[GuardEdgeKill]>,
+}
+
+impl GuardBinding {
+    pub fn kills(&self) -> impl Iterator<Item = &GuardEdgeKill> {
+        std::iter::once(&self.kill).chain(&self.member_kills)
+    }
 }
 
 /// Opaque producer-owned removal token carried through shared guard bindings.
@@ -738,29 +750,17 @@ impl<'a> GuardBindingProof<'a> {
         } else {
             crate::analyzer::semantic::pattern_payload_gaps(self.procedure).collect()
         };
-        if request.cancellation.is_cancelled() {
-            return Err(GuardBindingReason::Cancelled);
-        }
-        let guard = ir
-            .guard_facts()
-            .iter()
-            .find(|guard| guard.id == candidate.guard)
-            .ok_or(GuardBindingReason::OpaqueGuard)?;
-        let edge = if candidate.accepts {
-            guard.true_edge
-        } else {
-            guard.false_edge
-        }
-        .and_then(|edge| ir.control_edge(edge))
-        .ok_or(GuardBindingReason::MissingAcceptingEdge)?;
-        let (binding, read, view_call) =
-            self.nominated_binding_with_view(candidate.operand, request, &mut shared_view_source)?;
+        let established = self.establish(candidate, request, &mut shared_view_source)?;
+        let EstablishedGuard {
+            guard,
+            edge,
+            binding,
+            read,
+            view_call,
+            ..
+        } = established;
         let read_point = read.point;
         let read_event = read.event_index as usize;
-        let establishment = self.definition_at(binding, read_point, read_event)?;
-        if self.definition_at(binding, guard.point, usize::MAX)? != establishment {
-            return Err(GuardBindingReason::ChangedDefinition);
-        }
         // This is the accepting slice. A later assignment creates an unguarded
         // definition; ordinary value flow supplies its fresh facts independently.
         let mut slice = HashSet::new();
@@ -1620,11 +1620,151 @@ impl<'a> GuardBindingProof<'a> {
         if request.stop_observed() {
             return Err(GuardBindingReason::BudgetExceeded);
         }
-        Ok(GuardBinding {
+        Ok(self.accepted_binding(candidate, &established))
+    }
+
+    /// Prove a guard whose operand has an immutable referent, such as text in a
+    /// language where strings cannot change.
+    ///
+    /// No alias, callee or store can change what the operand denotes, so the
+    /// storage inventory of [`Self::prove_with_context`] does not apply. Only a
+    /// rebinding of the variable can, and one the lowering did not represent
+    /// would be invisible to ordinary value flow as well as to this proof. The
+    /// caller owns the claim that the referent is immutable.
+    pub fn prove_immutable_referent(
+        &self,
+        candidate: GuardBindingCandidate,
+        request: &mut SemanticRequest<'_>,
+    ) -> Result<GuardBinding, GuardBindingReason> {
+        let ir = self.procedure.semantics();
+        let established = self.establish(candidate, request, &mut |_, _| Ok(None))?;
+        let binding = established.binding;
+        for gap in ir.logical_gaps() {
+            if request.cancellation.is_cancelled() {
+                return Err(GuardBindingReason::Cancelled);
+            }
+            if !request.charge_execution_traversal(1) {
+                return Err(GuardBindingReason::BudgetExceeded);
+            }
+            let capability = gap.base.capability;
+            let hides_rebinding = match gap.base.subject {
+                SemanticGapSubject::Value(value) if value == binding => true,
+                // An omitted exceptional edge into a handler could skip the
+                // check or rebind the operand. These two discharges state that
+                // no such edge is missing.
+                _ if capability == SemanticCapability::ExceptionalControlFlow => !matches!(
+                    gap.base.control_flow_discharge(),
+                    SemanticGapDischarge::RetainedControlTopology
+                        | SemanticGapDischarge::NonRejoiningExceptionalExit
+                ),
+                _ => capability_gap_may_hide_rebinding(capability),
+            };
+            if hides_rebinding {
+                return Err(GuardBindingReason::IncompleteUses);
+            }
+        }
+        for capture in ir.captures() {
+            if request.cancellation.is_cancelled() {
+                return Err(GuardBindingReason::Cancelled);
+            }
+            if !request.charge_execution_traversal(1) {
+                return Err(GuardBindingReason::BudgetExceeded);
+            }
+            if capture_uses_value(ir, capture, binding) {
+                return Err(GuardBindingReason::Capture);
+            }
+        }
+        let mut accepted = self.accepted_binding(candidate, &established);
+        let slots = named_member_slots(
+            self.procedure,
+            candidate.operand,
+            OracleLimits::default(),
+            request.cancellation,
+            |work| {
+                request
+                    .charge_execution_traversal(work.values.saturating_add(work.memory_locations))
+                    .then_some(())
+                    .ok_or(Interruption::Cancelled)
+            },
+        )
+        .map_err(|_| {
+            if request.cancellation.is_cancelled() {
+                GuardBindingReason::Cancelled
+            } else {
+                GuardBindingReason::BudgetExceeded
+            }
+        })?;
+        accepted.member_kills = slots
+            .into_iter()
+            .map(|slot| GuardEdgeKill {
+                carrier: ValueFlowEndpoint::Location(Box::new(slot)),
+                ..accepted.kill.clone()
+            })
+            .collect();
+        Ok(accepted)
+    }
+
+    /// The accepting edge, and the one definition of the operand's binding that
+    /// both the predicate read and the branch observe.
+    fn establish(
+        &self,
+        candidate: GuardBindingCandidate,
+        request: &mut SemanticRequest<'_>,
+        shared_view_source: &mut impl FnMut(
+            CallSiteId,
+            &mut SemanticRequest<'_>,
+        ) -> Result<Option<ValueId>, GuardBindingReason>,
+    ) -> Result<EstablishedGuard<'a>, GuardBindingReason> {
+        let ir = self.procedure.semantics();
+        if request.cancellation.is_cancelled() {
+            return Err(GuardBindingReason::Cancelled);
+        }
+        let guard = ir
+            .guard_facts()
+            .iter()
+            .find(|guard| guard.id == candidate.guard)
+            .ok_or(GuardBindingReason::OpaqueGuard)?;
+        let edge = if candidate.accepts {
+            guard.true_edge
+        } else {
+            guard.false_edge
+        }
+        .and_then(|edge| ir.control_edge(edge))
+        .ok_or(GuardBindingReason::MissingAcceptingEdge)?;
+        let (binding, read, view_call) =
+            self.nominated_binding_with_view(candidate.operand, request, shared_view_source)?;
+        let establishment = self.definition_at(binding, read.point, read.event_index as usize)?;
+        if self.definition_at(binding, guard.point, usize::MAX)? != establishment {
+            return Err(GuardBindingReason::ChangedDefinition);
+        }
+        Ok(EstablishedGuard {
+            guard,
+            edge,
+            binding,
+            read,
+            view_call,
+            establishment,
+        })
+    }
+
+    fn accepted_binding(
+        &self,
+        candidate: GuardBindingCandidate,
+        established: &EstablishedGuard<'_>,
+    ) -> GuardBinding {
+        let EstablishedGuard {
+            guard,
+            edge,
+            binding,
+            read,
+            establishment,
+            ..
+        } = *established;
+        GuardBinding {
             procedure: self.procedure.clone(),
             guard: guard.id,
             operand: candidate.operand,
-            read_point,
+            read_point: read.point,
             establishment,
             accepts: candidate.accepts,
             kill: GuardEdgeKill {
@@ -1637,8 +1777,43 @@ impl<'a> GuardBindingProof<'a> {
                         .expect("proven binding"),
                 ),
             },
-        })
+            member_kills: Box::default(),
+        }
     }
+}
+
+#[derive(Clone, Copy)]
+struct EstablishedGuard<'a> {
+    guard: &'a GuardFact,
+    edge: &'a ControlEdge,
+    binding: ValueId,
+    read: BindingEventKey,
+    view_call: Option<CallSiteId>,
+    establishment: GuardEstablishment,
+}
+
+/// Whether an omission of this kind can leave out a write to a local variable.
+/// Exceptional control flow depends on the gap's discharge, so the caller asks
+/// about it separately.
+///
+/// The listed capabilities concern what a call, a member or a shared slot does
+/// to a value or to other storage. A callee and a suspended frame's caller
+/// cannot rebind the frame's own locals. Everything else is assumed to.
+fn capability_gap_may_hide_rebinding(capability: SemanticCapability) -> bool {
+    !matches!(
+        capability,
+        SemanticCapability::Calls
+            | SemanticCapability::CallableReferences
+            | SemanticCapability::DynamicDispatch
+            | SemanticCapability::FieldMemory
+            | SemanticCapability::IndexMemory
+            | SemanticCapability::StaticMemory
+            | SemanticCapability::Values
+            | SemanticCapability::ReturnFlow
+            | SemanticCapability::ResourceManagement
+            | SemanticCapability::AsyncSuspendResume
+            | SemanticCapability::GeneratorSuspension
+    )
 }
 
 #[derive(Clone, Copy)]

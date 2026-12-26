@@ -445,14 +445,10 @@ fn route_summary_targets_with_cancellation(
             continue;
         }
 
-        if is_non_rust_selector_target(
-            analyzer,
-            target,
-            split_path_qualified_definition_selector(analyzer, target).as_ref(),
-        ) || matches!(
-            split_path_qualified_definition_selector(analyzer, target),
-            Some(PathQualifiedSelector::Resolved { .. })
-        ) {
+        let explicit_path = split_explicit_path_qualified_definition_selector(analyzer, target);
+        if is_non_rust_selector_target(analyzer, target, explicit_path.as_ref())
+            || matches!(explicit_path, Some(PathQualifiedSelector::Resolved { .. }))
+        {
             symbol_targets.push(target.to_string());
             continue;
         }
@@ -766,7 +762,7 @@ fn summarize_symbol_targets_with_cancellation(
         let non_rust_qualified = is_non_rust_path_qualified_selector(
             analyzer,
             &target,
-            split_path_qualified_definition_selector(analyzer, &target).as_ref(),
+            split_explicit_path_qualified_definition_selector(analyzer, &target).as_ref(),
         );
         let non_rust_file_target = is_non_rust_source_file_target(&target);
         if !file_anchored && (target.contains('/') || target.contains('\\')) {
@@ -782,7 +778,11 @@ fn summarize_symbol_targets_with_cancellation(
                     continue;
                 }
                 Err(FuzzyResolveStop::Cancelled) => break,
-                Ok(resolution) => match resolution {
+                // A miss falls through to the next stage unless the target is
+                // a non-Rust qualified name, whose miss is the answer.
+                Ok(resolution) => match resolution
+                    .answer_if(analyzer, |found| found.is_found() || non_rust_qualified)
+                {
                     SelectableDefinitionResolution::Resolved(code_units) => {
                         extend_symbol_summaries(
                             analyzer,
@@ -826,7 +826,8 @@ fn summarize_symbol_targets_with_cancellation(
                     continue;
                 }
                 Err(FuzzyResolveStop::Cancelled) => break,
-                Ok(resolution) => match resolution {
+                // A miss is reported as a missing file, which asks no name question.
+                Ok(resolution) => match resolution.answer_if(analyzer, |found| found.is_found()) {
                     SelectableDefinitionResolution::Resolved(code_units) => {
                         extend_symbol_summaries(
                             analyzer,
@@ -861,7 +862,7 @@ fn summarize_symbol_targets_with_cancellation(
             |analyzer, lookup| resolve_codeunit_fuzzy_bounded(analyzer, lookup, budget),
         );
         let resolution = match resolution {
-            Ok(resolution) => resolution,
+            Ok(resolution) => resolution.answer(analyzer),
             // The selector names more declarations than this tool will
             // summarize. Reported by its count, with no candidate list: the
             // list is the work the cap skipped (#1908).

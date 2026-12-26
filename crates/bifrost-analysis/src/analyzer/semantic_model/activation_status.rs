@@ -708,7 +708,8 @@ impl SemanticModelActivationRead {
     }
 }
 
-fn failed_reasons(
+/// The reasons of the explanations that kept an activation from finishing.
+pub fn failed_reasons(
     report: &crate::analyzer::semantic_model::SemanticModelActivationReport,
 ) -> Vec<&str> {
     report

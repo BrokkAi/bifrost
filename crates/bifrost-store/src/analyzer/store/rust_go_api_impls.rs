@@ -3,11 +3,9 @@ use super::*;
 use brokk_bifrost_core::CancellationToken;
 use brokk_bifrost_core::analyzer::CodeUnit;
 use brokk_bifrost_core::analyzer::project::Project;
-use brokk_bifrost_core::gitblob::BlobKey;
 pub use brokk_bifrost_resolution::store_rust_go_api::AnalyzerStoreRustGoApi;
 use brokk_bifrost_resolution::store_rust_go_types::{
-    GoDomainMembershipRows, GoSelectedProviderPackage, StoredItemMacroDecision,
-    WorkspaceConfigurationInputView,
+    GoDomainMembershipRows, GoSelectedProviderPackage, WorkspaceConfigurationInputView,
 };
 use brokk_bifrost_semantic::analyzer::semantic::read_ledger::{LookupKind, LookupQuestion};
 use brokk_bifrost_store_api::go_package_context::{
@@ -314,15 +312,6 @@ impl AnalyzerStoreRustGoApi for AnalyzerStore {
             readiness,
         )
     }
-    fn rust_item_macro_decisions(
-        &self,
-        snapshots: &WorkspaceSnapshots,
-        key: &BlobKey,
-        rel_path: &str,
-        cancellation: &brokk_bifrost_core::CancellationToken,
-    ) -> Result<Option<Vec<StoredItemMacroDecision>>> {
-        AnalyzerStore::rust_item_macro_decisions(self, snapshots, key, rel_path, cancellation)
-    }
     fn sync_workspace_inputs_with_rust_listing(
         &self,
         workspace_id: &WorkspaceId,
@@ -335,13 +324,14 @@ impl AnalyzerStoreRustGoApi for AnalyzerStore {
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
         configuration: &[&dyn WorkspaceConfigurationInputView],
+        unavailable: &[brokk_bifrost_resolution::workspace_inputs::UnavailableConfigurationInput],
         foreign_source_paths: &[String],
         refusals: &[WorkspaceSourceRefusalRow],
         inventories: &[WorkspaceFileDefinitionInventory],
         rust_listing: Option<RustListingInput>,
     ) -> Result<WorkspaceSnapshotId> {
         let inputs = configuration_inputs_from_views(configuration)?;
-        AnalyzerStore::sync_workspace_inputs_with_rust_listing(
+        AnalyzerStore::sync_workspace_inputs_with_unavailable_configuration(
             self,
             workspace_id,
             lang,
@@ -353,10 +343,53 @@ impl AnalyzerStoreRustGoApi for AnalyzerStore {
             package_edges,
             anchors,
             &inputs,
+            unavailable,
             foreign_source_paths,
             refusals,
             inventories,
             rust_listing,
+        )
+    }
+    fn sync_workspace_inputs_with_rust_capture(
+        &self,
+        workspace_id: &WorkspaceId,
+        lang: &str,
+        generation: GenerationId,
+        files: &[WorkspaceFileRow],
+        path_symbols: &[PathSymbolRow],
+        packages: &[String],
+        package_files: &[WorkspacePackageFileRow],
+        package_edges: &[WorkspacePackageEdgeRow],
+        anchors: &[WorkspaceAnchorRow],
+        configuration: &[&dyn WorkspaceConfigurationInputView],
+        unavailable: &[brokk_bifrost_resolution::workspace_inputs::UnavailableConfigurationInput],
+        foreign_source_paths: &[String],
+        refusals: &[WorkspaceSourceRefusalRow],
+        inventories: &[WorkspaceFileDefinitionInventory],
+        withheld_paths: &brokk_bifrost_core::hash::HashSet<String>,
+        rust_listing: Option<RustListingInput>,
+        acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
+    ) -> Result<WorkspaceSnapshotId> {
+        let inputs = configuration_inputs_from_views(configuration)?;
+        AnalyzerStore::sync_workspace_inputs_with_acquired_configuration(
+            self,
+            workspace_id,
+            lang,
+            generation,
+            files,
+            path_symbols,
+            packages,
+            package_files,
+            package_edges,
+            anchors,
+            &inputs,
+            unavailable,
+            foreign_source_paths,
+            refusals,
+            inventories,
+            withheld_paths,
+            rust_listing,
+            acquired,
         )
     }
 }
@@ -457,5 +490,134 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(ok.len(), 2);
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22308: zero-row Cargo capture survives publication")]
+    fn rust_go_api_empty_capture_persists_acquisition() {
+        use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_resolution::workspace_inputs::{
+            UnavailableConfigurationCause, UnavailableConfigurationInput,
+        };
+        struct OptIn;
+        impl StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+        }
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Rust, &OptIn);
+        let temp = tempfile::tempdir().unwrap();
+        let db = temp.path().join("store.db");
+        let conn = crate::cache_db::open_unified_connection(&db).unwrap();
+        let config = brokk_bifrost_core::analyzer::config::AnalyzerConfig::default();
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+            64 * 1024 * 1024,
+        );
+        let store = AnalyzerStore::from_parts(conn, db.clone(), None, None, &config, &budget);
+        let id = WorkspaceId("a".repeat(64));
+        let gap = UnavailableConfigurationInput {
+            rel_path: "Cargo.toml".into(),
+            cause: UnavailableConfigurationCause::Oversized,
+        };
+        let first_view = brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView {
+            host_triple: "test-host".into(),
+            complete: false,
+            ..Default::default()
+        };
+        let first = store
+            .sync_workspace_inputs_with_acquired_configuration(
+                &id,
+                "rust",
+                GenerationId::BOOTSTRAP,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&gap),
+                &[],
+                &[],
+                &[],
+                &Default::default(),
+                None,
+                Some(&first_view),
+            )
+            .unwrap();
+        let selected = |store: &AnalyzerStore, snapshot: &WorkspaceSnapshotId| {
+            let snapshot = snapshot.clone();
+            store.conn.execute(move |conn| {
+                super::super::rust_acquired_cargo_config::selected(
+                    conn,
+                    &snapshot,
+                    &super::super::dependency_file_evidence::NonQueryEvidenceReadRecorder,
+                )
+                .unwrap()
+                .unwrap()
+            })
+        };
+        assert_eq!(selected(&store, &first).digest(), first_view.digest());
+        let source = WorkspaceFileRow {
+            rel_path: "src/lib.rs".into(),
+            blob_oid: Oid::hash_object(git2::ObjectType::Blob, b"pub fn x() {}\n").unwrap(),
+            decision: None,
+        };
+        let second = store
+            .sync_workspace_inputs_with_acquired_configuration(
+                &id,
+                "rust",
+                GenerationId::BOOTSTRAP,
+                std::slice::from_ref(&source),
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                std::slice::from_ref(&gap),
+                &[],
+                &[],
+                &[],
+                &Default::default(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(second.revision > first.revision);
+        assert_eq!(selected(&store, &second).digest(), first_view.digest());
+        let snapshots: WorkspaceSnapshots =
+            [("rust".to_owned(), second.clone())].into_iter().collect();
+        let generations = [("rust".to_owned(), GenerationId::BOOTSTRAP)]
+            .into_iter()
+            .collect();
+        let incarnations = store
+            .capture_workspace_projection_incarnations(&snapshots)
+            .unwrap();
+        let mut second_view = first_view.clone();
+        second_view.host_triple = "changed-host".into();
+        let (third, _) = store
+            .replace_configuration_input_with_acquired(
+                &id,
+                &snapshots,
+                &incarnations,
+                &["rust".into()],
+                &generations,
+                WorkspaceConfigurationInput::new("Cargo.lock".into(), b"changed".as_slice().into()),
+                None,
+                Some(&second_view),
+            )
+            .unwrap();
+        assert_eq!(
+            selected(&store, &third["rust"]).digest(),
+            second_view.digest()
+        );
+        drop(store);
+        let reopened = AnalyzerStore::open_persistent(&db).unwrap();
+        assert_eq!(selected(&reopened, &first).digest(), first_view.digest());
+        assert_eq!(
+            selected(&reopened, &third["rust"]).digest(),
+            second_view.digest()
+        );
     }
 }

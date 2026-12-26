@@ -100,7 +100,20 @@ mod js_ts_extraction_tests {
             &root,
             &[("app.ts", overlay_source)],
         );
-        let edited_workspace = disk_workspace.clone_with_project(edited);
+        let mut edited_context =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store(
+                edited.as_ref(),
+                Arc::clone(disk_workspace.store().unwrap()),
+                false,
+            );
+        edited_context.workspace_id =
+            brokk_bifrost_store::analyzer::store::WorkspaceId::for_session();
+        let edited_workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            edited,
+            AnalyzerConfig::default(),
+            edited_context,
+        )
+        .expect("revision analyzer should build");
         let edited_provider = edited_workspace.analyzer().structural_fact_providers()[0];
         let extractions_before = edited_provider.structural_extraction_count();
         let edited_facts = edited_provider.structural_facts(&file).unwrap();
@@ -108,8 +121,8 @@ mod js_ts_extraction_tests {
         assert_ne!(edited_facts.nodes().len(), disk_fact_count);
         assert_eq!(
             edited_provider.structural_extraction_count(),
-            extractions_before + 1,
-            "the unseen source image must extract its own facts"
+            extractions_before,
+            "building the image already published its facts"
         );
         drop(edited_workspace);
         drop(disk_workspace);
@@ -173,12 +186,12 @@ mod js_ts_extraction_tests {
             128 * 1024
         );
 
-        let snapshot = workspace.clone_with_project(Arc::new(TestProject::with_languages(
-            temp.path().canonicalize().unwrap(),
-            BTreeSet::from([Language::Java, Language::TypeScript]),
-        )));
+        let snapshot = workspace
+            .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+            .unwrap();
         assert_eq!(
             snapshot
+                .analyzer()
                 .analyzer()
                 .snapshot_caches()
                 .expect("snapshot caches")

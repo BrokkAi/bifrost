@@ -24,7 +24,7 @@
 
 use brokk_bifrost_core::bounded_output::bounded_diagnostic_items;
 use brokk_bifrost_core::hosted_resident;
-use brokk_bifrost_core::panic_report::{PolicyPanic, panic_payload_message};
+use brokk_bifrost_core::panic_report::{AttributedPanic, panic_payload_message};
 use rmcp::RoleServer;
 use rmcp::model::{ClientNotification, ClientRequest, ErrorData, JsonRpcMessage, ServerResult};
 use rmcp::service::{
@@ -40,7 +40,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-/// `data.kind` of an error whose panic carried a [`PolicyPanic`].
+/// `data.kind` of an error whose panic named a policy.
 pub const POLICY_PANICKED_KIND: &str = "policy_panicked";
 /// `data.kind` of an error for any other panic.
 pub const REQUEST_PANICKED_KIND: &str = "request_panicked";
@@ -99,8 +99,8 @@ fn bounded_message(message: &str) -> String {
 }
 
 fn attribution(payload: &(dyn Any + Send)) -> (Option<&str>, String) {
-    match payload.downcast_ref::<PolicyPanic>() {
-        Some(policy) => (Some(policy.policy_id.as_str()), policy.message.clone()),
+    match payload.downcast_ref::<AttributedPanic>() {
+        Some(panic) => (panic.policy_id.as_deref(), panic.message_with_file()),
         None => (None, panic_payload_message(payload)),
     }
 }

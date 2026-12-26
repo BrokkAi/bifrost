@@ -10,7 +10,7 @@ use crate::analyzer::go::GoAnalyzer;
 
 use crate::analyzer::go::selected_reverse::GoSelectedReverseOutcome;
 
-use crate::analyzer::go::selected_reverse::go_selected_inverse_for;
+use crate::analyzer::go::selected_reverse::{GoSelectedInverse, go_selected_inverse_with_dispatch};
 
 use brokk_bifrost_core::cancellation::CancellationToken;
 
@@ -90,7 +90,7 @@ impl CallRelationProvider for GoNativeCallRelations {
         let Some(go) = resolve_analyzer::<GoAnalyzer>(analyzer) else {
             return unavailable(CallRelationFailure::Unavailable, target);
         };
-        let selected = match go_selected_inverse_for(go, target, &cancellation) {
+        let selected = match go_selected_inverse_with_dispatch(go, target, &cancellation) {
             GoSelectedReverseOutcome::Ready(answer) => answer,
             GoSelectedReverseOutcome::Unavailable(_reason)
             | GoSelectedReverseOutcome::TargetUncovered(_reason) => {
@@ -280,10 +280,14 @@ pub fn go_native_incoming_calls(
 pub(crate) fn project_incoming_calls(
     go: &GoAnalyzer,
     target: &CodeUnit,
-    mut selected: EdgeDerivationResult,
+    selected: GoSelectedInverse,
     limits: CallRelationLimits,
     cancellation: &CancellationToken,
 ) -> CallRelationResult {
+    let GoSelectedInverse {
+        references: mut selected,
+        callable_only_in_package,
+    } = selected;
     let mut result = CallRelationResult {
         proof_authority: UsageProofAuthority::Native,
         caller_inventory: if matches!(selected.completeness, EdgeCompleteness::Complete) {
@@ -308,7 +312,11 @@ pub(crate) fn project_incoming_calls(
     });
 
     let projected = project_selected_incoming(
-        &mut GoIncomingProjection { go, target },
+        &mut GoIncomingProjection {
+            go,
+            target,
+            callable_only_in_package,
+        },
         target,
         selected.edges.iter().map(|edge| (edge, ())),
         limits,
@@ -324,6 +332,7 @@ pub(crate) fn project_incoming_calls(
 struct GoIncomingProjection<'a> {
     go: &'a GoAnalyzer,
     target: &'a CodeUnit,
+    callable_only_in_package: bool,
 }
 
 impl IncomingCallProjection for GoIncomingProjection<'_> {
@@ -385,15 +394,20 @@ impl IncomingCallProjection for GoIncomingProjection<'_> {
     }
 
     /// Go types satisfy interfaces implicitly, and the store has no record of
-    /// where a receiver value converts to an interface type (#8484). So any
-    /// concrete method can be called through an interface value, by std or by
-    /// a dependency, from a site no reverse row names. An interface's own
+    /// where a receiver value converts to an interface type (#8484). So an
+    /// exported concrete method can be called through an interface value, by
+    /// std or by a dependency, from a site no reverse row names. So can an
+    /// unexported one that an interface of its package can require: a type
+    /// outside the workspace can embed the receiver, satisfy that interface
+    /// and pass itself in. The reverse answer says when neither applies, and
+    /// then every call is a site it enumerated. An interface's own
     /// method declaration (open dispatch) is named at every call through the
     /// interface, so, like a free function, it keeps the coverage of its
     /// reverse inventory. Missing signature metadata counts as concrete.
     fn unenumerable_dispatch(&mut self, target: &CodeUnit) -> Result<bool, Self::Error> {
         Ok(target.is_function()
             && target.owner_is_type_scope()
+            && !self.callable_only_in_package
             && !self.go.signature_metadata(target).iter().any(|metadata| {
                 metadata.dispatch_extensibility() == Some(DispatchExtensibility::Open)
             }))

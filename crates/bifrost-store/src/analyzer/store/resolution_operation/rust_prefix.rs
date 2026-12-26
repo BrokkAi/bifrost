@@ -7,25 +7,12 @@
 //! source text or choose a module by spelling.
 
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
-use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 
-use crate::CancellationToken;
 use crate::analyzer::resolution::{
-    BatchResolutionFragmentSource, BindingNodeId, FactResolutionAnswer,
-    MAX_REFERENCE_SEEDS_PER_BATCH, ResolutionAnswer, ResolutionBatchMetrics, ResolutionCompletion,
-    ResolutionIncompleteReason, SelectedFactOperationBlueprint, SelectedRootPathHalf,
-    SelectedTypedFactSource, SemanticId,
+    FactResolutionAnswer, ResolutionAnswer, ResolutionCompletion, ResolutionIncompleteReason,
+    SelectedRootPathHalf, SemanticId,
 };
-use crate::analyzer::store::Result as StoreResult;
 use crate::analyzer::store::language_support::SelectedExternalRouteCoverage as Coverage;
-
-/// The structured prefix metadata attached to one selected root reference.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RustQualifiedPrefix {
-    pub(crate) reference: SemanticId,
-    pub(crate) lexical_scope_head: BindingNodeId,
-    pub(crate) route: Box<[SemanticId]>,
-}
 
 /// Prefix binding evidence retained independently of selected continuation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,23 +24,6 @@ pub(crate) struct RustQualifiedPrefixResolution {
     pub(crate) direct_route_coverage: Coverage,
 }
 
-pub(crate) fn rust_qualified_prefix(half: &SelectedRootPathHalf) -> Option<RustQualifiedPrefix> {
-    let SelectedRootPathHalf::Reference {
-        prefix_reference: Some(reference),
-        lexical_scope_head: Some(lexical_scope_head),
-        route,
-        ..
-    } = half
-    else {
-        return None;
-    };
-    Some(RustQualifiedPrefix {
-        reference: *reference,
-        lexical_scope_head: *lexical_scope_head,
-        route: route.clone(),
-    })
-}
-
 /// One continuation's owned route alternatives plus whether all lexical
 /// terminals supplied ownership. Unknown alternatives remain an obligation.
 pub(super) struct RustExternalRouteContinuation {
@@ -62,10 +32,10 @@ pub(super) struct RustExternalRouteContinuation {
 }
 
 impl RustQualifiedPrefixResolution {
-    // Live callers consume terminal parent answers only: the shared scheduler
+    // Callers consume terminal parent answers only: the shared scheduler
     // commits the parent's associations inside poll_close before publishing its
-    // answer or waking a child. Preliminary preparation uses lexical_only below;
-    // AlreadyReady immutable base answers can honestly lack a direct owner.
+    // answer or waking a child. AlreadyReady immutable base answers can
+    // honestly lack a direct owner.
     fn from_binding(
         binding: &ResolutionAnswer,
         identities: &crate::analyzer::resolution::SelectedContextIdentities,
@@ -100,17 +70,6 @@ impl RustQualifiedPrefixResolution {
             // runtime type projection. The canonical module-edge join below
             // separately rejects type parameters and other nonmodule targets.
             completion: binding.completion().clone(),
-        }
-    }
-
-    // Preliminary context preparation has no demand publication yet. Its
-    // lexical answer must not create an absorbing negative association (B2).
-    fn lexical_only(binding: &ResolutionAnswer) -> Self {
-        Self {
-            targets: binding.targets().to_vec().into_boxed_slice(),
-            completion: binding.completion().clone(),
-            direct_route_boundaries: Box::new([]),
-            direct_route_coverage: Coverage::Unrecorded,
         }
     }
 
@@ -281,82 +240,6 @@ pub(crate) fn rust_prefix_left_the_workspace(resolved: &RustQualifiedPrefixResol
     resolved.targets.is_empty() && external_route_obligations_represented(&resolved.completion)
 }
 
-/// One evaluation's Rust prefix resolutions, keyed by the reference site each
-/// was evaluated for. The session and non-session entry points return the same
-/// shape, so it is named once here.
-pub(crate) type RustPrefixResolutionBatch = Box<[(SemanticId, RustQualifiedPrefixResolution)]>;
-
-/// Resolve every demanded bare-route prefix against one immutable selected
-/// blueprint. The source and typed adapters are shared for the whole batch;
-/// no route spelling is consulted while deciding whether a prefix is a Type.
-pub(crate) fn resolve_rust_type_prefixes(
-    blueprint: &SelectedFactOperationBlueprint,
-    source: &dyn BatchResolutionFragmentSource,
-    paths: &dyn crate::analyzer::resolution::SelectedContextPathSource,
-    typed: &dyn SelectedTypedFactSource,
-    _identities: &crate::analyzer::resolution::SelectedContextIdentities,
-    prefixes: &[RustQualifiedPrefix],
-    cancellation: &CancellationToken,
-) -> StoreResult<Option<RustPrefixResolutionBatch>> {
-    let mut references = prefixes
-        .iter()
-        .map(|prefix| prefix.reference)
-        .collect::<Vec<_>>();
-    references.sort_unstable();
-    references.dedup();
-    let trace = crate::profiling::enabled();
-    if trace {
-        crate::profiling::note(format!(
-            "selected Rust prefix root count={}",
-            references.len()
-        ));
-    }
-    let session = ResolutionSession::unbounded();
-    blueprint.with_forward_operation_in_session(
-        source,
-        paths,
-        typed,
-        &crate::analyzer::resolution::fact_resolution::NOOP_LEXICAL_ANSWER_FINALIZER,
-        cancellation,
-        &session,
-        |operation| {
-            let mut resolutions = Vec::with_capacity(references.len());
-            for (ordinal, references) in
-                references.chunks(MAX_REFERENCE_SEEDS_PER_BATCH).enumerate()
-            {
-                if cancellation.is_cancelled() {
-                    return Ok(None);
-                }
-                // Keep startup samples and bounded progress intervals even
-                // when a workspace contains hundreds of thousands of roots.
-                let sample = trace && (ordinal.is_power_of_two() || ordinal % 16 == 0);
-                let timing = sample.then(|| {
-                    crate::profiling::scope(format!("rust_selected::prefix_batch::{ordinal}"))
-                });
-                let mut metrics = ResolutionBatchMetrics::default();
-                let batch = operation.resolve_references_with_metrics(references, &mut metrics)?;
-                if sample {
-                    crate::profiling::note(format!("prefix batch {ordinal}: {metrics:?}"));
-                }
-                drop(timing);
-                if batch
-                    .completion()
-                    .contains_reason(ResolutionIncompleteReason::Cancelled)
-                {
-                    return Ok(None);
-                }
-                for answer in batch.answers() {
-                    resolutions.push((
-                        answer.reference(),
-                        RustQualifiedPrefixResolution::lexical_only(answer.answer().binding()),
-                    ));
-                }
-            }
-            Ok(Some(resolutions.into_boxed_slice()))
-        },
-    )
-}
-
 /// Rust schedules only positioned Type prefixes with a lexical scope witness.
 /// The shared frame owns task deduplication and keeps each source-half incidence.
 pub(super) fn rust_prefix_operands(
@@ -369,9 +252,17 @@ pub(super) fn rust_prefix_operands(
         .iter()
         .enumerate()
         .filter_map(|(index, half)| {
-            rust_qualified_prefix(half).map(|prefix| PrefixOperand {
+            let SelectedRootPathHalf::Reference {
+                prefix_reference: Some(reference),
+                lexical_scope_head: Some(_),
+                ..
+            } = half
+            else {
+                return None;
+            };
+            Some(PrefixOperand {
                 key: PrefixKey {
-                    reference: prefix.reference,
+                    reference: *reference,
                     environment: caller,
                 },
                 source_halves: Box::new([HalfId(index)]),
@@ -386,7 +277,7 @@ mod route_ownership_tests {
     use super::*;
     use crate::analyzer::resolution::selected_context::ExternalTypeRouteOwner;
     use crate::analyzer::resolution::{
-        EndpointSignature, SelectedContextIdentities, SharedNameId, StackPattern,
+        BindingNodeId, EndpointSignature, SelectedContextIdentities, SharedNameId, StackPattern,
     };
     use brokk_bifrost_test_macros::hardwon;
 
@@ -538,16 +429,13 @@ mod route_ownership_tests {
     #[brokk_bifrost_test_macros::hardwon(
         "#14063: partial route alternatives disappeared across association publication"
     )]
-    fn association_coverage_is_monotone_and_preliminary_reads_publish_nothing() {
+    fn association_coverage_is_monotone_and_reads_publish_nothing() {
         let lookup = SemanticId::shared_name(SharedNameId::interned(5));
         let token = SemanticId::local(1, 120);
         let binding = ResolutionAnswer::new(Vec::new(), Vec::new(), ResolutionCompletion::Complete)
             .with_unresolved_lookup_endpoints_for_test(vec![terminal(lookup, token)]);
         for incomplete_first in [false, true] {
             let identities = SelectedContextIdentities::new();
-            let preliminary = RustQualifiedPrefixResolution::lexical_only(&binding);
-            assert_eq!(preliminary.direct_route_coverage, Coverage::Unrecorded);
-            assert_eq!(preliminary.completion, *binding.completion());
             assert_eq!(
                 identities.external_type_import_routes(token).coverage,
                 Coverage::Unrecorded

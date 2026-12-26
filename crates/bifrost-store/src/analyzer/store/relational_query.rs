@@ -262,7 +262,11 @@ fn hydrate_candidates<A: StoreLanguageAdapter + ?Sized>(
     let mut units = Vec::with_capacity(rows.len());
     let mut rust_placements = HashMap::default();
     for (row, rel_path) in rows {
-        let unit = hydrate_mounted_candidate_conn(tx, adapter, project_root, row, rel_path)?;
+        let unit = match hydrate_mounted_candidate_conn(tx, adapter, project_root, row, rel_path) {
+            Ok(unit) => unit,
+            Err(error) if error.is_unresolved_anchor() => continue,
+            Err(error) => return Err(error),
+        };
         if adapter.language() == Language::Rust {
             let placements = match rust_placements.entry(unit.source().clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),

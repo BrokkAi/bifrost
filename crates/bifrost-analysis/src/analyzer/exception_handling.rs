@@ -52,15 +52,22 @@ pub(crate) fn analyze_for_file(
             reason: "C return-code and errno handling semantics are not implemented".to_string(),
         };
     }
-    let source = match analyzer.project().read_source(file) {
-        Ok(source) => source,
-        Err(error) => {
-            return ExceptionHandlingAnalysis::Failed {
-                message: format!("failed to read {}: {error}", file.rel_path().display()),
-            };
-        }
+    let Some(source) = analyzer.indexed_source(file) else {
+        return ExceptionHandlingAnalysis::Failed {
+            message: format!("source unavailable for {}", file.rel_path().display()),
+        };
     };
-    if is_unparseable_source(&source) {
+    analyze_source(analyzer, file, language, &source, weights)
+}
+
+fn analyze_source(
+    analyzer: &(impl IAnalyzer + ?Sized),
+    file: &ProjectFile,
+    language: Language,
+    source: &str,
+    weights: ExceptionSmellWeights,
+) -> ExceptionHandlingAnalysis {
+    if is_unparseable_source(source) {
         return ExceptionHandlingAnalysis::Failed {
             message: format!("failed to parse {}", file.rel_path().display()),
         };
@@ -74,28 +81,28 @@ pub(crate) fn analyze_for_file(
     parser
         .set_language(&grammar)
         .expect("registered parser grammar must load");
-    let Some(tree) = parser.parse(&source, None) else {
+    let Some(tree) = parser.parse(source, None) else {
         return ExceptionHandlingAnalysis::Failed {
             message: format!("failed to parse {}", file.rel_path().display()),
         };
     };
-    let tree = crate::analyzer::repaired_grammar_gap_tree(language, &source, tree);
+    let tree = crate::analyzer::repaired_grammar_gap_tree(language, source, tree);
     // Tree-sitter error nodes are recoverable syntax, not a failed parse. Real
     // C++ headers and C# files with preprocessor branches routinely contain
     // them while still exposing usable catch-clause fields elsewhere in the tree.
     let findings = match language {
-        Language::Cpp => analyze_cpp(analyzer, file, &source, tree.root_node(), &weights),
+        Language::Cpp => analyze_cpp(analyzer, file, source, tree.root_node(), &weights),
         Language::JavaScript | Language::TypeScript => {
-            analyze_js_ts(analyzer, file, &source, tree.root_node(), &weights)
+            analyze_js_ts(analyzer, file, source, tree.root_node(), &weights)
         }
-        Language::Python => analyze_python(analyzer, file, &source, tree.root_node(), &weights),
-        Language::Go => analyze_go(analyzer, file, &source, tree.root_node(), &weights),
-        Language::Rust => analyze_rust(analyzer, file, &source, tree.root_node(), &weights),
-        Language::Php => analyze_php(analyzer, file, &source, tree.root_node(), &weights),
-        Language::Scala => analyze_scala(analyzer, file, &source, tree.root_node(), &weights),
-        Language::CSharp => analyze_csharp(analyzer, file, &source, tree.root_node(), &weights),
-        Language::Ruby => analyze_ruby(analyzer, file, &source, tree.root_node(), &weights),
-        Language::Kotlin => analyze_kotlin(analyzer, file, &source, tree.root_node(), &weights),
+        Language::Python => analyze_python(analyzer, file, source, tree.root_node(), &weights),
+        Language::Go => analyze_go(analyzer, file, source, tree.root_node(), &weights),
+        Language::Rust => analyze_rust(analyzer, file, source, tree.root_node(), &weights),
+        Language::Php => analyze_php(analyzer, file, source, tree.root_node(), &weights),
+        Language::Scala => analyze_scala(analyzer, file, source, tree.root_node(), &weights),
+        Language::CSharp => analyze_csharp(analyzer, file, source, tree.root_node(), &weights),
+        Language::Ruby => analyze_ruby(analyzer, file, source, tree.root_node(), &weights),
+        Language::Kotlin => analyze_kotlin(analyzer, file, source, tree.root_node(), &weights),
         _ => {
             return ExceptionHandlingAnalysis::Unsupported {
                 reason: format!(
@@ -1412,7 +1419,7 @@ mod tests {
         ));
         let file = ProjectFile::new(directory.path(), std::path::Path::new(path));
         let ExceptionHandlingAnalysis::Analyzed(findings) =
-            analyzer.find_exception_handling_smells(&file, weights)
+            analyze_source(&analyzer, &file, language, source, weights)
         else {
             panic!("expected analyzed handlers for {path}");
         };

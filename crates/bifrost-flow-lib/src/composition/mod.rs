@@ -19,19 +19,20 @@ use crate::taint::compose::{
     InteriorFlows, InteriorObservation, InteriorSeed, InteriorTarget, InteriorWitnessStep,
     ModelTransfer, Openness, OperationalCause, ProcedureEndpoints, WritebackBinding,
 };
-use crate::taint::compose::{bound_return_member_matches, is_returned_member};
+use crate::taint::compose::{bound_return_member_match, is_returned_member};
 use crate::value_flow::{
     BindingCoverage, CallSiteCoverage, DurableCallSiteKey, DurableProcedureKey, ValueFlowCarrier,
     ValueFlowObservationPhase, ValueFlowPlan, ValueFlowPlanLimits, ValueFlowProvider,
     WorkspaceValueFlowProvider, caller_content_locations, caller_storage_locations,
 };
 use brokk_bifrost_analysis::analyzer::reuse_verdict::{CarriesReuseVerdict, ReuseVerdict};
+use brokk_bifrost_analysis::analyzer::semantic::FieldMatch;
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::rules::GuardEdgeKill;
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::{
-    CallProjectionMasks, ExtendedPartialFlows, ExtraObservation, ExtraPhase, ExtraSeed,
-    ExtraTarget, GuardProjectionMode, ImplicitHeapRead, PartialFlowOutcome, PartialFlowPort,
-    ProcedurePartialFlows, call_input_value, caller_exact_read_location, caller_location_carriers,
-    caller_read_location, compute_partial_flows,
+    CallProjectionMasks, CallerMemberIndex, ExtendedPartialFlows, ExtraObservation, ExtraPhase,
+    ExtraSeed, ExtraTarget, GuardProjectionMode, ImplicitHeapRead, PartialFlowOutcome,
+    PartialFlowPort, ProcedurePartialFlows, call_input_value, caller_exact_read_location,
+    caller_location_carriers, caller_read_location, compute_partial_flows,
     compute_partial_flows_with_implicit_reads_and_call_masks, exact_location_covers_read,
     file_local_procedure_relations, input_port_seed, join_crossed,
     partial_flows_from_projection_in_mode_with_call_masks,
@@ -784,14 +785,14 @@ pub trait CallModelSource {
         Ok(None)
     }
 
-    fn canonical_returned_field(
+    /// See [`crate::taint::compose::CompositionProvider::returns_field_owner`].
+    fn returns_field_owner(
         &self,
         _callee: &DurableProcedureKey,
-        _caller: &DurableProcedureKey,
-        _declared: &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
+        _field: &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
         _request: &mut SemanticRequest<'_>,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::SemanticLocator> {
-        None
+    ) -> bool {
+        false
     }
 }
 
@@ -2566,6 +2567,22 @@ fn implicit_read_seed_carriers(
     seed_carriers
 }
 
+/// The seeded locations that are proven to name the member the seed carries.
+fn proven_seed_locations<'a>(
+    extra_seeds: &'a [ExtraSeed],
+    owner_of_extra: &'a [FieldMatch],
+) -> impl Iterator<Item = &'a brokk_bifrost_analysis::analyzer::semantic::AbstractLocation> {
+    extra_seeds
+        .iter()
+        .zip(owner_of_extra)
+        .filter_map(|(seed, owner)| match &seed.carrier {
+            ValueFlowEndpoint::Location(location) if *owner == FieldMatch::Same => {
+                Some(location.as_ref())
+            }
+            _ => None,
+        })
+}
+
 /// #12777: the whole call-result seeds that do not expand onto `read`. When
 /// a member seed carries `read` itself, as `Heap{CallResult, path}`,
 /// expanding the whole result it is rooted at onto it as well would report
@@ -2575,15 +2592,14 @@ fn implicit_read_seed_carriers(
 fn withheld_whole_result_seeds(
     seeds: &[InteriorSeed],
     extra_seeds: &[ExtraSeed],
+    owner_of_extra: &[FieldMatch],
     request_of_extra: &[usize],
     read: &brokk_bifrost_analysis::analyzer::semantic::AbstractLocation,
 ) -> Vec<usize> {
     let AccessPathRoot::Value(root) = read.path().root() else {
         return Vec::new();
     };
-    if !extra_seeds.iter().any(|seed| {
-        matches!(&seed.carrier, ValueFlowEndpoint::Location(seeded) if seeded.as_ref() == read)
-    }) {
+    if !proven_seed_locations(extra_seeds, owner_of_extra).any(|seeded| seeded == read) {
         return Vec::new();
     }
     let whole = ValueFlowEndpoint::for_value(root.clone());
@@ -2626,10 +2642,13 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
             .call_site(call)
             .is_some_and(|site| feasibility.is_dead(site.point))
     };
+    let caller_members = CallerMemberIndex::new(snapshot);
     let mut extra_seeds = Vec::with_capacity(seeds.len());
     // The request seed index of each extra seed. A heap input port that no
     // relation reads carries no value the run can follow, so it has none.
     let mut request_of_extra = Vec::with_capacity(seeds.len());
+    // Whether the caller's spelling of a written member proves its owner.
+    let mut owner_of_extra = Vec::with_capacity(seeds.len());
     for (index, seed) in seeds.iter().enumerate() {
         let call_port = |port: &PartialFlowPort| {
             let root = match port {
@@ -2652,19 +2671,22 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
         if dead {
             continue;
         }
-        let extra = match seed {
+        let extras = match seed {
             InteriorSeed::Source {
                 point,
                 phase,
                 carrier,
                 ..
-            } => Some(ExtraSeed {
-                point: *point,
-                phase: extra_phase(phase),
-                carrier: endpoint_of(carrier),
-            }),
+            } => vec![(
+                ExtraSeed {
+                    point: *point,
+                    phase: extra_phase(phase),
+                    carrier: endpoint_of(carrier),
+                },
+                FieldMatch::Same,
+            )],
             InteriorSeed::Port(port) => match input_port_seed(&handle, snapshot, port) {
-                Some(seed) => Some(seed),
+                Some(seed) => vec![(seed, FieldMatch::Same)],
                 None if matches!(port, PartialFlowPort::Heap { root, .. }
                     if matches!(root.as_ref(), PartialFlowPort::CallResult { .. })) =>
                 {
@@ -2673,7 +2695,7 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                         "a call-result member has no live continuation seed",
                     ));
                 }
-                None if matches!(port, PartialFlowPort::Heap { .. }) => None,
+                None if matches!(port, PartialFlowPort::Heap { .. }) => Vec::new(),
                 None => {
                     return Ok(incomplete_interior(
                         handle,
@@ -2704,14 +2726,23 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                         "a heap writeback has no exact caller location",
                     ));
                 };
-                Some(ExtraSeed {
-                    point,
-                    phase: ExtraPhase::BeforeEffects,
-                    carrier: ValueFlowEndpoint::Location(Box::new(location)),
-                })
+                caller_members
+                    .spellings(location)
+                    .into_iter()
+                    .map(|(location, found)| {
+                        (
+                            ExtraSeed {
+                                point,
+                                phase: ExtraPhase::BeforeEffects,
+                                carrier: ValueFlowEndpoint::Location(Box::new(location)),
+                            },
+                            found,
+                        )
+                    })
+                    .collect()
             }
         };
-        if let Some(extra) = extra {
+        for (extra, found) in extras {
             let continuation = match seed {
                 InteriorSeed::Writeback { call, .. } => Some((
                     *call,
@@ -2747,13 +2778,15 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
             }
             extra_seeds.push(extra);
             request_of_extra.push(index);
+            owner_of_extra.push(found);
         }
     }
     let mut implicit_reads = Vec::new();
     let mut extra_observations = Vec::with_capacity(observations.len());
-    // The request observation of each extra observation, and whether the
-    // evidence that names its carrier is uncertain. A caller-side location
-    // can be backed by several caller locations, each its own carrier.
+    // The request observation of each extra observation, whether the evidence
+    // that names its carrier is uncertain, and whether that carrier is proven
+    // to be the observed member. A caller-side location can be backed by
+    // several caller locations, each its own carrier.
     let mut observation_of_extra = Vec::with_capacity(observations.len());
     let mut pending_member_reads = HashSet::new();
     let mut completeness = Completeness::Complete;
@@ -2776,7 +2809,7 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                     phase: extra_phase(phase),
                     carrier: endpoint_of(carrier),
                 });
-                observation_of_extra.push((index, false));
+                observation_of_extra.push((index, false, FieldMatch::Same));
             }
             InteriorObservation::Location(location) => {
                 let site = handle
@@ -2809,15 +2842,21 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                     // Track containing-value taint at the substituted read
                     // so a later strong write can kill that descendant.
                     let mut bound_by_implicit_read = false;
-                    let mut implicit_observation = None;
-                    if client.implicit_heap_reads()
-                        && let Some(read) = caller_exact_read_location(
-                            &handle,
-                            &origin.location,
-                            &location.selectors,
-                            location.tail,
-                        )
-                    {
+                    let mut implicit_observations = Vec::new();
+                    let implicit = client
+                        .implicit_heap_reads()
+                        .then(|| {
+                            caller_exact_read_location(
+                                &handle,
+                                &origin.location,
+                                &location.selectors,
+                                location.tail,
+                            )
+                        })
+                        .flatten()
+                        .map(|read| caller_members.spellings(read))
+                        .unwrap_or_default();
+                    for (read, found) in implicit {
                         let seed_carriers = implicit_read_seed_carriers(
                             &handle,
                             snapshot,
@@ -2825,19 +2864,26 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                             &read,
                             &mut completeness,
                         );
+                        if found == FieldMatch::Same {
+                            implicit_observations.push(extra_observations.len());
+                            bound_by_implicit_read |= !seed_carriers.is_empty()
+                                || proven_seed_locations(&extra_seeds, &owner_of_extra)
+                                    .any(|location| exact_location_covers_read(location, &read));
+                        }
                         extra_observations.push(ExtraObservation {
                             point: site.point,
                             phase: ExtraPhase::BeforeEffects,
                             carrier: ValueFlowEndpoint::Location(Box::new(read.clone())),
                         });
-                        observation_of_extra.push((index, several || !origin.proven_complete));
-                        implicit_observation = Some(extra_observations.len() - 1);
-                        bound_by_implicit_read = !seed_carriers.is_empty()
-                            || extra_seeds.iter().any(|seed| matches!(&seed.carrier,
-                                ValueFlowEndpoint::Location(location) if exact_location_covers_read(location, &read)));
+                        observation_of_extra.push((
+                            index,
+                            several || !origin.proven_complete,
+                            found,
+                        ));
                         let withheld_seeds = withheld_whole_result_seeds(
                             seeds,
                             &extra_seeds,
+                            &owner_of_extra,
                             &request_of_extra,
                             &read,
                         );
@@ -2864,13 +2910,13 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                         // carrier. Observe that same uncertain location without
                         // manufacturing a source or exact prefix coverage.
                         let endpoint = ValueFlowEndpoint::Location(Box::new(read));
-                        carriers.retain(|carrier| carrier != &endpoint);
+                        carriers.retain(|(carrier, _)| carrier != &endpoint);
                         extra_observations.push(ExtraObservation {
                             point: site.point,
                             phase: ExtraPhase::BeforeEffects,
                             carrier: endpoint,
                         });
-                        observation_of_extra.push((index, true));
+                        observation_of_extra.push((index, true, FieldMatch::Same));
                         completeness = content_incomplete(
                             "a summarized caller-side element observation is uncertain",
                         )
@@ -2883,8 +2929,8 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                         origin.location.path().root(),
                         AccessPathRoot::LexicalCell(_)
                     );
-                    let copied_actual_without_carrier = if carriers.is_empty()
-                        && !bound_by_implicit_read
+                    let copied_actual_without_carrier = if !bound_by_implicit_read
+                        && carriers.iter().all(|(_, found)| *found != FieldMatch::Same)
                     {
                         let actual_endpoint = ValueFlowEndpoint::for_value(actual.clone());
                         snapshot.relations().iter().any(|relation| {
@@ -2898,16 +2944,15 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                         false
                     };
                     if lexical_root || copied_actual_without_carrier {
-                        if let Some(extra) = implicit_observation {
-                            pending_member_reads.insert(extra);
-                        } else {
+                        pending_member_reads.extend(implicit_observations.iter().copied());
+                        if implicit_observations.is_empty() {
                             completeness = content_incomplete(
                                 "a caller-side member input has no bound carrier",
                             )
                             .preserving_operational_cause(&completeness);
                         }
                     }
-                    for carrier in carriers {
+                    for (carrier, found) in carriers {
                         let uncertain = several
                             || !origin.proven_complete
                             || matches!(&carrier, ValueFlowEndpoint::Location(location) if !location.path().is_exact());
@@ -2916,7 +2961,7 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                             phase: ExtraPhase::BeforeEffects,
                             carrier,
                         });
-                        observation_of_extra.push((index, uncertain));
+                        observation_of_extra.push((index, uncertain, found));
                     }
                 }
             }
@@ -2948,6 +2993,7 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
                     withheld_seeds: withheld_whole_result_seeds(
                         seeds,
                         &extra_seeds,
+                        &owner_of_extra,
                         &request_of_extra,
                         location,
                     ),
@@ -3187,28 +3233,38 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
     }
     // One flow per seed and target. When two carriers of one observation
     // both carry a seed, the uncertain derivation is kept and the crossed
-    // calls of both are joined, as the fixpoint does for one carrier.
+    // calls of both are joined, as the fixpoint does for one carrier. A carrier
+    // that only may be the member never weakens a flow through the member.
     let mut mapped: Vec<InteriorFlow> = Vec::with_capacity(flows.len());
     let mut index_of = HashMap::new();
     for flow in flows {
-        let (target, uncertain) = match flow.target {
+        let (target, uncertain, found) = match flow.target {
             ExtraTarget::Observation(extra) => {
-                pending_member_reads.remove(&extra);
-                let (index, uncertain) = observation_of_extra[extra];
+                let (index, uncertain, found) = observation_of_extra[extra];
                 (
                     InteriorTarget::Observation(index),
                     flow.uncertain || uncertain,
+                    found,
                 )
             }
             ExtraTarget::Port(port) => (
                 InteriorTarget::Port(partial.ports[port.index()].clone()),
                 flow.uncertain,
+                FieldMatch::Same,
             ),
         };
+        let owner = found.max(owner_of_extra[flow.seed]);
+        // Only a proven flow answers a pending read. One that may belong to
+        // another struct's field leaves the read without a bound carrier.
+        if let ExtraTarget::Observation(extra) = flow.target
+            && owner == FieldMatch::Same
+        {
+            pending_member_reads.remove(&extra);
+        }
         let interior = InteriorFlow {
             seed: request_of_extra[flow.seed],
             target,
-            uncertain,
+            uncertain: uncertain || owner != FieldMatch::Same,
             crossed: flow.crossed,
             witness: flow.witness.map(|steps| {
                 steps
@@ -3225,16 +3281,26 @@ pub fn interior_from_snapshot<C: InteriorProjectionClient>(
         };
         match index_of.entry((interior.seed, interior.target.clone())) {
             std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(mapped.len());
+                entry.insert((mapped.len(), owner));
                 mapped.push(interior);
             }
-            std::collections::hash_map::Entry::Occupied(entry) => {
-                let kept = &mut mapped[*entry.get()];
-                let crossed = join_crossed(&kept.crossed, &interior.crossed);
-                if interior.uncertain && !kept.uncertain {
-                    *kept = interior;
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let (index, kept_owner) = entry.get_mut();
+                let kept = &mut mapped[*index];
+                match owner.cmp(kept_owner) {
+                    std::cmp::Ordering::Greater => {}
+                    std::cmp::Ordering::Less => {
+                        *kept = interior;
+                        *kept_owner = owner;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        let crossed = join_crossed(&kept.crossed, &interior.crossed);
+                        if interior.uncertain && !kept.uncertain {
+                            *kept = interior;
+                        }
+                        kept.crossed = crossed;
+                    }
                 }
-                kept.crossed = crossed;
             }
         }
     }
@@ -4185,14 +4251,7 @@ where
                     callee_rows.as_deref(),
                     caller_rows.as_deref(),
                     &composed.returns,
-                    |field| {
-                        models.canonical_returned_field(
-                            &composed.procedure,
-                            &call_handle.procedure().durable_key(),
-                            field,
-                            request,
-                        )
-                    },
+                    |field| models.returns_field_owner(&composed.procedure, field, request),
                 );
                 entered.push(candidate.target().clone());
                 candidates.push(composed);
@@ -4276,10 +4335,7 @@ fn apply_boundary_member_completeness(
     callee_rows: Option<&ProcedurePartialFlows>,
     caller_rows: Option<&ProcedurePartialFlows>,
     returns: &[(PartialFlowPort, PartialFlowPort)],
-    canonical_field: impl FnMut(
-        &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
-    )
-        -> Option<brokk_bifrost_analysis::analyzer::semantic::SemanticLocator>,
+    returns_owner: impl FnMut(&brokk_bifrost_analysis::analyzer::semantic::SemanticLocator) -> bool,
 ) -> Completeness {
     if let Some(operational) =
         callee_rows.and_then(|rows| partial_flow_outcome_completeness(rows.outcome, "a callee"))
@@ -4293,7 +4349,7 @@ fn apply_boundary_member_completeness(
     }
     if let (Some(callee_rows), Some(caller_rows)) = (callee_rows, caller_rows)
         && (!callee_rows.relations_proven()
-            || !returned_members_bound(&callee_rows.ports, caller_rows, returns, canonical_field))
+            || !returned_members_bound(&callee_rows.ports, caller_rows, returns, returns_owner))
     {
         completeness = Completeness::content("a callee's boundary-member coverage is incomplete")
             .preserving_operational_cause(&completeness);
@@ -4312,11 +4368,7 @@ fn returned_members_bound(
     callee_ports: &[PartialFlowPort],
     caller: &ProcedurePartialFlows,
     returns: &[(PartialFlowPort, PartialFlowPort)],
-    mut canonical_field: impl FnMut(
-        &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
-    ) -> Option<
-        brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
-    >,
+    mut returns_owner: impl FnMut(&brokk_bifrost_analysis::analyzer::semantic::SemanticLocator) -> bool,
 ) -> bool {
     let caller_ports = &caller.ports;
     let callee_covered = callee_ports.iter().all(|port| {
@@ -4330,13 +4382,13 @@ fn returned_members_bound(
             returned == root.as_ref()
                 && (caller.relations_proven()
                     || caller_ports.iter().any(|caller| {
-                        bound_return_member_matches(
+                        bound_return_member_match(
                             caller,
                             port,
                             result,
                             returned,
-                            &mut canonical_field,
-                        )
+                            &mut returns_owner,
+                        ) == FieldMatch::Same
                     }))
         })
     });
@@ -4355,13 +4407,13 @@ fn returned_members_bound(
                 .filter(|(_, result)| result == root.as_ref())
                 .all(|(returned, result)| {
                     callee_ports.iter().any(|callee_port| {
-                        bound_return_member_matches(
+                        bound_return_member_match(
                             port,
                             callee_port,
                             result,
                             returned,
-                            &mut canonical_field,
-                        )
+                            &mut returns_owner,
+                        ) == FieldMatch::Same
                     })
                 })
         })
@@ -5066,7 +5118,28 @@ pub fn dispatch_completeness(
             );
         }
         SemanticOutcome::Complete { .. } => {}
-        _ => return content_incomplete("the dispatch answer is not complete".to_owned()),
+        _ => {
+            use brokk_bifrost_analysis::analyzer::semantic::{
+                DispatchBoundaryKind, DispatchBoundaryPartialCause,
+            };
+            // A target whose file could not be lowered names that file.
+            let provider_stop = result.boundaries().iter().find_map(|boundary| {
+                match (&boundary.kind, boundary.partial_cause, &boundary.completeness) {
+                    (
+                        DispatchBoundaryKind::Unmaterialized(_),
+                        Some(DispatchBoundaryPartialCause::Execution(
+                            brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Provider,
+                        )),
+                        EvidenceCompleteness::Partial(reason),
+                    ) => Some(reason.clone()),
+                    _ => None,
+                }
+            });
+            return match provider_stop {
+                Some(reason) => Completeness::operational(OperationalCause::Provider, reason),
+                None => content_incomplete("the dispatch answer is not complete".to_owned()),
+            };
+        }
     }
     match result.coverage() {
         CandidateCoverage::Exhaustive => {}
@@ -5559,18 +5632,35 @@ where
     let target_key = handle.durable_key();
     let mut calls = Vec::new();
     let mut seen = HashSet::new();
+    // Kept apart so that no later caller's reason replaces the file's name.
+    let mut not_lowered = None;
+    let mut files_without_artifact = HashSet::new();
     for site in &sites.sites {
-        let outcome = workspace
-            .materialize_program_semantics(
-                &site.file,
-                &mut request.staged_with_execution_budget(execution_budget),
-            )
-            .map_err(|error| discovery.provider_error(error.to_string()))?;
+        if files_without_artifact.contains(&site.file) {
+            continue;
+        }
+        let outcome = match workspace.materialize_program_semantics(
+            &site.file,
+            &mut request.staged_with_execution_budget(execution_budget),
+        ) {
+            Err(error) if error.is_file_scoped() => {
+                not_lowered.get_or_insert_with(|| {
+                    format!(
+                        "the caller's file {} could not be lowered: {error}",
+                        brokk_bifrost_analysis::path_utils::rel_path_string(&site.file)
+                    )
+                });
+                files_without_artifact.insert(&site.file);
+                continue;
+            }
+            outcome => outcome.map_err(|error| discovery.provider_error(error.to_string()))?,
+        };
         discovery.require_outcome(&outcome, "composition callers")?;
         let Some(caller) = outcome.available_value().cloned() else {
             completeness =
                 completeness_from_outcome(&outcome, "the caller's file has no semantic artifact")
                     .preserving_operational_cause(&completeness);
+            files_without_artifact.insert(&site.file);
             continue;
         };
         let matched = matching_calls(
@@ -5612,6 +5702,10 @@ where
                 }
             }
         }
+    }
+    if let Some(reason) = not_lowered {
+        completeness = Completeness::operational(OperationalCause::Provider, reason)
+            .preserving_operational_cause(&completeness);
     }
     Ok(Callers {
         calls,
@@ -5671,6 +5765,130 @@ mod memo_receipt_tests {
     use brokk_bifrost_analysis::analyzer::{
         AnalyzerConfig, Language, ReadKey, capture_query_reads,
     };
+
+    struct ForcedBypassDiscovery<'a>(
+        WorkspaceCompositionDiscovery<'a>,
+        bool,
+        Option<StableDigest>,
+    );
+    impl ValueFlowProvider for ForcedBypassDiscovery<'_> {
+        type Error = SemanticProviderError;
+        fn payload_projection_identity(
+            &self,
+            procedure: &ProcedureHandle,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<Option<StableDigest>>, Self::Error> {
+            match self.2 {
+                Some(identity) => Ok(SemanticOutcome::Complete {
+                    value: Some(identity),
+                    work: brokk_bifrost_analysis::analyzer::semantic::SemanticWork::default(),
+                }),
+                None => self.0.payload_projection_identity(procedure, request),
+            }
+        }
+        fn payload_constructor_output(
+            &self,
+            call: &CallSiteHandle,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<
+            SemanticOutcome<
+                Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
+            >,
+            Self::Error,
+        > {
+            self.0.payload_constructor_output(call, request)
+        }
+        fn selected_executable_procedure(
+            &self,
+            procedure: &ProcedureHandle,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<ProcedureHandle>, Self::Error> {
+            self.0.selected_executable_procedure(procedure, request)
+        }
+        fn procedure_snapshot(
+            &self,
+            procedure: &ProcedureHandle,
+            context: &OracleCallContext,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<ValueFlowSnapshot>, Self::Error> {
+            self.0.procedure_snapshot(procedure, context, request)
+        }
+        fn resolve_call(
+            &self,
+            call: &CallSiteHandle,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<DispatchResult>, Self::Error> {
+            self.0.resolve_call(call, request)
+        }
+        fn call_bindings(
+            &self,
+            call: &CallSiteHandle,
+            candidate: &brokk_bifrost_analysis::analyzer::semantic::DispatchCandidate,
+            context: &OracleCallContext,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<CallBindings>, Self::Error> {
+            self.0.call_bindings(call, candidate, context, request)
+        }
+    }
+    impl LocalTransferDiscovery for ForcedBypassDiscovery<'_> {
+        fn skip_stored_partial_flows_for_test(&self) -> bool {
+            self.1
+        }
+        fn call_conversion_may_run_user_code(
+            &self,
+            call: &CallSiteHandle,
+            dispatch: &SemanticOutcome<DispatchResult>,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<SemanticOutcome<bool>, Self::Error> {
+            self.0
+                .call_conversion_may_run_user_code(call, dispatch, request)
+        }
+        fn workspace(&self) -> &WorkspaceAnalyzer {
+            self.0.workspace()
+        }
+        fn refuse_locator(
+            &self,
+            refusal: brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal,
+        ) -> Self::Error {
+            self.0.refuse_locator(refusal)
+        }
+        fn locator_refusal(
+            &self,
+            error: &Self::Error,
+        ) -> Option<brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal> {
+            self.0.locator_refusal(error)
+        }
+        fn procedure(
+            &self,
+            key: &DurableProcedureKey,
+            request: &mut SemanticRequest<'_>,
+        ) -> Result<ProcedureHandle, Self::Error> {
+            self.0.procedure(key, request)
+        }
+        fn require_outcome<T>(
+            &self,
+            outcome: &SemanticOutcome<T>,
+            operation: &str,
+        ) -> Result<(), Self::Error> {
+            self.0.require_outcome(outcome, operation)
+        }
+        fn prefetch_callers(
+            &self,
+            sites: &[CallSite],
+            request: &SemanticRequest<'_>,
+        ) -> Result<(), Self::Error> {
+            self.0.prefetch_callers(sites, request)
+        }
+        fn expect_calls(&self, calls: &[CallSiteHandle]) {
+            self.0.expect_calls(calls)
+        }
+        fn provider_error(&self, message: String) -> Self::Error {
+            self.0.provider_error(message)
+        }
+        fn unavailable(&self, message: String) -> Self::Error {
+            self.0.unavailable(message)
+        }
+    }
 
     #[test]
     fn dispatch_from_structure_preserves_operational_cause_for_stopped_boundary_rows() {
@@ -6020,129 +6238,13 @@ mod memo_receipt_tests {
             WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
         );
         assert!(discovery.stored_producer_exceeded_budget(&procedure));
-        struct ForcedBypassDiscovery<'a>(WorkspaceCompositionDiscovery<'a>, bool);
-        impl ValueFlowProvider for ForcedBypassDiscovery<'_> {
-            type Error = SemanticProviderError;
-            fn payload_projection_identity(
-                &self,
-                _procedure: &ProcedureHandle,
-                _request: &mut SemanticRequest<'_>,
-            ) -> Result<SemanticOutcome<Option<StableDigest>>, Self::Error> {
-                Ok(SemanticOutcome::Complete {
-                    value: Some(StableDigest::sha256(b"forced-bypass")),
-                    work: brokk_bifrost_analysis::analyzer::semantic::SemanticWork::default(),
-                })
-            }
-            fn payload_constructor_output(
-                &self,
-                call: &CallSiteHandle,
-                request: &mut SemanticRequest<'_>,
-            ) -> Result<
-                SemanticOutcome<
-                    Option<brokk_bifrost_analysis::analyzer::semantic::PayloadConstructorOutput>,
-                >,
-                Self::Error,
-            > {
-                self.0.payload_constructor_output(call, request)
-            }
-            fn selected_executable_procedure(
-                &self,
-                procedure: &ProcedureHandle,
-                request: &mut SemanticRequest<'_>,
-            ) -> Result<SemanticOutcome<ProcedureHandle>, Self::Error> {
-                self.0.selected_executable_procedure(procedure, request)
-            }
-            fn procedure_snapshot(
-                &self,
-                procedure: &ProcedureHandle,
-                context: &OracleCallContext,
-                request: &mut SemanticRequest<'_>,
-            ) -> Result<SemanticOutcome<ValueFlowSnapshot>, Self::Error> {
-                self.0.procedure_snapshot(procedure, context, request)
-            }
-            fn resolve_call(
-                &self,
-                call: &CallSiteHandle,
-                request: &mut SemanticRequest<'_>,
-            ) -> Result<SemanticOutcome<DispatchResult>, Self::Error> {
-                self.0.resolve_call(call, request)
-            }
-            fn call_bindings(
-                &self,
-                call: &CallSiteHandle,
-                candidate: &brokk_bifrost_analysis::analyzer::semantic::DispatchCandidate,
-                context: &OracleCallContext,
-                request: &mut SemanticRequest<'_>,
-            ) -> Result<SemanticOutcome<CallBindings>, Self::Error> {
-                self.0.call_bindings(call, candidate, context, request)
-            }
-        }
-        impl LocalTransferDiscovery for ForcedBypassDiscovery<'_> {
-            fn skip_stored_partial_flows_for_test(&self) -> bool {
-                self.1
-            }
-            fn call_conversion_may_run_user_code(
-                &self,
-                call: &CallSiteHandle,
-                dispatch: &SemanticOutcome<DispatchResult>,
-                request: &mut SemanticRequest<'_>,
-            ) -> Result<SemanticOutcome<bool>, Self::Error> {
-                self.0
-                    .call_conversion_may_run_user_code(call, dispatch, request)
-            }
-            fn workspace(&self) -> &WorkspaceAnalyzer {
-                self.0.workspace()
-            }
-            fn refuse_locator(
-                &self,
-                refusal: brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal,
-            ) -> Self::Error {
-                self.0.refuse_locator(refusal)
-            }
-            fn locator_refusal(
-                &self,
-                error: &Self::Error,
-            ) -> Option<brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal>
-            {
-                self.0.locator_refusal(error)
-            }
-            fn procedure(
-                &self,
-                key: &DurableProcedureKey,
-                request: &mut SemanticRequest<'_>,
-            ) -> Result<ProcedureHandle, Self::Error> {
-                self.0.procedure(key, request)
-            }
-            fn require_outcome<T>(
-                &self,
-                outcome: &SemanticOutcome<T>,
-                operation: &str,
-            ) -> Result<(), Self::Error> {
-                self.0.require_outcome(outcome, operation)
-            }
-            fn prefetch_callers(
-                &self,
-                sites: &[CallSite],
-                request: &SemanticRequest<'_>,
-            ) -> Result<(), Self::Error> {
-                self.0.prefetch_callers(sites, request)
-            }
-            fn expect_calls(&self, calls: &[CallSiteHandle]) {
-                self.0.expect_calls(calls)
-            }
-            fn provider_error(&self, message: String) -> Self::Error {
-                self.0.provider_error(message)
-            }
-            fn unavailable(&self, message: String) -> Self::Error {
-                self.0.unavailable(message)
-            }
-        }
         let bypass = ForcedBypassDiscovery(
             WorkspaceCompositionDiscovery::new(
                 &workspace,
                 WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
             ),
             false,
+            Some(StableDigest::sha256(b"forced-bypass")),
         );
         let (selected_bypass, bypass_metrics) = with_fixpoint_test_metrics(|| {
             bypass
@@ -6278,6 +6380,9 @@ mod memo_receipt_tests {
         assert_eq!(selected.flows.outcome, PartialFlowOutcome::ExceededBudget);
         assert_eq!(metrics.fact_visits, 0);
         std::fs::write(&path, "pub fn stopped(x: u8) -> u8 { x + 1 }").unwrap();
+        // #22364: the published generation observes edits only after update.
+        let fresh_workspace =
+            fresh_workspace.update(&std::collections::BTreeSet::from([file.clone()]));
         let lowered = fresh_workspace
             .materialize_program_semantics(&file, &mut request)
             .unwrap()
@@ -7964,17 +8069,6 @@ mod memo_receipt_tests {
             )
             .file("src/lib.rs", "pub fn subject(input: u8) -> u8 { input }\n")
             .build();
-        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
-            project.project_dyn(),
-            AnalyzerConfig::default(),
-        )
-        .unwrap();
-        // Under lazy per-file resolution the build publishes canonical source
-        // facts only. Prepare the base generation here; the revision overlay
-        // deliberately publishes nothing for the edited source.
-        crate::test_support::ensure_test_semantic_ir(&workspace);
-        // The analyzed source is a saved revision that this workspace has not
-        // published flows for; only the pre-edit disk content has publications.
         let edited_source = "pub unsafe fn subject(ptr: *mut u8, input: u8) -> u8 { unsafe { *ptr = input; } input }\n";
         let edited_path = project.file("src/lib.rs").abs_path();
         let edited_project =
@@ -7982,7 +8076,9 @@ mod memo_receipt_tests {
                 project.root(),
                 &[(&edited_path, edited_source)],
             );
-        let workspace = workspace.clone_with_project(edited_project);
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(edited_project, AnalyzerConfig::default())
+                .unwrap();
         let _scope = AnalyzerQueryScope::new(workspace.analyzer());
         let cancellation = CancellationToken::default();
         let mut budget = SemanticBudget::default();
@@ -8002,16 +8098,21 @@ mod memo_receipt_tests {
             })
             .and_then(|procedure| artifact.procedure_handle(procedure.id()))
             .unwrap();
+        // A published generation can no longer pair stored rows with unpublished
+        // buffer bytes (#22364), so force the unstored composition branch.
         assert!(
             workspace
                 .stored_partial_flows(&procedure)
                 .unwrap()
-                .is_none(),
-            "the edited source has no stored flow publication"
+                .is_some()
         );
-        let discovery = WorkspaceCompositionDiscovery::new(
-            &workspace,
-            WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
+        let discovery = ForcedBypassDiscovery(
+            WorkspaceCompositionDiscovery::new(
+                &workspace,
+                WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default()),
+            ),
+            true,
+            None,
         );
         let snapshot = discovery
             .procedure_snapshot(&procedure, &OracleCallContext::empty(), &mut request)
@@ -8622,7 +8723,9 @@ mod return_demand_tests {
             )
         };
         let mut caller = make_rows(vec![result.clone(), member(result.clone(), "a")], vec![]);
-        assert!(returned_members_bound(&callee, &caller, &returns, |_| None));
+        assert!(returned_members_bound(&callee, &caller, &returns, |_| {
+            false
+        }));
         // #12777: a whole use of the result reaches every returned member,
         // because composition's whole-result crossing opens them all. A proven
         // caller is therefore covered whatever boundary consumes the whole
@@ -8646,7 +8749,9 @@ mod return_demand_tests {
                 uncertain: false,
                 crossed: vec![Box::default()].into_boxed_slice(),
             });
-            assert!(returned_members_bound(&callee, &caller, &returns, |_| None));
+            assert!(returned_members_bound(&callee, &caller, &returns, |_| {
+                false
+            }));
             caller.ports.truncate(2);
             caller.flows.clear();
         }
@@ -8666,17 +8771,17 @@ mod return_demand_tests {
         let only_a = unproven(vec![result.clone(), member(result.clone(), "a")]);
         assert!(!only_a.relations_proven());
         assert!(!returned_members_bound(&callee, &only_a, &returns, |_| {
-            None
+            false
         }));
         let both = unproven(vec![
             result.clone(),
             member(result.clone(), "a"),
             member(result.clone(), "b"),
         ]);
-        assert!(returned_members_bound(&callee, &both, &returns, |_| None));
+        assert!(returned_members_bound(&callee, &both, &returns, |_| false));
         caller.ports.push(member(result, "unmatched"));
         assert!(!returned_members_bound(&callee, &caller, &returns, |_| {
-            None
+            false
         }));
     }
     #[test]
@@ -8717,7 +8822,7 @@ mod return_demand_tests {
                 Some(&stopped(PartialFlowOutcome::ExceededBudget)),
                 Some(&complete_rows),
                 &[],
-                |_| None,
+                |_| false,
             )),
             budget
         );
@@ -8727,7 +8832,7 @@ mod return_demand_tests {
                 Some(&stopped(PartialFlowOutcome::Truncated)),
                 Some(&complete_rows),
                 &[],
-                |_| None,
+                |_| false,
             )),
             budget
         );
@@ -8737,7 +8842,7 @@ mod return_demand_tests {
                 Some(&stopped(PartialFlowOutcome::Error)),
                 Some(&complete_rows),
                 &[],
-                |_| None,
+                |_| false,
             )),
             provider
         );
@@ -8749,7 +8854,7 @@ mod return_demand_tests {
                 Some(&complete_rows),
                 Some(&stopped(PartialFlowOutcome::ExceededBudget)),
                 &[],
-                |_| None,
+                |_| false,
             )),
             budget
         );
@@ -8759,7 +8864,7 @@ mod return_demand_tests {
                 Some(&complete_rows),
                 Some(&stopped(PartialFlowOutcome::Error)),
                 &[],
-                |_| None,
+                |_| false,
             )),
             provider
         );
@@ -8771,7 +8876,7 @@ mod return_demand_tests {
                 Some(&stopped(PartialFlowOutcome::ExceededBudget)),
                 Some(&stopped(PartialFlowOutcome::Error)),
                 &[],
-                |_| None,
+                |_| false,
             )),
             cancelled
         );
@@ -8792,7 +8897,7 @@ mod return_demand_tests {
                 Some(&unproven_complete),
                 Some(&complete_rows),
                 &[],
-                |_| None,
+                |_| false,
             )),
             IncompleteCause::Content
         );

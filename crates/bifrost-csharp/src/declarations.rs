@@ -738,7 +738,9 @@ impl CSharpVisitor<'_, '_, '_> {
                 CSharpScope {
                     package_name,
                     lexical_scope,
-                    enclosing_type: scope.enclosing_type.clone(),
+                    // Only recovery nests a namespace in a type, and a unit's
+                    // package comes before every type in its name.
+                    enclosing_type: None,
                 },
                 stack,
             );

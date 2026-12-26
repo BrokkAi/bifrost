@@ -2811,6 +2811,15 @@ fn unwrap_transparent_value(mut node: Node<'_>) -> Node<'_> {
     node
 }
 
+#[derive(Default)]
+struct LabelTarget {
+    /// `None` when the procedure repeats the label, which then names no
+    /// statement for certain.
+    statement: Option<ProgramPointId>,
+    /// Lowered `goto`s, which a later repetition makes uncertain.
+    gotos: Vec<ProgramPointId>,
+}
+
 struct LoweringContext<'tree, 'targets> {
     prepared: &'tree PreparedSyntaxTree,
     specs: &'targets [ProcedureSpec<'tree>],
@@ -2854,7 +2863,7 @@ struct LoweringContext<'tree, 'targets> {
     /// Labels indexed while a statement list is scheduled. C# labels have
     /// procedure scope; entries are created before any child work runs, so a
     /// forward goto in the same enclosing list can target its exact point.
-    labels: HashMap<Box<str>, ProgramPointId>,
+    labels: HashMap<Box<str>, LabelTarget>,
     /// `var` declarators awaiting their initializer's resolved type. A local
     /// with no declared type node takes the type of the value it is given, and
     /// that value can name an earlier local, so the resolution runs after
@@ -3191,6 +3200,41 @@ fn callable_returns_value(source: &str, spec: &ProcedureSpec<'_>) -> bool {
         | ProcedureKind::Lambda
         | ProcedureKind::Closure
         | ProcedureKind::Operator => true,
+    }
+}
+
+impl<'tree, 'targets> DerivedValueHooks<'tree, 'targets, Vec<Work<'tree>>>
+    for LoweringContext<'tree, 'targets>
+{
+    type Error = CSharpLoweringError;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+        &mut self.session
+    }
+
+    fn derived_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<Option<ValueId>, CSharpLoweringError> {
+        self.expression_value(
+            builder,
+            node,
+            expression_value_kind(self.prepared.source(), node),
+        )
+        .map(Some)
+    }
+
+    fn schedule_operands(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        operands: &[Node<'tree>],
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), CSharpLoweringError> {
+        self.schedule_expressions(builder, entry, operands, next, scope, stack)
     }
 }
 
@@ -3534,6 +3578,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 && node
                     .child_by_field_name("left")
                     .is_some_and(|left| left.kind() == "identifier")
+                // Without a type the name is a deconstruction target, which
+                // only recovery leaves bare.
+                && let Some(declared_type) = node.child_by_field_name("type")
                 && let Some(binding) = names.first().copied()
                 && let Some(name) = node_text(self.prepared.source(), binding)
             {
@@ -3545,9 +3592,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     metadata,
                     SemanticValueKind::Local,
                 )?;
-                let declared_type = node
-                    .child_by_field_name("type")
-                    .expect("foreach type field");
                 let (type_identity, resolved_type) = if declared_type.kind() == "implicit_type" {
                     self.implicit_foreach_locals.push(ImplicitLocalBinding {
                         name: name.into(),
@@ -5424,9 +5468,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             )?
             .0;
         let binding = if left.kind() == "identifier" {
-            let name =
-                nonempty_node_text(self.prepared.source(), left).expect("identifier has a name");
-            self.assignment_binding(name, left.start_byte())
+            nonempty_node_text(self.prepared.source(), left)
+                .and_then(|name| self.assignment_binding(name, left.start_byte()))
         } else {
             None
         };
@@ -7825,7 +7868,12 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         "goto case/default and recovered goto targets are not lowered",
                     );
                 };
-                let Some(target) = self.labels.get(label).copied() else {
+                let exact = self.labels.get_mut(label).and_then(|label| {
+                    let statement = label.statement?;
+                    label.gotos.push(entry);
+                    Some(statement)
+                });
+                let Some(target) = exact else {
                     return self.session.record_gap(
                         builder,
                         entry,
@@ -7840,7 +7888,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             "labeled_statement" => {
                 let exact_label = csharp_labeled_statement_name(node, self.prepared.source())
-                    .and_then(|label| self.labels.get(label).copied())
+                    .and_then(|label| self.labels.get(label)?.statement)
                     .is_some_and(|target| target == entry);
                 if !exact_label {
                     self.session.record_gap(
@@ -8234,21 +8282,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     )?;
                     branches.push((left, left_terminal, left_value, arm));
                 }
-                if let Some(arm) = decision.right {
-                    let right_entry = self.session.add_node_point(builder, right, Vec::new())?;
+                // An operand that cannot be evaluated keeps its points but has no
+                // incoming edge, as the dead side of a constant condition does.
+                let right_entry = self.session.add_node_point(builder, right, Vec::new())?;
+                if decision.right.is_some() {
                     self.session.add_target_edge(
                         builder,
                         test,
                         EdgeTarget::conditional_false(right_entry),
                     )?;
-                    if arm == CoalescingArm::Abrupt {
-                        stack.push(Work::Expression {
-                            node: right,
-                            entry: right_entry,
-                            next,
-                            scope,
-                        });
-                    } else {
+                }
+                let right_next = match decision.right {
+                    None | Some(CoalescingArm::Abrupt) => next,
+                    Some(arm) => {
                         let right_terminal =
                             self.session.add_node_point(builder, right, Vec::new())?;
                         let right_value = self.expression_value(
@@ -8257,14 +8303,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                             expression_value_kind(self.prepared.source(), right),
                         )?;
                         branches.push((right, right_terminal, right_value, arm));
-                        stack.push(Work::Expression {
-                            node: right,
-                            entry: right_entry,
-                            next: EdgeTarget::normal(right_terminal),
-                            scope,
-                        });
+                        EdgeTarget::normal(right_terminal)
                     }
-                }
+                };
+                stack.push(Work::Expression {
+                    node: right,
+                    entry: right_entry,
+                    next: right_next,
+                    scope,
+                });
                 for (branch, terminal, value, arm) in branches {
                     match arm {
                         CoalescingArm::Identity => {
@@ -8650,26 +8697,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     node,
                     expression_value_kind(self.prepared.source(), node),
                 )?;
-                let operands = values
-                    .iter()
-                    .map(|value| {
-                        self.expression_value(
-                            builder,
-                            *value,
-                            expression_value_kind(self.prepared.source(), *value),
-                        )
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.session
-                    .append_language_defined_value_flows(builder, terminal, operands, result)?;
-                self.session.add_target_edge(builder, terminal, next)?;
-                self.schedule_expressions(
-                    builder,
-                    entry,
-                    &values,
-                    EdgeTarget::normal(terminal),
-                    scope,
-                    stack,
+                self.derive_from_operands(
+                    builder, result, &values, entry, terminal, next, scope, stack,
                 )
             }
             "query_expression" => {
@@ -9051,7 +9080,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         }
         self.session
             .add_target_edge(builder, test, EdgeTarget::conditional_true(binding_entry))?;
-        if binding.kind() == "identifier" {
+        if binding.kind() == "identifier"
+            && let Some(declared_type) = node.child_by_field_name("type")
+        {
             let name = node_text(self.prepared.source(), binding).expect("foreach identifier text");
             let target = self
                 .local_declaration_value(name, binding.start_byte())
@@ -9122,9 +9153,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     target,
                 },
             )?;
-            let declared_type = node
-                .child_by_field_name("type")
-                .expect("foreach type field");
             let conversion_is_identity = declared_type.kind() == "implicit_type"
                 || (element_type.is_some()
                     && element_type == self.type_node_identity(declared_type));
@@ -10637,12 +10665,28 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .map(|child| self.session.add_node_point(builder, *child, Vec::new()))
             .collect::<Result<Vec<_>, _>>()?;
         for (child, entry) in children.iter().zip(&entries) {
-            if let Some(label) = csharp_labeled_statement_name(*child, self.prepared.source()) {
-                let previous = self.labels.insert(label.into(), *entry);
-                assert!(
-                    previous.is_none(),
-                    "a C# procedure cannot contain duplicate labels"
-                );
+            if let Some(label) = csharp_labeled_statement_name(*child, self.prepared.source())
+                && let Some(previous) = self.labels.insert(
+                    label.into(),
+                    LabelTarget {
+                        statement: Some(*entry),
+                        gotos: Vec::new(),
+                    },
+                )
+            {
+                self.labels.insert(label.into(), LabelTarget::default());
+                // The new label and every later `goto` report their own gap.
+                // The earlier label and its `goto`s can already be lowered.
+                for point in previous.statement.into_iter().chain(previous.gotos) {
+                    self.session.record_gap(
+                        builder,
+                        point,
+                        SemanticGapSubject::Point,
+                        SemanticCapability::NonLocalControl,
+                        SemanticGapKind::Unknown,
+                        "C# procedure repeats a label",
+                    )?;
+                }
             }
         }
         self.session
@@ -10793,20 +10837,24 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 let CSharpTypeIdentity::Array { .. } = target else {
                     return None;
                 };
-                let elements = runtime_expression_children(node)
+                let Some(elements) = runtime_expression_children(node)
                     .into_iter()
                     .map(|element| {
-                        let content = first_runtime_named_child(element)
-                            .expect("collection element has expression or spread content");
-                        ArrayElement {
+                        let content = first_runtime_named_child(element)?;
+                        Some(ArrayElement {
                             anchor: element,
-                            expression: (content.kind() != "spread_element").then(|| {
-                                first_runtime_named_child(content)
-                                    .expect("expression element has an expression")
-                            }),
-                        }
+                            expression: if content.kind() == "spread_element" {
+                                None
+                            } else {
+                                Some(first_runtime_named_child(content)?)
+                            },
+                        })
                     })
-                    .collect::<Vec<_>>();
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    // Recovery left an element without an expression.
+                    return Some(UNSTORED);
+                };
                 let spread = elements.iter().any(|element| element.expression.is_none());
                 let element_type = element_of(target);
                 // `[]` may lower to a shared `Array.Empty<T>()` and `[..xs]`
@@ -10977,10 +11025,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             // enumerable it spreads. The call has the shape of any unresolved
             // instance-method invocation, and its own exceptional edge and
             // call-site gaps record that user code may run here.
-            let content = first_runtime_named_child(element)
-                .expect("collection element has expression or spread content");
-            let argument_node = first_runtime_named_child(content)
-                .expect("collection element content has an expression");
+            let Some(argument_node) =
+                first_runtime_named_child(element).and_then(first_runtime_named_child)
+            else {
+                // Recovery left the element without an expression.
+                self.session.record_gap(
+                    builder,
+                    entry,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::Values,
+                    SemanticGapKind::Unknown,
+                    "collection element has malformed content",
+                )?;
+                continue;
+            };
             let argument = self.expression_value(
                 builder,
                 argument_node,
@@ -13489,9 +13547,12 @@ mod tests {
                     == Some("F")
             })
             .unwrap();
-        assert!(
-            f.call_sites.is_empty(),
-            "dead RHS should have no call site: {:?}",
+        // `coalescing_transparent_nullness_and_nested_chains` proves that control
+        // never reaches a dead operand's call.
+        assert_eq!(
+            f.call_sites.len(),
+            1,
+            "dead RHS keeps its call site: {:?}",
             f.call_sites
         );
         assert!(
@@ -13536,11 +13597,13 @@ mod tests {
     #[test]
     #[hardwon("#22026: transparent coalescing operands lost nullness and conversion proofs")]
     fn coalescing_transparent_nullness_and_nested_chains() {
-        for expression in [
-            "(\"clean\") ?? SideEffect()",
-            "checked(\"clean\") ?? SideEffect()",
-            "(a ?? \"clean\") ?? SideEffect()",
-            "new object() ?? Other()",
+        for (expression, reachable) in [
+            ("\"clean\" ?? SideEffect()", false),
+            ("(\"clean\") ?? SideEffect()", false),
+            ("checked(\"clean\") ?? SideEffect()", false),
+            ("(a ?? \"clean\") ?? SideEffect()", false),
+            ("new object() ?? Other()", false),
+            ("a ?? SideEffect()", true),
         ] {
             let source = format!(
                 "class C {{ string SideEffect() => \"x\"; object Other() => new object(); object F(string a) {{ return {expression}; }} }}"
@@ -13557,7 +13620,23 @@ mod tests {
                         == Some("F")
                 })
                 .unwrap();
-            assert!(f.call_sites.is_empty(), "{expression}: {:?}", f.call_sites);
+            let [call] = f.call_sites.as_slice() else {
+                panic!("{expression}: one call site, got {:?}", f.call_sites)
+            };
+            let is_entry = |point: &&ProgramPoint| {
+                (point.events.iter()).any(|event| matches!(event.effect, SemanticEffect::Entry))
+            };
+            let mut reached = vec![f.points.iter().find(is_entry).expect("entry point").id];
+            let mut next = 0;
+            while let Some(&point) = reached.get(next) {
+                next += 1;
+                for edge in &f.control_edges {
+                    if edge.source_point == point && !reached.contains(&edge.target_point) {
+                        reached.push(edge.target_point);
+                    }
+                }
+            }
+            assert_eq!(reached.contains(&call.point), reachable, "{expression}");
         }
         for expression in [
             "(null) ?? b",

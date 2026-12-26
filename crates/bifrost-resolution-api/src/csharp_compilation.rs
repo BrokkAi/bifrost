@@ -14,6 +14,9 @@ pub enum CSharpConfigurationSource {
     Absent,
     Bytes(Box<[u8]>),
     Capped,
+    /// The input could be neither read nor proven absent at the selected
+    /// revision; the cause is the typed reason capture recorded.
+    Unavailable(crate::workspace_inputs::UnavailableConfigurationCause),
 }
 
 impl CSharpConfigurationSource {
@@ -178,6 +181,21 @@ pub const STORAGE_LANGUAGE: &str = "csharp";
 pub fn compilation_input_digest<'a>(
     items: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
 ) -> [u8; 32] {
+    compilation_input_digest_with_unavailable(items, std::iter::empty())
+}
+
+/// [`compilation_input_digest`] plus the inputs that were unavailable, each
+/// with its typed cause, in strictly increasing rel_path order. With no
+/// unavailable input the digest is byte-identical to the plain one.
+pub fn compilation_input_digest_with_unavailable<'a>(
+    items: impl IntoIterator<Item = (&'a str, &'a str, bool)>,
+    unavailable: impl IntoIterator<
+        Item = (
+            &'a str,
+            crate::workspace_inputs::UnavailableConfigurationCause,
+        ),
+    >,
+) -> [u8; 32] {
     let mut hasher = CanonicalHasher::new(b"bifrost-csharp-compilation-inputs:v2");
     hasher.field("implicit_symbol_table", IMPLICIT_SYMBOL_TABLE_VERSION);
     let mut previous: Option<&str> = None;
@@ -186,6 +204,17 @@ pub fn compilation_input_digest<'a>(
         previous = Some(rel_path);
         hasher.field(rel_path, blob_oid.as_bytes());
         hasher.field("presence", &[u8::from(present)]);
+    }
+    let mut previous: Option<&str> = None;
+    let mut first = true;
+    for (rel_path, cause) in unavailable {
+        debug_assert!(previous.is_none_or(|previous| previous < rel_path));
+        previous = Some(rel_path);
+        if first {
+            hasher.field("unavailable", b"v1");
+            first = false;
+        }
+        hasher.field(rel_path, cause.as_str().as_bytes());
     }
     hasher.finish()
 }

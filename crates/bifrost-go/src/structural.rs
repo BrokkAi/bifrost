@@ -5,7 +5,8 @@ use brokk_bifrost_core::analyzer::tree_walk::{has_ancestor_of_kinds, has_recover
 use crate::syntax::first_named_child;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     attach_operator_role, attach_positional_argument_roles, attach_role_with_derived_name,
-    attach_terminal_callee, field_name_in_parent, unquoted_string_content_span,
+    attach_terminal_callee, field_name_in_parent, first_non_extra_named_child,
+    unquoted_string_content_span,
 };
 use brokk_bifrost_core::analyzer::structural::callable::CallSiteContext;
 use brokk_bifrost_core::analyzer::structural::edges::{
@@ -363,7 +364,9 @@ fn attach_role_targets<'tree>(
             let Some(child) = target.named_child(index) else {
                 continue;
             };
-            attach_role_target(sink, role, child, &mut names);
+            if !child.is_extra() {
+                attach_role_target(sink, role, child, &mut names);
+            }
         }
     } else {
         attach_role_target(sink, role, target, &mut names);
@@ -1596,7 +1599,7 @@ impl StructuralSpec for GoStructuralSpec {
                             break;
                         }
                         let target = if child.kind() == "literal_element" {
-                            first_named_child(child).unwrap_or(child)
+                            first_non_extra_named_child(child).unwrap_or(child)
                         } else {
                             child
                         };
@@ -1608,7 +1611,7 @@ impl StructuralSpec for GoStructuralSpec {
                 for (field, role) in [("key", Role::Key), ("value", Role::Value)] {
                     if let Some(child) = node.child_by_field_name(field) {
                         let target = if child.kind() == "literal_element" {
-                            first_named_child(child).unwrap_or(child)
+                            first_non_extra_named_child(child).unwrap_or(child)
                         } else {
                             child
                         };
@@ -1618,7 +1621,7 @@ impl StructuralSpec for GoStructuralSpec {
             }
             NormalizedKind::Call => attach_call_roles(sink, node),
             NormalizedKind::ConcurrentSpawn => {
-                if let Some(call) = first_named_child(node)
+                if let Some(call) = first_non_extra_named_child(node)
                     && call.kind() == "call_expression"
                 {
                     attach_call_roles(sink, call);
@@ -1671,7 +1674,7 @@ impl StructuralSpec for GoStructuralSpec {
                 }
             }
             NormalizedKind::Return => {
-                if let Some(values) = first_named_child(node) {
+                if let Some(values) = first_non_extra_named_child(node) {
                     attach_role_targets(sink, Role::Value, values);
                 }
             }

@@ -58,6 +58,10 @@ impl RefusingReadProject {
 }
 
 impl Project for RefusingReadProject {
+    fn parent_lookup_policy(&self) -> brokk_bifrost_core::contained_read::ParentLookupPolicy {
+        self.delegate.parent_lookup_policy()
+    }
+
     fn project_read_slot(
         &self,
     ) -> Option<&brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot> {

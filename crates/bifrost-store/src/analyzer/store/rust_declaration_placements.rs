@@ -162,6 +162,10 @@ pub(in crate::analyzer::store) fn ordinary_shared_module(
 struct RustFileDeclarationPlacements(Arc<Vec<RustDeclarationPlacement>>);
 
 impl FileDeclarationPlacements for RustFileDeclarationPlacements {
+    fn has_include_placement(&self) -> bool {
+        self.0.iter().any(|placement| placement.mount_kind == 1)
+    }
+
     fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

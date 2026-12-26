@@ -20044,3 +20044,751 @@ fn distinct_verified_jdk_artifacts_keep_base_exemption() {
         }
     }
 }
+
+#[cfg(test)]
+mod issue_22120_mapped_scope_tests {
+    use super::*;
+    use crate::analyzer::semantic::{
+        ArgumentDomain, SemanticCallArgument, SemanticLanguage, UnmaterializedExternalTarget,
+        ValueId,
+    };
+    use crate::analyzer::semantic_model::{
+        CompilerOptions, ProcedureSummaryApplicability, SemanticModelMatchDisposition,
+        SourceFormat, compile_source,
+    };
+
+    fn summary_pack() -> Value {
+        json!({
+            "schema_version":16, "pack_id":"test.22120.summary", "version":"1.0.0",
+            "producer":{"name":"test", "version":"1.0.0"}, "language":"python", "ecosystem":"python",
+            "compatibility":{"toolchains":[]}, "provenance":{"source":"test"}, "license":"NOASSERTION",
+            "completeness":"complete", "safety":{"generated_code_only":false, "review_required":false},
+            "shards":[{"id":"summaries", "activation":[{}], "payload":{"kind":"procedure_summaries", "summaries":[{
+                "id":"summary.fetch", "target":{"path":"probe_net.pyi", "symbol":"probe_net.fetch(url, data, timeout)", "has_receiver":false,
+                    "parameter_count":3, "formals":[{"name":"url"}, {"name":"data", "optional":true}, {"name":"timeout", "optional":true}]},
+                "completeness":"complete", "locations":[], "transfers":[], "effects":[]
+            }]}}]
+        })
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: unsupported mapped summary ports must leave each call incomplete"
+    )]
+    fn issue_22120_python_mapped_ports_are_incomplete_for_decoded_and_rows() {
+        let _languages =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        let original = summary_pack();
+        for variant in ["transfer", "capture", "heap", "concurrency"] {
+            let mut source = original.clone();
+            source["compatibility"] = json!({"toolchains": []});
+            source["shards"][0]["activation"] = json!([{}]);
+            let summary = &mut source["shards"][0]["payload"]["summaries"][0];
+            summary["target"]["parameter_count"] = json!(3);
+            summary["target"]["symbol"] = json!("probe_net.fetch(url, data, timeout)");
+            summary["target"]["formals"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(3);
+            summary["effects"] = json!([]);
+            summary["transfers"] = json!([{"input": {"kind":"parameter", "ordinal":0}, "exit_kind":"normal", "output":{"kind":"normal_return"}}]);
+            if variant == "capture" || variant == "heap" {
+                summary["locations"] = json!([{"id":"loc.test", "location_kind":variant}]);
+                summary["transfers"][0]["output"] = json!({"kind":variant, "location":"loc.test"});
+            }
+            if variant == "concurrency" {
+                summary["concurrency_effects"] =
+                    json!([{"kind":"task_spawn", "callable":{"kind":"parameter", "ordinal":0}}]);
+            }
+            let pack = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            let mut weak_source = source.clone();
+            weak_source["pack_id"] = json!("test.22120.weak-python");
+            let weak_summary = &mut weak_source["shards"][0]["payload"]["summaries"][0];
+            weak_summary["locations"] = json!([]);
+            weak_summary["concurrency_effects"] = json!([]);
+            weak_summary["transfers"] = json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}]);
+            let weak = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&weak_source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            let (mut decoded, reader) =
+                catalog_fixture_active(&[pack, weak.clone()], "22120-python-mapped");
+            let strong = Arc::get_mut(&mut decoded)
+                .unwrap()
+                .shards
+                .first_mut()
+                .unwrap();
+            Arc::get_mut(&mut Arc::get_mut(strong).unwrap().metadata)
+                .unwrap()
+                .source_rank = 1;
+            let rows = metadata_only_active(&decoded, &reader);
+            let (weak_only, _) = catalog_fixture_active(&[weak], "22120-python-weak-control");
+            let arguments = [
+                SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional),
+                SemanticCallArgument::keyword(ValueId::new(1), "timeout"),
+            ];
+            let target = UnmaterializedExternalTarget::new_modeled(
+                "probe_net",
+                "fetch",
+                SemanticLanguage::Standard(Language::Python),
+                2,
+                false,
+            )
+            .unwrap()
+            .with_call_arguments(&arguments);
+            let weak_match = weak_only.procedure_summaries_for_external_target(&target);
+            assert_eq!(
+                weak_match.disposition,
+                SemanticModelMatchDisposition::Unique,
+                "weak control: {weak_match:?}"
+            );
+            let full_arguments = [
+                SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional),
+                SemanticCallArgument::direct(ValueId::new(1), ArgumentDomain::Positional),
+                SemanticCallArgument::direct(ValueId::new(2), ArgumentDomain::Positional),
+            ];
+            let full = UnmaterializedExternalTarget::new_modeled(
+                "probe_net",
+                "fetch",
+                SemanticLanguage::Standard(Language::Python),
+                3,
+                false,
+            )
+            .unwrap()
+            .with_call_arguments(&full_arguments);
+            for active in [&decoded, &rows] {
+                let positional = active.procedure_summaries_for_external_target(&full);
+                assert_eq!(
+                    positional.disposition,
+                    SemanticModelMatchDisposition::Unique,
+                    "{variant}: {positional:?}"
+                );
+                assert_eq!(
+                    positional.applicability,
+                    ProcedureSummaryApplicability::Complete
+                );
+                let found = active.procedure_summaries_for_external_target(&target);
+                if variant == "capture" {
+                    let weak = compile_source(
+                        SourceFormat::Json,
+                        &serde_json::to_vec(&weak_source).unwrap(),
+                        &CompilerOptions::default(),
+                    )
+                    .unwrap();
+                    let pack = compile_source(
+                        SourceFormat::Json,
+                        &serde_json::to_vec(&source).unwrap(),
+                        &CompilerOptions::default(),
+                    )
+                    .unwrap();
+                    let mut alternate_source = weak_source.clone();
+                    alternate_source["pack_id"] = json!("test.22120.weak-python-alternate");
+                    alternate_source["shards"][0]["payload"]["summaries"][0]["transfers"][0]["input"]
+                        ["ordinal"] = json!(2);
+                    let alternate = compile_source(
+                        SourceFormat::Json,
+                        &serde_json::to_vec(&alternate_source).unwrap(),
+                        &CompilerOptions::default(),
+                    )
+                    .unwrap();
+                    let (weak_conflict, _) = catalog_fixture_active(
+                        &[weak.clone(), alternate.clone()],
+                        "22120-python-weak-conflict",
+                    );
+                    let conflict = weak_conflict.procedure_summaries_for_external_target(&target);
+                    assert_eq!(
+                        conflict.disposition,
+                        SemanticModelMatchDisposition::Conflict,
+                        "{conflict:?}"
+                    );
+                    let (mut vetoed, reader) = catalog_fixture_active(
+                        &[pack.clone(), weak.clone(), alternate],
+                        "22120-python-vetoed-conflict",
+                    );
+                    let strong = Arc::get_mut(&mut vetoed)
+                        .unwrap()
+                        .shards
+                        .first_mut()
+                        .unwrap();
+                    Arc::get_mut(&mut Arc::get_mut(strong).unwrap().metadata)
+                        .unwrap()
+                        .source_rank = 1;
+                    let vetoed_rows = metadata_only_active(&vetoed, &reader);
+                    for active in [&vetoed, &vetoed_rows] {
+                        let found = active.procedure_summaries_for_external_target(&target);
+                        assert_eq!(
+                            found.disposition,
+                            SemanticModelMatchDisposition::Empty,
+                            "{found:?}"
+                        );
+                        assert_eq!(
+                            found.applicability,
+                            ProcedureSummaryApplicability::Incomplete
+                        );
+                        assert!(found.records.is_empty());
+                    }
+                }
+                if variant == "transfer" || variant == "concurrency" {
+                    if variant == "concurrency" {
+                        assert_ne!(
+                            found.records[0].record.model_id,
+                            weak_match.records[0].record.model_id
+                        );
+                        assert!(!crate::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&found.records[0].record, found.records[0].actual_to_formal.as_deref()));
+                        assert!(!crate::analyzer::semantic::workspace_oracle::dispatch::matching_summaries_satisfy(&found, |_| true));
+                    }
+                    assert_eq!(
+                        found.disposition,
+                        SemanticModelMatchDisposition::Unique,
+                        "{variant}: {found:?}"
+                    );
+                    assert_eq!(found.applicability, ProcedureSummaryApplicability::Complete);
+                } else {
+                    assert_eq!(
+                        found.applicability,
+                        ProcedureSummaryApplicability::Incomplete,
+                        "{variant}: {found:?}"
+                    );
+                    assert!(found.records.is_empty(), "{variant}: {found:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: unsupported reduced extension mappings must stay incomplete"
+    )]
+    fn issue_22120_csharp_receiver_first_ports_are_incomplete_for_decoded_and_rows() {
+        let _languages =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::CSharp]);
+        let original = summary_pack();
+        for variant in ["transfer", "capture", "heap", "concurrency"] {
+            let mut source = original.clone();
+            source["language"] = json!("csharp");
+            source["ecosystem"] = json!("nuget");
+            source["compatibility"] = json!({"toolchains": []});
+            source["shards"][0]["activation"] = json!([{}]);
+            let summary = &mut source["shards"][0]["payload"]["summaries"][0];
+            summary["target"]["path"] = json!("Fixture.cs");
+            summary["target"]["symbol"] = json!("Fixture.fetch(url, data, timeout)");
+            summary["target"]["parameter_count"] = json!(3);
+            summary["target"]["formals"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(3);
+            summary["effects"] = json!([]);
+            summary["transfers"] = json!([{"input": {"kind":"parameter", "ordinal":1}, "exit_kind":"normal", "output":{"kind":"normal_return"}}]);
+            if variant == "capture" || variant == "heap" {
+                summary["locations"] = json!([{"id":"loc.test", "location_kind":variant}]);
+                summary["transfers"][0]["output"] = json!({"kind":variant, "location":"loc.test"});
+            }
+            if variant == "concurrency" {
+                summary["concurrency_effects"] =
+                    json!([{"kind":"task_spawn", "callable":{"kind":"parameter", "ordinal":1}}]);
+            }
+            let pack = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            let mut weak_source = source.clone();
+            weak_source["pack_id"] = json!("test.22120.weak-csharp");
+            let weak_summary = &mut weak_source["shards"][0]["payload"]["summaries"][0];
+            weak_summary["locations"] = json!([]);
+            weak_summary["concurrency_effects"] = json!([]);
+            weak_summary["transfers"] = json!([{"input":{"kind":"parameter","ordinal":1},"exit_kind":"normal","output":{"kind":"normal_return"}}]);
+            let weak = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&weak_source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            let (mut decoded, reader) =
+                catalog_fixture_active(&[pack, weak.clone()], "22120-csharp-mapped");
+            let strong = Arc::get_mut(&mut decoded)
+                .unwrap()
+                .shards
+                .first_mut()
+                .unwrap();
+            Arc::get_mut(&mut Arc::get_mut(strong).unwrap().metadata)
+                .unwrap()
+                .source_rank = 1;
+            let rows = metadata_only_active(&decoded, &reader);
+            let (weak_only, _) = catalog_fixture_active(&[weak], "22120-csharp-weak-control");
+            let arguments = [
+                SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional),
+                SemanticCallArgument::direct(ValueId::new(1), ArgumentDomain::Positional),
+            ];
+            let mut target = UnmaterializedExternalTarget::new_modeled(
+                "Fixture",
+                "fetch",
+                SemanticLanguage::Standard(Language::CSharp),
+                3,
+                false,
+            )
+            .unwrap()
+            .with_call_arguments(&arguments);
+            target.bind_receiver_as_first_formal();
+            let weak_match = weak_only.procedure_summaries_for_external_target(&target);
+            assert_eq!(
+                weak_match.disposition,
+                SemanticModelMatchDisposition::Unique,
+                "weak control: {weak_match:?}"
+            );
+            for active in [&decoded, &rows] {
+                let found = active.procedure_summaries_for_external_target(&target);
+                if variant == "transfer" {
+                    assert_eq!(
+                        found.disposition,
+                        SemanticModelMatchDisposition::Unique,
+                        "{variant}: {found:?}"
+                    );
+                    assert_eq!(found.applicability, ProcedureSummaryApplicability::Complete);
+                } else {
+                    assert_eq!(
+                        found.applicability,
+                        ProcedureSummaryApplicability::Incomplete,
+                        "{variant}: {found:?}"
+                    );
+                    assert!(found.records.is_empty(), "{variant}: {found:?}");
+                }
+            }
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: equal transfer claims with swapped formal mappings cannot collapse"
+    )]
+    fn issue_22120_conflicting_formal_mappings_stay_distinct() {
+        let _languages =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        let original = summary_pack();
+        for swapped in [false, true] {
+            let mut first = original.clone();
+            first["pack_id"] = json!("test.22120.mapping-a");
+            first["compatibility"] = json!({"toolchains": []});
+            first["shards"][0]["activation"] = json!([{}]);
+            let summary = &mut first["shards"][0]["payload"]["summaries"][0];
+            summary["target"]["parameter_count"] = json!(2);
+            summary["target"]["symbol"] = json!("probe_net.fetch(url, data)");
+            summary["target"]["formals"]
+                .as_array_mut()
+                .unwrap()
+                .truncate(2);
+            summary["target"]["formals"][1]["optional"] = json!(false);
+            summary["effects"] = json!([]);
+            summary["transfers"] = json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}]);
+            let mut second = first.clone();
+            second["pack_id"] = json!("test.22120.mapping-b");
+            if swapped {
+                second["shards"][0]["payload"]["summaries"][0]["target"]["formals"]
+                    .as_array_mut()
+                    .unwrap()
+                    .swap(0, 1);
+            }
+            let compile = |source: &Value| {
+                compile_source(
+                    SourceFormat::Json,
+                    &serde_json::to_vec(source).unwrap(),
+                    &CompilerOptions::default(),
+                )
+                .unwrap()
+            };
+            let (decoded, reader) = catalog_fixture_active(
+                &[compile(&first), compile(&second)],
+                "22120-mapping-conflict",
+            );
+            let rows = metadata_only_active(&decoded, &reader);
+            let target = UnmaterializedExternalTarget::new_modeled(
+                "probe_net",
+                "fetch",
+                SemanticLanguage::Standard(Language::Python),
+                2,
+                false,
+            )
+            .unwrap()
+            .with_call_arguments(&[
+                SemanticCallArgument::keyword(ValueId::new(0), "url"),
+                SemanticCallArgument::keyword(ValueId::new(1), "data"),
+            ]);
+            for active in [&decoded, &rows] {
+                let found = active.procedure_summaries_for_external_target(&target);
+                if swapped {
+                    assert_eq!(
+                        found.disposition,
+                        SemanticModelMatchDisposition::Conflict,
+                        "{found:?}"
+                    );
+                    assert!(!crate::analyzer::semantic::workspace_oracle::dispatch::matching_summaries_satisfy(&found, |_| true));
+                    let mappings = found
+                        .records
+                        .iter()
+                        .map(|record| record.actual_to_formal.as_deref().unwrap().to_vec())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    assert_eq!(
+                        mappings,
+                        std::collections::BTreeSet::from([vec![0, 1], vec![1, 0]])
+                    );
+                } else {
+                    assert_eq!(
+                        found.disposition,
+                        SemanticModelMatchDisposition::Unique,
+                        "{found:?}"
+                    );
+                    assert_eq!(found.records.len(), 1);
+                    let mut incomplete = found;
+                    incomplete.applicability = ProcedureSummaryApplicability::Incomplete;
+                    assert!(!crate::analyzer::semantic::workspace_oracle::dispatch::matching_summaries_satisfy(&incomplete, |_| true));
+                }
+            }
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: only an unsupported candidate that can win may veto a supported binding"
+    )]
+    fn issue_22120_unsupported_binding_respects_candidate_rank() {
+        let _languages =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        for (unsupported_rank, supported_rank, blocked) in
+            [(1, 0, true), (1, 1, true), (0, 1, false)]
+        {
+            let mut unsupported = summary_pack();
+            unsupported["pack_id"] = json!("test.22120.unsupported");
+            let summary = &mut unsupported["shards"][0]["payload"]["summaries"][0];
+            summary["locations"] = json!([{"id":"loc.test", "location_kind":"capture"}]);
+            summary["transfers"] = json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"capture","location":"loc.test"}}]);
+            let mut supported = summary_pack();
+            supported["pack_id"] = json!("test.22120.supported");
+            supported["shards"][0]["payload"]["summaries"][0]["transfers"] = json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}]);
+            let compile = |source: &Value| {
+                compile_source(
+                    SourceFormat::Json,
+                    &serde_json::to_vec(source).unwrap(),
+                    &CompilerOptions::default(),
+                )
+                .unwrap()
+            };
+            let (mut decoded, reader) =
+                catalog_fixture_active(&[compile(&unsupported), compile(&supported)], "22120-rank");
+            for (shard, rank) in Arc::get_mut(&mut decoded)
+                .unwrap()
+                .shards
+                .iter_mut()
+                .zip([unsupported_rank, supported_rank])
+            {
+                Arc::get_mut(&mut Arc::get_mut(shard).unwrap().metadata)
+                    .unwrap()
+                    .source_rank = rank;
+            }
+            let rows = metadata_only_active(&decoded, &reader);
+            let target = UnmaterializedExternalTarget::new_modeled(
+                "probe_net",
+                "fetch",
+                SemanticLanguage::Standard(Language::Python),
+                2,
+                false,
+            )
+            .unwrap()
+            .with_call_arguments(&[
+                SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional),
+                SemanticCallArgument::keyword(ValueId::new(1), "timeout"),
+            ]);
+            for active in [&decoded, &rows] {
+                let found = active.procedure_summaries_for_external_target(&target);
+                if blocked {
+                    assert_eq!(
+                        found.applicability,
+                        ProcedureSummaryApplicability::Incomplete,
+                        "{found:?}"
+                    );
+                    assert!(found.records.is_empty(), "{found:?}");
+                } else {
+                    assert_eq!(
+                        found.applicability,
+                        ProcedureSummaryApplicability::Complete,
+                        "{found:?}"
+                    );
+                    assert_eq!(
+                        found.disposition,
+                        SemanticModelMatchDisposition::Unique,
+                        "{found:?}"
+                    );
+                    assert_eq!(found.records.len(), 1);
+                    assert_eq!(
+                        found.records[0].shard.manifest.pack_id,
+                        "test.22120.supported"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: duplicate accepted claims retain their highest rank when vetoing unsupported bindings"
+    )]
+    fn issue_22120_duplicate_accepted_claims_use_highest_rank() {
+        let _languages =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        let mut supported = summary_pack();
+        supported["shards"][0]["payload"]["summaries"][0]["transfers"] = json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}]);
+        let mut unsupported = summary_pack();
+        let summary = &mut unsupported["shards"][0]["payload"]["summaries"][0];
+        summary["locations"] = json!([{"id":"loc.test", "location_kind":"capture"}]);
+        summary["transfers"] = json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"capture","location":"loc.test"}}]);
+        let compile = |mut source: Value, id: &str| {
+            source["pack_id"] = json!(id);
+            compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap()
+        };
+        for ranks in [[0, 1, 2], [2, 1, 0]] {
+            let packs = [
+                compile(supported.clone(), "test.22120.first"),
+                compile(unsupported.clone(), "test.22120.unsupported-middle"),
+                compile(supported.clone(), "test.22120.last"),
+            ];
+            let (mut decoded, reader) = catalog_fixture_active(&packs, "22120-duplicate-ranks");
+            for (shard, rank) in Arc::get_mut(&mut decoded)
+                .unwrap()
+                .shards
+                .iter_mut()
+                .zip(ranks)
+            {
+                Arc::get_mut(&mut Arc::get_mut(shard).unwrap().metadata)
+                    .unwrap()
+                    .source_rank = rank;
+            }
+            let rows = metadata_only_active(&decoded, &reader);
+            let target = UnmaterializedExternalTarget::new_modeled(
+                "probe_net",
+                "fetch",
+                SemanticLanguage::Standard(Language::Python),
+                2,
+                false,
+            )
+            .unwrap()
+            .with_call_arguments(&[
+                SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional),
+                SemanticCallArgument::keyword(ValueId::new(1), "timeout"),
+            ]);
+            for active in [&decoded, &rows] {
+                let found = active.procedure_summaries_for_external_target(&target);
+                assert_eq!(
+                    found.applicability,
+                    ProcedureSummaryApplicability::Complete,
+                    "ranks={ranks:?}: {found:?}"
+                );
+                assert_eq!(
+                    found.disposition,
+                    SemanticModelMatchDisposition::Unique,
+                    "ranks={ranks:?}: {found:?}"
+                );
+                assert_eq!(found.records.len(), 1, "ranks={ranks:?}: {found:?}");
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: highest ranked summary claims win before duplicate suppression"
+    )]
+    fn issue_22120_rank_precedes_dedup_in_every_shard_order() {
+        let _languages =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        for case in [
+            "medium_distinct",
+            "high_distinct",
+            "medium_unsupported",
+            "flags_partial",
+            "flags_approximate",
+            "returned_callable",
+        ] {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let mut sources = [summary_pack(), summary_pack(), summary_pack()];
+                for (i, source) in sources.iter_mut().enumerate() {
+                    source["pack_id"] = json!(format!("test.22120.rank-{i}"));
+                    source["shards"][0]["payload"]["summaries"][0]["transfers"] = json!([{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}]);
+                }
+                if case == "medium_distinct" || case == "high_distinct" {
+                    sources[2]["shards"][0]["payload"]["summaries"][0]["transfers"][0]["input"]["ordinal"] =
+                        json!(2);
+                } else if case == "medium_unsupported" {
+                    let summary = &mut sources[2]["shards"][0]["payload"]["summaries"][0];
+                    summary["locations"] = json!([{"id":"loc.test", "location_kind":"capture"}]);
+                    summary["transfers"][0]["output"] =
+                        json!({"kind":"capture", "location":"loc.test"});
+                } else if case == "returned_callable" {
+                    for source in &mut sources {
+                        source["shards"][0]["payload"]["summaries"][0]["normal_result_count"] =
+                            json!(2);
+                    }
+                    sources[2]["shards"][0]["payload"]["summaries"][0]["returned_callables"] = json!([{"result_ordinal":0,"at_most_once":true,"concurrency_effects":[{"kind":"channel_close","channel":{"kind":"output","output":{"kind":"indexed_normal_return","ordinal":1}},"fresh":true}]}]);
+                }
+                let packs = order.map(|i| {
+                    compile_source(
+                        SourceFormat::Json,
+                        &serde_json::to_vec(&sources[i]).unwrap(),
+                        &CompilerOptions::default(),
+                    )
+                    .unwrap()
+                });
+                let (mut decoded, reader) =
+                    catalog_fixture_active(&packs, "22120-rank-before-dedup");
+                for (shard, i) in Arc::get_mut(&mut decoded)
+                    .unwrap()
+                    .shards
+                    .iter_mut()
+                    .zip(order)
+                {
+                    let metadata =
+                        Arc::get_mut(&mut Arc::get_mut(shard).unwrap().metadata).unwrap();
+                    metadata.source_rank = if i == 0 {
+                        0
+                    } else if i == 1
+                        || case == "high_distinct"
+                        || case.starts_with("flags_")
+                        || case == "returned_callable"
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                    if i == 2 && case == "flags_partial" {
+                        Arc::make_mut(&mut metadata.manifest).completeness =
+                            crate::analyzer::semantic_model::Completeness::Partial;
+                    }
+                    if i == 2 && case == "flags_approximate" {
+                        metadata.approximation =
+                            Some(crate::analyzer::semantic_model::ApproximationReasons::only(
+                                crate::analyzer::semantic_model::ApproximationReason::TargetUnknown,
+                            ));
+                    }
+                }
+                let rows = metadata_only_active(&decoded, &reader);
+                let target = UnmaterializedExternalTarget::new_modeled(
+                    "probe_net",
+                    "fetch",
+                    SemanticLanguage::Standard(Language::Python),
+                    2,
+                    false,
+                )
+                .unwrap()
+                .with_call_arguments(&[
+                    SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional),
+                    SemanticCallArgument::keyword(ValueId::new(1), "timeout"),
+                ]);
+                for active in [&decoded, &rows] {
+                    let found = active.procedure_summaries_for_external_target(&target);
+                    assert_eq!(
+                        found.applicability,
+                        ProcedureSummaryApplicability::Complete,
+                        "{case} {order:?}: {found:?}"
+                    );
+                    if matches!(case, "medium_distinct" | "medium_unsupported") {
+                        assert_eq!(
+                            found.disposition,
+                            SemanticModelMatchDisposition::Unique,
+                            "{case} {order:?}: {found:?}"
+                        );
+                        assert_eq!(found.records[0].shard.manifest.pack_id, "test.22120.rank-1");
+                    } else {
+                        assert_eq!(
+                            found.disposition,
+                            SemanticModelMatchDisposition::Conflict,
+                            "{case} {order:?}: {found:?}"
+                        );
+                        assert_eq!(found.records.len(), 2);
+                        assert!(!crate::analyzer::semantic::workspace_oracle::dispatch::matching_summaries_satisfy(&found, |_| true));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: target-set coverage must not certify an unbound dependent summary body"
+    )]
+    fn issue_22120_callee_dependencies_separate_target_and_body_closure() {
+        let _languages =
+            crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+        for case in ["leaf", "call", "ambiguous"] {
+            let mut source = summary_pack();
+            let leaf = source["shards"][0]["payload"]["summaries"][0].clone();
+            for name in ["helper", "other"] {
+                let mut summary = leaf.clone();
+                summary["id"] = json!(format!("summary.{name}"));
+                summary["target"]["symbol"] =
+                    json!(format!("probe_net.{name}(url, data, timeout)"));
+                source["shards"][0]["payload"]["summaries"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(summary);
+            }
+            source["shards"][0]["payload"]["summaries"][0]["effects"] = match case {
+                "call" => json!([{"kind":"call","event":"e.fetch","callee":"summary.helper"}]),
+                "ambiguous" => {
+                    json!([{"kind":"ambiguous_call","event":"e.fetch","input":{"kind":"parameter","ordinal":0},"candidates":["summary.helper","summary.other"]}])
+                }
+                _ => json!([]),
+            };
+            let pack = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            let (decoded, reader) = catalog_fixture_active(&[pack], "22120-callee-deps");
+            let rows = metadata_only_active(&decoded, &reader);
+            let target = UnmaterializedExternalTarget::new_modeled(
+                "probe_net",
+                "fetch",
+                SemanticLanguage::Standard(Language::Python),
+                3,
+                false,
+            )
+            .unwrap()
+            .with_call_arguments(&[
+                SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional),
+                SemanticCallArgument::direct(ValueId::new(1), ArgumentDomain::Positional),
+                SemanticCallArgument::direct(ValueId::new(2), ArgumentDomain::Positional),
+            ]);
+            for active in [&decoded, &rows] {
+                let found = active.procedure_summaries_for_external_target(&target);
+                assert_eq!(
+                    found.applicability,
+                    ProcedureSummaryApplicability::Complete,
+                    "{case}: {found:?}"
+                );
+                assert_eq!(
+                    found.disposition,
+                    SemanticModelMatchDisposition::Unique,
+                    "{case}: {found:?}"
+                );
+                assert_eq!(crate::analyzer::semantic::workspace_oracle::dispatch::matching_summary_body_closure(&found, false), Some(if case == "leaf" { crate::analyzer::semantic::workspace_oracle::dispatch::SummaryBoundaryClosure::TargetAndBody } else { crate::analyzer::semantic::workspace_oracle::dispatch::SummaryBoundaryClosure::TargetOnly }), "{case}: {found:?}");
+                assert_eq!(crate::analyzer::semantic::workspace_oracle::dispatch::python_initializer_summary_closes_body(&found), Some(case == "leaf"), "{case}: {found:?}");
+                assert_eq!(crate::analyzer::semantic::workspace_oracle::dispatch::python_initializer_summary_closes_body(&crate::analyzer::semantic_model::empty_procedure_match()), Some(true));
+            }
+        }
+    }
+}

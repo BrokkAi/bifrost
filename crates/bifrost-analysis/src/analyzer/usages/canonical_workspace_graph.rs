@@ -880,6 +880,8 @@ impl CanonicalWorkspaceUsageGraphAccumulator {
 /// non-graph declaration remains unchanged.
 #[doc(hidden)]
 pub struct SelectedWorkspaceUsageGraphProjection {
+    pub incomplete_inventory:
+        Option<Vec<brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason>>,
     pub completeness: crate::analyzer::i_analyzer::DeclarationInventoryCompleteness,
     pub scope_obligations: Vec<WorkspaceUsageGraphScopeObligation>,
     /// Relative import route evidence. An unused route has no graph gap but
@@ -1493,6 +1495,20 @@ pub fn aggregate_disjoint_workspace_usage_projections(
     completeness.partial_files.sort_unstable();
     completeness.partial_files.dedup();
     let projection = SelectedWorkspaceUsageGraphProjection {
+        incomplete_inventory: projections
+            .iter()
+            .any(|p| p.incomplete_inventory.is_some())
+            .then(|| {
+                let mut reasons = projections
+                    .iter()
+                    .filter_map(|p| p.incomplete_inventory.as_ref())
+                    .flatten()
+                    .cloned()
+                    .collect::<Vec<_>>();
+                reasons.sort();
+                reasons.dedup();
+                reasons
+            }),
         completeness,
         relative_import_routes: projections
             .iter()
@@ -1851,6 +1867,7 @@ impl NativeWorkspaceUsageGraphAccumulator {
                 }
             };
         let projection = SelectedWorkspaceUsageGraphProjection {
+            incomplete_inventory: None,
             completeness: projection.completeness,
             relative_import_routes: Vec::new(),
             scope_obligations: Vec::new(),
@@ -2513,6 +2530,7 @@ where
         resolved_ecosystems,
     } = projection;
     let projection = SelectedWorkspaceUsageGraphProjection {
+        incomplete_inventory: None,
         completeness,
         relative_import_routes: Vec::new(),
         scope_obligations: Vec::new(),

@@ -16,7 +16,7 @@ use crate::analyzer::semantic::ProcedurePortKind;
 
 use crate::analyzer::semantic::SemanticCallSite;
 
-use crate::analyzer::semantic::SemanticLocator;
+use crate::analyzer::semantic::{FieldMatch, SemanticLocator};
 
 use crate::analyzer::semantic::SemanticValueKind;
 
@@ -51,11 +51,11 @@ pub fn written_heap_ports(
     Some(ports.into_boxed_slice())
 }
 
-/// Whether a caller read can observe a callee member write. A read of an
-/// aggregate covers descendants even with an Exact tail; a Summary tail can
-/// also cover descendants. Indexed selectors cannot prove paths disjoint.
-/// Roots must already be in the same callee frame.
-pub fn heap_ports_overlap(read: &PartialFlowPort, written: &PartialFlowPort) -> bool {
+/// Whether a caller read can observe a callee member write. `Different` proves
+/// that it cannot. A read of an aggregate covers descendants even with an Exact
+/// tail; a Summary tail can also cover descendants. Indexed selectors cannot
+/// prove paths disjoint. Roots must already be in the same callee frame.
+pub fn heap_ports_overlap(read: &PartialFlowPort, written: &PartialFlowPort) -> FieldMatch {
     let (
         PartialFlowPort::Heap {
             root: read_root,
@@ -69,75 +69,83 @@ pub fn heap_ports_overlap(read: &PartialFlowPort, written: &PartialFlowPort) -> 
         },
     ) = (read, written)
     else {
-        return false;
+        return FieldMatch::Different;
     };
-    read_root == written_root
-        && read_selectors
-            .iter()
-            .zip(written_selectors.iter())
-            .all(|(read, written)| {
-                bound_return_selector_matches(read, written, |_| None)
-                    || bound_return_selector_matches(written, read, |_| None)
-                    || matches!(
-                        read,
-                        HeapSelector::AnyIndex
-                            | HeapSelector::ExactIndex(_)
-                            | HeapSelector::ConstantIndex(_)
-                    )
-                    || matches!(
-                        written,
-                        HeapSelector::AnyIndex
-                            | HeapSelector::ExactIndex(_)
-                            | HeapSelector::ConstantIndex(_)
-                    )
-            })
-}
-
-/// A field locator may carry the declaration chain of the procedure that
-/// uses it. The declaration anchor identifies the member across those chains.
-/// Uncertain selectors overlap; their producer must report a field-identity
-/// gap before a complete answer can rely on them.
-fn selectors_name_same_member(read: &HeapSelector, written: &HeapSelector) -> bool {
-    match (read, written) {
-        (HeapSelector::Field(read), HeapSelector::Field(written)) => {
-            canonical_field_member_matches(read, written)
-        }
-        _ => read == written,
+    if read_root != written_root {
+        return FieldMatch::Different;
     }
-}
-
-/// A declaration-backed field can be used from different procedure scopes.
-pub fn canonical_field_member_matches(read: &SemanticLocator, written: &SemanticLocator) -> bool {
-    // Canonical fields carry their complete identity in the declaration key,
-    // not the zero anchor shared by artifact-independent member locators.
-    if read.is_artifact_independent_field() || written.is_artifact_independent_field() {
-        return read == written;
-    }
-    read.mount() == written.mount()
-        && read.path() == written.path()
-        && read.language() == written.language()
-        && read.role() == written.role()
-        && read.anchor() == written.anchor()
-}
-
-/// Match selectors after a binding proves that both roots name one object.
-/// A language hook can also map a declared field to its canonical member.
-pub fn bound_return_selector_matches(
-    actual: &HeapSelector,
-    formal: &HeapSelector,
-    canonical_field: impl FnOnce(&SemanticLocator) -> Option<SemanticLocator>,
-) -> bool {
-    selectors_name_same_member(actual, formal)
-        || matches!(
-            (actual, formal),
-            (HeapSelector::ExactIndex(_), HeapSelector::AnyIndex)
+    let is_index = |selector: &HeapSelector| {
+        matches!(
+            selector,
+            HeapSelector::AnyIndex | HeapSelector::ExactIndex(_) | HeapSelector::ConstantIndex(_)
         )
-        || match (actual, formal) {
-            (HeapSelector::Field(actual), HeapSelector::Field(formal)) => {
-                canonical_field(formal).as_ref() == Some(actual)
+    };
+    read_selectors
+        .iter()
+        .zip(written_selectors)
+        .map(|(read, written)| {
+            if is_index(read) || is_index(written) {
+                FieldMatch::Same
+            } else {
+                selector_match(read, written)
             }
-            _ => false,
+        })
+        .max()
+        .unwrap_or(FieldMatch::Same)
+}
+
+fn selector_match(left: &HeapSelector, right: &HeapSelector) -> FieldMatch {
+    match (left, right) {
+        (HeapSelector::Field(left), HeapSelector::Field(right)) => left.field_match(right),
+        _ if left == right => FieldMatch::Same,
+        _ => FieldMatch::Different,
+    }
+}
+
+/// How two member paths relate when their roots name one object.
+pub fn field_path_match(left: &[HeapSelector], right: &[HeapSelector]) -> FieldMatch {
+    if left.len() != right.len() {
+        return FieldMatch::Different;
+    }
+    left.iter()
+        .zip(right)
+        .map(|(left, right)| selector_match(left, right))
+        .max()
+        .unwrap_or(FieldMatch::Same)
+}
+
+/// How a demanded member path relates to a returned one after a binding proves
+/// that both roots name one object. A returned summary of every index answers a
+/// demand for one of them. `returns_owner` tells whether the callee's declared
+/// return type is the struct that declares a field. A caller that does not know
+/// that struct then reads the field by its key.
+pub fn bound_return_path_match(
+    actual: &[HeapSelector],
+    formal: &[HeapSelector],
+    mut returns_owner: impl FnMut(&SemanticLocator) -> bool,
+) -> FieldMatch {
+    if actual.len() != formal.len() {
+        return FieldMatch::Different;
+    }
+    let mut path = FieldMatch::Same;
+    for pair in actual.iter().zip(formal) {
+        let step = match pair {
+            (HeapSelector::ExactIndex(_), HeapSelector::AnyIndex) => FieldMatch::Same,
+            (HeapSelector::Field(read), HeapSelector::Field(declared))
+                if read.is_artifact_independent_field()
+                    && read.field_match(declared) == FieldMatch::OwnerUnproven
+                    && returns_owner(declared) =>
+            {
+                FieldMatch::Same
+            }
+            (actual, formal) => selector_match(actual, formal),
+        };
+        if step == FieldMatch::Different {
+            return step;
         }
+        path = path.max(step);
+    }
+    path
 }
 
 fn port_of_handle(port: &ProcedurePortHandle) -> PartialFlowPort {

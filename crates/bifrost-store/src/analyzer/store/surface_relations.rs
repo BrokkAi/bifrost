@@ -4288,6 +4288,27 @@ mod rust_surface_write_epoch_tests {
     }
 
     #[test]
+    #[hardwon("#16067: a missing surface set nested a transaction in its caller's")]
+    fn a_missing_surface_inside_a_transaction_is_stale_and_publishes_outside_it() {
+        use super::super::unit_summaries::member_surface_fingerprint;
+        let (store, _oid, id, _generation) = fixture("// nested\n");
+        store.conn.execute(move |conn| {
+            let tx = conn.unchecked_transaction().unwrap();
+            let error = member_surface_fingerprint(&tx, "rust", id).unwrap_err();
+            assert!(error.is_stale_resolution(), "{error}");
+            tx.rollback().unwrap();
+            let published = member_surface_fingerprint(conn, "rust", id).unwrap();
+            assert!(published.is_some());
+            let tx = conn.unchecked_transaction().unwrap();
+            assert_eq!(
+                member_surface_fingerprint(&tx, "rust", id).unwrap(),
+                published,
+                "an admitted set needs no write"
+            );
+        });
+    }
+
+    #[test]
     #[hardwon(
         "#3737: standalone Rust surface repair must invalidate seal consumers only on mutation"
     )]

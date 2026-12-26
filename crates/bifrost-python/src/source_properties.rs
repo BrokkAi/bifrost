@@ -46,7 +46,7 @@ pub(crate) fn python_annotation_references(
                         1,
                     );
                 }
-                "identifier" => {
+                "identifier" if !node.is_missing() => {
                     push_annotation_reference(
                         &mut references,
                         source_facts,
@@ -115,7 +115,9 @@ fn push_annotation_reference(
 }
 
 fn python_attribute_reference_name(node: Node<'_>, source: &str) -> PythonAnnotationReferenceName {
+    // Error recovery can leave a segment without a name.
     python_nominal_path(node, source)
+        .filter(|path| path.iter().all(|segment| !segment.is_empty()))
         .map(PythonAnnotationReferenceName::Qualified)
         .unwrap_or(PythonAnnotationReferenceName::Unavailable)
 }

@@ -3894,6 +3894,7 @@ pub(super) fn ownership_procedure_interpretation(
     };
     let mut context =
         crate::analyzer::semantic::service::ExecutableRuleContext::new(workspace.analyzer());
+    let mut refusals = Vec::new();
     let guard_proof = prove_ownership_lexical_guards(
         workspace,
         &mut context,
@@ -3901,6 +3902,7 @@ pub(super) fn ownership_procedure_interpretation(
         &file,
         &prepared,
         &guards,
+        &mut refusals,
         request,
     )?;
     let guards_refused = match guard_proof {
@@ -4026,7 +4028,7 @@ pub(super) fn ownership_procedure_interpretation(
     let selected = crate::analyzer::semantic::service::SelectedProcedureHandle {
         handle,
         side: crate::analyzer::semantic::service::CandidateProcedureSide::Alternate,
-        refusals: Vec::new(),
+        refusals,
     };
     Ok(SemanticOutcome::Complete {
         value: Some(context.ownership_selection(selected)),
@@ -4044,6 +4046,7 @@ fn prove_ownership_lexical_guards(
     file: &ProjectFile,
     prepared: &PreparedSyntaxTree,
     guards: &[(CallSiteId, CandidateAnchor, Node<'_>)],
+    refusals: &mut Vec<crate::analyzer::semantic::service::CandidateMacroRefusalEvidence>,
     request: &mut SemanticRequest<'_>,
 ) -> Result<SemanticOutcome<bool>, SemanticProviderError> {
     use crate::analyzer::i_analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
@@ -4117,16 +4120,29 @@ fn prove_ownership_lexical_guards(
                     work: SemanticWork::default(),
                 });
             }
-            let pending = answers.iter().any(|answer| {
-                matches!(
-                    answer.decision,
-                    CandidateMacroDecision::Refused(CandidateMacroRefusal::Route(_))
-                ) || answer
-                    .reads
-                    .incomplete_reasons()
-                    .iter()
-                    .any(|reason| reason.is_execution_dependent())
-            });
+            // The original candidate selection need not contain these guards.
+            // Preserve this admission's own refusal and exact invocation anchor.
+            let mut pending = false;
+            for answer in &answers {
+                let stop = answer.reads.incomplete_reasons().iter()
+                    .find(|reason| reason.is_execution_dependent());
+                let reason = match (&answer.decision, stop) {
+                    (CandidateMacroDecision::Refused(reason), _) => reason.clone(),
+                    (CandidateMacroDecision::Admitted { .. }, Some(stop)) => {
+                        CandidateMacroRefusal::Route(format!("{stop:?}"))
+                    }
+                    (CandidateMacroDecision::Admitted { .. }, None) => continue,
+                };
+                pending |= stop.is_some() || matches!(reason, CandidateMacroRefusal::Route(_));
+                let call = base.semantics().call_site(answer.region)
+                    .expect("guard nominated from a base call");
+                let anchor = base.semantics().source_mapping(call.source)
+                    .expect("guard nominated from a mapped call").locator.anchor();
+                refusals.push(crate::analyzer::semantic::service::CandidateMacroRefusalEvidence {
+                    anchor,
+                    reason,
+                });
+            }
             let value = if pending {
                 analyzer.record_query_incomplete(QueryReadIncomplete::ProofStopped {
                     stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::OwnershipMacroRouteProofUnavailable),
@@ -4474,7 +4490,7 @@ fn reconstruct_rust_target_parts_with_inputs<'tree>(
                 RustLoweringError::Invalid(detail)
                 | RustLoweringError::UnsupportedCallableShape(detail),
             ) => {
-                return Err(SemanticProviderError::internal(detail));
+                return Err(SemanticProviderError::lowering(detail));
             }
         };
         let body_census = shared.native_rows[index];
@@ -4763,7 +4779,7 @@ fn reconstruct_rust_target_parts_with_inputs<'tree>(
                 RustLoweringError::Invalid(detail)
                 | RustLoweringError::UnsupportedCallableShape(detail),
             ) => {
-                return Err(SemanticProviderError::internal(detail));
+                return Err(SemanticProviderError::lowering(detail));
             }
         }
     }
@@ -5135,7 +5151,7 @@ fn legacy_ownership_procedure_interpretation(
                     RustLoweringError::Invalid(detail)
                     | RustLoweringError::UnsupportedCallableShape(detail),
                 ) => {
-                    return Err(SemanticProviderError::internal(detail));
+                    return Err(SemanticProviderError::lowering(detail));
                 }
             };
             extra.procedures = 0;
@@ -6227,6 +6243,8 @@ struct LoweringContext<'tree, 'targets> {
     tuple_lets: HashMap<usize, Result<RustTupleLetProof<'tree>, RustOwnershipIncomplete>>,
     return_type: Option<Node<'tree>>,
     procedure_body: Node<'tree>,
+    /// Only an async procedure can suspend, but `await` parses in any other.
+    is_async: bool,
     implicit_return_destination: Option<ValueId>,
     function_scope: ScopeFrameId,
     normal_exit: ProgramPointId,
@@ -7057,6 +7075,7 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
         primitive_glob_proof,
         source: prepared.source(),
         source_root: prepared.tree().root_node(),
+        is_async: spec.properties.is_async,
         current_tree: spec.owner,
         memory_owner: inputs.memory_owner,
         plain_scope,
@@ -8308,9 +8327,18 @@ fn lower_procedure_with_macro_pass<'tree, 'targets>(
                 used.extend(call.arguments.iter().map(|arg| arg.value));
             }
         }
+        // Reading a `let` that is never assigned is a compile error in the
+        // analyzed source, not a producer that lowering forgot.
+        let declared_without_value = |value: &ValueId| {
+            context.binding_nodes.get(value).is_some_and(|name| {
+                std::iter::successors(name.parent(), Node::parent)
+                    .find(|node| node.kind() == "let_declaration")
+                    .is_some_and(|node| node.child_by_field_name("value").is_none())
+            })
+        };
         let missing: Vec<_> = used
             .into_iter()
-            .filter(|value| !defined.contains(value))
+            .filter(|value| !defined.contains(value) && !declared_without_value(value))
             .map(|value| {
                 (
                     value,
@@ -8580,6 +8608,29 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let passing_mode = slot.passing_mode;
             let conditional = brokk_bifrost_rust::syntax::node_has_cfg_attribute(node, self.source);
             let cfg_formal = cfg_dependent && (!slot.receiver || conditional);
+            if slot.receiver && !cfg_formal && self.receiver.is_some() {
+                // `fn f(self, &self)` does not compile. A procedure has one
+                // receiver, so nothing about the repeat is lowered, and its
+                // effect on the inputs and on exit cleanup stays open.
+                self.session.record_gap(
+                    builder,
+                    entry,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::ParameterFlow,
+                    SemanticGapKind::Unknown,
+                    "Rust parameter list repeats its receiver",
+                )?;
+                for point in [self.normal_exit, self.exceptional_exit] {
+                    self.add_drop_omission_gaps(
+                        builder,
+                        point,
+                        "a repeated receiver may require cleanup",
+                        SemanticGapDischarge::None,
+                        SemanticGapSubject::Point,
+                    )?;
+                }
+                continue;
+            }
             let value = if cfg_formal {
                 self.configuration_dependent_formal(builder, entry, metadata)?
             } else if slot.receiver {
@@ -8718,7 +8769,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     if cfg_dependent
                         && selected_names
                             .get(brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(text))
-                            .is_some_and(|selected| selected.2 || selected.0 != node.id())
+                            .is_none_or(|selected| selected.2 || selected.0 != node.id())
                     {
                         continue;
                     }
@@ -12657,7 +12708,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(SemanticLocator, bool, bool), RustLoweringError> {
         let procedure = self.session.locator();
         let declaration = self.field_declaration(base, field, self.current_tree);
-        if let Some(declaration) = declaration {
+        let member_key = rust_field_member_key(self.source, field);
+        if let (Some(declaration), Some(member_key)) = (declaration, &member_key) {
             let shape = self
                 .expression_shape(base)
                 .expect("field declaration resolution has a structured base");
@@ -12671,7 +12723,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 0,
             )
             .expect("a declared Rust struct has a non-empty identifier");
-            let declaration_path = DeclarationLocator::new(vec![owner])
+            let key = rust_field_segment(member_key, declaration.anchor);
+            let declaration_path = DeclarationLocator::new(vec![owner, key])
                 .expect("a Rust field locator has its owning struct segment");
             return Ok((
                 SemanticLocator::new(
@@ -12687,7 +12740,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             ));
         }
 
-        if let Some(member_key) = rust_field_member_key(self.source, field) {
+        if let Some(member_key) = member_key {
             // Rust auto-deref through user Deref/DerefMut is assumed to return
             // the same target for the same base object. A Deref that returns
             // different objects per call is outside this identity contract.
@@ -12707,59 +12760,49 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     }
 }
 
-/// The canonical member of a declared field, only when the callee's own
-/// declared return type is the field's declaring struct. A field reached by
-/// auto-deref belongs to the referent and cannot name a slot of that return.
-pub fn canonical_returned_field_member(
+/// Whether a function's written return type is the struct that declares `field`.
+/// A field reached by auto-deref belongs to the referent and cannot name a slot
+/// of that return.
+pub fn returns_field_owner(
     source: &str,
     procedure: &SemanticLocator,
     field: &SemanticLocator,
-) -> Option<SemanticLocator> {
+) -> Option<bool> {
     if field.path() != procedure.path() || field.mount() != procedure.mount() {
         return None;
     }
-    let owner = field.declaration().segments().last()?;
+    let owner = field.declaration().segments().first()?;
     if owner.kind() != DeclarationSegmentKind::Type {
         return None;
     }
-    let owner_name = owner.name()?;
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .ok()?;
     let tree = parser.parse(source, None)?;
-    let root = tree.root_node();
-    let field_span = field.anchor().span();
-    let member = root.descendant_for_byte_range(
-        field_span.start_byte() as usize,
-        field_span.end_byte() as usize,
-    )?;
-    let declaration = member.parent()?;
-    if declaration.kind() != "field_declaration"
-        || declaration.child_by_field_name("name")? != member
-    {
-        return None;
-    }
-    let structure = declaration.parent()?.parent()?;
-    if structure.kind() != "struct_item"
-        || node_text(source, structure.child_by_field_name("name")?)? != owner_name
-    {
-        return None;
-    }
-    let procedure_span = procedure.anchor().span();
-    let mut function = root.descendant_for_byte_range(
-        procedure_span.start_byte() as usize,
-        procedure_span.end_byte() as usize,
-    )?;
+    let span = procedure.anchor().span();
+    let mut function = tree
+        .root_node()
+        .descendant_for_byte_range(span.start_byte() as usize, span.end_byte() as usize)?;
     while function.kind() != "function_item" {
         function = function.parent()?;
     }
     let return_type = function.child_by_field_name("return_type")?;
-    if return_type.kind() != "type_identifier" || node_text(source, return_type)? != owner_name {
-        return None;
-    }
-    let member_key = rust_field_member_key(source, member)?;
-    Some(canonical_field_member_locator(procedure, &member_key))
+    Some(return_type.kind() == "type_identifier" && node_text(source, return_type) == owner.name())
+}
+
+/// The segment that spells a field's key in both of its locators.
+fn rust_field_segment(member_key: &str, anchor: SourceAnchor) -> DeclarationSegment {
+    DeclarationSegment::named(
+        DeclarationSegmentKind::Namespace,
+        format!(
+            "{}{member_key}",
+            crate::analyzer::semantic::RUST_FIELD_KEY_PREFIX
+        ),
+        anchor,
+        0,
+    )
+    .expect("structured Rust member keys are non-empty")
 }
 
 pub(super) fn canonical_field_member_locator(
@@ -12770,13 +12813,7 @@ pub(super) fn canonical_field_member_locator(
     let span =
         SourceSpan::new(position, position).expect("zero-width canonical member anchor is valid");
     let anchor = SourceAnchor::new(span, 0);
-    let member = DeclarationSegment::named(
-        DeclarationSegmentKind::Namespace,
-        format!("rust-field:{member_key}"),
-        anchor,
-        0,
-    )
-    .expect("structured Rust member keys are non-empty");
+    let member = rust_field_segment(member_key, anchor);
     let declaration = DeclarationLocator::new(vec![member])
         .expect("a canonical Rust member locator has one segment");
     let path = WorkspaceRelativePath::new(crate::analyzer::semantic::RUST_FIELD_MEMBER_PATH)
@@ -15954,7 +15991,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "return_expression" => self.return_expression(builder, node, entry, scope, stack),
             "try_expression" => self.try_expression(builder, node, entry, next, scope, stack),
             "try_block" => self.try_block(builder, node, entry, scope, stack),
-            "await_expression" => self.await_expression(builder, node, entry, next, scope, stack),
+            "await_expression" if self.is_async => {
+                self.await_expression(builder, node, entry, next, scope, stack)
+            }
             "yield_expression" => self.yield_expression(builder, node, entry, scope, stack),
             "macro_invocation" => self.macro_invocation(builder, node, entry, next, scope, stack),
             "block" => self.block(builder, node, entry, next, scope, stack),
@@ -16385,10 +16424,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 _ => continue,
             };
             evaluations.push(value);
-            initialized.insert(
-                rust_field_member_key(self.source, field)
-                    .expect("Rust initializer has a named field key"),
-            );
+            if let Some(key) = rust_field_member_key(self.source, field) {
+                initialized.insert(key);
+            } else {
+                // `S { 0abc: 1, ..base }` does not say which field it writes.
+                self.session.record_gap(
+                    builder,
+                    terminal,
+                    SemanticGapSubject::Value(result),
+                    SemanticCapability::FieldMemory,
+                    SemanticGapKind::Unknown,
+                    "Rust initializer field has no supported member key",
+                )?;
+            }
             let value = self.expression_value(builder, value, expression_value_kind(value))?;
             let (member, resolved, exact_member_key) = self.memory_member_locator(node, field)?;
             let location = self.session.add_memory_location(
@@ -20590,6 +20638,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let receiver_fact = if let Some((receiver, member)) = rust_method_call_parts(function)
             && let Some(segments) = self.receiver_qualified_type_identity(receiver)
             && segments.len() >= 2
+            // Error recovery leaves the name of `value.()` empty.
+            && !member.is_missing()
+            && !member.byte_range().is_empty()
             && let Some(member) = node_text(self.source, member)
         {
             Some(CallReceiverTypeFact {
@@ -24867,9 +24918,9 @@ struct RustReceiverBindingFact {
     cfg_gated: bool,
 }
 
-/// Query-scoped source facts needed to bind a value receiver to one exact
-/// active Rust model owner. The fact set is built once for one blob inside a
-/// definition batch; all syntax is retained as byte ranges, not tree nodes.
+/// Request-scoped syntax facts for one Rust source and parse variant. Only
+/// byte ranges and names survive the walk. Model and owner selection stay
+/// with each consumer.
 pub(crate) struct RustReceiverTypeFacts {
     bindings: HashMap<Box<str>, Vec<RustReceiverBindingFact>>,
     function_return_types: HashMap<Box<str>, Option<RustSourceRange>>,
@@ -24945,6 +24996,7 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for RustReceiverTypeFac
 
 impl RustReceiverTypeFacts {
     pub(crate) fn from_tree(source: &str, tree: &tree_sitter::Tree) -> Self {
+        let _scope = brokk_bifrost_core::profiling::scope("rust::receiver_type_facts");
         let facts = rust_file_facts_from_tree(source, tree);
         Self::from_file_facts(&facts)
     }
@@ -25433,6 +25485,19 @@ impl RustReceiverTypeFacts {
                     }
                 }
             }
+        }
+        // `use_bindings` holds file-scope imports only. A `use` in an enclosing
+        // block may bind the first segment instead, so leave the call to the
+        // resolver's own receiver proof (#22755).
+        let first = names.first()?;
+        if self.use_bindings.contains_key(first.as_str())
+            && brokk_bifrost_rust::lexical_scope::enclosing_block_use_may_bind(
+                function,
+                source,
+                brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(first),
+            )
+        {
+            return None;
         }
         if names.len() == 1 {
             let name = names.first()?;
@@ -28120,7 +28185,9 @@ fn expression_is_block_tail(expression: Node<'_>) -> bool {
 }
 
 fn tail_ignorable_sibling(node: Node<'_>) -> bool {
-    node.is_extra() || is_comment_kind(node.kind()) || node.kind() == "attributes"
+    // An `ERROR` node is an extra too, but `block_tail_expression` counts it.
+    !node.is_error()
+        && (node.is_extra() || is_comment_kind(node.kind()) || node.kind() == "attributes")
 }
 
 fn rust_block_last(block: Node<'_>) -> Option<Node<'_>> {
@@ -28560,6 +28627,7 @@ fn implicit_runtime_call_reason(kind: &str) -> Option<&'static str> {
         "unary_expression" => Some(
             "unary operators and dereference may invoke operator or Deref traits that are not emitted as call sites",
         ),
+        "await_expression" => Some("await outside an async callable is not lowered"),
         _ => None,
     }
 }
@@ -28824,16 +28892,21 @@ fn macro_closure() { let _ = matches!(|| helper(), _); }
     }
 
     pub(super) fn prepare_fixture(source: &str) -> PreparedSyntaxTree {
+        let prepared = prepare_malformed_fixture(source);
+        assert!(
+            !prepared.tree().root_node().has_error(),
+            "{}",
+            prepared.tree().root_node().to_sexp()
+        );
+        prepared
+    }
+
+    fn prepare_malformed_fixture(source: &str) -> PreparedSyntaxTree {
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .expect("Rust grammar is valid");
         let tree = parser.parse(source, None).expect("fixture parses");
-        assert!(
-            !tree.root_node().has_error(),
-            "{}",
-            tree.root_node().to_sexp()
-        );
         PreparedSyntaxTree::new(
             PreparedSyntaxSource::Exact(Arc::<str>::from(source)),
             tree,
@@ -30847,13 +30920,16 @@ fn subject() { let _callback = opaque!(|| 1); }"#,
     }
 
     fn lower_fixture(source: &str) -> Vec<ProcedureSemanticsParts> {
-        let prepared = prepare_fixture(source);
+        lower_prepared_fixture(&prepare_fixture(source))
+    }
+
+    fn lower_prepared_fixture(prepared: &PreparedSyntaxTree) -> Vec<ProcedureSemanticsParts> {
         let lowerer = RustSemanticLowerer;
         let file = ProjectFile::new(std::env::temp_dir(), "capture.rs");
         let SemanticOutcome::Complete { value, .. } = lowerer
             .lower(
                 &file,
-                &prepared,
+                prepared,
                 &SemanticBudget::default(),
                 &CancellationToken::default(),
                 &brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024),
@@ -30863,6 +30939,35 @@ fn subject() { let _callback = opaque!(|| 1); }"#,
             panic!("fixture lowering must complete");
         };
         value
+    }
+
+    #[test]
+    #[hardwon("#22745: each malformed procedure panicked Rust lowering")]
+    fn malformed_procedures_lower_without_panicking() {
+        for source in [
+            "fn f(#[cfg(test)] p: u8, const { unknown_name }: u8) {}",
+            "fn f() { if true {} @ }",
+            "fn f() -> u8 { let x: u8; x }",
+            "fn f() -> u8 { let (x, y); x }",
+            "fn f(v: u8) { let value\n // c\n g(&value) }",
+        ] {
+            lower_prepared_fixture(&prepare_malformed_fixture(source));
+        }
+        for source in [
+            "struct S(u8); fn f() { S { 340282366920938463463374607431768211456: 1 }; }",
+            "struct S { a: u8 } fn f(s: S) { S { 0abc: 1, ..s }; }",
+        ] {
+            let parts = lower_prepared_fixture(&prepare_malformed_fixture(source));
+            assert!(
+                parts[0].gaps.iter().any(|gap| {
+                    gap.capability == SemanticCapability::FieldMemory
+                        && gap.kind == SemanticGapKind::Unknown
+                        && matches!(gap.subject, SemanticGapSubject::Value(_))
+                }),
+                "{source}: {:?}",
+                parts[0].gaps
+            );
+        }
     }
 
     #[test]
@@ -32364,6 +32469,43 @@ fn subject() { let _callback = opaque!(|| 1); }"#,
             fact.reason,
             SemanticIncompleteReason::Pointer(PointerIncompleteReason::UnsupportedOperation)
         )));
+    }
+
+    #[test]
+    #[hardwon("#22745: a repeated receiver gave one procedure two receiver values")]
+    fn a_repeated_receiver_is_not_lowered() {
+        let cleanup_owners = |parameters: &str| {
+            let source = format!(
+                "struct S; impl Drop for S {{ fn drop(&mut self) {{}} }} impl S {{ fn f({parameters}) {{}} }}"
+            );
+            let procedures = lower_fixture(&source);
+            let f = procedures
+                .iter()
+                .find(|p| p.locator.declaration().last_segment_name() == Some("f"))
+                .unwrap();
+            let receivers = f
+                .values
+                .iter()
+                .filter(|value| matches!(value.kind, SemanticValueKind::Receiver { .. }))
+                .count();
+            assert_eq!(receivers, 1, "{parameters}");
+            let cleanup_open = f.gaps.iter().any(|gap| {
+                gap.capability == SemanticCapability::CleanupControlFlow
+                    && gap.detail.contains("repeated receiver")
+            });
+            assert_eq!(cleanup_open, parameters.contains(", "), "{parameters}");
+            f.cleanup_chains
+                .nodes()
+                .iter()
+                .flat_map(|node| node.owners.iter().map(|owner| owner.value))
+                .collect::<HashSet<_>>()
+                .len()
+        };
+        // A receiver is a cleanup owner, and its repeat is not a second one.
+        for (repeated, single) in [("&self, self", "&self"), ("self, &self", "self")] {
+            assert_eq!(cleanup_owners(single), 1, "{single}");
+            assert_eq!(cleanup_owners(repeated), 1, "{repeated}");
+        }
     }
 
     #[test]

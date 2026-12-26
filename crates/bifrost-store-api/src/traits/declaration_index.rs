@@ -70,6 +70,12 @@ pub trait StoreDeclarationIndexApi: Send + Sync {
         entries: &[(String, BlobKey)],
         generations: &HashMap<String, GenerationId>,
     ) -> Result<Vec<(String, PathSymbolRow)>>;
+    fn withheld_file_identifiers_for_paths(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        paths: &[String],
+        visit: &mut dyn FnMut(&str, bool, Option<&str>),
+    ) -> Result<()>;
     fn path_symbol_unit_needs_inventory(
         &self,
         workspace_id: &WorkspaceId,
@@ -79,6 +85,7 @@ pub trait StoreDeclarationIndexApi: Send + Sync {
         path_symbol_replacement: Option<(&str, &PathSymbolRow)>,
         package_files: &[WorkspacePackageFileRow],
         package_edges: &[WorkspacePackageEdgeRow],
+        withheld_identity: bool,
         anchors: &[WorkspaceAnchorRow],
     ) -> Result<bool>;
     fn workspace_content_package_facts(

@@ -668,6 +668,16 @@ refinement, a normal-return type refinement, a class decorator identity, or
 `declared_effects` alone do not count. A `complete` summary may be empty; it
 then claims that the procedure has no transfers.
 
+A summary without `formals` is selected by written argument count and speaks
+for every call that writes that many arguments. A call that is not plain
+positional binds to it only when its leading positional arguments cover every
+formal the summary reads. A spread argument is accepted only into a variadic
+tail, after the positional arguments cover every fixed formal, and only when
+the member has no other summary on the same receiver side that the written
+argument count does not select, because the spread may stand for that
+summary's arguments. Otherwise the call is reported incomplete. A pack
+author who needs exact keyword binding declares `formals` (schema 11).
+
 When `normal_continuation_absent` is `true`, the summary cannot contain a
 normal transfer, an allocation or sanitize effect whose output is a normal
 return, result contracts, result-use obligations, conditional result

@@ -1038,8 +1038,10 @@ impl DispatchBoundary {
                 DispatchBoundaryPartialCause::Execution(_)
                     | DispatchBoundaryPartialCause::ExecutionWithConsultedImportGap(_)
             )
-        ) && (!matches!(self.kind, DispatchBoundaryKind::Unresolved)
-            || !matches!(self.completeness, EvidenceCompleteness::Partial(_)))
+        ) && (!matches!(
+            self.kind,
+            DispatchBoundaryKind::Unresolved | DispatchBoundaryKind::Unmaterialized(_)
+        ) || !matches!(self.completeness, EvidenceCompleteness::Partial(_)))
         {
             return Err(OracleContractError::InvalidRelationIdentity);
         }
@@ -2055,6 +2057,9 @@ impl UnmaterializedExternalTargetEngineExt for UnmaterializedExternalTarget {
             SemanticLanguage::Standard(Language::Python)
         );
         let evidence = proof.python_runtime_artifact()?;
+        // The artifact namespace belongs to the unqualified base; the call
+        // shape is applied once, last, below.
+        self.unqualify_call_shape();
         let slots = proof
             .python_formal_slots()
             .expect("promoted Python proof retains its checked formal slots");
@@ -2110,7 +2115,6 @@ impl UnmaterializedExternalTargetEngineExt for UnmaterializedExternalTarget {
             self.locator.role(),
             self.locator.anchor(),
         );
-        self.qualify_python_argument_mapping(formal_parameter_count, actual_to_formal.as_deref());
         self.selected_python_artifact = Some(evidence.clone());
         self.selected_python_model_manifest_sha256 =
             proof.python_model_manifest_sha256().map(Into::into);
@@ -2121,6 +2125,7 @@ impl UnmaterializedExternalTargetEngineExt for UnmaterializedExternalTarget {
             actual_to_formal,
         });
         self.call_arguments = Some(arguments.to_vec().into_boxed_slice());
+        self.qualify_call_shape();
         Some(self)
     }
 }

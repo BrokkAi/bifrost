@@ -23,6 +23,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::CatalogCoordinate;
 use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::{
     DependencyArtifactRole, DependencyProvenance, ResolvedDependency, ResolvedDependencyArtifact,
     ResolvedDependencyArtifactInput,
@@ -32,11 +33,8 @@ use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
 };
 use brokk_bifrost_semantic_model::analyzer::semantic_model::producer::ExternalArtifactKind;
 use brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::SemanticModelActivationEvidence;
-use brokk_bifrost_semantic_model::analyzer::semantic_model::{
-    ArtifactSourceIdentity, CatalogCoordinate,
-};
 
-/// Codec version 8 of the dependencies answer. Version 1 hashed `Debug` output;
+/// Codec version 12 of the dependencies answer. Version 1 hashed `Debug` output;
 /// version 2 hashed only the last selection failure, version 3 hashes every
 /// failure in the order selection met them, and version 4 hashes typed
 /// unresolved-coordinate failures. Version 5 binds preparation failures to
@@ -47,13 +45,22 @@ use brokk_bifrost_semantic_model::analyzer::semantic_model::{
 /// discovery limit and the artifact read's diagnostic code (#11759).
 /// Version 8 hashes the Coursier and Ivy cache roots and their environment inputs (#17167).
 /// Version 9 includes authored activation blocks (#18373).
+/// Version 10 carries ambiguous lock versions in authored activation blocks.
+/// Version 11 is skipped: #19991 already uses it for a different encoding.
+/// Version 12 excludes `ArtifactSourceIdentity` from artifact hashing (#22652):
+/// it is a read-free catalog hint computed from mutable file metadata and
+/// withheld while an input is racy, so the persisted selection answer digest
+/// must depend only on content and configuration, not observation time.
 pub(crate) const DEPENDENCIES_ANSWER_DOMAIN: &[u8] =
-    b"bifrost-external-selection-answer:dependencies:v10";
-/// Codec version 5 of the JDK answer. Version 1 hashed `Debug` output of the
+    b"bifrost-external-selection-answer:dependencies:v12";
+/// Codec version 7 of the JDK answer. Version 1 hashed `Debug` output of the
 /// artifact kind and left most of each dependency out. Version 2 added each
 /// selected dependency's content pins, and version 3 (#13266) also hashes the
 /// consulted `PATH` and the `java` found on it. Version 5 includes authored activation blocks (#18373).
-pub(crate) const JDK_ANSWER_DOMAIN: &[u8] = b"bifrost-external-selection-answer:jdk:v6";
+/// Version 6 carries ambiguous lock versions in authored activation blocks.
+/// Version 7 excludes `ArtifactSourceIdentity` from artifact hashing (#22652)
+/// for the same reason as the dependencies answer.
+pub(crate) const JDK_ANSWER_DOMAIN: &[u8] = b"bifrost-external-selection-answer:jdk:v7";
 
 pub(crate) fn flag(hash: &mut CanonicalHasher, name: &str, value: bool) {
     hash.field(name, &[u8::from(value)]);
@@ -251,14 +258,6 @@ fn rust_approximation(hash: &mut CanonicalHasher, value: &Option<RustArtifactApp
     );
 }
 
-fn source_identity(hash: &mut CanonicalHasher, value: &Option<ArtifactSourceIdentity>) {
-    optional_text(
-        hash,
-        "source_identity",
-        value.as_ref().map(ArtifactSourceIdentity::as_str),
-    );
-}
-
 fn resolved_artifact(hash: &mut CanonicalHasher, value: &ResolvedDependencyArtifact) {
     let ResolvedDependencyArtifact {
         role,
@@ -267,7 +266,12 @@ fn resolved_artifact(hash: &mut CanonicalHasher, value: &ResolvedDependencyArtif
         module,
         input,
         expected_sha256,
-        source_identity: identity,
+        // Excluded: a read-free catalog lookup hint computed from mutable file
+        // metadata and withheld while an input is racy. The persisted selection
+        // answer must depend only on content and configuration, not observation
+        // time (#15018, #22652). Content remains bound by expected_sha256 and
+        // productions' exact artifact sha256 / JvmArtifactInputs.
+        source_identity: _,
     } = value;
     artifact_role(hash, "role", *role);
     artifact_kind(hash, "kind", *kind);
@@ -289,7 +293,6 @@ fn resolved_artifact(hash: &mut CanonicalHasher, value: &ResolvedDependencyArtif
         }
     }
     optional_text(hash, "expected_sha256", expected_sha256.as_deref());
-    source_identity(hash, identity);
 }
 
 /// One resolved dependency, every field. `provenance` and `artifacts` keep the
@@ -322,6 +325,7 @@ pub(crate) fn resolved_dependency(hash: &mut CanonicalHasher, value: &ResolvedDe
 mod tests {
     use super::*;
     use brokk_bifrost_analysis::analyzer::topology::DependencyScope;
+    use brokk_bifrost_semantic_model::analyzer::semantic_model::ArtifactSourceIdentity;
     use semver::Version;
 
     fn digest(dependency: &ResolvedDependency) -> [u8; 32] {
@@ -408,8 +412,9 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
 
     /// Each mutation changes exactly one field of one covered struct. The
     /// codec destructures every struct without `..`, so a new field fails to
-    /// compile there; this test proves that each existing field reaches the
-    /// digest, and that no two single-field changes collide.
+    /// compile there; this test proves that each hashed field reaches the
+    /// digest, and that no two single-field changes collide. Deliberately
+    /// excluded fields (`source_identity`) are covered by their own tests.
     #[test]
     fn every_field_of_a_resolved_dependency_reaches_the_digest() {
         type Mutation = (&'static str, fn(&mut ResolvedDependency));
@@ -520,10 +525,6 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
             ("artifact.expected_sha256", |d| {
                 d.artifacts[0].expected_sha256 = None
             }),
-            ("artifact.source_identity", |d| {
-                d.artifacts[0].source_identity =
-                    Some(ArtifactSourceIdentity::from_digest("f".repeat(64)))
-            }),
             ("scope", |d| d.scope = DependencyScope::Test),
             ("declared_by", |d| d.declared_by = None),
         ];
@@ -547,6 +548,38 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
                 panic!("{name} and {other} give the same digest");
             }
         }
+    }
+
+    /// `source_identity` is a read-free catalog hint computed from mutable
+    /// file metadata and withheld while an input is racy. The persisted
+    /// selection answer must depend on content and configuration, not on when
+    /// the file was observed (#22652).
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22652: an archive's metadata source identity changed the selection answer digest"
+    )]
+    fn artifact_source_identity_is_excluded_from_the_digest() {
+        let base = digest(&baseline());
+        for identity in [
+            None,
+            Some(ArtifactSourceIdentity::from_digest("f".repeat(64))),
+            Some(ArtifactSourceIdentity::from_digest("1".repeat(64))),
+        ] {
+            let mut changed = baseline();
+            changed.artifacts[0].source_identity = identity;
+            assert_eq!(
+                base,
+                digest(&changed),
+                "source_identity must not reach the dependency digest"
+            );
+        }
+        let mut changed_content = baseline();
+        changed_content.artifacts[0].expected_sha256 = None;
+        assert_ne!(
+            base,
+            digest(&changed_content),
+            "content fields must still reach the dependency digest"
+        );
     }
 
     /// A source set is the set of files under its root, so the listing order

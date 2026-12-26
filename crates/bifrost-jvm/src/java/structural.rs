@@ -3,11 +3,15 @@
 //! This maps tree-sitter-java node types to Bifrost's normalized structural
 //! vocabulary and extracts role edges from AST fields.
 
+use super::declarations::{
+    JAVA_ANONYMOUS_KIND, JAVA_ENUM_BODY_KIND, JAVA_LAMBDA_KIND, JAVA_LOCAL_KIND,
+};
 use super::string_literal::decoded_string_literal_value;
+use brokk_bifrost_core::analyzer::model::DECLARATION_ID_PREFIX;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     attach_decorators_under, attach_operator_role, attach_positional_argument_roles,
     attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent, first_named_child,
-    nearest_ancestor, node_range,
+    first_non_extra_named_child, nearest_ancestor, node_range,
 };
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     chain_name_child, linear_chain_tokens, qualified_path_chain_root, spelled_generic_arity,
@@ -19,7 +23,7 @@ use brokk_bifrost_core::analyzer::structural::edges::{
     DEEP_REFERENCE_EDGE_SUPPORT, ReferenceEdgeSupport,
 };
 use brokk_bifrost_core::analyzer::structural::kinds::{
-    NormalizedKind, Role, RoleCoverageGap, RoleCoverageGaps,
+    KindRoleSupport, NormalizedKind, Role, RoleCoverageGap, RoleCoverageGaps,
 };
 use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, NO_MATERIALIZATION_SUPPORT,
@@ -38,8 +42,10 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    CoveredChildDisposition, ImplicitScopeBinder, LoopChildFrequency, RoleSink, StructuralSpec,
+    CoveredChildDisposition, ImplicitScopeBinder, KindRoleCapabilityTable, LoopChildFrequency,
+    RoleSink, StructuralSpec,
 };
+use brokk_bifrost_core::analyzer::tree_walk::OWNER_SCOPE_MARKER;
 use brokk_bifrost_core::analyzer::tree_walk::last_named_child;
 use brokk_bifrost_core::analyzer::tree_walk::named_children_iter;
 use brokk_bifrost_core::analyzer::{Language, Range};
@@ -329,6 +335,218 @@ pub fn java_parent_statement_body(parent: Node<'_>, node: Node<'_>) -> bool {
     }
 }
 
+pub const JAVA_KIND_ROLE_CAPABILITIES: KindRoleCapabilityTable = KindRoleCapabilityTable::new(&[
+    (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Receiver, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Arg, KindRoleSupport::Total),
+    // Java calls have no named-argument syntax, so the absence is proven.
+    (NormalizedKind::Call, Role::Kwarg, KindRoleSupport::Total),
+    (
+        NormalizedKind::Assignment,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Declaration,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Method,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Constructor,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Parameter,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Class,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Lambda,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Import,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Method,
+        Role::Parameters,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (
+        NormalizedKind::Constructor,
+        Role::Parameters,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (
+        NormalizedKind::Lambda,
+        Role::Parameters,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (
+        NormalizedKind::Class,
+        Role::Members,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (NormalizedKind::Import, Role::Module, KindRoleSupport::Total),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Object,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Field,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Subscript,
+        Role::Object,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Subscript,
+        Role::Indices,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ArrayCreation,
+        Role::Type,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ArrayCreation,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ArrayCreation,
+        Role::Dimensions,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Cast, Role::Type, KindRoleSupport::Total),
+    (NormalizedKind::Cast, Role::Value, KindRoleSupport::Total),
+    (
+        NormalizedKind::InstanceOf,
+        Role::Operand,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::InstanceOf,
+        Role::Binding,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::InstanceOf,
+        Role::Type,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::If, Role::Test, KindRoleSupport::Total),
+    (
+        NormalizedKind::If,
+        Role::Consequence,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::If,
+        Role::Alternative,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Switch, Role::Test, KindRoleSupport::Total),
+    (NormalizedKind::Switch, Role::Body, KindRoleSupport::Total),
+    (NormalizedKind::Case, Role::Test, KindRoleSupport::Total),
+    (NormalizedKind::Label, Role::Label, KindRoleSupport::Total),
+    (NormalizedKind::Label, Role::Body, KindRoleSupport::Total),
+    (NormalizedKind::Break, Role::Label, KindRoleSupport::Total),
+    (
+        NormalizedKind::Continue,
+        Role::Label,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Lock, Role::Value, KindRoleSupport::Total),
+    (NormalizedKind::Lock, Role::Body, KindRoleSupport::Total),
+    (NormalizedKind::Return, Role::Value, KindRoleSupport::Total),
+    (
+        NormalizedKind::CollectionLiteral,
+        Role::Element,
+        KindRoleSupport::EmittedWithoutCoverage,
+    ),
+    (
+        NormalizedKind::BinaryExpression,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::BinaryExpression,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::BinaryExpression,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Comparison,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Comparison,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Comparison,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::UnaryExpression,
+        Role::Operand,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::UnaryExpression,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Decorator, Role::Arg, KindRoleSupport::Total),
+    (
+        NormalizedKind::Decorator,
+        Role::Kwarg,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ForLoop,
+        Role::Iterable,
+        KindRoleSupport::Total,
+    ),
+]);
+
 pub const JAVA_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     ("binary_expression", NormalizedKind::BinaryExpression),
     ("ternary_expression", NormalizedKind::If),
@@ -442,12 +660,34 @@ pub fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree
     }
 }
 
+fn structural_expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
+    let mut current = expression;
+    loop {
+        match current.kind() {
+            "parenthesized_expression" => {
+                current = brokk_bifrost_core::analyzer::tree_walk::single_named_child_matching(
+                    current,
+                    |child| !child.is_extra(),
+                )?;
+            }
+            "field_access" => current = current.child_by_field_name("field")?,
+            "method_invocation" => current = current.child_by_field_name("name")?,
+            "object_creation_expression" => current = current.child_by_field_name("type")?,
+            "annotation" | "marker_annotation" => current = current.child_by_field_name("name")?,
+            _ => return expression_name_node(current),
+        }
+    }
+}
+
 fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
     let owner = if declaration.kind() == "variable_declarator" {
         let Some(parent) = declaration.parent().filter(|parent| {
             matches!(
                 parent.kind(),
-                "field_declaration" | "constant_declaration" | "local_variable_declaration"
+                "field_declaration"
+                    | "constant_declaration"
+                    | "local_variable_declaration"
+                    | "spread_parameter"
             )
         }) else {
             return;
@@ -461,7 +701,7 @@ fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
         owner,
         "modifiers",
         &["annotation", "marker_annotation"],
-        expression_name_node,
+        structural_expression_name_node,
     );
 }
 
@@ -700,6 +940,39 @@ pub(super) fn java_binding_activation(binder: Node<'_>, scope: Range) -> Option<
 }
 
 impl StructuralSpec for JavaStructuralSpec {
+    /// Forms the Java analyzer declares without a source token (#21856):
+    /// anonymous, lambda, enum-body and local owners (`anon$0`,
+    /// `owner$decl:v1:<digest>$lambda$0`), and the enum helpers.
+    fn is_synthesized_name(&self, terminal: &str) -> bool {
+        matches!(terminal, "values" | "valueOf")
+            || (terminal.contains('$')
+                && terminal.split('$').any(|part| {
+                    part == OWNER_SCOPE_MARKER
+                        || [
+                            JAVA_ANONYMOUS_KIND,
+                            JAVA_LAMBDA_KIND,
+                            JAVA_ENUM_BODY_KIND,
+                            JAVA_LOCAL_KIND,
+                        ]
+                        .contains(&part)
+                }))
+    }
+
+    /// Every fixed word of a generated Java identity, taken from the
+    /// generators' own constants, plus the enum helpers.
+    fn synthesized_name_vocabulary(&self) -> &'static [&'static str] {
+        &[
+            "values",
+            "valueOf",
+            JAVA_ANONYMOUS_KIND,
+            JAVA_LAMBDA_KIND,
+            JAVA_ENUM_BODY_KIND,
+            JAVA_LOCAL_KIND,
+            OWNER_SCOPE_MARKER,
+            DECLARATION_ID_PREFIX,
+        ]
+    }
+
     fn boolean_literal_is_reserved(&self) -> bool {
         true
     }
@@ -964,6 +1237,10 @@ impl StructuralSpec for JavaStructuralSpec {
             Role::Members => &[NormalizedKind::Class],
             _ => &[],
         }
+    }
+
+    fn kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        Some(&JAVA_KIND_ROLE_CAPABILITIES)
     }
 
     fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
@@ -1282,7 +1559,18 @@ impl StructuralSpec for JavaStructuralSpec {
             NormalizedKind::Lock => &[(Role::Body, "body")],
             _ => &[],
         };
-        attach_field_roles(sink, node, fields, expression_name_node);
+        attach_field_roles(sink, node, fields, structural_expression_name_node);
+        if kind == NormalizedKind::InstanceOf
+            && node.child_by_field_name("right").is_none()
+            && let Some(pattern) = node.child_by_field_name("pattern")
+            && let Some(ty) = pattern.child_by_field_name("type").or_else(|| {
+                (pattern.kind() == "record_pattern")
+                    .then(|| first_non_extra_named_child(pattern))
+                    .flatten()
+            })
+        {
+            attach_role_with_derived_name(sink, Role::Type, ty, structural_expression_name_node);
+        }
         match kind {
             // `return_statement` has no fields either: its one optional named
             // child is the returned expression.
@@ -1292,7 +1580,7 @@ impl StructuralSpec for JavaStructuralSpec {
                         sink,
                         Role::Value,
                         java_expression_target(value),
-                        expression_name_node,
+                        structural_expression_name_node,
                     );
                 }
             }
@@ -1309,7 +1597,7 @@ impl StructuralSpec for JavaStructuralSpec {
                         sink,
                         Role::Operand,
                         java_expression_target(operand),
-                        expression_name_node,
+                        structural_expression_name_node,
                     );
                 }
             }
@@ -1321,7 +1609,7 @@ impl StructuralSpec for JavaStructuralSpec {
                         sink,
                         Role::Value,
                         java_expression_target(value),
-                        expression_name_node,
+                        structural_expression_name_node,
                     );
                 }
             }
@@ -1331,6 +1619,16 @@ impl StructuralSpec for JavaStructuralSpec {
                         sink.role_named(Role::Label, child, child);
                     } else if !child.is_extra() {
                         sink.role(Role::Body, child);
+                    }
+                }
+                if kind == NormalizedKind::Label
+                    && !named_children_iter(node)
+                        .any(|child| child.kind() != "identifier" && !child.is_extra())
+                {
+                    let mut cursor = node.walk();
+                    if let Some(body) = node.children(&mut cursor).find(|child| child.kind() == ";")
+                    {
+                        sink.role(Role::Body, body);
                     }
                 }
             }
@@ -1361,7 +1659,7 @@ impl StructuralSpec for JavaStructuralSpec {
                                 sink,
                                 Role::Receiver,
                                 object,
-                                expression_name_node,
+                                structural_expression_name_node,
                             );
                         }
                     }
@@ -1371,9 +1669,9 @@ impl StructuralSpec for JavaStructuralSpec {
                                 sink,
                                 Role::Callee,
                                 type_node,
-                                expression_name_node,
+                                structural_expression_name_node,
                             );
-                            if let Some(name) = expression_name_node(type_node) {
+                            if let Some(name) = structural_expression_name_node(type_node) {
                                 sink.set_name(name);
                             }
                         }
@@ -1391,7 +1689,14 @@ impl StructuralSpec for JavaStructuralSpec {
                     }
                     "method_reference" => {
                         let mut cursor = node.walk();
-                        let children = node.named_children(&mut cursor).collect::<Vec<_>>();
+                        let children = node
+                            .children(&mut cursor)
+                            .filter(|child| {
+                                !child.is_extra()
+                                    && ((child.is_named() && child.kind() != "type_arguments")
+                                        || child.kind() == "new")
+                            })
+                            .collect::<Vec<_>>();
                         if let Some((member, receivers)) = children.split_last()
                             && let Some(receiver) = receivers.last()
                         {
@@ -1400,14 +1705,18 @@ impl StructuralSpec for JavaStructuralSpec {
                                 sink,
                                 Role::Receiver,
                                 *receiver,
-                                expression_name_node,
+                                structural_expression_name_node,
                             );
                         }
                     }
                     _ => {}
                 }
                 if let Some(arguments) = node.child_by_field_name("arguments") {
-                    attach_positional_argument_roles(sink, arguments, expression_name_node);
+                    attach_positional_argument_roles(
+                        sink,
+                        arguments,
+                        structural_expression_name_node,
+                    );
                 }
             }
             NormalizedKind::FieldAccess => {
@@ -1416,7 +1725,12 @@ impl StructuralSpec for JavaStructuralSpec {
                     sink.role_named(Role::Field, field, field);
                 }
                 if let Some(object) = node.child_by_field_name("object") {
-                    attach_role_with_derived_name(sink, Role::Object, object, expression_name_node);
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Object,
+                        object,
+                        structural_expression_name_node,
+                    );
                 }
             }
             NormalizedKind::Declaration
@@ -1441,7 +1755,7 @@ impl StructuralSpec for JavaStructuralSpec {
             }
             NormalizedKind::Assignment => match node.kind() {
                 "variable_declarator" => {
-                    attach_operator_role(sink, node, &["="], expression_name_node);
+                    attach_operator_role(sink, node, &["="], structural_expression_name_node);
                     if let Some(name) = node.child_by_field_name("name") {
                         sink.set_name(name);
                         sink.role_named(Role::Left, name, name);
@@ -1451,21 +1765,26 @@ impl StructuralSpec for JavaStructuralSpec {
                             sink,
                             Role::Right,
                             value,
-                            expression_name_node,
+                            structural_expression_name_node,
                         );
                     }
                     attach_decorators(sink, node);
                 }
                 "assignment_expression" => {
                     if let Some(left) = node.child_by_field_name("left") {
-                        attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
+                        attach_role_with_derived_name(
+                            sink,
+                            Role::Left,
+                            left,
+                            structural_expression_name_node,
+                        );
                     }
                     if let Some(right) = node.child_by_field_name("right") {
                         attach_role_with_derived_name(
                             sink,
                             Role::Right,
                             right,
-                            expression_name_node,
+                            structural_expression_name_node,
                         );
                     }
                 }
@@ -1497,7 +1816,7 @@ impl StructuralSpec for JavaStructuralSpec {
                 _ => sink.set_name(node),
             },
             NormalizedKind::Decorator => {
-                if let Some(name) = expression_name_node(node) {
+                if let Some(name) = structural_expression_name_node(node) {
                     sink.set_name(name);
                 }
                 if let Some(arguments) = node.child_by_field_name("arguments") {
@@ -1520,7 +1839,7 @@ impl StructuralSpec for JavaStructuralSpec {
                         } else {
                             sink.argument_maybe_named(
                                 argument,
-                                expression_name_node(argument),
+                                structural_expression_name_node(argument),
                                 false,
                             );
                         }
@@ -1536,7 +1855,7 @@ impl StructuralSpec for JavaStructuralSpec {
                         sink,
                         Role::Iterable,
                         value,
-                        expression_name_node,
+                        structural_expression_name_node,
                     );
                 }
             }
@@ -1548,10 +1867,18 @@ impl StructuralSpec for JavaStructuralSpec {
                     if matches!(child.kind(), "line_comment" | "block_comment") {
                         continue;
                     }
-                    attach_role_with_derived_name(sink, Role::Element, child, expression_name_node);
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Element,
+                        child,
+                        structural_expression_name_node,
+                    );
                 }
             }
             _ => {
+                // A control statement's first named child is its condition,
+                // not a name. Wrapper unwrapping belongs to the explicit
+                // receiver, object, and callee roles above.
                 if let Some(name) = first_named_child(node).and_then(expression_name_node) {
                     sink.set_name(name);
                 }
@@ -2446,5 +2773,22 @@ mod attribute_admission_tests {
                 .is_err()
         );
         assert_eq!(budget.live, 0);
+    }
+}
+
+#[cfg(test)]
+mod kind_role_table_invariants {
+    use super::*;
+
+    #[test]
+    fn declared_pairs_are_reachable_valid_and_well_typed() {
+        for spec in [&JAVA_STRUCTURAL_SPEC as &dyn StructuralSpec] {
+            let table = spec.kind_role_capabilities().expect("adapter opted in");
+            for &(kind, role, support) in table.entries() {
+                assert!(spec.emits_kind(kind), "{:?} {:?}", kind, role);
+                assert!(role.valid_for(kind), "{:?} {:?}", kind, role);
+                assert!(support.valid_for_role(role), "{:?} {:?}", kind, role);
+            }
+        }
     }
 }

@@ -30,7 +30,8 @@ use brokk_bifrost_core::hash::HashSet;
 use brokk_bifrost_python::declarations::python_module_name;
 use brokk_bifrost_python::imports::{
     PythonImportDetails, python_import_details, resolve_import_bindings_with_roots,
-    resolve_import_files_batched, resolve_imports_batched, resolve_python_module_specifier,
+    resolve_import_files_batched_with_roots, resolve_imports_batched,
+    resolve_python_module_specifier,
 };
 use std::sync::Arc;
 
@@ -183,12 +184,133 @@ impl ImportAnalysisProvider for PythonAnalyzer {
         ))
     }
 
+    fn for_each_import_edge_facts_from_infos(
+        &self,
+        files: &[ProjectFile],
+        import_infos: Option<&HashMap<ProjectFile, Vec<ImportInfo>>>,
+        selected_ordinals: &HashMap<ProjectFile, Vec<u32>>,
+        cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+        visit: &mut dyn FnMut(
+            &ProjectFile,
+            Vec<brokk_bifrost_core::analyzer::capabilities::ImportedFileEdgeFacts>,
+            brokk_bifrost_core::analyzer::capabilities::ImportFileCompleteness,
+        ) -> bool,
+    ) -> brokk_bifrost_core::analyzer::capabilities::ImportEdgeFactsVisit {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            ImportEdgeFactsVisit, ImportFileCompleteness, ImportedFileEdgeFacts,
+        };
+        if !selected_ordinals.is_empty() {
+            return ImportEdgeFactsVisit::Unsupported;
+        }
+        let scope = cancellation.map_or_else(
+            || AnalyzerQueryScope::new(self),
+            |cancellation| AnalyzerQueryScope::with_cancellation(self, cancellation),
+        );
+        let token = scope.token();
+        let roots = super::BuildImportRoots::new();
+        let resolver = super::OperationRoots {
+            analyzer: self,
+            roots: &roots,
+            prefetched: None,
+        };
+        let mut any_partial = false;
+        for file in files {
+            if cancellation
+                .is_some_and(brokk_bifrost_core::cancellation::CancellationToken::is_cancelled)
+            {
+                return ImportEdgeFactsVisit::Complete;
+            }
+            let owned_imports;
+            let imports = if let Some(imports) = import_infos.and_then(|infos| infos.get(file)) {
+                imports.as_slice()
+            } else {
+                owned_imports = self.import_info_of(token, file);
+                &owned_imports
+            };
+            let resolved = resolve_import_files_batched_with_roots(self, file, imports, &resolver);
+            let completeness = if resolved.withheld {
+                any_partial = true;
+                ImportFileCompleteness::Partial
+            } else {
+                ImportFileCompleteness::Complete
+            };
+            let provenance = if imports.is_empty() {
+                serde_json::json!({ "kind": "provider_resolved_import_edge" })
+            } else {
+                serde_json::json!({
+                    "kind": "structured_import_facts",
+                    "facts": imports
+                })
+            };
+            let edges = resolved
+                .files
+                .into_iter()
+                .map(|target| (target, vec![provenance.clone()]))
+                .collect();
+            if !visit(
+                file,
+                vec![ImportedFileEdgeFacts {
+                    import_ordinal: u32::MAX,
+                    edges,
+                }],
+                completeness,
+            ) {
+                return ImportEdgeFactsVisit::Complete;
+            }
+        }
+        if any_partial {
+            ImportEdgeFactsVisit::Partial
+        } else {
+            ImportEdgeFactsVisit::Complete
+        }
+    }
+
     fn imported_files_from_infos(
         &self,
         file: &ProjectFile,
         imports: &[ImportInfo],
     ) -> Option<HashSet<ProjectFile>> {
-        Some(resolve_import_files_batched(self, file, imports))
+        let answer = self.workspace_imported_files_from_infos(file, imports);
+        if answer.gaps.is_empty() {
+            return Some(answer.files);
+        }
+        use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+        self.inner
+            .record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                format!("Python imports incomplete for {file:?}: {:?}", answer.gaps).into(),
+            ));
+        None
+    }
+
+    fn workspace_imported_files_from_infos(
+        &self,
+        file: &ProjectFile,
+        imports: &[ImportInfo],
+    ) -> brokk_bifrost_core::analyzer::capabilities::WorkspaceImportedFiles {
+        use brokk_bifrost_core::analyzer::capabilities::{
+            WorkspaceImportGap, WorkspaceImportGapCause, WorkspaceImportedFiles,
+        };
+        if imports.is_empty() {
+            return WorkspaceImportedFiles::default();
+        }
+        let roots = super::BuildImportRoots::new();
+        let resolver = super::OperationRoots {
+            analyzer: self,
+            roots: &roots,
+            prefetched: None,
+        };
+        let resolved = resolve_import_files_batched_with_roots(self, file, imports, &resolver);
+        let gaps = if resolved.withheld {
+            vec![WorkspaceImportGap {
+                cause: WorkspaceImportGapCause::PythonImportRootUnavailable,
+            }]
+        } else {
+            Vec::new()
+        };
+        WorkspaceImportedFiles {
+            files: resolved.files,
+            gaps,
+        }
     }
 
     /// Without this, `scan_usages` falls back to `import_info_of` one file at
@@ -227,8 +349,8 @@ impl ImportAnalysisProvider for PythonAnalyzer {
                     return true;
                 };
                 let candidate_module = format!("{resolved_module}.{name}");
-                if python_module_name(self.project(), target) == candidate_module
-                    || python_module_name(self.project(), target) == resolved_module
+                if python_module_name(self.project(), target)
+                    .is_ok_and(|name| name == candidate_module || name == resolved_module)
                 {
                     return true;
                 }

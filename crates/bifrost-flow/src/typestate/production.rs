@@ -1131,7 +1131,8 @@ where
                 && matches!(cached.projection_refusal, ProjectionRefusal::CallControl)
                     == current.admission_refused()
         });
-        let mut replay_semantic_budget = semantic_budget.clone();
+        let mut replay_semantic_budget = semantic_budget.speculative();
+        let replay_touches = replay_semantic_budget.isolate_memo_touches();
         let mut replay_solver_budget = request.budget.clone();
         let (replay_charge, already_held) =
             replay_semantic_budget.replay_for_holder(&cached.result, cached.semantic_charge);
@@ -1157,7 +1158,8 @@ where
             if !already_held {
                 replay_semantic_budget.track_replay_holder(&cached.result, replay_charge.retained);
             }
-            *semantic_budget = replay_semantic_budget;
+            replay_semantic_budget.commit_memo_touches(replay_touches);
+            semantic_budget.commit_probe(replay_semantic_budget);
             *request.budget = replay_solver_budget;
             repository.record_hit();
             lifecycle.hits = lifecycle.hits.saturating_add(1);

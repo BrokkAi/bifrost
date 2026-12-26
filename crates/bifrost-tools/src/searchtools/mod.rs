@@ -12,6 +12,8 @@ use brokk_bifrost_core::analyzer::common::language_for_file;
 
 use brokk_bifrost_core::analyzer::common::language_for_target;
 
+use brokk_bifrost_core::cancellation::CancellationToken;
+
 use brokk_bifrost_analysis::analyzer::common::parent_fq_name_for_target;
 
 use brokk_bifrost_analysis::analyzer::common::prefetch_display_symbols;
@@ -181,6 +183,24 @@ pub(crate) mod summaries;
 #[cfg(test)]
 mod tests;
 
+/// Compose a caller's token with the enclosing query's token, retaining the
+/// caller's phase and result observers when both are present.
+pub(crate) fn observing_inherited_cancellation(
+    analyzer: &dyn IAnalyzer,
+    explicit: Option<&CancellationToken>,
+) -> Option<CancellationToken> {
+    let inherited = analyzer
+        .active_query_cancellation()
+        .or_else(brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation);
+    match (explicit, inherited) {
+        (Some(explicit), Some(inherited)) => {
+            Some(explicit.combined_with_observing_self(&inherited))
+        }
+        (Some(explicit), None) => Some(explicit.clone()),
+        (None, inherited) => inherited,
+    }
+}
+
 // `refresh_result` and `looks_like_file_target` below (this file's own
 // cross-family helpers) reach into `selectors` for these two.
 
@@ -222,6 +242,10 @@ pub use crate::searchtools::navigation::GetDeclarationResult;
 pub use crate::searchtools::navigation::GetDefinitionParams;
 
 pub use crate::searchtools::navigation::GetDefinitionResult;
+#[cfg(feature = "test-support")]
+pub use crate::searchtools::navigation::get_prepared_definitions_for_test;
+#[cfg(feature = "test-support")]
+pub use crate::searchtools::navigation::set_navigation_resolved_hook;
 
 pub use crate::searchtools::navigation::GetTypeParams;
 
@@ -272,6 +296,10 @@ pub use crate::searchtools::navigation::get_symbol_ancestors;
 pub use crate::searchtools::navigation::get_symbol_locations;
 
 pub use crate::searchtools::navigation::get_type_by_location;
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub use crate::searchtools::navigation::{ObservedDefinition, observe_definition_pass};
 
 pub use crate::searchtools::navigation::rename_symbol;
 

@@ -153,6 +153,7 @@ pub struct ScanCtx<'a> {
     pub root: Node<'a>,
     pub line_starts: &'a [usize],
     pub spec: &'a TargetSpec,
+    pub cancellation: &'a CancellationToken,
     pub bindings: &'a mut LocalInferenceEngine<String>,
     pub usages: &'a mut UsageAccumulator,
     pub class_ranges: ClassRangeIndex,
@@ -373,6 +374,7 @@ fn scan_prepared_file(
         root: prepared.parsed.tree().root_node(),
         line_starts: prepared.parsed.line_starts(),
         spec,
+        cancellation,
         bindings: &mut bindings,
         usages: &mut usages,
         class_ranges: prepared.class_ranges.clone(),
@@ -403,15 +405,25 @@ fn scan_prepared_file(
 /// and import terminal that the scanner can match as an `identifier` or
 /// `type_identifier`, so this AST pass is an exact necessary condition. The
 /// semantic scan still proves identity for every file that passes it.
+/// The structured terminal vocabulary shared by precise Java usage admission.
+pub fn java_usage_terminal<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    if matches!(node.kind(), "identifier" | "type_identifier") {
+        return Some(node_text(node, source));
+    }
+    // `@Ann(1)` uses the element `value` without spelling it (#22169).
+    super::annotation_element_references(node)
+        .iter()
+        .any(|(_, implied)| *implied)
+        .then_some("value")
+}
+
 fn tree_contains_target_terminal(root: Node<'_>, source: &str, target: &str) -> bool {
     let mut found = false;
     walk_tree_iterative(
         root,
         &mut found,
         |node, found| {
-            if matches!(node.kind(), "identifier" | "type_identifier")
-                && node_text(node, source) == target
-            {
+            if java_usage_terminal(node, source).is_some_and(|name| name == target) {
                 *found = true;
                 TreeWalkAction::Stop
             } else {
@@ -950,6 +962,48 @@ fn type_terminal_name_matches(node: Node<'_>, ctx: &ScanCtx<'_>) -> bool {
 }
 
 fn maybe_record_method_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanCtx<'_>) {
+    if node.kind() == "annotation" {
+        let Some(super::AnnotationReferences {
+            references, proof, ..
+        }) = super::annotation_references_with_proof(
+            ctx.java,
+            ctx.graph,
+            ctx.file,
+            ctx.source,
+            node,
+            |owner, member| owner == ctx.spec.owner.identifier() && member == ctx.spec.member_name,
+            &|| !ctx.cancellation.is_cancelled(),
+        )
+        else {
+            return;
+        };
+        let outcome = match proof {
+            super::AnnotationOwnerProof::Source { owner, .. } => {
+                match super::direct_annotation_element(ctx.graph, &owner, &ctx.spec.member_name) {
+                    super::AnnotationElement::Unique(unit)
+                        if unit.declaration_id() == ctx.spec.target.declaration_id() =>
+                    {
+                        Some(true)
+                    }
+                    super::AnnotationElement::Ambiguous => Some(false),
+                    _ => None,
+                }
+            }
+            super::AnnotationOwnerProof::ProvenanceOnly { .. }
+            | super::AnnotationOwnerProof::Route { .. }
+            | super::AnnotationOwnerProof::Gap { .. } => Some(false),
+        };
+        for (anchor, implied) in references {
+            match (outcome, implied) {
+                (Some(true), true) => hits::push_implied_hit(anchor, ctx),
+                (Some(true), false) => hits::push_hit(anchor, ctx),
+                (Some(false), true) => hits::push_unproven_implied_hit(anchor, ctx),
+                (Some(false), false) => hits::push_unproven_hit(anchor, ctx),
+                (None, _) => {}
+            }
+        }
+        return;
+    }
     if is_declaration_name(node) {
         maybe_record_method_declaration_hit(node, ctx);
         return;
@@ -1283,6 +1337,11 @@ fn maybe_record_field_hit(node: Node<'_>, token: QueryToken<'_>, ctx: &mut ScanC
         return;
     }
     if is_declaration_name(node) {
+        return;
+    }
+    if node.parent().is_some_and(|parent| {
+        parent.kind() == "element_value_pair" && parent.child_by_field_name("key") == Some(node)
+    }) {
         return;
     }
     // The `field` of a `field_access` is a qualified name: it binds in the

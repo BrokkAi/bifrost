@@ -1076,6 +1076,22 @@ impl SemanticCallArgument {
         }
     }
 
+    /// Length of the leading run of plain positional arguments: `Direct`
+    /// positional with no keyword. Argument `i` of the run is written at
+    /// position `i`, so it binds the `i`th positional formal of any callee
+    /// whatever follows. The first keyword, spread, unclassified or
+    /// language-defined argument ends the run.
+    pub fn written_positional_prefix(arguments: &[Self]) -> usize {
+        arguments
+            .iter()
+            .take_while(|argument| {
+                argument.keyword.is_none()
+                    && argument.expansion
+                        == CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+            })
+            .count()
+    }
+
     /// Construct a direct argument when structured lowering established that
     /// the source is not a spread and identified its argument domain.
     pub fn direct(value: ValueId, domain: ArgumentDomain) -> Self {
@@ -6383,6 +6399,35 @@ impl ProcedureSemanticsParts {
                 invalidations.saturating_add(alternate.parts.pointer_invalidations.len());
         }
         (headers, invalidations)
+    }
+
+    /// Conservatively rounded heap bytes of separately boxed headers and
+    /// cleanup-chain indexes retained by live parts, excluding the outer
+    /// inline `ProcedureSemanticsParts` header owned by a `Vec`.
+    #[doc(hidden)]
+    pub fn nested_heap_header_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::conservative_heap_bytes;
+        let mut bytes = self.cleanup_chains.index_retained_bytes();
+        #[cfg(feature = "test-support")]
+        if let Some(witness) = &self.census_sealed_reachability {
+            bytes = bytes.saturating_add(conservative_heap_bytes(std::mem::size_of_val(
+                witness.as_ref(),
+            )));
+        }
+        if let Some(alternate) = &self.candidate_alternate {
+            bytes = bytes
+                .saturating_add(conservative_heap_bytes(std::mem::size_of::<
+                    CandidateMacroAlternateParts,
+                >()))
+                .saturating_add(alternate.parts.cleanup_chains.index_retained_bytes());
+            #[cfg(feature = "test-support")]
+            if let Some(witness) = &alternate.parts.census_sealed_reachability {
+                bytes = bytes.saturating_add(conservative_heap_bytes(std::mem::size_of_val(
+                    witness.as_ref(),
+                )));
+            }
+        }
+        bytes
     }
 
     /// Split a completed demand reconstruction into a shared native base

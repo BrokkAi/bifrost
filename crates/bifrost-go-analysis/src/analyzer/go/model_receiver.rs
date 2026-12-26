@@ -2,7 +2,7 @@
 //! outgoing, and semantic dispatch. This adapter never infers a receiver.
 use crate::analyzer::go::GoAnalyzer;
 use crate::analyzer::usages::get_definition::go::{
-    AnalyzerGoDefinitionProvider, go_selected_receiver_argument_shape,
+    AnalyzerGoDefinitionProvider, GoDefinitionProvider, GoWorkspacePackageStatus,
     go_selected_receiver_argument_shape_for_call,
 };
 use brokk_bifrost_analysis::analyzer::QueryScope;
@@ -10,13 +10,18 @@ use brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery;
 use brokk_bifrost_analysis::analyzer::semantic::{
     DeferredMemberSelection, MemberReceiverPreparation, ResolverOwnedExternalCalleeIdentity,
 };
+use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayRead;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::ProjectedNativeModelMemberSelection;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::{
     DefinitionLookupDiagnostic, DefinitionLookupOutcome, DefinitionLookupStatus,
-    ExactExternalCallProof,
+    ExactExternalCallProof, PARTIAL_IMPORT_BOUNDARY_DIAGNOSTIC,
 };
 use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, Language, resolve_analyzer};
+use brokk_bifrost_core::analyzer::structural::adapter_helpers::qualified_chain_top_with_scope;
+use brokk_bifrost_core::analyzer::tree_walk::parent_if_field;
 use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+use brokk_bifrost_go::declarations::go_model_type_name_parts;
+use brokk_bifrost_resolution::resolution::named_reasons::GO_EXTERNAL_MEMBER_UNPROVIDED;
 
 pub(crate) struct GoSelectedModelReceiverCall {
     pub outcome: DefinitionLookupOutcome,
@@ -105,6 +110,32 @@ pub(crate) fn go_selected_model_receiver_call_at_call(
         .selected_candidate()
         .into_iter()
         .collect::<Vec<_>>();
+    if let Some(canonical) = undeclared_callee(query, selection, session) {
+        result.outcome.status = DefinitionLookupStatus::UnresolvableImportBoundary;
+        result
+            .outcome
+            .reference
+            .as_mut()
+            .expect("selected site")
+            .text = canonical.clone();
+        result.reasons.push(GO_EXTERNAL_MEMBER_UNPROVIDED.into());
+        // Naming the callee does not say that its package was searched.
+        result.outcome.diagnostics.push(DefinitionLookupDiagnostic {
+            claim: None,
+            kind: PARTIAL_IMPORT_BOUNDARY_DIAGNOSTIC.into(),
+            message: format!(
+                "no active declaration provider describes the receiver of `{canonical}`"
+            ),
+        });
+        // No declaration can check a spread or unknown argument list.
+        if let Some((count, false)) = receiver_argument_shape(query, session, call_node) {
+            let count = u32::try_from(count).expect("bounded Go call arity fits u32");
+            result.proof = Some(ExactExternalCallProof::go_receiver_candidate(
+                canonical, count,
+            ));
+        }
+        return GoModelReceiverSelection::Handled(Box::new(result));
+    }
     let [candidate] = candidates.as_slice() else {
         result
             .reasons
@@ -138,41 +169,7 @@ pub(crate) fn go_selected_model_receiver_call_at_call(
             .receiver_pointer_depth
             .is_none_or(|hint| hint == pointer);
     let matches_member = descriptor.member.as_ref() == candidate.declaration.name;
-    let shape = query.tree.and_then(|tree| {
-        let selector =
-            brokk_bifrost_go::references::go_selector_descriptor(tree.root_node(), query.site)?;
-        let member = selector.focused_node();
-        let callable = member.parent()?;
-        if callable.kind() != "selector_expression" {
-            return None;
-        }
-        let go = resolve_analyzer::<GoAnalyzer>(query.analyzer)?;
-        let scope = AnalyzerQueryScope::new(query.analyzer);
-        let support = AnalyzerGoDefinitionProvider::bounded(
-            go,
-            session,
-            query.analyzer.semantic_model_overlay_read().published(),
-        );
-        if let Some(call) = call_node {
-            go_selected_receiver_argument_shape_for_call(
-                &support,
-                scope.token(),
-                go,
-                query.file,
-                query.source,
-                call,
-            )
-        } else {
-            go_selected_receiver_argument_shape(
-                &support,
-                scope.token(),
-                go,
-                query.file,
-                query.source,
-                callable,
-            )
-        }
-    });
+    let shape = receiver_argument_shape(query, session, call_node);
     let applicable_shape = shape.filter(|(count, spread)| {
         let Some(signature) = candidate.declaration.structured_signature.as_ref() else {
             return false;
@@ -289,6 +286,91 @@ pub(crate) fn go_selected_model_receiver_call_at_call(
         });
     }
     GoModelReceiverSelection::Handled(Box::new(result))
+}
+
+/// Argument count and spread of the call that invokes the selected member, or
+/// `None` when no call does or its argument list did not parse.
+fn receiver_argument_shape(
+    query: BoundedReceiverQuery<'_>,
+    session: &ResolutionSession,
+    call_node: Option<tree_sitter::Node<'_>>,
+) -> Option<(usize, bool)> {
+    let call = match call_node {
+        Some(call) => call,
+        None => {
+            let member = selected_member(query, session)?;
+            // `(f.Close)()` calls the same member as `f.Close()`.
+            let function = qualified_chain_top_with_scope(
+                member.parent()?,
+                &[("parenthesized_expression", None)],
+                || session.scope_step(),
+            )?;
+            parent_if_field(function, "call_expression", "function")?
+        }
+    };
+    if call.child_by_field_name("arguments")?.has_error() {
+        return None;
+    }
+    let go = resolve_analyzer::<GoAnalyzer>(query.analyzer)?;
+    let scope = AnalyzerQueryScope::new(query.analyzer);
+    let support = AnalyzerGoDefinitionProvider::bounded(
+        go,
+        session,
+        query.analyzer.semantic_model_overlay_read().published(),
+    );
+    go_selected_receiver_argument_shape_for_call(
+        &support,
+        scope.token(),
+        go,
+        query.file,
+        query.source,
+        call,
+    )
+}
+
+/// The member name that the query selects from a receiver expression.
+fn selected_member<'tree>(
+    query: BoundedReceiverQuery<'tree>,
+    session: &ResolutionSession,
+) -> Option<tree_sitter::Node<'tree>> {
+    let selector = brokk_bifrost_go::references::go_selector_descriptor_with_scope(
+        query.tree?.root_node(),
+        query.site,
+        || session.scope_step(),
+    )?;
+    let member = *selector
+        .members
+        .get(selector.focus_segment.checked_sub(1)?)?;
+    parent_if_field(member, "selector_expression", "field").map(|_| member)
+}
+
+/// The external callee named by a receiver whose written type no selected
+/// provider declares. The name proves neither the type nor the member. The
+/// package is external only when the workspace is known not to contain it.
+pub(super) fn undeclared_callee(
+    query: BoundedReceiverQuery<'_>,
+    selection: &ProjectedNativeModelMemberSelection,
+    session: &ResolutionSession,
+) -> Option<String> {
+    let owner = selection
+        .undeclared_owner
+        .as_ref()
+        .filter(|_| selection.candidates.is_empty() && selection.native_target_count == 0)?;
+    let member = selected_member(query, session)?;
+    let (package, _) = go_model_type_name_parts(&owner.owner_fqn)
+        .expect("an undeclared Go owner is its import path and type name");
+    let go = resolve_analyzer::<GoAnalyzer>(query.analyzer)?;
+    // Packs that are pending or unavailable may still declare the type.
+    let models = match query.analyzer.semantic_model_overlay_read() {
+        SemanticModelOverlayRead::Published(models) => Some(models),
+        SemanticModelOverlayRead::NotSelected => None,
+        SemanticModelOverlayRead::Pending(_) | SemanticModelOverlayRead::Unavailable(_) => {
+            return None;
+        }
+    };
+    let support = AnalyzerGoDefinitionProvider::bounded(go, session, models);
+    (support.workspace_package_status(package) == GoWorkspacePackageStatus::Absent)
+        .then(|| format!("{}.{}", owner.owner_fqn, &query.source[member.byte_range()]))
 }
 
 /// Static membership shares the native receiver operation with modeled calls;

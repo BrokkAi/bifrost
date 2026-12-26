@@ -17,6 +17,43 @@ pub enum SelectedInverseFailure {
     StoreError(String),
 }
 
+#[doc(hidden)]
+pub enum SelectedReverseStoreFailure {
+    Cancelled,
+    StoreError(String),
+}
+
+/// Some reverse queries bypass SelectedRead. Record the typed cause before
+/// projecting it into a language diagnostic so the consuming unit cannot replay it.
+#[doc(hidden)]
+pub fn record_selected_reverse_store_error(
+    error: &brokk_bifrost_core::analyzer::store_error::StoreError,
+    cancellation: &CancellationToken,
+) -> SelectedReverseStoreFailure {
+    use crate::analyzer::QueryReadIncomplete;
+    use crate::analyzer::i_analyzer::record_current_query_incomplete;
+
+    if error.is_cancelled() || cancellation.is_cancelled() {
+        record_current_query_incomplete(QueryReadIncomplete::Cancelled);
+        SelectedReverseStoreFailure::Cancelled
+    } else {
+        record_current_query_incomplete(QueryReadIncomplete::StoreFailure(error.clone()));
+        SelectedReverseStoreFailure::StoreError(error.to_string())
+    }
+}
+
+impl SelectedInverseFailure {
+    pub fn from_store_error(
+        error: &brokk_bifrost_core::analyzer::store_error::StoreError,
+        cancellation: &CancellationToken,
+    ) -> Self {
+        match record_selected_reverse_store_error(error, cancellation) {
+            SelectedReverseStoreFailure::Cancelled => Self::Cancelled,
+            SelectedReverseStoreFailure::StoreError(detail) => Self::StoreError(detail),
+        }
+    }
+}
+
 impl From<SelectedInverseFailure> for SelectedInverseIndexOutcome {
     fn from(failure: SelectedInverseFailure) -> Self {
         match failure {
@@ -152,6 +189,83 @@ mod tests {
     use super::*;
 
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::analyzer::i_analyzer::QueryReadReceipt;
+    use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer, QueryReadIncomplete, ReadLedger};
+    use brokk_bifrost_core::analyzer::store_error::StoreError;
+    use std::sync::Arc;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22903: selected reverse errors escaped their consuming read ledger"
+    )]
+    fn reverse_failure_follows_the_consumed_receipt() {
+        let analyzer = MultiAnalyzer::default();
+        let ledger = Arc::new(ReadLedger::new());
+        let scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+        let error = StoreError::new("raw reverse query");
+        let capture = |error: &StoreError| {
+            QueryReadReceipt::capture_deferred(&analyzer, || {
+                SelectedInverseFailure::from_store_error(error, &CancellationToken::new())
+            })
+        };
+        drop(capture(&StoreError::new("discarded")));
+        let (outcome, receipt) = capture(&error);
+        assert!(matches!(outcome, SelectedInverseFailure::StoreError(s) if s == error.to_string()));
+        assert!(scope.recorded_store_errors().is_empty());
+        assert!(!ledger.store_failed());
+        receipt.replay(&analyzer);
+        assert_eq!(scope.store_error(), Some(error));
+        assert_eq!(scope.recorded_store_errors().len(), 1);
+        assert!(ledger.store_failed());
+        assert!(ledger.reuse_refused());
+        assert!(ledger.publishable_keys().is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22903: raw and already-recorded reverse failures share an error boundary"
+    )]
+    fn reverse_failure_preserves_existing_error_identities() {
+        let analyzer = MultiAnalyzer::default();
+        let scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::new(ReadLedger::new()));
+        let error = StoreError::new("selected read");
+        analyzer.record_query_failure(StoreError::new("earlier failure"));
+        analyzer.record_query_failure(error.clone());
+        let before = scope.recorded_store_errors();
+        record_selected_reverse_store_error(&error, &CancellationToken::new());
+        let after = scope.recorded_store_errors();
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[0].id(), before[0].id());
+        assert_eq!(after[1].id(), before[1].id());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22903: selected reverse errors could hide typed cancellation"
+    )]
+    fn reverse_cancellation_never_records_a_store_error() {
+        let analyzer = MultiAnalyzer::default();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        for (error, token) in [
+            (StoreError::cancelled("stopped"), CancellationToken::new()),
+            (StoreError::new("interrupted"), cancelled),
+        ] {
+            let ledger = Arc::new(ReadLedger::new());
+            let scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+            assert!(matches!(
+                SelectedInverseFailure::from_store_error(&error, &token),
+                SelectedInverseFailure::Cancelled
+            ));
+            assert!(matches!(
+                scope.read_completion(),
+                Err(QueryReadIncomplete::Cancelled)
+            ));
+            assert!(scope.recorded_store_errors().is_empty());
+            assert!(!ledger.store_failed());
+        }
+    }
 
     const ANSWERS: u8 = 0;
     const FAILS_CANCELLED: u8 = 1;

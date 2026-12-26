@@ -646,8 +646,8 @@ fn embedded_forest_refuses_format_parser_scratch_and_releases_prior_charges() {
 use brokk_bifrost_core::analyzer::model::AmbientUseRole;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     CalleeSpineStep, attach_operator_role, attach_role_with_derived_name, attach_terminal_callee,
-    field_name_in_parent, first_named_child, is_field_of, nearest_ancestor, node_range,
-    terminal_callee_leaf,
+    field_name_in_parent, first_named_child, first_non_extra_named_child, is_field_of,
+    nearest_ancestor, node_range, terminal_callee_leaf,
 };
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     linear_chain_tokens, qualified_path_chain_root, spelled_generic_arity,
@@ -660,7 +660,7 @@ use brokk_bifrost_core::analyzer::structural::edges::{
     DEEP_REFERENCE_EDGE_SUPPORT, ReferenceEdgeSupport,
 };
 use brokk_bifrost_core::analyzer::structural::facts::Span;
-use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+use brokk_bifrost_core::analyzer::structural::kinds::{KindRoleSupport, NormalizedKind, Role};
 use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, NO_MATERIALIZATION_SUPPORT,
 };
@@ -679,7 +679,7 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    LoopChildFrequency, RoleSink, StructuralSpec,
+    KindRoleCapabilityTable, LoopChildFrequency, RoleSink, StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::{Language, Range};
 use tree_sitter::Node;
@@ -890,6 +890,119 @@ fn rust_modeled_sink_macro_layout(
     (layout.owner != "log.__private_api").then_some(layout)
 }
 
+const RUST_KIND_ROLE_CAPABILITIES: KindRoleCapabilityTable = KindRoleCapabilityTable::new(&[
+    (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Receiver, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Arg, KindRoleSupport::Total),
+    (
+        NormalizedKind::Call,
+        Role::TypeArguments,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ConcurrentSpawn,
+        Role::Callee,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ConcurrentSpawn,
+        Role::Receiver,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ConcurrentSpawn,
+        Role::Arg,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ConcurrentSpawn,
+        Role::TypeArguments,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Decorator, Role::Arg, KindRoleSupport::Total),
+    (
+        NormalizedKind::Decorator,
+        Role::Kwarg,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Declaration,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Function,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Method,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Parameter,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Lambda,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Class,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Module,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Import,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Object,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Field,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Import, Role::Module, KindRoleSupport::Total),
+    (
+        NormalizedKind::ForLoop,
+        Role::Iterable,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::CollectionLiteral,
+        Role::Element,
+        KindRoleSupport::EmittedWithoutCoverage,
+    ),
+]);
+
 pub const RUST_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     ("line_comment", NormalizedKind::Comment),
     ("block_comment", NormalizedKind::Comment),
@@ -981,14 +1094,8 @@ pub fn rust_block_tail_expression(block: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// Remove transparent receiver parentheses without descending recursively.
-pub fn rust_receiver_operand(mut node: Node<'_>) -> Node<'_> {
-    while node.kind() == "parenthesized_expression" {
-        let Some(operand) = node.named_child(0) else {
-            return node;
-        };
-        node = operand;
-    }
-    node
+pub fn rust_receiver_operand(node: Node<'_>) -> Node<'_> {
+    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(node)
 }
 
 // Attribute wrappers carry syntax ownership but are not separate semantic
@@ -1002,14 +1109,22 @@ fn attach_rust_role<'tree>(
     attach_role_with_derived_name(sink, role, unwrap_attributes(target), name_of);
 }
 
+fn rust_parenthesized_expression_child(node: Node<'_>) -> Option<Node<'_>> {
+    brokk_bifrost_core::analyzer::tree_walk::single_named_child_matching(node, |child| {
+        !child.is_extra()
+    })
+}
+
 /// Grammar steps for the shared call-callee spine. A value expression has no step.
 pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
-    use CalleeSpineStep::{Field, Name};
+    use CalleeSpineStep::{Field, Name, Operand};
     match kind {
         "identifier" | "field_identifier" | "type_identifier" => Some(Name),
         "field_expression" => Some(Field("field")),
         "scoped_identifier" | "scoped_type_identifier" => Some(Field("name")),
         "generic_function" => Some(Field("function")),
+        "parenthesized_expression" => Some(Operand(rust_parenthesized_expression_child)),
+        "expression_with_attribute" => Some(Operand(crate::syntax::attribute_payload)),
         _ => None,
     }
 }
@@ -1099,8 +1214,8 @@ pub fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree
             "generic_function" => current = current.child_by_field_name("function")?,
             "field_expression" => current = current.child_by_field_name("field")?,
             "call_expression" => current = current.child_by_field_name("function")?,
-            "mut_pattern" | "ref_pattern" => current = first_named_child(current)?,
-            "parenthesized_expression" => current = first_named_child(current)?,
+            "mut_pattern" | "ref_pattern" => current = first_non_extra_named_child(current)?,
+            "parenthesized_expression" => current = first_non_extra_named_child(current)?,
             _ => return None,
         }
     }
@@ -1122,24 +1237,12 @@ fn attach_scoped_receiver(sink: &mut RoleSink<'_>, function: Node<'_>) {
 /// source-text parser or recursive Rust calls.
 fn attach_call_type_arguments(sink: &mut RoleSink<'_>, function: Node<'_>) {
     let mut pending = vec![function];
+    let mut groups = Vec::new();
     while let Some(node) = pending.pop() {
         match node.kind() {
             "generic_function" | "generic_type" => {
                 if let Some(arguments) = node.child_by_field_name("type_arguments") {
-                    for index in 0..arguments.named_child_count() {
-                        if !sink.should_continue() {
-                            return;
-                        }
-                        let Some(argument) = arguments.named_child(index) else {
-                            continue;
-                        };
-                        let argument = unwrap_attributes(argument);
-                        sink.role_maybe_named(
-                            Role::TypeArguments,
-                            argument,
-                            expression_name_node(argument),
-                        );
-                    }
+                    groups.push(arguments);
                 }
                 let field = if node.kind() == "generic_function" {
                     "function"
@@ -1155,7 +1258,40 @@ fn attach_call_type_arguments(sink: &mut RoleSink<'_>, function: Node<'_>) {
                     pending.push(path);
                 }
             }
+            "bracketed_type" => {
+                if let Some(inner) = first_non_extra_named_child(node) {
+                    pending.push(inner);
+                }
+            }
+            "qualified_type" => {
+                if let Some(inner) = node.child_by_field_name("type") {
+                    pending.push(inner);
+                }
+                if let Some(alias) = node.child_by_field_name("alias") {
+                    pending.push(alias);
+                }
+            }
             _ => {}
+        }
+    }
+    groups.sort_by_key(|node| node.start_byte());
+    for arguments in groups {
+        for index in 0..arguments.named_child_count() {
+            if !sink.should_continue() {
+                return;
+            }
+            let Some(argument) = arguments
+                .named_child(index)
+                .filter(|child| !child.is_extra())
+            else {
+                continue;
+            };
+            let argument = unwrap_attributes(argument);
+            sink.role_maybe_named(
+                Role::TypeArguments,
+                argument,
+                expression_name_node(argument),
+            );
         }
     }
 }
@@ -1218,8 +1354,11 @@ fn is_numeric_literal_node(node: Node<'_>) -> bool {
 
 fn is_negative_numeric_unary(node: Node<'_>) -> bool {
     node.kind() == "unary_expression"
-        && node.child(0).is_some_and(|operator| operator.kind() == "-")
-        && first_named_child(node).is_some_and(is_numeric_literal_node)
+        && node
+            .children(&mut node.walk())
+            .find(|child| !child.is_extra())
+            .is_some_and(|operator| operator.kind() == "-")
+        && first_non_extra_named_child(node).is_some_and(is_numeric_literal_node)
 }
 
 fn is_inside_negative_numeric_wrapper(node: Node<'_>) -> bool {
@@ -1333,8 +1472,30 @@ fn is_inside_derive_attribute(node: Node<'_>, source: &str) -> bool {
 /// configure the enclosing module rather than the item.
 fn attach_outer_attribute_decorators(sink: &mut RoleSink<'_>, item: Node<'_>) {
     for attribute_item in outer_attributes(item) {
-        if let Some(attribute) = first_named_child(attribute_item) {
-            attach_rust_role(sink, Role::Decorator, attribute, first_named_child);
+        if let Some(attribute) = first_non_extra_named_child(attribute_item) {
+            attach_rust_role(
+                sink,
+                Role::Decorator,
+                attribute,
+                first_non_extra_named_child,
+            );
+        }
+    }
+}
+
+fn attach_inner_attribute_decorators(sink: &mut RoleSink<'_>, container: Node<'_>) {
+    let mut cursor = container.walk();
+    for child in container.named_children(&mut cursor) {
+        if child.kind() != "inner_attribute_item" {
+            continue;
+        }
+        if let Some(attribute) = first_non_extra_named_child(child) {
+            attach_rust_role(
+                sink,
+                Role::Decorator,
+                attribute,
+                first_non_extra_named_child,
+            );
         }
     }
 }
@@ -3113,6 +3274,10 @@ impl StructuralSpec for RustStructuralSpec {
         }
     }
 
+    fn kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        Some(&RUST_KIND_ROLE_CAPABILITIES)
+    }
+
     fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
         &[(NormalizedKind::Assignment, Role::Operator)]
     }
@@ -3584,16 +3749,31 @@ impl StructuralSpec for RustStructuralSpec {
                         }
                     }
                 } else if let Some(function) = node.child_by_field_name("function") {
+                    // Transparently unwrap parenthesized path/generic targets such
+                    // as `(foo::bar)()` or `(foo::<T>)()`, while preserving the
+                    // syntax distinction between `value.field()` and `(value.field)()`.
+                    let target_for_path = {
+                        let unwrapped = rust_receiver_operand(function);
+                        if matches!(
+                            call_function_target(unwrapped).kind(),
+                            "identifier" | "scoped_identifier" | "scoped_type_identifier"
+                        ) || unwrapped.kind() == "generic_function"
+                        {
+                            unwrapped
+                        } else {
+                            function
+                        }
+                    };
                     attach_terminal_callee(
                         sink,
-                        function,
-                        terminal_callee_leaf(function, callee_spine_step),
+                        target_for_path,
+                        terminal_callee_leaf(target_for_path, callee_spine_step),
                     );
-                    attach_call_type_arguments(sink, function);
+                    attach_call_type_arguments(sink, target_for_path);
                     if let Some((receiver, _member)) = rust_method_call_parts(function) {
                         attach_rust_role(sink, Role::Receiver, receiver, expression_name_node);
                     }
-                    attach_scoped_receiver(sink, call_function_target(function));
+                    attach_scoped_receiver(sink, call_function_target(target_for_path));
                 }
                 if node.kind() != "macro_invocation"
                     && let Some(arguments) = node.child_by_field_name("arguments")
@@ -3631,11 +3811,20 @@ impl StructuralSpec for RustStructuralSpec {
                     sink.set_name(name);
                 }
                 attach_outer_attribute_decorators(sink, node);
+                if matches!(node.kind(), "mod_item" | "function_item" | "trait_item")
+                    && let Some(body) = node.child_by_field_name("body")
+                {
+                    attach_inner_attribute_decorators(sink, body);
+                }
             }
             NormalizedKind::Parameter => {
                 if let Some(name) = rust_parameter_label_node(node) {
                     sink.set_name(name);
                 }
+                attach_outer_attribute_decorators(sink, node);
+            }
+            NormalizedKind::Lambda => {
+                attach_outer_attribute_decorators(sink, node);
             }
             NormalizedKind::Assignment => match node.kind() {
                 "const_item" | "static_item" => {
@@ -5496,6 +5685,23 @@ mod callee_role_grammar_boundary {
                 }
             }
             pending.extend(node.named_children(&mut node.walk()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod kind_role_table_invariants {
+    use super::*;
+
+    #[test]
+    fn declared_pairs_are_reachable_valid_and_well_typed() {
+        for spec in [&RUST_STRUCTURAL_SPEC as &dyn StructuralSpec] {
+            let table = spec.kind_role_capabilities().expect("adapter opted in");
+            for &(kind, role, support) in table.entries() {
+                assert!(spec.emits_kind(kind), "{:?} {:?}", kind, role);
+                assert!(role.valid_for(kind), "{:?} {:?}", kind, role);
+                assert!(support.valid_for_role(role), "{:?} {:?}", kind, role);
+            }
         }
     }
 }

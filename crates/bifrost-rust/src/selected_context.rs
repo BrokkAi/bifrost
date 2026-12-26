@@ -1286,6 +1286,86 @@ fn cargo_automatic_target_enabled(
     )
 }
 
+/// Conservative proof of the inferred target layouts a selected manifest may own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RustPackageInferredLayoutPolicy {
+    pub is_proven_virtual_workspace: bool,
+    pub auto_bins: bool,
+    pub auto_examples: bool,
+    pub auto_tests: bool,
+    pub auto_benches: bool,
+}
+
+impl Default for RustPackageInferredLayoutPolicy {
+    fn default() -> Self {
+        Self {
+            is_proven_virtual_workspace: false,
+            auto_bins: true,
+            auto_examples: true,
+            auto_tests: true,
+            auto_benches: true,
+        }
+    }
+}
+
+/// Unknown manifests and unresolved defaults retain all possible layouts.
+pub fn rust_package_inferred_layout_policy(
+    manifest_path: &Path,
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+) -> RustPackageInferredLayoutPolicy {
+    let Some(mount) = manifests.get(manifest_path) else {
+        return RustPackageInferredLayoutPolicy::default();
+    };
+    let Some(package) = mount.facts.package.as_ref() else {
+        if mount.document().get("package").is_none()
+            && mount
+                .document()
+                .get("workspace")
+                .is_some_and(toml::Value::is_table)
+        {
+            return RustPackageInferredLayoutPolicy {
+                is_proven_virtual_workspace: true,
+                auto_bins: false,
+                auto_examples: false,
+                auto_tests: false,
+                auto_benches: false,
+            };
+        }
+        return RustPackageInferredLayoutPolicy::default();
+    };
+    if !package.target_configuration_gaps.is_empty() {
+        return RustPackageInferredLayoutPolicy::default();
+    }
+    let edition = match effective_cargo_edition(manifest_path, manifests, &mut |_| true) {
+        Ok(RustSelectedBuildOutcome::Ready(edition)) => Some(edition),
+        _ => None,
+    };
+    let automatic = &package.automatic_targets;
+    let enabled = |key: &str, explicit: Option<bool>| {
+        if let Some(value) = explicit {
+            return value;
+        }
+        if mount
+            .document()
+            .get("package")
+            .and_then(|value| value.get(key))
+            .is_some()
+        {
+            return true;
+        }
+        edition.is_none_or(|edition| {
+            cargo_automatic_target_enabled(None, edition, automatic.has_explicit_target)
+        })
+    };
+    RustPackageInferredLayoutPolicy {
+        is_proven_virtual_workspace: false,
+        auto_bins: enabled("autobins", automatic.binaries),
+        auto_examples: enabled("autoexamples", automatic.examples),
+        auto_tests: enabled("autotests", automatic.tests),
+        auto_benches: enabled("autobenches", automatic.benches),
+    }
+}
+
 /// A package's library is `src/lib.rs` in every edition, whatever else the
 /// manifest declares, unless `[lib]` names another path or `autolib = false`.
 ///
@@ -3461,5 +3541,69 @@ mod tests {
             .err()
             .expect("stale dependency manifest facts must fail input preparation");
         assert!(error.contains("engine/Cargo.toml"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod inferred_layout_policy_tests {
+    use super::*;
+
+    fn policy(text: &str, workspace: Option<&str>) -> RustPackageInferredLayoutPolicy {
+        let path = PathBuf::from("pkg/Cargo.toml");
+        let mount = RustSelectedManifestMount::from_source(&path, text).unwrap();
+        let mut manifests = BTreeMap::from([(path.clone(), mount)]);
+        if let Some(source) = workspace {
+            let root = PathBuf::from("Cargo.toml");
+            manifests.insert(
+                root.clone(),
+                RustSelectedManifestMount::from_source(root, source).unwrap(),
+            );
+        }
+        rust_package_inferred_layout_policy(&path, &manifests)
+    }
+
+    #[test]
+    fn inferred_layout_policy_respects_flags_and_edition() {
+        let open = RustPackageInferredLayoutPolicy::default();
+        let virtual_policy = policy("[workspace]\n", None);
+        assert!(virtual_policy.is_proven_virtual_workspace);
+        assert!(!virtual_policy.auto_bins && !virtual_policy.auto_examples);
+        assert!(!virtual_policy.auto_tests && !virtual_policy.auto_benches);
+        assert_eq!(policy("[workspace]\n[package]\n", None), open);
+        assert_eq!(policy("[package]\nname='x'\n", None), open);
+        let flags = policy(
+            "[package]\nname='x'\nedition='2021'\nautobins=false\nautoexamples=true\n\
+             autotests=false\nautobenches=false\n",
+            None,
+        );
+        assert!(
+            !flags.auto_bins && flags.auto_examples && !flags.auto_tests && !flags.auto_benches
+        );
+        assert!(policy("[package]\nname='x'\nautobins='yes'\n", None).auto_bins);
+        assert!(
+            policy(
+                "[package]\nname='x'\nautobins=false\n[[bin]]\nname='bad'\npath=123\n",
+                None,
+            )
+            .auto_bins
+        );
+        let legacy = "[package]\nname='x'\nedition='2015'\n[[bin]]\nname='x'\n";
+        let legacy_policy = policy(legacy, None);
+        assert!(!legacy_policy.auto_bins && !legacy_policy.auto_examples);
+        assert!(!legacy_policy.auto_tests && !legacy_policy.auto_benches);
+        assert_eq!(policy("[package]\nname='x'\nedition='2021'\n", None), open);
+        let inherited = "[package]\nname='x'\nedition.workspace=true\n[[bin]]\nname='x'\n";
+        assert!(
+            !policy(
+                inherited,
+                Some("[workspace]\nmembers=['pkg']\n[workspace.package]\nedition='2015'\n")
+            )
+            .auto_bins
+        );
+        assert_eq!(policy(inherited, None), open);
+        assert_eq!(
+            rust_package_inferred_layout_policy(Path::new("missing"), &BTreeMap::new()),
+            open
+        );
     }
 }

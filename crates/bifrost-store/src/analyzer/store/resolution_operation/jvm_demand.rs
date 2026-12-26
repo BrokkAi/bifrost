@@ -35,6 +35,13 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     BindingProjectionKind, ResolutionGapKind, ResolutionRootImportKind, ResolutionSiteId,
 };
 
+/// The identity of a test cancellation token to cancel when a prepared
+/// provider frame is about to read its lookup recipe; 0 means unarmed.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub static CANCEL_AT_PROVIDER_FRAME_LOOKUP_FOR_TEST: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 fn register_scoped_gap_identities(
     mut context: SelectedResolutionContextSet,
     gaps: &[JvmImportContextGap],
@@ -4709,19 +4716,30 @@ impl<'store, 'input> super::demand_closure::DemandRules for JvmRules<'_, 'store,
         let mut positioned_completion = ResolutionCompletion::Complete;
         let mut absence_closed = true;
         let source = &self.sources[&frame.endpoint];
-        let lookup = self
-            .state
-            .operation
-            .jvm_lookup_recipes(
-                self.state
-                    .operation
-                    .mount_table()
-                    .mount_by_ordinal(source.mount)?
-                    .fragment(),
-                [source.lookup],
-                self.state.cancellation,
-            )?
-            .expect("a prepared provider frame has its lookup");
+        #[cfg(any(test, feature = "test-support"))]
+        if CANCEL_AT_PROVIDER_FRAME_LOOKUP_FOR_TEST
+            .compare_exchange(
+                self.state.cancellation.identity(),
+                0,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            self.state.cancellation.cancel();
+        }
+        let Some(lookup) = self.state.operation.jvm_lookup_recipes(
+            self.state
+                .operation
+                .mount_table()
+                .mount_by_ordinal(source.mount)?
+                .fragment(),
+            [source.lookup],
+            self.state.cancellation,
+        )?
+        else {
+            return Ok(Read::Cancelled(cancelled_completion()));
+        };
         let terminal = lookup.first().expect("one provider lookup");
         let keeps_terminal = super::demand_closure::route_keeps_complete_terminal(
             None,

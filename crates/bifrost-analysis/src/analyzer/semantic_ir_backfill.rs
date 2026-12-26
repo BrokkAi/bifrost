@@ -404,7 +404,9 @@ fn flight_set_total(flight: &Flight, total: usize) {
         .total = total;
 }
 
-use super::backfill_flight::{finish as flight_finish, wait as flight_wait};
+use super::backfill_flight::{
+    finish as flight_finish, run_to_finish as flight_run, wait as flight_wait,
+};
 
 /// Wait out an in-process candidate build that owns the store writer before
 /// the flight retries its language ensure. This runs on the flight thread with
@@ -1349,7 +1351,7 @@ fn spawn_language_flight(
             // reads into that request's ledgers only. From an unattributed
             // caller it installs an empty ledger set, so no syntax read or
             // admission signal can leak into another policy's ledger.
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            flight_run(&thread_flight, "semantic IR ensure", || {
                 caller_context.run(|| {
                     let _attribution = attribution.install();
                     loop {
@@ -1375,21 +1377,7 @@ fn spawn_language_flight(
                         }
                     }
                 })
-            }));
-            let result = match result {
-                Ok(result) => result,
-                Err(payload) => {
-                    let message = payload
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| payload.downcast_ref::<&str>().copied())
-                        .unwrap_or("non-string panic payload");
-                    Err(StoreError::new(format!(
-                        "semantic IR ensure panicked: {message}"
-                    )))
-                }
-            };
-            flight_finish(&thread_flight, result);
+            });
         });
     if let Err(error) = result {
         flight_finish(
@@ -1809,8 +1797,11 @@ fn lower_item(
         if cancellation.is_cancelled() {
             return Lowered::Cancelled;
         }
-        let Some((oid, syntax)) = provider.semantic_syntax(file, max_source_bytes, cancellation)
-        else {
+        use brokk_bifrost_core::panic_report::{PanicSubject, attribute_panics};
+        let syntax = attribute_panics(PanicSubject::File(file), || {
+            provider.semantic_syntax(file, max_source_bytes, cancellation)
+        });
+        let Some((oid, syntax)) = syntax else {
             if cancellation.is_cancelled() {
                 return Lowered::Cancelled;
             }
@@ -1820,13 +1811,17 @@ fn lower_item(
             saw_stale = true;
             continue;
         }
-        return match store.prepare_semantic_ir_for_publication(
-            lowerer.lowerer(),
-            file,
-            &syntax,
-            &item.key,
-            cancellation,
-        ) {
+        let prepared = attribute_panics(PanicSubject::File(file), || {
+            panic_during_lowering_from_environment(file);
+            store.prepare_semantic_ir_for_publication(
+                lowerer.lowerer(),
+                file,
+                &syntax,
+                &item.key,
+                cancellation,
+            )
+        });
+        return match prepared {
             Ok(Some(rows)) => Lowered::Prepared(Box::new((item.witness, rows))),
             Ok(None) => {
                 if cancellation.is_cancelled() {
@@ -1844,6 +1839,26 @@ fn lower_item(
     } else {
         Lowered::Unavailable
     }
+}
+
+/// An injected lowering panic for a test that runs Bifrost as a process:
+/// `BIFROST_PANIC_DURING_SEMANTIC_IR_PATH` names the workspace-relative file.
+/// It exists only in a `test-support` build, like the parse-time hook
+/// `BIFROST_PANIC_DURING_ANALYSIS_PATH`. It must fire on a flight worker,
+/// because the propagation from there to the caller is what the test checks.
+fn panic_during_lowering_from_environment(file: &ProjectFile) {
+    #[cfg(feature = "test-support")]
+    {
+        static INJECTED_PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        let injected = INJECTED_PATH.get_or_init(|| {
+            std::env::var_os("BIFROST_PANIC_DURING_SEMANTIC_IR_PATH").map(PathBuf::from)
+        });
+        if injected.as_deref() == Some(file.rel_path()) {
+            panic!("injected lowering panic");
+        }
+    }
+    #[cfg(not(feature = "test-support"))]
+    let _ = file;
 }
 
 /// Refresh planner statistics whenever the ensure published rows. The refresh

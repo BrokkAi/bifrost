@@ -341,6 +341,13 @@ pub fn capture_external_discovery_reads<T>(f: impl FnOnce() -> T) -> (T, Externa
 #[derive(PartialEq, Eq, Hash)]
 enum ExternalDiscoveryReadDedupKey {
     AbsentFile(PathBuf),
+    ContainedAbsentFile(PathBuf, PathBuf, bool),
+    ContainedFile(
+        PathBuf,
+        PathBuf,
+        crate::analyzer::semantic::ids::StableDigest,
+        u64,
+    ),
     File(PathBuf, crate::analyzer::semantic::ids::StableDigest, u64),
     PathObservation(
         PathBuf,
@@ -356,6 +363,19 @@ enum ExternalDiscoveryReadDedupKey {
 impl ExternalDiscoveryReadDedupKey {
     fn from_read(read: &ExternalDiscoveryRead) -> Self {
         match read {
+            ExternalDiscoveryRead::ContainedAbsentFile {
+                root,
+                rel_path,
+                nofollow,
+                ..
+            } => Self::ContainedAbsentFile(root.clone(), rel_path.clone(), *nofollow),
+            ExternalDiscoveryRead::ContainedFile {
+                root,
+                rel_path,
+                content,
+                size,
+                ..
+            } => Self::ContainedFile(root.clone(), rel_path.clone(), *content, *size),
             ExternalDiscoveryRead::AbsentFile { absolute_path } => {
                 Self::AbsentFile(absolute_path.clone())
             }
@@ -878,8 +898,7 @@ pub fn read_bounded_declaration_file(
 
 /// Read a bounded workspace-relative declaration file from `project`.
 ///
-/// For live-disk projects (`host_external_context()` is `None`), preserves
-/// [`read_bounded_declaration_file`] behavior beneath `project.root()`.
+/// Live-disk reads are contained beneath `project.root()` and bounded on the open handle.
 /// For tree-backed projects, reads directly from the pinned tree via `Project`
 /// without touching ambient disk.
 #[doc(hidden)]
@@ -888,15 +907,53 @@ pub fn read_project_bounded_declaration_file(
     rel_path: &Path,
     max_bytes: u64,
 ) -> Result<Option<String>, String> {
-    if project.host_external_context().is_none() {
-        return read_bounded_declaration_file(&project.root().join(rel_path), max_bytes);
-    }
-    let result = match read_project_bounded_bytes_inner(project, rel_path, max_bytes)? {
-        None => Ok(None),
-        Some(bytes) => String::from_utf8(bytes)
+    let result = (|| {
+        if project.host_external_context().is_some() {
+            return match read_project_bounded_bytes_inner(project, rel_path, max_bytes)? {
+                None => Ok(None),
+                Some(bytes) => String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|error| format!("could not read declaration file: {error}")),
+            };
+        }
+        let root_path = project.root();
+        let root = brokk_bifrost_core::contained_read::ContainedRoot::open(root_path)
+            .map_err(|error| format!("could not inspect declaration file: {error}"))?;
+        let file = match root.open_file(rel_path) {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && brokk_bifrost_core::contained_read::refusal(&error).is_none()
+                    && !brokk_bifrost_core::contained_read::NonRegularFile::is(&error) =>
+            {
+                report_external_discovery_read(ExternalDiscoveryRead::contained_absent_file(
+                    root_path, rel_path, false,
+                ));
+                return Ok(None);
+            }
+            Err(error) => return Err(format!("could not inspect declaration file: {error}")),
+        };
+        let metadata = file
+            .metadata()
+            .map_err(|error| format!("could not inspect declaration file: {error}"))?;
+        if metadata.len() > max_bytes {
+            return Err(format!(
+                "declaration file is not a regular file within {max_bytes} bytes"
+            ));
+        }
+        let bytes = read_bounded_bytes(file, max_bytes).map_err(|error| match error {
+            BoundedReadError::LimitExceeded => {
+                format!("declaration file is not a regular file within {max_bytes} bytes")
+            }
+            BoundedReadError::Io(error) => format!("could not read declaration file: {error}"),
+        })?;
+        report_external_discovery_read(ExternalDiscoveryRead::contained_file(
+            root_path, rel_path, &bytes,
+        ));
+        String::from_utf8(bytes)
             .map(Some)
-            .map_err(|error| format!("could not read declaration file: {error}")),
-    };
+            .map_err(|error| format!("could not read declaration file: {error}"))
+    })();
     if result.is_err() {
         refuse_external_discovery_reads();
     }
@@ -983,6 +1040,44 @@ pub fn select_dependency_input_snapshots(
     limits: &DependencyPackLimits,
     cancellation: Option<&CancellationToken>,
     diagnostics: &mut crate::analyzer::semantic_model::BoundedDependencyDiagnostics,
+) -> (
+    Vec<(
+        brokk_bifrost_core::analyzer::model::ProjectFile,
+        brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot,
+    )>,
+    u64,
+    bool,
+) {
+    select_dependency_input_snapshots_with_path_limits(
+        project,
+        ecosystem,
+        code_prefix,
+        dir_may_contain,
+        is_input,
+        limits,
+        cancellation,
+        diagnostics,
+        |_| None,
+        |_, _| {},
+    )
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn select_dependency_input_snapshots_with_path_limits(
+    project: &dyn crate::analyzer::Project,
+    ecosystem: &str,
+    code_prefix: &str,
+    dir_may_contain: impl Fn(&Path) -> bool,
+    is_input: impl Fn(&Path) -> bool,
+    limits: &DependencyPackLimits,
+    cancellation: Option<&CancellationToken>,
+    diagnostics: &mut crate::analyzer::semantic_model::BoundedDependencyDiagnostics,
+    path_max_bytes: impl Fn(&Path) -> Option<u64>,
+    mut on_path_cap_rejected: impl FnMut(
+        &brokk_bifrost_core::analyzer::model::ProjectFile,
+        &mut crate::analyzer::semantic_model::BoundedDependencyDiagnostics,
+    ),
 ) -> (
     Vec<(
         brokk_bifrost_core::analyzer::model::ProjectFile,
@@ -1081,10 +1176,8 @@ pub fn select_dependency_input_snapshots(
             break;
         }
         let remaining = limits.max_total_artifact_bytes.saturating_sub(bytes);
-        let cap = remaining
-            .min(limits.producer.max_artifact_bytes)
-            .min(usize::MAX as u64) as usize;
-        if cap == 0 {
+        let discovery_cap = remaining.min(limits.producer.max_artifact_bytes);
+        if discovery_cap == 0 {
             diagnostics.push(dependency_diagnostic(
                 "limit.total_artifact_bytes",
                 Some(file.rel_path()),
@@ -1092,10 +1185,15 @@ pub fn select_dependency_input_snapshots(
             ));
             break;
         }
-        match project.read_source_snapshot_limited(file, cap) {
+        let path_cap = path_max_bytes(file.rel_path());
+        let cap = path_cap.map_or(discovery_cap, |cap| cap.min(discovery_cap));
+        match project.read_source_snapshot_limited(file, cap.min(usize::MAX as u64) as usize) {
             Ok(Some(snapshot)) => {
                 bytes += snapshot.source().len() as u64;
                 selected.push((file.clone(), snapshot));
+            }
+            Ok(None) if path_cap.is_some_and(|cap| cap <= discovery_cap) => {
+                on_path_cap_rejected(file, diagnostics);
             }
             Ok(None) => diagnostics.push(dependency_diagnostic(
                 "limit.artifact_bytes",
@@ -1231,7 +1329,8 @@ mod tests {
         assert!(diagnostics.diagnostics.is_empty());
     }
 
-    #[cfg(unix)]
+    // APFS refuses a file name that is not valid UTF-8, so macOS cannot build this fixture.
+    #[cfg(target_os = "linux")]
     #[test]
     #[hardwon("#20912: admitted non-UTF-8 files were mistaken for omitted inputs")]
     fn dependency_snapshot_admitted_non_utf8_is_not_omitted() {
@@ -1737,5 +1836,122 @@ mod tests {
             0,
             "no text probe or second read"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod contained_declaration_regression {
+    use super::*;
+    use crate::analyzer::FilesystemProject;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22318: live declarations use a contained bounded open")]
+    fn contained_declaration_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("inside"), b"value").unwrap();
+        std::fs::write(outside.path().join("external"), b"value").unwrap();
+        std::os::unix::fs::symlink("inside", root.join("inner-link")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("external"), root.join("outer-link"))
+            .unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        let read = |path: &str, cap| {
+            capture_external_discovery_reads(|| {
+                read_project_bounded_declaration_file(&project, Path::new(path), cap)
+            })
+        };
+        let (result, capture) = read("inner-link", 10);
+        assert_eq!(result.unwrap().as_deref(), Some("value"));
+        assert!(capture.keys[0].still_matches());
+        let (result, capture) = read("missing", 10);
+        assert_eq!(result.unwrap(), None);
+        assert!(capture.keys[0].still_matches());
+        for (name, cap) in [("outer-link", 10), ("inside", 2), (".", 10)] {
+            let (result, capture) = read(name, cap);
+            assert!(result.is_err(), "{name}");
+            assert!(capture.is_refused(), "{name}");
+        }
+        let (_, capture) = read("inside", 10);
+        std::fs::remove_file(root.join("inside")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("external"), root.join("inside")).unwrap();
+        assert!(!capture.keys[0].still_matches());
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22318: invalid declaration bytes retain their receipt before refusal"
+    )]
+    fn invalid_utf8_declaration_records_raw_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join("pin"), [0xff]).unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        let (result, capture) = capture_external_discovery_reads(|| {
+            read_project_bounded_declaration_file(&project, Path::new("pin"), 100)
+        });
+        assert!(result.is_err());
+        assert!(capture.is_refused());
+        assert_eq!(
+            capture.keys,
+            vec![ExternalDiscoveryRead::contained_file(
+                &root,
+                Path::new("pin"),
+                &[0xff]
+            )]
+        );
+    }
+}
+
+#[cfg(test)]
+mod tree_declaration_refusal_regression {
+    use super::*;
+    use crate::analyzer::{FilesystemProject, Language, Project, ProjectFile};
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+    use std::collections::BTreeSet;
+
+    struct RefusedTree {
+        delegate: FilesystemProject,
+        context: HostExternalContext,
+    }
+    impl Project for RefusedTree {
+        fn root(&self) -> &Path {
+            self.delegate.root()
+        }
+        fn host_external_context(&self) -> Option<&HostExternalContext> {
+            Some(&self.context)
+        }
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.delegate.analyzer_languages()
+        }
+        fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.all_files()
+        }
+        fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+            self.delegate.file_by_rel_path(rel_path)
+        }
+        fn lookup_literal(&self, _: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+            (None, WorkspacePathKind::Refused)
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22318: tree-backed declaration refusal marks discovery incomplete"
+    )]
+    fn tree_declaration_error_marks_capture_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = RefusedTree {
+            delegate: FilesystemProject::new(dir.path()).unwrap(),
+            context: HostExternalContext::default(),
+        };
+        let (result, reads) = capture_external_discovery_reads(|| {
+            read_project_bounded_declaration_file(&project, Path::new("pin"), 100)
+        });
+        assert!(result.is_err());
+        assert!(reads.is_refused());
     }
 }

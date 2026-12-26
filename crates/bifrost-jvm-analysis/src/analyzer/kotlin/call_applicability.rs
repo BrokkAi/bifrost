@@ -70,10 +70,7 @@ impl CallApplicabilityAdapter for KotlinCallApplicabilityAdapter {
             let conversion = if *ty == target {
                 ReferenceConversion::Proven
             } else {
-                if ty.indirection() != 0
-                    || target.indirection() != 0
-                    || ty.reference_indirection() != target.reference_indirection()
-                {
+                if !ty.layers().is_empty() || !target.layers().is_empty() {
                     return Ok(Some(ReferenceConversion::Unproven));
                 }
                 let Some(conversion) =

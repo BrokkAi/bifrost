@@ -1,5 +1,6 @@
 //! ECMA-334 12.19, 12.21 and 13.6: observed values and inferred locals.
 use super::*;
+use brokk_bifrost_core::analyzer::type_layers::LayerChange;
 
 impl Producer<'_, '_> {
     pub(super) fn value_reference(&mut self, node: Node<'_>, ctx: Context) -> ResolutionSiteId {
@@ -77,8 +78,7 @@ impl Producer<'_, '_> {
                 input,
                 output,
                 kind,
-                0,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::Preserve,
             ));
     }

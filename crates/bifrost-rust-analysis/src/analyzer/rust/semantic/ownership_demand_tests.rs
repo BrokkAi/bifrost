@@ -1933,6 +1933,54 @@ fn ownership_layout_proof_does_not_require_unrelated_macro_guard() {
                     .is_none(),
                 "the refused guard grants no macro authority"
             );
+            // Every reader of the request memo sees the same partial body.
+            assert!(
+                matches!(outcome, SemanticOutcome::Unknown { .. }),
+                "{outcome:?}"
+            );
+            let mut request = SemanticRequest::new(&mut budget, &cancellation);
+            let hit = workspace
+                .ownership_procedure_handle(&base, &mut request)
+                .unwrap();
+            assert!(
+                matches!(&hit, SemanticOutcome::Unknown { partial: Some(hit), .. }
+                    if hit.handle == selected.handle),
+                "{hit:?}"
+            );
+            let replay = workspace
+                .replay_ownership_procedure_handle(&selected.handle, &mut request)
+                .unwrap();
+            assert!(
+                matches!(&replay, SemanticOutcome::Unknown { partial: Some(Some(replay)), .. }
+                    if *replay == selected.handle),
+                "{replay:?}"
+            );
+            let start = source.find("*pointer; }").unwrap() + 1;
+            let points_to = workspace
+                .semantic_oracle_provider()
+                .pointees_at_source(
+                    &ProjectFile::new(
+                        workspace.analyzer().project().root().to_path_buf(),
+                        "src/lib.rs",
+                    ),
+                    crate::analyzer::Range {
+                        start_byte: start,
+                        end_byte: start + "pointer".len(),
+                        start_line: 0,
+                        end_line: 0,
+                    },
+                    &mut request,
+                )
+                .unwrap();
+            assert!(
+                points_to.available_value().is_some_and(|points_to| {
+                    !points_to.coverage().is_exhaustive()
+                        && points_to.observations().iter().any(|observation| {
+                            observation.query().point().procedure() == &selected.handle
+                        })
+                }),
+                "a source query keeps the proved body and stays incomplete: {points_to:?}"
+            );
         } else {
             assert!(
                 matches!(outcome, SemanticOutcome::Unknown { partial: None, .. }),
@@ -7665,10 +7713,16 @@ fn ownership_standard_root_nonregular_config_provider_twin() {
         assert!(error.to_string().contains("not a regular file"), "{error}");
     }
     let warm_failure = check(&warm);
+    assert!(warm_failure.0, "{warm_failure:?}");
     let (fresh, _) = crate::analyzer::rust::test_support::certified_analyzer_attempting_resolution(
         &root,
         "not a regular file",
     );
+    // #22308: Rust records the nonregular `.cargo/config.toml` as an
+    // unavailable configuration input instead of withdrawing its workspace
+    // listing, so the fresh analyzer still materializes `src/lib.rs` and
+    // fails closed on the ownership check with a Provider cause just like
+    // the warm twin (#14438).
     let fresh_failure = check(&fresh);
     assert!(
         warm_failure.0 && fresh_failure.0,

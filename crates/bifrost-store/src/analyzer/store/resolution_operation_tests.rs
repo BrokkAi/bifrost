@@ -512,6 +512,8 @@ mod native_demand_installer_tests {
                 .unwrap(),
             demand: brokk_bifrost_resolution::operation::stage::GoDemandContext {
                 context_id: 1,
+                world: None,
+                caller_package_id: None,
                 import_packages: Default::default(),
                 context_completions: Default::default(),
                 import_name_completions: Default::default(),

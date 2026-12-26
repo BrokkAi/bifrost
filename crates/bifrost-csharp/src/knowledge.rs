@@ -9,6 +9,16 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 pub struct CSharpKnowledge;
 
 impl LanguageKnowledge for CSharpKnowledge {
+    // A ref or out argument lets the callee assign the named place.
+    fn unclassified_call_argument_may_update_in_place(&self) -> bool {
+        true
+    }
+
+    // A written ref/out/in argument, positional or named, is one actual.
+    fn unclassified_call_argument_is_one_actual(&self) -> bool {
+        true
+    }
+
     fn canonical_identifier<'s>(&self, spelling: &'s str) -> &'s str {
         crate::declarations::CSHARP_IDENTIFIER_SIGIL.canonical(spelling)
     }

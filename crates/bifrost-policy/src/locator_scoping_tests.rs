@@ -575,6 +575,13 @@ impl CodeUnitIndex for LocatorTestAnalyzer {
 }
 
 impl IAnalyzer for LocatorTestAnalyzer {
+    fn indexed_source_files_of(
+        &self,
+        language: Language,
+    ) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile> {
+        self.inner.indexed_source_files_of(language)
+    }
+
     fn begin_query(&self, context: &Arc<brokk_bifrost_analysis::analyzer::AnalyzerQueryContext>) {
         self.begin_query_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -55,6 +55,7 @@ use brokk_bifrost_core::analyzer::structural::occurrences::{OccurrenceClass, Occ
 use brokk_bifrost_core::analyzer::structural::resolution::{DeclaredVisibility, HoistingClass};
 use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
 use brokk_bifrost_core::analyzer::tree_walk::TreeWalkAction;
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use tree_sitter::Node;
 
 use crate::declaration_properties::RustDeclarationPropertyCollector;
@@ -198,7 +199,7 @@ struct RuntimeValueAdjustment {
 
 #[derive(Clone, Copy, Debug)]
 enum RuntimeValueAdjustmentKind {
-    Borrow,
+    Borrow(TypeLayers),
     Unwrap,
 }
 
@@ -230,7 +231,7 @@ enum RuntimeValueDestination {
 #[derive(Clone, Copy, Debug)]
 struct PendingArgument {
     argument: ResolutionTypeSlotId,
-    reference_layers: i8,
+    layers: TypeLayers,
 }
 
 /// Where a deferred synthetic site takes its source occurrence from.
@@ -294,7 +295,7 @@ struct LoweredParameter {
 type ClosureIterationAdapter<'tree> = (
     ResolutionTypeSlotId,
     ResolutionTypeTransferKind,
-    (i8, i8),
+    LayerChange,
     Vec<Node<'tree>>,
 );
 
@@ -321,7 +322,7 @@ enum IterationSource<'tree> {
 struct InherentImplContext {
     subject: ResolutionTypeSlotId,
     receiver_subject: ResolutionTypeSlotId,
-    receiver_reference_indirection: i8,
+    receiver_layers: TypeLayers,
     relation: ResolutionTypeRelationId,
     next_member_ordinal: u32,
     supports_standard_self: bool,
@@ -330,15 +331,15 @@ struct InherentImplContext {
 #[derive(Clone, Copy, Debug)]
 struct RustMethodReceiverOwner {
     owner_type: ResolutionTypeSlotId,
-    reference_indirection: i8,
-    self_parameter_reference_indirection: i8,
+    layers: TypeLayers,
+    self_parameter_layers: TypeLayers,
 }
 
 /// One standard `self` receiver binding, before its declared type is attached.
 struct LoweredSelfParameter {
     declaration: ResolutionSiteId,
     declared: ResolutionTypeSlotId,
-    reference_indirection: i8,
+    layers: TypeLayers,
     addressable: bool,
 }
 
@@ -346,14 +347,13 @@ struct LoweredSelfParameter {
 struct RustSelfTypes {
     nominal: ResolutionTypeSlotId,
     receiver: ResolutionTypeSlotId,
-    receiver_reference_indirection: i8,
+    receiver_layers: TypeLayers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LoweredDeclaredType {
     identity: ResolutionTypeSlotId,
-    indirection: i8,
-    reference_indirection: i8,
+    layers: TypeLayers,
     /// The name of the bare type identifier the wrappers ended on, when they
     /// ended on one; a type parameter is always such a head.
     head_name: Option<ResolutionNameId>,
@@ -1250,6 +1250,10 @@ impl<'source> RustResolutionBuilder<'source> {
                         },
                     );
                 }
+                // In a body, an initializer or a call argument can wait for
+                // this result, which replay cannot know.
+                self.discharge_pending_runtime_values(node, None);
+                self.discharge_pending_argument(node, None);
                 continue;
             }
             let imports = matches!(node.kind(), "use_declaration" | "extern_crate_declaration")
@@ -1332,21 +1336,24 @@ impl<'source> RustResolutionBuilder<'source> {
                 .ensure_primary(node, &mut self.source_collector),
         };
 
-        let cfg_condition = projected_imports
-            .and_then(|imports| imports.first().map(|import| import.cfg_condition.clone()))
-            .or_else(|| {
-                named_declaration.map(|declaration| {
-                    self.declaration_properties
-                        .for_declaration(declaration)
-                        .expect("ensured named declaration owns source properties")
-                        .cfg_condition
-                        .clone()
+        let cfg_condition = if node.kind() == "mod_item" {
+            projected_imports
+                .and_then(|imports| imports.first().map(|import| import.cfg_condition.clone()))
+                .or_else(|| {
+                    named_declaration.map(|declaration| {
+                        self.declaration_properties
+                            .for_declaration(declaration)
+                            .expect("ensured named declaration owns source properties")
+                            .cfg_condition
+                            .clone()
+                    })
                 })
-            })
-            .unwrap_or_else(|| rust_cfg_condition(node, self.source));
-        let conditional_module = cfg_condition != RustCfgCondition::Always
-            && node.kind() == "mod_item"
-            && self.current_scope_is_module_owned();
+                .unwrap_or_else(|| rust_cfg_condition(node, self.source))
+        } else {
+            RustCfgCondition::Always
+        };
+        let conditional_module =
+            cfg_condition != RustCfgCondition::Always && self.current_scope_is_module_owned();
 
         if self.consumed_subtrees.contains(&node.id()) {
             // An unsupported impl target or receiver parameter is represented
@@ -1429,7 +1436,13 @@ impl<'source> RustResolutionBuilder<'source> {
         // A trait's own members are lowered into the member scope the trait
         // declaration opened. A trait whose declaration did not lower has no
         // such scope, and its members stay an unsupported member scope below.
-        let trait_body_member = self.member_owner(node).is_some_and(|owner| owner.is_trait)
+        let member_owner =
+            if crate::declaration_properties::is_rust_named_declaration_kind(node.kind()) {
+                self.member_owner(node)
+            } else {
+                None
+            };
+        let trait_body_member = member_owner.is_some_and(|owner| owner.is_trait)
             && self.facts.scopes[self.current_scope().index()].kind
                 == ResolutionScopeKind::TypeBody;
         if node.kind() == "function_signature_item" && trait_body_member {
@@ -1493,7 +1506,7 @@ impl<'source> RustResolutionBuilder<'source> {
             self.add_local_gap(node, ResolutionGapKind::UnsupportedMemberScope);
             return TreeWalkAction::Skip;
         }
-        if self.member_owner(node).is_some()
+        if member_owner.is_some()
             && !inherent_method
             && matches!(
                 node.kind(),
@@ -1610,7 +1623,7 @@ impl<'source> RustResolutionBuilder<'source> {
                             RustSelfTypes {
                                 nominal: frontier,
                                 receiver: frontier,
-                                receiver_reference_indirection: 0,
+                                receiver_layers: TypeLayers::NONE,
                             }
                         )
                         .is_none(),
@@ -2690,8 +2703,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 input: lowered.identity,
                 output: qualifier,
                 kind: ResolutionTypeTransferKind::Receiver,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
         } else {
@@ -2859,8 +2871,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         input: bound,
                         output: identity,
                         kind: ResolutionTypeTransferKind::TypeIdentity,
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        change: LayerChange::NONE,
                         value_transform: ResolutionTypeTransferValueTransform::Preserve,
                     });
                     identity
@@ -2871,8 +2882,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 input,
                 output: qualifier,
                 kind: ResolutionTypeTransferKind::Receiver,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
         }
@@ -2942,8 +2952,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input: lowered.identity,
             output: qualifier,
             kind: ResolutionTypeTransferKind::Receiver,
-            indirection_delta: lowered.indirection,
-            reference_indirection_delta: lowered.reference_indirection,
+            change: LayerChange::push(lowered.layers),
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         });
     }
@@ -3142,7 +3151,7 @@ impl<'source> RustResolutionBuilder<'source> {
         let generic_subject = rust_enclosing_item_generic_parameter_namespace(target, self.source)
             == Some(ResolutionNamespace::Type)
             || rust_qualified_path_root_is_generic_parameter(target, self.source);
-        let (subject, receiver_subject, receiver_reference_indirection) = if generic_subject {
+        let (subject, receiver_subject, receiver_layers) = if generic_subject {
             self.lower_bare_type_reference(target);
             let site = self.add_site(
                 target,
@@ -3153,12 +3162,11 @@ impl<'source> RustResolutionBuilder<'source> {
                 .facts
                 .allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
             self.add_frontier_gaps(site, &[ResolutionGapKind::UnsupportedTypeSyntax]);
-            (slot, slot, 0)
+            (slot, slot, TypeLayers::NONE)
         } else {
             match self.lower_impl_type_identity(target) {
                 Some(lowered)
-                    if lowered.indirection == lowered.reference_indirection
-                        && lowered.reference_indirection > 0
+                    if lowered.layers.is_only_references()
                         && reference_member_owner.is_some_and(|owner| {
                             rust_has_nominal_type_head(owner, self.source)
                         }) =>
@@ -3172,19 +3180,18 @@ impl<'source> RustResolutionBuilder<'source> {
                     (
                         self.unresolvable_impl_subject(target),
                         lowered.identity,
-                        lowered.reference_indirection,
+                        lowered.layers,
                     )
                 }
                 Some(lowered)
-                    if lowered.indirection == 0
-                        && lowered.reference_indirection == 0
+                    if lowered.layers.is_empty()
                         && rust_has_nominal_type_head(target, self.source) =>
                 {
                     (
                         self.lower_nominal_type_identity(target)
                             .expect("accepted impl type has nominal identity"),
                         lowered.identity,
-                        0,
+                        TypeLayers::NONE,
                     )
                 }
                 // The subject's type syntax carries an identity this fragment
@@ -3194,7 +3201,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 // nothing and says so rather than losing the whole body.
                 Some(_) | None => {
                     let slot = self.unresolvable_impl_subject(target);
-                    (slot, slot, 0)
+                    (slot, slot, TypeLayers::NONE)
                 }
             }
         };
@@ -3256,7 +3263,7 @@ impl<'source> RustResolutionBuilder<'source> {
         let context = InherentImplContext {
             subject,
             receiver_subject,
-            receiver_reference_indirection,
+            receiver_layers,
             relation,
             next_member_ordinal: 0,
             // `impl crate::m::Type` binds `self` as the nominal target. When
@@ -3279,7 +3286,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     RustSelfTypes {
                         nominal: subject,
                         receiver: receiver_subject,
-                        receiver_reference_indirection,
+                        receiver_layers,
                     }
                 )
                 .is_none(),
@@ -3606,16 +3613,15 @@ impl<'source> RustResolutionBuilder<'source> {
             && let Some(parameters) = node.child_by_field_name("parameters")
             && rust_has_standard_self_parameter(parameters)
         {
-            let self_parameter_reference_indirection =
-                rust_self_parameter_reference_indirection(parameters);
+            let self_parameter_layers = rust_self_parameter_layers(parameters);
             assert!(
                 self.inherent_method_owner_types
                     .insert(
                         declaration,
                         RustMethodReceiverOwner {
                             owner_type: context.receiver_subject,
-                            reference_indirection: context.receiver_reference_indirection,
-                            self_parameter_reference_indirection,
+                            layers: context.receiver_layers,
+                            self_parameter_layers,
                         },
                     )
                     .is_none(),
@@ -4389,17 +4395,18 @@ impl<'source> RustResolutionBuilder<'source> {
                     continue;
                 }
                 if parameter.kind() == "self_parameter" {
-                    if let Some(receiver) = self.trait_default_receivers.get(&declaration).cloned()
-                    {
+                    // `fn f(&self, self)` parses but does not compile. The first
+                    // receiver takes the trait's frontier, and a repeat then
+                    // finds it as the method's owner, as in an impl. The two
+                    // binders leave `self` ambiguous.
+                    if let Some(receiver) = self.trait_default_receivers.remove(&declaration) {
                         self.lower_trait_default_self_parameter(
                             parameter,
                             executable,
                             body.start_byte(),
                             body.end_byte(),
                             declaration,
-                            receiver.trait_item,
-                            &receiver.bound_heads,
-                            receiver.has_unsupported_bound,
+                            receiver,
                         );
                     } else if let Some(receiver_owner) =
                         self.inherent_method_owner_types.get(&declaration).copied()
@@ -4410,7 +4417,7 @@ impl<'source> RustResolutionBuilder<'source> {
                             body.start_byte(),
                             body.end_byte(),
                             receiver_owner.owner_type,
-                            receiver_owner.reference_indirection,
+                            receiver_owner.layers,
                         );
                     } else {
                         // Generic, unknown, and non-inherent receiver owners
@@ -4565,9 +4572,9 @@ impl<'source> RustResolutionBuilder<'source> {
                     .push(ResolutionCallableResultBindingFact {
                         callable,
                         parameter_ordinal: ordinal,
-                        indirection_delta: result.indirection - declared.indirection,
-                        reference_indirection_delta: result.reference_indirection
-                            - declared.reference_indirection,
+                        change: LayerChange::strip(declared.layers)
+                            .then(LayerChange::push(result.layers))
+                            .expect("bounded Rust result layers fit a change"),
                     });
             }
         }
@@ -4601,14 +4608,14 @@ impl<'source> RustResolutionBuilder<'source> {
         activation_start: usize,
         activation_end: usize,
         owner_type: ResolutionTypeSlotId,
-        owner_reference_indirection: i8,
+        owner_layers: TypeLayers,
     ) {
         let Some(lowered) = self.lower_self_parameter_binder(
             parameter,
             scope,
             activation_start,
             activation_end,
-            owner_reference_indirection,
+            owner_layers,
         ) else {
             return;
         };
@@ -4625,7 +4632,7 @@ impl<'source> RustResolutionBuilder<'source> {
         scope: ResolutionScopeId,
         activation_start: usize,
         activation_end: usize,
-        owner_reference_indirection: i8,
+        owner_layers: TypeLayers,
     ) -> Option<LoweredSelfParameter> {
         let Some(name) = rust_self_parameter_name(parameter) else {
             self.add_local_gap(parameter, ResolutionGapKind::MalformedSyntax);
@@ -4668,24 +4675,15 @@ impl<'source> RustResolutionBuilder<'source> {
                 role: DeclarationTypeRole::Parameter,
             });
 
-        let mut cursor = parameter.walk();
-        let mut reference_indirection = owner_reference_indirection;
-        let mut addressable = false;
-        for child in parameter.children(&mut cursor) {
-            match child.kind() {
-                "&" => {
-                    reference_indirection = reference_indirection
-                        .checked_add(1)
-                        .expect("Rust receiver reference indirection fits i8")
-                }
-                "mutable_specifier" => addressable = true,
-                _ => {}
-            }
-        }
+        let (written, addressable) = self_parameter_shape(parameter);
+        let Some(layers) = bounded_layers(written, owner_layers) else {
+            self.add_semantic_gap_at_site(declaration, ResolutionGapKind::UnsupportedTypeSyntax);
+            return None;
+        };
         Some(LoweredSelfParameter {
             declaration,
             declared,
-            reference_indirection,
+            layers,
             addressable,
         })
     }
@@ -4700,8 +4698,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input: owner_type,
             output: lowered.declared,
             kind: ResolutionTypeTransferKind::DeclaredType,
-            indirection_delta: lowered.reference_indirection,
-            reference_indirection_delta: lowered.reference_indirection,
+            change: LayerChange::push(lowered.layers),
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                 addressable: lowered.addressable,
             },
@@ -4714,7 +4711,6 @@ impl<'source> RustResolutionBuilder<'source> {
     /// method that narrows `Self` with its own `where Self:` bounds gets a
     /// frontier of its own that adds those bounds, so one default method's
     /// bounds cannot leak into a sibling's `Self`.
-    #[allow(clippy::too_many_arguments)]
     fn lower_trait_default_self_parameter(
         &mut self,
         parameter: Node<'_>,
@@ -4722,13 +4718,20 @@ impl<'source> RustResolutionBuilder<'source> {
         activation_start: usize,
         activation_end: usize,
         declaration: ResolutionSiteId,
-        trait_item: usize,
-        method_bound_heads: &[(usize, ResolutionScopeId)],
-        method_has_unsupported_bound: bool,
+        receiver: TraitDefaultReceiver,
     ) {
-        let Some(lowered) =
-            self.lower_self_parameter_binder(parameter, scope, activation_start, activation_end, 0)
-        else {
+        let TraitDefaultReceiver {
+            trait_item,
+            bound_heads,
+            has_unsupported_bound,
+        } = receiver;
+        let Some(lowered) = self.lower_self_parameter_binder(
+            parameter,
+            scope,
+            activation_start,
+            activation_end,
+            TypeLayers::NONE,
+        ) else {
             return;
         };
         let trait_frontier =
@@ -4743,7 +4746,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         .nominal
                 }
             };
-        let owner_type = if method_bound_heads.is_empty() && !method_has_unsupported_bound {
+        let owner_type = if bound_heads.is_empty() && !has_unsupported_bound {
             trait_frontier
         } else {
             let frontier = self.facts.allocate_type_slot(
@@ -4755,8 +4758,8 @@ impl<'source> RustResolutionBuilder<'source> {
                 .push(DeferredSelfBoundUnion {
                     trait_item,
                     output: frontier,
-                    bound_heads: method_bound_heads.to_vec(),
-                    has_unsupported_bound: method_has_unsupported_bound,
+                    bound_heads,
+                    has_unsupported_bound,
                 });
             frontier
         };
@@ -4769,8 +4772,8 @@ impl<'source> RustResolutionBuilder<'source> {
                     declaration,
                     RustMethodReceiverOwner {
                         owner_type,
-                        reference_indirection: 0,
-                        self_parameter_reference_indirection: lowered.reference_indirection,
+                        layers: TypeLayers::NONE,
+                        self_parameter_layers: lowered.layers,
                     },
                 )
                 .is_none(),
@@ -4852,8 +4855,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input: lowered.identity,
             output,
             kind: ResolutionTypeTransferKind::DeclaredType,
-            indirection_delta: lowered.indirection,
-            reference_indirection_delta: lowered.reference_indirection,
+            change: LayerChange::push(lowered.layers),
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         });
     }
@@ -4911,8 +4913,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     "()",
                     IntrinsicTypeKind::LanguageBuiltin,
                 ),
-                indirection: 0,
-                reference_indirection: 0,
+                layers: TypeLayers::NONE,
                 head_name: None,
             }),
         };
@@ -4944,8 +4945,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 input: lowered.identity,
                 output: declared,
                 kind: ResolutionTypeTransferKind::DeclaredType,
-                indirection_delta: lowered.indirection,
-                reference_indirection_delta: lowered.reference_indirection,
+                change: LayerChange::push(lowered.layers),
                 value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                     addressable: false,
                 },
@@ -4969,8 +4969,7 @@ impl<'source> RustResolutionBuilder<'source> {
                             callable: declaration,
                             position: u32::try_from(position)
                                 .expect("Rust generic parameter count exceeds u32"),
-                            indirection_delta: lowered.indirection,
-                            reference_indirection_delta: lowered.reference_indirection,
+                            layers: lowered.layers,
                         },
                     );
                 }
@@ -4981,64 +4980,71 @@ impl<'source> RustResolutionBuilder<'source> {
                     "one Rust callable declares one result type"
                 );
             } else if let Some(head) = lowered.head_name
-                && let Some(position) = self.impl_target_argument_position(node, head)
+                && let Some(owner) = self.type_parameter_owner(node, head)
             {
                 // The declared result is a type parameter of the enclosing
-                // impl: a call whose path's type segment writes the target
-                // type's arguments (`Wrapper::<Square>::make()`) decides it.
-                self.facts.callable_result_owner_type_parameters.push(
-                    ResolutionCallableResultTypeParameterFact {
-                        callable: declaration,
-                        position,
-                        indirection_delta: lowered.indirection,
-                        reference_indirection_delta: lowered.reference_indirection,
-                    },
-                );
+                // impl or trait. The declared result type, the parameter's
+                // bound surface, stays as the fallback, and this gap says why
+                // it is not the call's type, as for the callable's own above.
+                let reference = self.facts.type_slots[lowered.identity.index()].site;
+                self.add_semantic_gap_at_site(reference, ResolutionGapKind::InferredType);
+                if let Some(position) = self.impl_target_argument_position(owner, head) {
+                    // The type arguments the receiver, or the call's own type
+                    // segment (`Wrapper::<Square>::make()`), writes for the
+                    // owner decide it.
+                    self.facts.callable_result_owner_type_parameters.push(
+                        ResolutionCallableResultTypeParameterFact {
+                            callable: declaration,
+                            position,
+                            layers: lowered.layers,
+                        },
+                    );
+                }
             }
         } else {
             self.add_semantic_gap_at_site(declaration, ResolutionGapKind::UnsupportedTypeSyntax);
         }
     }
 
-    /// Where the enclosing impl's type parameter `head` stands, bare, among
-    /// the non-lifetime type arguments of the impl's target type:
-    /// `impl<W> Wrapper<W>` puts `W` at 0. `None` when the callable is not an
-    /// impl item, `head` is not one of the impl's type parameters, or the
-    /// target does not write it as a whole argument (`impl<W> Wrapper<Vec<W>>`).
+    /// The impl or trait around `callable`, when it declares the type
+    /// parameter `head`.
+    fn type_parameter_owner<'tree>(
+        &mut self,
+        callable: Node<'tree>,
+        head: ResolutionNameId,
+    ) -> Option<Node<'tree>> {
+        let owner = rust_trait_or_impl_member_owner(callable)?;
+        self.callable_type_parameters(owner)
+            .0
+            .contains(&Some(head))
+            .then_some(owner)
+    }
+
+    /// Where the type parameter `head` stands, bare, among the non-lifetime
+    /// type arguments of `owner`'s target type: `impl<W> Wrapper<W>` puts `W`
+    /// at 0. `None` when the target does not write it as a whole argument
+    /// (`impl<W> Wrapper<Vec<W>>`), and for a trait: a path's type segment
+    /// (`Wrapper::<Square>::make()`) writes the implementing type's arguments,
+    /// not the trait's.
     fn impl_target_argument_position(
         &mut self,
-        callable: Node<'_>,
+        owner: Node<'_>,
         head: ResolutionNameId,
     ) -> Option<u32> {
-        let owner = callable
-            .parent()
-            .filter(|list| list.kind() == "declaration_list")?
-            .parent()
-            .filter(|owner| owner.kind() == "impl_item")?;
-        if !self.callable_type_parameters(owner).0.contains(&Some(head)) {
-            return None;
-        }
-        let target = owner
+        let arguments = owner
             .child_by_field_name("type")
-            .filter(|target| target.kind() == "generic_type")?;
-        let arguments = target
+            .filter(|target| target.kind() == "generic_type")?
             .child_by_field_name("type_arguments")
             .expect("Rust generic_type has type_arguments");
         let mut cursor = arguments.walk();
-        let positional = arguments
+        let position = arguments
             .named_children(&mut cursor)
             .filter(|argument| !argument.is_extra() && argument.kind() != "lifetime")
-            .collect::<Vec<_>>();
-        let mut position = None;
-        for (index, argument) in positional.into_iter().enumerate() {
-            if argument.kind() == "type_identifier"
-                && name_node_has_spelling(argument)
-                && self.intern_name(argument) == Some(head)
-            {
-                position = Some(index);
-                break;
-            }
-        }
+            .position(|argument| {
+                argument.kind() == "type_identifier"
+                    && name_node_has_spelling(argument)
+                    && self.intern_name(argument) == Some(head)
+            });
         position.map(|index| u32::try_from(index).expect("Rust type argument count exceeds u32"))
     }
 
@@ -5238,8 +5244,7 @@ impl<'source> RustResolutionBuilder<'source> {
     }
 
     fn lower_declared_type_identity(&mut self, mut node: Node<'_>) -> Option<LoweredDeclaredType> {
-        let mut indirection = 0i8;
-        let mut reference_indirection = 0i8;
+        let mut layers = TypeLayers::NONE;
         let mut frontier_gaps = Vec::new();
         loop {
             if rust_type_identifier_is_inferred(node, self.source) {
@@ -5254,31 +5259,15 @@ impl<'source> RustResolutionBuilder<'source> {
                 return None;
             }
             match node.kind() {
-                "reference_type" => {
-                    let Some(next_indirection) = indirection.checked_add(1) else {
+                "reference_type" | "pointer_type" => {
+                    let Some(next) = push_written_layer(layers, node) else {
                         self.add_semantic_gap(node, ResolutionGapKind::UnsupportedTypeSyntax);
                         return None;
                     };
-                    let Some(next_reference_indirection) = reference_indirection.checked_add(1)
-                    else {
-                        self.add_semantic_gap(node, ResolutionGapKind::UnsupportedTypeSyntax);
-                        return None;
-                    };
-                    indirection = next_indirection;
-                    reference_indirection = next_reference_indirection;
+                    layers = next;
                     node = node
                         .child_by_field_name("type")
-                        .expect("Rust reference_type has a type field");
-                }
-                "pointer_type" => {
-                    let Some(next_indirection) = indirection.checked_add(1) else {
-                        self.add_semantic_gap(node, ResolutionGapKind::UnsupportedTypeSyntax);
-                        return None;
-                    };
-                    indirection = next_indirection;
-                    node = node
-                        .child_by_field_name("type")
-                        .expect("Rust pointer_type has a type field");
+                        .expect("Rust indirection type has a type field");
                 }
                 "generic_type" | "generic_type_with_turbofish" | "generic_function" => {
                     if let Some(&identity) = self
@@ -5287,8 +5276,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     {
                         return Some(LoweredDeclaredType {
                             identity,
-                            indirection,
-                            reference_indirection,
+                            layers,
                             head_name: None,
                         });
                     }
@@ -5321,8 +5309,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     );
                     return Some(LoweredDeclaredType {
                         identity,
-                        indirection,
-                        reference_indirection,
+                        layers,
                         head_name: None,
                     });
                 }
@@ -5337,19 +5324,14 @@ impl<'source> RustResolutionBuilder<'source> {
                                 })?;
                             }
                             "reference_type" | "pointer_type" => {
-                                let Some(depth) = indirection.checked_add(1) else {
+                                let Some(next) = push_written_layer(layers, head) else {
                                     self.add_semantic_gap(
                                         node,
                                         ResolutionGapKind::UnsupportedTypeSyntax,
                                     );
                                     return None;
                                 };
-                                indirection = depth;
-                                if head.kind() == "reference_type" {
-                                    reference_indirection = reference_indirection
-                                        .checked_add(1)
-                                        .expect("reference depth does not exceed total depth");
-                                }
+                                layers = next;
                                 head = head
                                     .child_by_field_name("type")
                                     .expect("reference has an operand");
@@ -5368,8 +5350,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     self.lower_trait_bounds(node, identity);
                     return Some(LoweredDeclaredType {
                         identity,
-                        indirection,
-                        reference_indirection,
+                        layers,
                         head_name: None,
                     });
                 }
@@ -5391,12 +5372,7 @@ impl<'source> RustResolutionBuilder<'source> {
         if rust_type_reference_is_self(node, self.source)
             && let Some(self_types) = self.enclosing_self_types(node)
         {
-            indirection = indirection
-                .checked_add(self_types.receiver_reference_indirection)
-                .expect("Rust Self indirection fits i8");
-            reference_indirection = reference_indirection
-                .checked_add(self_types.receiver_reference_indirection)
-                .expect("Rust Self reference indirection fits i8");
+            layers = bounded_layers(layers, self_types.receiver_layers)?;
         }
 
         // Nominal and receiver projections share the same source occurrence.
@@ -5421,8 +5397,7 @@ impl<'source> RustResolutionBuilder<'source> {
             self.add_frontier_gaps(self.facts.type_slots[identity.index()].site, &frontier_gaps);
             return Some(LoweredDeclaredType {
                 identity,
-                indirection,
-                reference_indirection,
+                layers,
                 head_name,
             });
         }
@@ -5445,8 +5420,7 @@ impl<'source> RustResolutionBuilder<'source> {
             };
             return Some(LoweredDeclaredType {
                 identity,
-                indirection,
-                reference_indirection,
+                layers,
                 head_name: None,
             });
         }
@@ -5480,8 +5454,7 @@ impl<'source> RustResolutionBuilder<'source> {
             };
             return Some(LoweredDeclaredType {
                 identity,
-                indirection,
-                reference_indirection,
+                layers,
                 head_name,
             });
         }
@@ -5490,8 +5463,7 @@ impl<'source> RustResolutionBuilder<'source> {
         {
             return Some(LoweredDeclaredType {
                 identity,
-                indirection,
-                reference_indirection,
+                layers,
                 head_name: None,
             });
         }
@@ -5566,8 +5538,7 @@ impl<'source> RustResolutionBuilder<'source> {
         .flatten();
         Some(LoweredDeclaredType {
             identity: output,
-            indirection,
-            reference_indirection,
+            layers,
             head_name,
         })
     }
@@ -5748,8 +5719,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input,
             output,
             kind: ResolutionTypeTransferKind::TypeUnion,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         });
     }
@@ -5956,8 +5926,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input: owner,
                     output,
                     kind: ResolutionTypeTransferKind::TypeIdentity,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             } else {
@@ -6102,13 +6071,20 @@ impl<'source> RustResolutionBuilder<'source> {
                 }
             };
             if let Some(lowered) = self.lower_declared_type_identity(head) {
-                assert_eq!((lowered.indirection, lowered.reference_indirection), (0, 0));
+                if lowered.layers != TypeLayers::NONE {
+                    // `Self` in an impl for `&T` is a layered type, which no
+                    // valid bound names.
+                    self.add_frontier_gaps(
+                        self.facts.type_slots[output.index()].site,
+                        &[ResolutionGapKind::UnsupportedTypeSyntax],
+                    );
+                    continue;
+                }
                 self.facts.type_transfers.push(ResolutionTypeTransferFact {
                     input: lowered.identity,
                     output,
                     kind: ResolutionTypeTransferKind::TypeUnion,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             }
@@ -6136,16 +6112,9 @@ impl<'source> RustResolutionBuilder<'source> {
                 .retain(|shape| shape.owner != owner);
             return;
         }
-        let written = |lowered: LoweredDeclaredType| {
-            assert!(
-                lowered.indirection >= 0 && lowered.reference_indirection >= 0,
-                "a written type has non-negative layers: {lowered:?}"
-            );
-            ResolutionFunctionShapeTypeFact {
-                slot: lowered.identity,
-                indirection_delta: lowered.indirection,
-                reference_indirection_delta: lowered.reference_indirection,
-            }
+        let written = |lowered: LoweredDeclaredType| ResolutionFunctionShapeTypeFact {
+            slot: lowered.identity,
+            layers: lowered.layers,
         };
         let Some(trait_head) = self.lower_declared_type_identity(head) else {
             return;
@@ -6241,7 +6210,7 @@ impl<'source> RustResolutionBuilder<'source> {
             let Some(lowered) = self.lower_declared_type_identity(head) else {
                 continue;
             };
-            assert_eq!((lowered.indirection, lowered.reference_indirection), (0, 0));
+            assert_eq!(lowered.layers, TypeLayers::NONE);
             self.facts.supertypes.push(ResolutionSupertypeFact {
                 subtype,
                 parent_ordinal: u32::try_from(parent_ordinal)
@@ -6302,8 +6271,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 input: bounded,
                 output: qualifier,
                 kind: ResolutionTypeTransferKind::Receiver,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
             // The binding denotes a type, so it owns its type identity the way
@@ -6338,8 +6306,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input: lowered.identity,
                     output: bounded,
                     kind: ResolutionTypeTransferKind::TraitBoundItem,
-                    indirection_delta: lowered.indirection,
-                    reference_indirection_delta: lowered.reference_indirection,
+                    change: LayerChange::push(lowered.layers),
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             }
@@ -6362,8 +6329,7 @@ impl<'source> RustResolutionBuilder<'source> {
         {
             return Some(LoweredDeclaredType {
                 identity,
-                indirection: root_lowered.indirection,
-                reference_indirection: root_lowered.reference_indirection,
+                layers: root_lowered.layers,
                 head_name: None,
             });
         }
@@ -6403,8 +6369,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         application,
                         ordinal: argument_ordinal,
                         argument: lowered.identity,
-                        indirection_delta: lowered.indirection,
-                        reference_indirection_delta: lowered.reference_indirection,
+                        layers: lowered.layers,
                     });
                 }
                 if let Some(nested) = nested {
@@ -6425,8 +6390,7 @@ impl<'source> RustResolutionBuilder<'source> {
             self.deferred_conditional_type_application(root_generic, root_lowered.identity, gaps);
         Some(LoweredDeclaredType {
             identity,
-            indirection: root_lowered.indirection,
-            reference_indirection: root_lowered.reference_indirection,
+            layers: root_lowered.layers,
             head_name: None,
         })
     }
@@ -6436,20 +6400,14 @@ impl<'source> RustResolutionBuilder<'source> {
         mut node: Node<'tree>,
         type_argument_context: Option<&RustWrittenTypeContext<'_>>,
     ) -> Option<(LoweredDeclaredType, Option<Node<'tree>>)> {
-        let mut indirection = 0i8;
-        let mut reference_indirection = 0i8;
+        let mut layers = TypeLayers::NONE;
         loop {
             if node.is_missing() || node.is_error() {
                 return None;
             }
             match node.kind() {
-                "reference_type" => {
-                    indirection = indirection.checked_add(1)?;
-                    reference_indirection = reference_indirection.checked_add(1)?;
-                    node = node.child_by_field_name("type")?;
-                }
-                "pointer_type" => {
-                    indirection = indirection.checked_add(1)?;
+                "reference_type" | "pointer_type" => {
+                    layers = push_written_layer(layers, node)?;
                     node = node.child_by_field_name("type")?;
                 }
                 "tuple_type"
@@ -6486,8 +6444,7 @@ impl<'source> RustResolutionBuilder<'source> {
             return Some((
                 LoweredDeclaredType {
                     identity,
-                    indirection,
-                    reference_indirection,
+                    layers,
                     head_name: None,
                 },
                 Some(node),
@@ -6500,9 +6457,7 @@ impl<'source> RustResolutionBuilder<'source> {
             let identity = if rust_type_reference_is_self(node, self.source)
                 && let Some(self_types) = self.enclosing_self_types(node)
             {
-                indirection = indirection.checked_add(self_types.receiver_reference_indirection)?;
-                reference_indirection =
-                    reference_indirection.checked_add(self_types.receiver_reference_indirection)?;
+                layers = bounded_layers(layers, self_types.receiver_layers)?;
                 if self_types.receiver != self_types.nominal {
                     self_types.receiver
                 } else {
@@ -6514,8 +6469,7 @@ impl<'source> RustResolutionBuilder<'source> {
             return Some((
                 LoweredDeclaredType {
                     identity,
-                    indirection,
-                    reference_indirection,
+                    layers,
                     head_name: None,
                 },
                 None,
@@ -6548,8 +6502,7 @@ impl<'source> RustResolutionBuilder<'source> {
         Some((
             LoweredDeclaredType {
                 identity,
-                indirection,
-                reference_indirection,
+                layers,
                 head_name: None,
             },
             None,
@@ -6581,8 +6534,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input,
             output,
             kind: ResolutionTypeTransferKind::ConditionalPayload,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         });
         self.conditional_type_applications.insert(key, output);
@@ -6732,8 +6684,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         input,
                         output,
                         kind: ResolutionTypeTransferKind::TypeIdentity,
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        change: LayerChange::NONE,
                         value_transform: ResolutionTypeTransferValueTransform::Preserve,
                     });
                 }
@@ -6899,8 +6850,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 input,
                 output: slot,
                 kind: ResolutionTypeTransferKind::TypeIdentity,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
         }
@@ -6935,8 +6885,7 @@ impl<'source> RustResolutionBuilder<'source> {
                                 .expect("Rust generic type parameter count exceeds u32"),
                             parameter,
                             target: target_expression.identity,
-                            indirection_delta: target_expression.indirection,
-                            reference_indirection_delta: target_expression.reference_indirection,
+                            layers: target_expression.layers,
                         },
                     );
                 }
@@ -6947,11 +6896,10 @@ impl<'source> RustResolutionBuilder<'source> {
                 );
             }
         }
-        let has_written_indirection = target_expression
-            .map(|expression| expression.indirection != 0 || expression.reference_indirection != 0)
-            .unwrap_or(target.indirection != 0 || target.reference_indirection != 0);
+        let written = target_expression.unwrap_or(target);
+        let has_written_indirection = !written.layers.is_empty();
         let transfer_target = if has_written_indirection {
-            target_expression.unwrap_or(target)
+            written
         } else {
             target
         };
@@ -6971,12 +6919,8 @@ impl<'source> RustResolutionBuilder<'source> {
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input: transfer_input,
             output,
-            kind: written_type_transfer_kind(
-                transfer_target.indirection,
-                transfer_target.reference_indirection,
-            ),
-            indirection_delta: transfer_target.indirection,
-            reference_indirection_delta: transfer_target.reference_indirection,
+            kind: written_type_transfer_kind(transfer_target.layers),
+            change: LayerChange::push(transfer_target.layers),
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         });
     }
@@ -7019,15 +6963,11 @@ impl<'source> RustResolutionBuilder<'source> {
     /// Receiver projection (for example `Box<T>` -> `T`) is useful for member
     /// lookup but is not the alias substitution target.
     fn lower_alias_target_expression(&mut self, mut node: Node<'_>) -> Option<LoweredDeclaredType> {
-        let mut indirection = 0_i8;
-        let mut reference_indirection = 0_i8;
-        loop {
+        let mut layers = TypeLayers::NONE;
+        let mut lowered = loop {
             match node.kind() {
                 "reference_type" | "pointer_type" => {
-                    indirection = indirection.checked_add(1)?;
-                    if node.kind() == "reference_type" {
-                        reference_indirection = reference_indirection.checked_add(1)?;
-                    }
+                    layers = push_written_layer(layers, node)?;
                     node = node
                         .child_by_field_name("type")
                         .expect("Rust indirection type has a type field");
@@ -7052,28 +6992,13 @@ impl<'source> RustResolutionBuilder<'source> {
                     {
                         self.add_semantic_gap(arguments, ResolutionGapKind::UnsupportedTypeSyntax);
                     }
-                    let lowered = LoweredDeclaredType {
-                        identity: lowered.identity,
-                        indirection: indirection.saturating_add(lowered.indirection),
-                        reference_indirection: reference_indirection
-                            .saturating_add(lowered.reference_indirection),
-                        head_name: lowered.head_name,
-                    };
-                    return Some(self.lower_alias_target_identity(lowered));
+                    break lowered;
                 }
-                _ => {
-                    let lowered = self.lower_declared_type_identity(node)?;
-                    let lowered = LoweredDeclaredType {
-                        identity: lowered.identity,
-                        indirection: indirection.saturating_add(lowered.indirection),
-                        reference_indirection: reference_indirection
-                            .saturating_add(lowered.reference_indirection),
-                        head_name: lowered.head_name,
-                    };
-                    return Some(self.lower_alias_target_identity(lowered));
-                }
+                _ => break self.lower_declared_type_identity(node)?,
             }
-        }
+        };
+        lowered.layers = bounded_layers(layers, lowered.layers)?;
+        Some(self.lower_alias_target_identity(lowered))
     }
 
     fn lower_alias_target_identity(
@@ -7159,26 +7084,15 @@ impl<'source> RustResolutionBuilder<'source> {
             return None;
         }
         let mut expression = argument;
-        let mut indirection = 0_i8;
-        let mut reference_indirection = 0_i8;
+        let mut layers = TypeLayers::NONE;
         loop {
             match expression.kind() {
                 "reference_type" | "pointer_type" => {
-                    let Some(next_indirection) = indirection.checked_add(1) else {
+                    let Some(next) = push_written_layer(layers, expression) else {
                         self.add_semantic_gap(expression, ResolutionGapKind::UnsupportedTypeSyntax);
                         return None;
                     };
-                    indirection = next_indirection;
-                    if expression.kind() == "reference_type" {
-                        let Some(next_reference) = reference_indirection.checked_add(1) else {
-                            self.add_semantic_gap(
-                                expression,
-                                ResolutionGapKind::UnsupportedTypeSyntax,
-                            );
-                            return None;
-                        };
-                        reference_indirection = next_reference;
-                    }
+                    layers = next;
                     expression = expression
                         .child_by_field_name("type")
                         .expect("Rust indirection type has a type field");
@@ -7235,26 +7149,27 @@ impl<'source> RustResolutionBuilder<'source> {
         let mut lowered = if symbolic_formal {
             LoweredDeclaredType {
                 identity: self.lower_nominal_type_identity(head)?,
-                indirection: 0,
-                reference_indirection: 0,
+                layers: TypeLayers::NONE,
                 head_name: None,
             }
         } else {
             self.lower_declared_type_identity(head)?
         };
-        lowered.indirection = indirection.saturating_add(lowered.indirection);
-        lowered.reference_indirection =
-            reference_indirection.saturating_add(lowered.reference_indirection);
+        let Some(combined) = bounded_layers(layers, lowered.layers) else {
+            self.add_semantic_gap(argument, ResolutionGapKind::UnsupportedTypeSyntax);
+            return None;
+        };
+        lowered.layers = combined;
         Some((lowered, nested))
     }
 
     fn lower_generic_formal_default(&mut self, node: Node<'_>) -> Option<ResolutionTypeSlotId> {
         let (lowered, nested) =
             self.lower_written_type_argument(node, &RustWrittenTypeContext::enclosing(node))?;
-        let slot = if lowered.indirection == 0 && lowered.reference_indirection == 0 {
+        let slot = if lowered.layers.is_empty() {
             lowered.identity
         } else {
-            // A default has no enclosing argument row to hold its deltas.
+            // A default has no enclosing argument row to hold its change.
             // Like an alias target, retain a type object while adding the
             // written reference or pointer layers to the nominal head.
             let site = self.add_site(
@@ -7268,12 +7183,8 @@ impl<'source> RustResolutionBuilder<'source> {
             self.facts.type_transfers.push(ResolutionTypeTransferFact {
                 input: lowered.identity,
                 output,
-                kind: written_type_transfer_kind(
-                    lowered.indirection,
-                    lowered.reference_indirection,
-                ),
-                indirection_delta: lowered.indirection,
-                reference_indirection_delta: lowered.reference_indirection,
+                kind: written_type_transfer_kind(lowered.layers),
+                change: LayerChange::push(lowered.layers),
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
             output
@@ -7312,8 +7223,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input,
             output,
             kind: ResolutionTypeTransferKind::ConditionalPayload,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         });
         self.conditional_type_applications.insert(key, output);
@@ -7363,8 +7273,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         application,
                         ordinal: argument_ordinal,
                         argument: lowered.identity,
-                        indirection_delta: lowered.indirection,
-                        reference_indirection_delta: lowered.reference_indirection,
+                        layers: lowered.layers,
                     });
                 }
                 if let Some(nested) = nested {
@@ -7867,12 +7776,30 @@ impl<'source> RustResolutionBuilder<'source> {
             }) = rust_literal_type(operand, self.source)
             {
                 let name = self.intern_guarded(primitive);
-                self.facts.intrinsic_type_seeds.push(IntrinsicTypeSeedFact {
-                    output: slot,
-                    name,
-                    kind: IntrinsicTypeKind::Primitive,
-                    indirection: reference_layers.unsigned_abs(),
-                });
+                let layers = literal_layers(reference_layers);
+                let identity = if layers.is_empty() {
+                    slot
+                } else {
+                    let input = self.facts.allocate_type_slot(
+                        element_site,
+                        ResolutionTypeSlotRole::TargetTypeIdentity,
+                    );
+                    self.facts.type_transfers.push(ResolutionTypeTransferFact {
+                        input,
+                        output: slot,
+                        kind: ResolutionTypeTransferKind::TypeAlias,
+                        change: LayerChange::push(layers),
+                        value_transform: ResolutionTypeTransferValueTransform::Preserve,
+                    });
+                    input
+                };
+                self.facts
+                    .intrinsic_type_seeds
+                    .push(IntrinsicTypeSeedFact::direct(
+                        identity,
+                        name,
+                        IntrinsicTypeKind::Primitive,
+                    ));
             } else if let Some(input) = self
                 .facts
                 .type_slots
@@ -7895,8 +7822,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output: slot,
                     kind: ResolutionTypeTransferKind::TypeIdentity,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::StaticTypeObject,
                 });
             } else {
@@ -7948,8 +7874,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input: output,
             output: runtime,
             kind: ResolutionTypeTransferKind::Construction,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         });
         Some(runtime)
@@ -9680,6 +9605,17 @@ impl<'source> RustResolutionBuilder<'source> {
                             reference,
                             owner: self.declaration_owners.last().copied(),
                         });
+                    // `::`, `crate`, `self` and `super` start at the module.
+                    // Any other first segment is looked up from the import's
+                    // own scope, where a function-local import or item can
+                    // bind it.
+                    let anchored = import.info.is_global
+                        || matches!(import.path()[0].as_str(), "crate" | "self" | "super");
+                    let start_scope = if anchored {
+                        route_root_scope
+                    } else {
+                        root_scope
+                    };
                     let route_names = route
                         .iter()
                         .map(|segment| self.intern_guarded(segment))
@@ -9687,7 +9623,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     self.facts.push_root_reference(
                         ResolutionRootReferenceFact {
                             reference,
-                            root_scope: route_root_scope,
+                            root_scope: start_scope,
                             anchor: if import.info.is_global {
                                 ResolutionRootImportAnchor::Absolute
                             } else {
@@ -9939,8 +9875,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input: declared,
             output: slot,
             kind: ResolutionTypeTransferKind::Contextual,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         });
         slot
@@ -10036,7 +9971,10 @@ impl<'source> RustResolutionBuilder<'source> {
                     );
                 }
                 "ref_pattern" => {
-                    let borrowed = self.borrow_pattern_place(node, place);
+                    let mutable = node
+                        .named_children(&mut node.walk())
+                        .any(|child| child.kind() == "mut_pattern");
+                    let borrowed = self.borrow_pattern_place(node, place, mutable);
                     let mut cursor = node.walk();
                     stack.extend(
                         node.named_children(&mut cursor)
@@ -10072,14 +10010,14 @@ impl<'source> RustResolutionBuilder<'source> {
                             continue;
                         }
                         let mut cursor = field.walk();
-                        let (mut borrows, mut by_value) = (false, false);
+                        let (mut borrows, mut mutable) = (false, false);
                         for child in field.children(&mut cursor) {
                             borrows |= child.kind() == "ref";
-                            by_value |= child.kind() == "mutable_specifier";
+                            mutable |= child.kind() == "mutable_specifier";
                         }
                         let input = if borrows {
-                            self.borrow_pattern_place(field, component)
-                        } else if by_value {
+                            self.borrow_pattern_place(field, component, mutable)
+                        } else if mutable {
                             component
                         } else {
                             self.binding_mode_slot(field, component, adjusted)
@@ -10173,6 +10111,7 @@ impl<'source> RustResolutionBuilder<'source> {
         &mut self,
         node: Node<'_>,
         place: ResolutionTypeSlotId,
+        mutable: bool,
     ) -> ResolutionTypeSlotId {
         let site = self.add_site(
             node,
@@ -10186,8 +10125,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input: place,
             output,
             kind: ResolutionTypeTransferKind::AddressOf,
-            indirection_delta: 1,
-            reference_indirection_delta: 1,
+            change: LayerChange::push(reference_layer(mutable)),
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         });
         output
@@ -10215,16 +10153,14 @@ impl<'source> RustResolutionBuilder<'source> {
             input: component,
             output,
             kind: ResolutionTypeTransferKind::BindingMode,
-            indirection_delta: 1,
-            reference_indirection_delta: 1,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         });
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input: matched,
             output,
             kind: ResolutionTypeTransferKind::BindingModeScrutinee,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::ToNoValue,
         });
         // The evaluator reads the pair together. `output` is a fresh slot and
@@ -10501,15 +10437,6 @@ impl<'source> RustResolutionBuilder<'source> {
                             output,
                             left: operand_slots[&left],
                             right: operand_slots[&right],
-                            right_reference: {
-                                use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference;
-                                let right = entry.node.child_by_field_name("right").expect("binary RHS");
-                                match right.kind() {
-                                    "reference_expression" if crate::ownership::rust_reference_is_mutable(right) => ResolutionBinaryReference::Mutable,
-                                    "reference_expression" | "string_literal" | "raw_string_literal" => ResolutionBinaryReference::Shared,
-                                    _ => ResolutionBinaryReference::Unknown,
-                                }
-                            },
                             operator,
                         });
                     self.connect_runtime_value(entry.node, next, Some(output));
@@ -10583,6 +10510,39 @@ impl<'source> RustResolutionBuilder<'source> {
         }
     }
 
+    /// Type a literal whose token fixes its type: seed `value` with the
+    /// primitive and return the runtime slot behind its reference layers.
+    fn lower_exact_literal(
+        &mut self,
+        site: ResolutionSiteId,
+        value: ResolutionTypeSlotId,
+        primitive: &'static str,
+        reference_layers: i8,
+    ) -> ResolutionTypeSlotId {
+        let name = self.intern_guarded(primitive);
+        self.facts.intrinsic_type_seeds.push(IntrinsicTypeSeedFact {
+            output: value,
+            name,
+            kind: IntrinsicTypeKind::Primitive,
+            indirection: 0,
+        });
+        let runtime = self
+            .facts
+            .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
+        self.facts.type_transfers.push(ResolutionTypeTransferFact {
+            input: value,
+            output: runtime,
+            kind: if reference_layers == 0 {
+                ResolutionTypeTransferKind::ExpressionResult
+            } else {
+                ResolutionTypeTransferKind::AddressOf
+            },
+            change: LayerChange::push(literal_layers(reference_layers)),
+            value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
+        });
+        runtime
+    }
+
     fn discharge_pending_runtime_values(
         &mut self,
         node: Node<'_>,
@@ -10638,33 +10598,11 @@ impl<'source> RustResolutionBuilder<'source> {
                     primitive,
                     reference_layers,
                 }) => {
-                    let name = self.intern_guarded(primitive);
-                    self.facts.intrinsic_type_seeds.push(IntrinsicTypeSeedFact {
-                        output: value,
-                        name,
-                        kind: IntrinsicTypeKind::Primitive,
-                        indirection: 0,
-                    });
-                    let runtime = self
-                        .facts
-                        .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
+                    let runtime =
+                        self.lower_exact_literal(site, value, primitive, reference_layers);
                     if let Some(entry) = deferred_entry {
                         self.deferred_iteration_sites[entry].slots.push(runtime);
                     }
-                    self.facts.type_transfers.push(ResolutionTypeTransferFact {
-                        input: value,
-                        output: runtime,
-                        kind: if reference_layers == 0 {
-                            ResolutionTypeTransferKind::ExpressionResult
-                        } else {
-                            ResolutionTypeTransferKind::AddressOf
-                        },
-                        indirection_delta: reference_layers,
-                        reference_indirection_delta: reference_layers,
-                        value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
-                            addressable: false,
-                        },
-                    });
                     return runtime;
                 }
                 Some(RustLiteralType::InferredNumeric) => {
@@ -10686,23 +10624,24 @@ impl<'source> RustResolutionBuilder<'source> {
         ));
         // Syntax was peeled outside-in; values flow from the leaf back out.
         for adjustment in pending.adjustments.into_iter().rev() {
-            let (role, kind, indirection_delta, reference_indirection_delta, value_transform) =
-                match adjustment.kind {
-                    RuntimeValueAdjustmentKind::Borrow => (
-                        ResolutionTypeSlotRole::ExpressionValue,
-                        ResolutionTypeTransferKind::AddressOf,
-                        1,
-                        1,
-                        ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
-                    ),
-                    RuntimeValueAdjustmentKind::Unwrap => (
-                        ResolutionTypeSlotRole::CallResult,
-                        ResolutionTypeTransferKind::Unwrap,
-                        -1,
-                        0,
-                        ResolutionTypeTransferValueTransform::Preserve,
-                    ),
-                };
+            let (role, kind, change, value_transform) = match adjustment.kind {
+                RuntimeValueAdjustmentKind::Borrow(layer) => (
+                    ResolutionTypeSlotRole::ExpressionValue,
+                    ResolutionTypeTransferKind::AddressOf,
+                    LayerChange::push(layer),
+                    if layer.is_only_references() {
+                        ResolutionTypeTransferValueTransform::ToRuntime { addressable: false }
+                    } else {
+                        ResolutionTypeTransferValueTransform::RuntimeOnly
+                    },
+                ),
+                RuntimeValueAdjustmentKind::Unwrap => (
+                    ResolutionTypeSlotRole::CallResult,
+                    ResolutionTypeTransferKind::Unwrap,
+                    LayerChange::strip(TypeLayers::pointers(1)),
+                    ResolutionTypeTransferValueTransform::Preserve,
+                ),
+            };
             let output = self.facts.allocate_type_slot(adjustment.site, role);
             if let Some(entry) = adjustment.deferred_site {
                 self.deferred_iteration_sites[entry].slots.push(output);
@@ -10711,8 +10650,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 input,
                 output,
                 kind,
-                indirection_delta,
-                reference_indirection_delta,
+                change,
                 value_transform,
             });
             input = output;
@@ -10724,8 +10662,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         input,
                         output,
                         kind: ResolutionTypeTransferKind::Initialization,
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        change: LayerChange::NONE,
                         value_transform: ResolutionTypeTransferValueTransform::Preserve,
                     });
                 }
@@ -10738,8 +10675,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output,
                     kind: ResolutionTypeTransferKind::Assignment,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             }
@@ -10754,8 +10690,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output: slot,
                     kind: ResolutionTypeTransferKind::Return,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                         addressable: false,
                     },
@@ -10766,8 +10701,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output: slot,
                     kind: ResolutionTypeTransferKind::ExpressionResult,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             }
@@ -10776,8 +10710,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output: slot,
                     kind: ResolutionTypeTransferKind::Receiver,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             }
@@ -10786,24 +10719,12 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output: slot,
                     kind: ResolutionTypeTransferKind::ValueJoin,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             }
             RuntimeValueDestination::Argument(argument) => {
-                self.facts.type_transfers.push(ResolutionTypeTransferFact {
-                    input,
-                    output: argument.argument,
-                    kind: ResolutionTypeTransferKind::Argument,
-                    indirection_delta: argument.reference_layers,
-                    reference_indirection_delta: argument.reference_layers,
-                    value_transform: if argument.reference_layers == 0 && has_produced {
-                        ResolutionTypeTransferValueTransform::Preserve
-                    } else {
-                        ResolutionTypeTransferValueTransform::ToRuntime { addressable: false }
-                    },
-                });
+                self.transfer_argument(argument, input, has_produced);
             }
         }
     }
@@ -10881,10 +10802,10 @@ impl<'source> RustResolutionBuilder<'source> {
                             );
                             (slot, false)
                         };
-                        if let Some((source, kind, deltas, adapters)) = adapter.clone()
+                        if let Some((source, kind, change, adapters)) = adapter.clone()
                             && !annotated
                         {
-                            self.push_iteration_transfer(slot, source, kind, deltas);
+                            self.push_iteration_transfer(slot, source, kind, change);
                             for gate in adapters {
                                 self.connect_iteration_gate(gate, slot);
                             }
@@ -10918,7 +10839,12 @@ impl<'source> RustResolutionBuilder<'source> {
                             ResolutionTypeTransferKind::IteratorTupleItemFirst,
                             ResolutionTypeTransferKind::IteratorTupleItemSecond,
                         ]) {
-                            self.push_iteration_transfer(component, source, tuple_kind, (0, 0));
+                            self.push_iteration_transfer(
+                                component,
+                                source,
+                                tuple_kind,
+                                LayerChange::NONE,
+                            );
                             for gate in &adapters {
                                 self.connect_iteration_gate(*gate, component);
                             }
@@ -11035,25 +10961,23 @@ impl<'source> RustResolutionBuilder<'source> {
             .declaration_owners
             .last()
             .and_then(|method| self.inherent_method_owner_types.get(method))?;
-        let self_reference_indirection = owner
-            .reference_indirection
-            .checked_add(owner.self_parameter_reference_indirection)?;
+        let self_layers = bounded_layers(owner.self_parameter_layers, owner.layers)?;
         // `Option::map` and `Option::map_or` take `self` by value. A direct
         // `self.map(..)` therefore only exists on a by-value receiver; a
         // `self.as_ref().map(..)` borrows through `as_ref` and is handled by
         // the reference payload row instead.
-        if receiver_is_value && self_reference_indirection != 0 {
+        if receiver_is_value && !self_layers.is_empty() {
             return None;
         }
         // `IntoIterator::into_iter` reads the receiver by value, so both the
         // impl target's reference layers and `&self` belong to the element;
         // every other adapter names its own layers.
-        let deltas = if kind == ResolutionTypeTransferKind::IterationElement {
-            (self_reference_indirection, self_reference_indirection)
+        let change = if kind == ResolutionTypeTransferKind::IterationElement {
+            LayerChange::push(self_layers)
         } else {
-            (0, 0)
+            LayerChange::NONE
         };
-        Some((owner.owner_type, kind, deltas, adapters))
+        Some((owner.owner_type, kind, change, adapters))
     }
 
     fn closure_receiver_adapter<'tree>(
@@ -11280,7 +11204,7 @@ impl<'source> RustResolutionBuilder<'source> {
                         defer_sites: true,
                     },
                 );
-                self.push_iteration_transfer(item, join, kind, (0, 0));
+                self.push_iteration_transfer(item, join, kind, LayerChange::NONE);
                 for adapter in adapters {
                     self.connect_iteration_gate(adapter, item);
                 }
@@ -11322,11 +11246,16 @@ impl<'source> RustResolutionBuilder<'source> {
                     None => {
                         // Iterating the literal directly binds its elements:
                         // the join row already carries the agreement check.
-                        self.push_iteration_transfer(item, join, literal_kind, (0, 0));
+                        self.push_iteration_transfer(item, join, literal_kind, LayerChange::NONE);
                     }
                     Some((element, kind)) => {
-                        self.push_iteration_transfer(element, join, literal_kind, (0, 0));
-                        self.push_iteration_transfer(item, element, kind, (0, 0));
+                        self.push_iteration_transfer(
+                            element,
+                            join,
+                            literal_kind,
+                            LayerChange::NONE,
+                        );
+                        self.push_iteration_transfer(item, element, kind, LayerChange::NONE);
                     }
                 }
                 for adapter in adapters {
@@ -11518,14 +11447,13 @@ impl<'source> RustResolutionBuilder<'source> {
         output: ResolutionTypeSlotId,
         input: ResolutionTypeSlotId,
         kind: ResolutionTypeTransferKind,
-        (indirection_delta, reference_indirection_delta): (i8, i8),
+        change: LayerChange,
     ) {
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input,
             output,
             kind,
-            indirection_delta,
-            reference_indirection_delta,
+            change,
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         });
     }
@@ -11562,8 +11490,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input: call_result,
             output: target,
             kind: ResolutionTypeTransferKind::IterationAdapterGate,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::ToNoValue,
         });
     }
@@ -12094,14 +12021,12 @@ impl<'source> RustResolutionBuilder<'source> {
                     .and_then(|identifier| identifier.qualifier)
                     .expect("Rust callable member reference retains a receiver slot");
                 if let Some(input) = receiver_type {
-                    let reference_indirection =
-                        standard_self_owner.map_or(0, |owner| owner.reference_indirection);
+                    let layers = standard_self_owner.map_or(TypeLayers::NONE, |owner| owner.layers);
                     self.facts.type_transfers.push(ResolutionTypeTransferFact {
                         input,
                         output: qualifier,
                         kind: ResolutionTypeTransferKind::Receiver,
-                        indirection_delta: reference_indirection,
-                        reference_indirection_delta: reference_indirection,
+                        change: LayerChange::push(layers),
                         value_transform: if standard_self_owner.is_some()
                             || self.facts.type_slots[input.index()].role
                                 == ResolutionTypeSlotRole::TargetTypeIdentity
@@ -12167,10 +12092,13 @@ impl<'source> RustResolutionBuilder<'source> {
         for target in iteration_gates.unwrap_or_default() {
             self.push_iteration_gate(target, result);
         }
+        // Each callee gets a fresh site and at most one identifier. Search
+        // from the end because lowering its receiver can append more names.
         let qualifier = self
             .facts
             .identifiers
             .iter()
+            .rev()
             .find(|identifier| identifier.site == callee)
             .and_then(|identifier| identifier.qualifier);
         let receiver = qualifier.map(|input| {
@@ -12181,8 +12109,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 input,
                 output,
                 kind: ResolutionTypeTransferKind::Receiver,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
             output
@@ -12339,22 +12266,22 @@ impl<'source> RustResolutionBuilder<'source> {
                 label: None,
             });
             let mut operand = rust_receiver_operand(argument);
-            let mut reference_layers = 0i8;
+            let mut layers = TypeLayers::NONE;
             while operand.kind() == "reference_expression" {
                 let Some(inner) = rust_borrow_operand(operand) else {
                     break;
                 };
-                let Some(layers) = reference_layers.checked_add(1) else {
+                let Some(next) = bounded_layers(layers, borrow_layer(operand)) else {
                     // Leave the unsupported wrapper as the gap-fed operand;
                     // do not truncate the depth and type its inner value.
                     break;
                 };
-                reference_layers = layers;
+                layers = next;
                 operand = rust_receiver_operand(inner);
             }
             let pending = PendingArgument {
                 argument: value,
-                reference_layers,
+                layers,
             };
             match operand.kind() {
                 // A missing operand (`f(&&)` leaves a missing identifier
@@ -12428,11 +12355,10 @@ impl<'source> RustResolutionBuilder<'source> {
                 reference_layers, ..
             }) = literal
             {
-                match pending.reference_layers.checked_add(reference_layers) {
-                    Some(layers) => pending.reference_layers = layers,
-                    // A string already contributes one reference layer. Even
-                    // 127 written borrows must leave an unknown, not panic or
-                    // publish a truncated intrinsic type.
+                match bounded_layers(pending.layers, literal_layers(reference_layers)) {
+                    Some(layers) => pending.layers = layers,
+                    // A string already contributes one reference layer.
+                    // Additional borrows can exceed the layer limit.
                     None => literal = Some(RustLiteralType::Unsupported),
                 }
             }
@@ -12490,16 +12416,24 @@ impl<'source> RustResolutionBuilder<'source> {
             }
             input
         });
+        self.transfer_argument(pending, input, produced.is_some());
+    }
+
+    fn transfer_argument(
+        &mut self,
+        pending: PendingArgument,
+        input: ResolutionTypeSlotId,
+        produced: bool,
+    ) {
         self.facts.type_transfers.push(ResolutionTypeTransferFact {
             input,
             output: pending.argument,
             kind: ResolutionTypeTransferKind::Argument,
-            indirection_delta: pending.reference_layers,
-            reference_indirection_delta: pending.reference_layers,
+            change: LayerChange::push(pending.layers),
             // An existing unborrowed expression keeps its value category and
             // place. Fallback inputs are fresh, non-addressable argument values
             // (or gap-bearing slots); a written borrow creates a fresh reference.
-            value_transform: if pending.reference_layers == 0 && produced.is_some() {
+            value_transform: if pending.layers.is_empty() && produced {
                 ResolutionTypeTransferValueTransform::Preserve
             } else {
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false }
@@ -12648,8 +12582,7 @@ impl<'source> RustResolutionBuilder<'source> {
             input: owner,
             output: qualifier,
             kind: ResolutionTypeTransferKind::Receiver,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         });
         let output = self
@@ -12712,8 +12645,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input: owner.identity,
                     output,
                     kind: ResolutionTypeTransferKind::Construction,
-                    indirection_delta: owner.indirection,
-                    reference_indirection_delta: owner.reference_indirection,
+                    change: LayerChange::push(owner.layers),
                     value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                         addressable: false,
                     },
@@ -12820,8 +12752,7 @@ impl<'source> RustResolutionBuilder<'source> {
                 input: owner.identity,
                 output: qualifier,
                 kind: ResolutionTypeTransferKind::Receiver,
-                indirection_delta: owner.indirection,
-                reference_indirection_delta: owner.reference_indirection,
+                change: LayerChange::push(owner.layers),
                 value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                     addressable: false,
                 },
@@ -12861,18 +12792,21 @@ impl<'source> RustResolutionBuilder<'source> {
         let mut base = None;
         let mut current = node;
         loop {
-            let Some(value) = current.child_by_field_name("value") else {
+            let (Some(value), Some(field)) = (
+                current.child_by_field_name("value"),
+                current
+                    .child_by_field_name("field")
+                    .filter(|field| name_node_has_spelling(*field)),
+            ) else {
                 self.add_local_gap(current, ResolutionGapKind::MalformedSyntax);
+                // The chain ends here without values, so close every receiver
+                // that waits for one of its members.
+                self.discharge_pending_receivers(current, None);
+                for (member, _) in members {
+                    self.discharge_pending_receivers(member, None);
+                }
                 return None;
             };
-            let Some(field) = current.child_by_field_name("field") else {
-                self.add_local_gap(current, ResolutionGapKind::MalformedSyntax);
-                return None;
-            };
-            if !name_node_has_spelling(field) {
-                self.add_local_gap(current, ResolutionGapKind::MalformedSyntax);
-                return None;
-            }
             if self.handled_identifiers.contains(&field.id()) {
                 // Call position already lowered this member as a callable.
                 break;
@@ -12929,6 +12863,24 @@ impl<'source> RustResolutionBuilder<'source> {
                 ResolutionNamespace::Value,
                 self.current_scope(),
             );
+            // A record literal or pattern names a field with the same site
+            // shape and no receiver. The origin is what tells them apart, also
+            // when the receiver is computed and has no value slot.
+            if site_kind == ResolutionSiteKind::MemberReference {
+                let on_self = member
+                    .child_by_field_name("value")
+                    .is_some_and(|value| value.kind() == "self");
+                self.facts
+                    .callable_receiver_origins
+                    .push(ResolutionCallableReceiverOriginFact {
+                        reference,
+                        origin: if on_self {
+                            ResolutionCallableReceiverOrigin::CurrentInstance
+                        } else {
+                            ResolutionCallableReceiverOrigin::ExplicitExpression
+                        },
+                    });
+            }
             if let Some(input) = receiver {
                 // `add_qualified_identifier` pushed this member's identifier
                 // last, so search from the end: a forward scan would be linear
@@ -12945,8 +12897,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output: qualifier,
                     kind: ResolutionTypeTransferKind::Receiver,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             }
@@ -13007,8 +12958,19 @@ impl<'source> RustResolutionBuilder<'source> {
             "string_literal" | "raw_string_literal" | "char_literal" | "integer_literal"
             | "float_literal" | "boolean_literal" => {
                 // The method is retained by the caller. Atomic literals have
-                // no identifier operands; only the receiver type is unknown.
+                // no identifier operands, so a token that does not fix its
+                // literal's type leaves only the receiver type unknown.
                 let site = self.add_site(value, ResolutionSiteKind::Literal, self.current_scope());
+                if let Some(RustLiteralType::Exact {
+                    primitive,
+                    reference_layers,
+                }) = rust_literal_type(value, self.source)
+                {
+                    let slot = self
+                        .facts
+                        .allocate_type_slot(site, ResolutionTypeSlotRole::ExpressionValue);
+                    return Some(self.lower_exact_literal(site, slot, primitive, reference_layers));
+                }
                 self.add_semantic_gap_at_site(
                     site,
                     unsupported_literal_receiver(value)
@@ -13069,7 +13031,7 @@ impl<'source> RustResolutionBuilder<'source> {
         if let Some((operand, layers)) = rust_unwrapped_receiver_operand(value, self.source) {
             let mut output = qualifier;
             let mut kind = ResolutionTypeTransferKind::Receiver;
-            let mut indirection_delta = 0;
+            let mut change = LayerChange::NONE;
             for _ in 0..layers {
                 let unwrapped = self
                     .facts
@@ -13078,13 +13040,12 @@ impl<'source> RustResolutionBuilder<'source> {
                     input: unwrapped,
                     output,
                     kind,
-                    indirection_delta,
-                    reference_indirection_delta: 0,
+                    change,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
                 output = unwrapped;
                 kind = ResolutionTypeTransferKind::Unwrap;
-                indirection_delta = -1;
+                change = LayerChange::strip(TypeLayers::pointers(1));
             }
             // The operand's own result enters through the last layer's
             // `Unwrap` transfer once the walk lowers it.
@@ -13118,8 +13079,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output,
                     kind: ResolutionTypeTransferKind::Unwrap,
-                    indirection_delta: -1,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::strip(TypeLayers::pointers(1)),
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             } else {
@@ -13139,8 +13099,7 @@ impl<'source> RustResolutionBuilder<'source> {
                     input,
                     output,
                     kind: ResolutionTypeTransferKind::Receiver,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::Preserve,
                 });
             } else {
@@ -13163,11 +13122,15 @@ impl<'source> RustResolutionBuilder<'source> {
         let output = self
             .facts
             .allocate_type_slot(reference, ResolutionTypeSlotRole::ExpressionValue);
-        self.facts
-            .binding_projections
-            .push(BindingProjectionFact::target_declared_value_type(
-                reference, output,
-            ));
+        // A name that error recovery inserted has no identifier to project. Its
+        // reference site already carries the malformed-syntax gap.
+        if name_node_has_spelling(value) {
+            self.facts
+                .binding_projections
+                .push(BindingProjectionFact::target_declared_value_type(
+                    reference, output,
+                ));
+        }
         self.discharge_pending_runtime_values(value, Some(output));
         self.discharge_pending_argument(value, Some(output));
         output
@@ -13898,7 +13861,8 @@ fn rust_runtime_value_entries<'tree>(
             if node.kind() == "reference_expression" {
                 if let Some(operand) = rust_borrow_operand(node) {
                     let mut adjustments = adjustments;
-                    adjustments.push((node, RuntimeValueAdjustmentKind::Borrow));
+                    adjustments
+                        .push((node, RuntimeValueAdjustmentKind::Borrow(borrow_layer(node))));
                     stack.push((operand, parent, adjustments, branch));
                     continue;
                 }
@@ -14266,24 +14230,29 @@ fn rust_has_standard_self_parameter(parameters: Node<'_>) -> bool {
         .any(|parameter| parameter.kind() == "self_parameter")
 }
 
-fn rust_self_parameter_reference_indirection(parameters: Node<'_>) -> i8 {
+fn rust_self_parameter_layers(parameters: Node<'_>) -> TypeLayers {
     let mut cursor = parameters.walk();
-    let Some(self_param) = parameters
+    parameters
         .named_children(&mut cursor)
         .find(|parameter| parameter.kind() == "self_parameter")
-    else {
-        return 0;
-    };
-    let mut param_cursor = self_param.walk();
-    let mut layers: i8 = 0;
-    for child in self_param.children(&mut param_cursor) {
-        if child.kind() == "&" {
-            layers = layers
-                .checked_add(1)
-                .expect("Rust self parameter reference indirection fits i8");
-        }
+        .map_or(TypeLayers::NONE, |parameter| {
+            self_parameter_shape(parameter).0
+        })
+}
+
+fn self_parameter_shape(parameter: Node<'_>) -> (TypeLayers, bool) {
+    let mut cursor = parameter.walk();
+    let (mut borrowed, mut mutable) = (false, false);
+    for child in parameter.children(&mut cursor) {
+        borrowed |= child.kind() == "&";
+        mutable |= child.kind() == "mutable_specifier";
     }
-    layers
+    let layers = if borrowed {
+        reference_layer(mutable)
+    } else {
+        TypeLayers::NONE
+    };
+    (layers, mutable)
 }
 
 /// The number of ordinary (non-receiver) parameters a callable-parameter row
@@ -14368,18 +14337,12 @@ fn rust_receiver_form(parameters: Node<'_>) -> Option<ResolutionCallableReceiver
     if receiver.child_by_field_name("type").is_some() {
         return None;
     }
-    let mut cursor = receiver.walk();
-    let tokens = receiver
-        .children(&mut cursor)
-        .map(|child| child.kind())
-        .collect::<Vec<_>>();
-    Some(
-        match (tokens.contains(&"&"), tokens.contains(&"mutable_specifier")) {
-            (false, _) => ResolutionCallableReceiverForm::Value,
-            (true, false) => ResolutionCallableReceiverForm::Reference,
-            (true, true) => ResolutionCallableReceiverForm::MutableReference,
-        },
-    )
+    Some(match self_parameter_shape(receiver).0 {
+        TypeLayers::NONE => ResolutionCallableReceiverForm::Value,
+        TypeLayers::SHARED_REFERENCE => ResolutionCallableReceiverForm::Reference,
+        TypeLayers::MUTABLE_REFERENCE => ResolutionCallableReceiverForm::MutableReference,
+        _ => unreachable!("a standard receiver has at most one reference"),
+    })
 }
 
 fn rust_self_parameter_name(parameter: Node<'_>) -> Option<Node<'_>> {
@@ -15694,14 +15657,51 @@ fn validate_rust_resolution_facts(facts: &FileResolutionFacts) {
     }
 }
 
+const MAX_WRITTEN_LAYERS: u32 = i8::MAX as u32;
+
+fn reference_layer(mutable: bool) -> TypeLayers {
+    if mutable {
+        TypeLayers::MUTABLE_REFERENCE
+    } else {
+        TypeLayers::SHARED_REFERENCE
+    }
+}
+
+fn borrow_layer(node: Node<'_>) -> TypeLayers {
+    if crate::structural::rust_reference_is_raw(node) {
+        TypeLayers::pointers(1)
+    } else {
+        reference_layer(crate::ownership::rust_reference_is_mutable(node))
+    }
+}
+
+fn bounded_layers(outer: TypeLayers, inner: TypeLayers) -> Option<TypeLayers> {
+    outer
+        .around(inner)
+        .filter(|layers| layers.indirection() <= MAX_WRITTEN_LAYERS)
+}
+
+fn push_written_layer(layers: TypeLayers, node: Node<'_>) -> Option<TypeLayers> {
+    let layer = match node.kind() {
+        "reference_type" => reference_layer(crate::ownership::rust_reference_is_mutable(node)),
+        "pointer_type" => TypeLayers::pointers(1),
+        _ => unreachable!("expected a reference or pointer type"),
+    };
+    bounded_layers(layers, layer)
+}
+
+fn literal_layers(references: i8) -> TypeLayers {
+    match references {
+        0 => TypeLayers::NONE,
+        1 => TypeLayers::SHARED_REFERENCE,
+        _ => unreachable!("only string literals have a reference layer"),
+    }
+}
 /// The transfer kind for a written type whose nominal head gains reference
 /// or pointer layers. A type identity carries no layers, so any layer makes
 /// the transfer an alias that retains the head's type object.
-fn written_type_transfer_kind(
-    indirection: i8,
-    reference_indirection: i8,
-) -> ResolutionTypeTransferKind {
-    if indirection == 0 && reference_indirection == 0 {
+fn written_type_transfer_kind(layers: TypeLayers) -> ResolutionTypeTransferKind {
+    if layers.is_empty() {
         ResolutionTypeTransferKind::TypeIdentity
     } else {
         ResolutionTypeTransferKind::TypeAlias
@@ -15799,6 +15799,7 @@ fn parenthesized(mode: Mode) { let Mode::Structured { value: (value) } = mode el
         for transfer in &facts.type_transfers {
             match transfer.kind {
                 ResolutionTypeTransferKind::BindingMode => {
+                    assert!(transfer.change.is_empty());
                     *components.entry(transfer.output).or_default() += 1
                 }
                 ResolutionTypeTransferKind::BindingModeScrutinee => {
@@ -16193,8 +16194,8 @@ fn run(input: (Item, Item), optional: Option<Item>, pairs: Vec<(Item, Item)>, na
         {
             assert_eq!(
                 (
-                    transfer.indirection_delta,
-                    transfer.reference_indirection_delta,
+                    transfer.change.indirection_delta(),
+                    transfer.change.reference_delta(),
                     transfer.value_transform
                 ),
                 (0, 0, ResolutionTypeTransferValueTransform::Preserve)
@@ -16224,8 +16225,8 @@ fn run(input: (Item, Item), optional: Option<Item>, pairs: Vec<(Item, Item)>, na
                         assert_eq!(output.role, ResolutionTypeSlotRole::ExpressionValue);
                         assert_eq!(
                             (
-                                transfer.indirection_delta,
-                                transfer.reference_indirection_delta,
+                                transfer.change.indirection_delta(),
+                                transfer.change.reference_delta(),
                                 transfer.value_transform
                             ),
                             (
@@ -16241,8 +16242,8 @@ fn run(input: (Item, Item), optional: Option<Item>, pairs: Vec<(Item, Item)>, na
                         assert_eq!(output.role, ResolutionTypeSlotRole::CallResult);
                         assert_eq!(
                             (
-                                transfer.indirection_delta,
-                                transfer.reference_indirection_delta,
+                                transfer.change.indirection_delta(),
+                                transfer.change.reference_delta(),
                                 transfer.value_transform
                             ),
                             (-1, 0, ResolutionTypeTransferValueTransform::Preserve)
@@ -16276,8 +16277,8 @@ fn run(input: (Item, Item), optional: Option<Item>, pairs: Vec<(Item, Item)>, na
             assert_eq!(transfer.kind, ResolutionTypeTransferKind::Assignment);
             assert_eq!(
                 (
-                    transfer.indirection_delta,
-                    transfer.reference_indirection_delta,
+                    transfer.change.indirection_delta(),
+                    transfer.change.reference_delta(),
                     transfer.value_transform
                 ),
                 (0, 0, ResolutionTypeTransferValueTransform::Preserve)
@@ -16361,13 +16362,13 @@ fn run(input: (Item, Item), optional: Option<Item>, pairs: Vec<(Item, Item)>, na
             }
         }
 
-        // Argument edges aggregate i8 depths; strings have an intrinsic
+        // Argument edges aggregate references. Strings have an intrinsic
         // reference layer as well. Runtime borrows instead keep one edge per
         // wrapper, so they do not truncate at the argument representation cap.
         let source = format!(
             "fn f(body: Body) {{ let value = {}body; take({}\"text\"); take({}body); }}",
             "&".repeat(128),
-            "&".repeat(127),
+            "&".repeat(super::TypeLayers::MAX_REFERENCES as usize),
             "&".repeat(128)
         );
         let facts = parse_and_extract(&source);
@@ -19748,6 +19749,77 @@ fn caller(value: Item) {}
         );
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#12479: Rust borrows lost mutability and nested layer order"
+    )]
+    fn reference_layers_follow_written_syntax() {
+        use super::TypeLayers;
+        use ResolutionTypeTransferKind::{AddressOf, Argument, DeclaredType};
+        let source = format!(
+            "struct S; impl S {{ fn a(&mut self) {{}} fn b(mut self) {{}} }}
+             fn freeze<T>(x: &mut T) -> &T {{ x }}
+             fn run(first: &mut &S, second: & &mut S, mut item: S, deep: {}S) {{
+                 let a = &item; let b = &mut item;
+                 f(&mut &item); f(& &mut item);
+             }}",
+            "&".repeat(TypeLayers::MAX_REFERENCES as usize + 1)
+        );
+        let facts = parse_and_extract(&source);
+        let shared = TypeLayers::SHARED_REFERENCE;
+        let mutable = TypeLayers::MUTABLE_REFERENCE;
+        let outer_mut = mutable.around(shared).unwrap();
+        let inner_mut = shared.around(mutable).unwrap();
+        let rows = |kind| {
+            facts
+                .type_transfers
+                .iter()
+                .filter(|t| t.kind == kind)
+                .filter(|t| {
+                    facts.sites[facts.type_slots[t.output.index()].site.index()].kind
+                        != ResolutionSiteKind::CallableDeclaration
+                })
+                .map(|t| {
+                    let site = facts.type_slots[t.output.index()].site;
+                    (
+                        source_text(&facts, &source, site),
+                        t.change.pushed_only().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(DeclaredType),
+            [
+                ("self", mutable),
+                ("self", TypeLayers::NONE),
+                ("x", mutable),
+                ("first", outer_mut),
+                ("second", inner_mut),
+                ("item", TypeLayers::NONE),
+            ]
+        );
+        assert_eq!(rows(AddressOf), [("&item", shared), ("&mut item", mutable)]);
+        assert_eq!(
+            rows(Argument),
+            [("f(&mut &item)", outer_mut), ("f(& &mut item)", inner_mut)]
+        );
+        let [binding] = facts.callable_result_bindings.as_slice() else {
+            panic!("expected only freeze")
+        };
+        assert_eq!(
+            (binding.change.stripped(), binding.change.pushed()),
+            (mutable, shared)
+        );
+        assert!(
+            facts
+                .gaps
+                .iter()
+                .any(|gap| gap.kind == ResolutionGapKind::UnsupportedTypeSyntax
+                    && source_text(&facts, &source, gap.site) == "deep")
+        );
+    }
+
     /// A borrow is its operand's value behind one more reference layer per
     /// `&`, so a borrowed argument is typed like its operand, not unknown. An
     /// operand no expression lowering produces keeps its own gap.
@@ -19783,8 +19855,8 @@ fn caller(value: Item) {}
                     source_text(&facts, source, argument.call),
                     source_text(&facts, source, input.site),
                     input.role,
-                    transfer.indirection_delta,
-                    transfer.reference_indirection_delta,
+                    transfer.change.indirection_delta(),
+                    transfer.change.reference_delta(),
                 )
             })
             .collect::<Vec<_>>();
@@ -19894,8 +19966,8 @@ fn caller(value: Item) {}
                 (
                     source_text(&facts, source, argument.call),
                     site.kind,
-                    transfer.indirection_delta,
-                    transfer.reference_indirection_delta,
+                    transfer.change.indirection_delta(),
+                    transfer.change.reference_delta(),
                     transfer.value_transform,
                     join_inputs,
                 )
@@ -20133,8 +20205,9 @@ fn caller(value: Item) {}
     /// declared result is not the call's type. It also publishes the result
     /// type parameter's position among its non-lifetime generic parameters,
     /// with the result's layers, for an explicit type argument to fill. An
-    /// enclosing impl's type parameter is not the callable's own. Impl methods
-    /// publish the form in which they take their receiver.
+    /// enclosing impl's type parameter is not the callable's own, but a result
+    /// declared as one carries the same gap. Impl methods publish the form in
+    /// which they take their receiver.
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "985c255966c6: generic call results follow instantiated argument types instead of returning a bound or wrong member"
@@ -20172,8 +20245,8 @@ fn caller(value: Item) {}
                 (
                     source_text(&facts, source, binding.callable),
                     binding.parameter_ordinal,
-                    binding.indirection_delta,
-                    binding.reference_indirection_delta,
+                    binding.change.indirection_delta(),
+                    binding.change.reference_delta(),
                 )
             })
             .collect::<Vec<_>>();
@@ -20195,8 +20268,8 @@ fn caller(value: Item) {}
                 (
                     source_text(&facts, source, parameter.callable),
                     parameter.position,
-                    parameter.indirection_delta,
-                    parameter.reference_indirection_delta,
+                    parameter.layers.indirection(),
+                    parameter.layers.references(),
                 )
             })
             .collect::<Vec<_>>();
@@ -20222,8 +20295,8 @@ fn caller(value: Item) {}
                 (
                     source_text(&facts, source, parameter.callable),
                     parameter.position,
-                    parameter.indirection_delta,
-                    parameter.reference_indirection_delta,
+                    parameter.layers.indirection(),
+                    parameter.layers.references(),
                 )
             })
             .collect::<Vec<_>>();
@@ -20244,13 +20317,21 @@ fn caller(value: Item) {}
             .collect::<Vec<_>>();
         undecided.sort_unstable();
         let mut expected = [
-            "pick", "borrowed", "copied", "both", "made", "other", "second", "after",
+            "pick<",
+            "borrowed<",
+            "copied<",
+            "both<",
+            "made<",
+            "other<",
+            "second<",
+            "after<",
+            "second(",
+            "get(",
         ]
         .map(|name| {
-            let line = source.find(&format!("pub fn {name}<")).unwrap();
-            line + source[line..].find(") -> ").unwrap()
-                + ") -> ".len()
-                + usize::from(name == "borrowed")
+            let line = source.find(&format!("pub fn {name}")).unwrap();
+            let result = line + source[line..].find(") -> ").unwrap() + ") -> ".len();
+            result + usize::from(source[result..].starts_with('&'))
         })
         .to_vec();
         expected.sort_unstable();
@@ -20375,7 +20456,7 @@ fn caller(value: Item) {}
                 (
                     source_text(&facts, source, input.site),
                     seed,
-                    transfer.indirection_delta,
+                    transfer.change.indirection_delta(),
                     gap,
                 )
             })
@@ -20546,8 +20627,8 @@ fn caller(value: Item) {}
             .iter()
             .find(|transfer| transfer.output == borrowed_arg.value)
             .expect("borrowed logical argument transfer");
-        assert_eq!(borrowed_transfer.indirection_delta, 1);
-        assert_eq!(borrowed_transfer.reference_indirection_delta, 1);
+        assert_eq!(borrowed_transfer.change.indirection_delta(), 1);
+        assert_eq!(borrowed_transfer.change.reference_delta(), 1);
     }
 
     #[test]
@@ -21373,8 +21454,8 @@ impl Ext for Vec<Item> {
                 .map(|transfer| {
                     (
                         transfer.kind,
-                        transfer.indirection_delta,
-                        transfer.reference_indirection_delta,
+                        transfer.change.indirection_delta(),
+                        transfer.change.reference_delta(),
                     )
                 })
                 .collect::<Vec<_>>()
@@ -23067,6 +23148,132 @@ cfg_if::cfg_if! {
                 "independent call obligations remain present"
             );
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22745: a missing name, a missing receiver and a layered `Self` bound panicked the Rust producer"
+    )]
+    fn malformed_values_and_bounds_leave_gaps() {
+        use ResolutionGapKind::{MalformedSyntax, UnsupportedExpression, UnsupportedTypeSyntax};
+        for (source, expected) in [
+            // `iv.` has no field name, so `into` waits for a value that never comes.
+            (
+                "fn f() { iv. ./**/into(); } fn intact() {}",
+                &[MalformedSyntax, UnsupportedExpression][..],
+            ),
+            ("fn f() { ./**/c; } fn intact() {}", &[MalformedSyntax]),
+            (
+                "impl Tr for &T { fn f<U: Self>() {} } fn intact() {}",
+                &[UnsupportedTypeSyntax],
+            ),
+        ] {
+            let facts = crate::test_helpers::parse_rust_fixture(source).resolution_facts;
+            for kind in expected {
+                assert!(
+                    facts.gaps.iter().any(|gap| gap.kind == *kind),
+                    "{source}: {:?}",
+                    facts.gaps
+                );
+            }
+            let intact = source.find("intact").unwrap();
+            assert!(
+                facts.sites.iter().any(|site| site.start_byte == intact),
+                "{source}: {:?}",
+                facts.sites
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22698: a trait default method with two `self` parameters panicked the Rust producer"
+    )]
+    fn a_repeated_receiver_is_a_second_binder_in_every_method() {
+        for owner in ["trait A", "impl A", "impl T for A"] {
+            // A typed receiver binds nothing, wherever it stands.
+            for parameters in [
+                "&self, self",
+                "&self, &mut self, self: Box<Self>",
+                "x: u8, self, self",
+            ] {
+                let source = format!("{owner} {{ fn f({parameters}) {{ self.f(); }} }}");
+                let facts = crate::test_helpers::parse_rust_fixture(&source).resolution_facts;
+                let binders = facts
+                    .identifiers
+                    .iter()
+                    .filter(|identifier| {
+                        identifier.role == ResolutionIdentifierRole::Declaration
+                            && facts.names[identifier.name.index()].spelling == "self"
+                    })
+                    .count();
+                assert_eq!(binders, 2, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22697: a macro used as a value inside cfg_if panicked the Rust producer on libc"
+    )]
+    fn replayed_macro_values_stay_unknown_for_every_consumer() {
+        use ResolutionGapKind::{MacroArgument, UnexpandedItemMacro, UnsupportedExpression};
+        // The initializer is libc's `PartialEq for ifconf`. The local `shadowed`
+        // hides an outer definition that would not accept its operand.
+        let source = r#"
+macro_rules! shadowed { () => {}; }
+cfg_if::cfg_if! {
+    if #[cfg(all())] {
+        fn body(&self) -> bool {
+            macro_rules! shadowed { ($value:expr) => { $value }; }
+            let pointer = core::ptr::addr_of!(self.ifc_len);
+            let value = shadowed!(helper());
+            compare(argument!(), &borrowed!());
+            let sum = operand!() + 1;
+            for element in iterated!() {}
+            statement!();
+        }
+    }
+}
+"#;
+        let facts = crate::test_helpers::parse_rust_fixture(source).resolution_facts;
+        let gaps_at = |text: &str| {
+            let start = source.find(text).expect("the fixture contains the text");
+            let mut kinds = facts
+                .gaps
+                .iter()
+                .filter(|gap| {
+                    let site = &facts.sites[gap.site.index()];
+                    (site.start_byte, site.end_byte) == (start, start + text.len())
+                })
+                .map(|gap| gap.kind)
+                .collect::<Vec<_>>();
+            kinds.sort_unstable();
+            kinds
+        };
+        // The item surface stays open at each invocation, and each consumer
+        // reads an input whose gap explains why its value is unknown.
+        for (invocation, unknown_value) in [
+            (
+                "core::ptr::addr_of!(self.ifc_len)",
+                Some(UnsupportedExpression),
+            ),
+            ("shadowed!(helper())", Some(UnsupportedExpression)),
+            ("argument!()", Some(MacroArgument)),
+            ("borrowed!()", Some(MacroArgument)),
+            ("operand!()", Some(UnsupportedExpression)),
+            ("iterated!()", Some(UnsupportedExpression)),
+            ("statement!()", None),
+        ] {
+            let mut expected = Vec::from_iter(unknown_value);
+            expected.push(UnexpandedItemMacro);
+            expected.sort_unstable();
+            assert_eq!(gaps_at(invocation), expected, "{invocation}");
+        }
+        assert!(
+            gaps_at("helper").contains(&UnsupportedExpression),
+            "the operand of a shadowed macro stays a guessed reference"
+        );
     }
 
     fn parse_and_extract(source: &str) -> FileResolutionFacts {

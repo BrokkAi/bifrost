@@ -116,9 +116,10 @@ mod token_move_tests {
                 "app.js",
                 "const cp = require('child_process'); cp.execSync('true');\n",
             )
+            .file("peer.ts", "const marker = 0;")
             .build();
         let workspace = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_persisted_with_budget(
-            project.project_dyn(), Default::default(), &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+            project.certified_project_dyn(), Default::default(), &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
         ).unwrap();
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().unwrap().as_ref(),
@@ -172,18 +173,21 @@ mod token_move_tests {
         const B: &str = "const cp = require('child_process'); cp.execSync = replacement;\n";
         let a = InlineTestProject::with_language(Language::JavaScript)
             .file("a.js", A)
+            .file("peer.ts", A)
             .build();
         let b = InlineTestProject::with_language(Language::JavaScript)
             .file("b.js", B)
+            .file("peer.ts", A)
             .build();
         let aba = InlineTestProject::with_language(Language::JavaScript)
             .file("a.js", A)
             .file("b.js", B)
             .file("c.js", A)
+            .file("peer.ts", A)
             .build();
-        let wa = a.workspace_analyzer(Default::default());
-        let wb = b.workspace_analyzer(Default::default());
-        let waba = aba.workspace_analyzer(Default::default());
+        let wa = a.certified_workspace_analyzer(Default::default());
+        let wb = b.certified_workspace_analyzer(Default::default());
+        let waba = aba.certified_workspace_analyzer(Default::default());
         let scan = brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::js_ts_mutation_answer_with_work_for_test;
         let (a_answer, a_work) = scan(wa.analyzer());
         let (b_answer, b_work) = scan(wb.analyzer());
@@ -191,7 +195,7 @@ mod token_move_tests {
         assert!(a_answer.is_some() && b_answer.is_some());
         assert_ne!(a_answer, b_answer);
         assert_eq!(aba_answer, b_answer);
-        assert_eq!(aba_work, 2 * a_work + b_work);
+        assert_eq!(aba_work, a_work + b_work);
     }
 
     #[test]
@@ -300,24 +304,30 @@ mod token_move_tests {
         let project = InlineTestProject::with_language(Language::TypeScript)
             .file("x.ts", source)
             .file("y.TSX", source)
+            .file("peer.js", source)
             .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let workspace = project.certified_workspace_analyzer(Default::default());
         let analyzer = workspace.analyzer();
         let (fresh, work) = js_ts_mutation_answer_with_work_for_test(analyzer);
         let single = InlineTestProject::with_language(Language::TypeScript)
             .file("x.ts", source)
+            .file("peer.js", source)
             .build();
-        let single_workspace = single.workspace_analyzer(Default::default());
+        let single_workspace = single.certified_workspace_analyzer(Default::default());
         let (single_answer, single_work) =
             js_ts_mutation_answer_with_work_for_test(single_workspace.analyzer());
         assert!(single_work > 0);
         assert_eq!(fresh, single_answer);
-        assert_eq!(work, 2 * single_work);
+        assert_eq!(2 * work, 3 * single_work);
         assert!(fresh.is_some());
         let token = brokk_bifrost_core::CancellationToken::default();
         assert!(matches!(
             workspace
-                .ensure_semantic_ir_for_languages(&[Language::TypeScript], &token, &token)
+                .ensure_semantic_ir_for_languages(
+                    &[Language::JavaScript, Language::TypeScript],
+                    &token,
+                    &token
+                )
                 .unwrap(),
             brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
         ));
@@ -332,11 +342,18 @@ mod token_move_tests {
             )
             .unwrap()
         });
-        assert_eq!(rows, 2);
+        assert_eq!(rows, 3);
         let identities: (i64, i64) = store.execute_selection_publication(|conn| conn.query_row(
             "SELECT count(DISTINCT blob_id), count(DISTINCT dialect) FROM module_member_mutation_facts", [], |r| Ok((r.get(0)?, r.get(1)?))
         ).unwrap());
-        assert_eq!(identities, (1, 2));
+        assert_eq!(identities, (2, 3));
+        let shared_ts_blob: i64 = store.execute_selection_publication(|conn| conn.query_row(
+            "SELECT count(DISTINCT blob_id) FROM module_member_mutation_facts WHERE dialect IN ('typescript', 'typescript-tsx')", [], |r| r.get(0)
+        ).unwrap());
+        assert_eq!(
+            shared_ts_blob, 1,
+            "TS and TSX retain distinct documents for one blob"
+        );
         take_mutation_source_reads_for_test();
         assert_eq!(js_ts_mutation_answer_for_test(analyzer), fresh);
         assert_eq!(take_mutation_source_reads_for_test(), 0);
@@ -356,8 +373,9 @@ mod token_move_tests {
                 "Component.TSX",
                 "const cp = require('child_process'); cp.execSync('true'); const x = <div />;",
             )
+            .file("peer.js", "const marker = 0;")
             .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let workspace = project.certified_workspace_analyzer(Default::default());
         let fresh = js_ts_mutation_answer_with_work_for_test(workspace.analyzer()).0;
         assert!(fresh.is_some(), "JSX must produce a complete fresh answer");
         assert_eq!(
@@ -401,8 +419,9 @@ mod token_move_tests {
                 "app.js",
                 "const cp = require('child_process'); cp.execSync('true');",
             )
+            .file("peer.ts", "const marker = 0;")
             .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let workspace = project.certified_workspace_analyzer(Default::default());
         let token = brokk_bifrost_core::CancellationToken::default();
         assert!(matches!(
             workspace
@@ -430,10 +449,14 @@ mod token_move_tests {
         assert!(!js.inner().record_mutation_fact_read(&file, &key));
         take_mutation_source_reads_for_test();
         let after = js_ts_mutation_answer_with_work_for_test(workspace.analyzer()).0;
-        assert_eq!(after, fresh);
-        assert!(
-            take_mutation_source_reads_for_test() > 0,
-            "denied file must be extracted from source"
+        assert_eq!(
+            after, None,
+            "a denied selected source leaves the proof open"
+        );
+        assert_eq!(
+            take_mutation_source_reads_for_test(),
+            0,
+            "the denied inventory stops before any source fallback"
         );
     }
 
@@ -464,8 +487,9 @@ mod token_move_tests {
             .file("a.js", source('a', limit / 2))
             .file("b.js", source('b', limit / 2))
             .file("c.js", source('c', limit + 1))
+            .file("peer.ts", "const marker = 0;")
             .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let workspace = project.certified_workspace_analyzer(Default::default());
         let fresh = js_ts_mutation_answer_with_work_for_test(workspace.analyzer()).0;
         assert!(fresh.is_some());
         let count = brokk_bifrost_analysis::analyzer::store::concrete_store_test_support::mutation_publication_batch_count_for_test;
@@ -473,7 +497,11 @@ mod token_move_tests {
         let token = brokk_bifrost_core::CancellationToken::default();
         assert!(matches!(
             workspace
-                .ensure_semantic_ir_for_languages(&[Language::JavaScript], &token, &token)
+                .ensure_semantic_ir_for_languages(
+                    &[Language::JavaScript, Language::TypeScript],
+                    &token,
+                    &token
+                )
                 .unwrap(),
             brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
         ));
@@ -492,7 +520,7 @@ mod token_move_tests {
             )
             .unwrap()
         });
-        assert_eq!(rows, 3);
+        assert_eq!(rows, 4);
         assert!(largest > limit as i64);
         take_mutation_source_reads_for_test();
         assert_eq!(
@@ -569,8 +597,9 @@ mod token_move_tests {
                 "app.js",
                 "const cp = require('child_process'); cp.execSync('true');\n",
             )
+            .file("peer.ts", "const marker = 0;")
             .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let workspace = project.certified_workspace_analyzer(Default::default());
         let analyzer = workspace.analyzer();
         let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             workspace.store().expect("workspace store").as_ref(),
@@ -787,5 +816,325 @@ mod token_move_tests {
         assert_eq!(blobs_before, blobs_after);
         assert_eq!(current.len(), prior.len());
         assert!(current.iter().all(|value| value == epoch));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22474: mutation scans read edited and ignored writers outside the selected generation"
+    )]
+    fn mutation_scan_uses_selected_generation_and_excludes_ignored_writer() {
+        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::js_ts_mutation_answer_with_work_for_test;
+        let single = InlineTestProject::with_language(Language::JavaScript)
+            .file("main.js", "const marker = 0;\n")
+            .file("added.ts", "const x = 1;\n")
+            .build();
+        let single_workspace = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            single.certified_project_dyn(),
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::JavaScript]),
+        ).unwrap();
+        let single_analyzer = single_workspace.analyzer();
+        assert!(!single_analyzer.languages().contains(&Language::TypeScript));
+        assert!(
+            brokk_bifrost_analysis::analyzer::i_analyzer::selected_generation_inventory(
+                single_analyzer,
+                &[Language::JavaScript, Language::TypeScript]
+            )
+            .is_none()
+        );
+        std::fs::remove_file(single.root().join("added.ts")).unwrap();
+        single_analyzer.project().invalidate_cached_file_listing();
+        assert!(
+            brokk_bifrost_analysis::analyzer::i_analyzer::selected_generation_inventory(
+                single_analyzer,
+                &[Language::JavaScript, Language::TypeScript]
+            )
+            .is_none()
+        );
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file(".bifrostignore", "ignored.js\n")
+            .file("selected.js", "const marker = 0;\n")
+            .file("peer.ts", "const marker: number = 0;\n")
+            .file(
+                "ignored.js",
+                "const cp = require('child_process'); cp.execSync = replacement;\n",
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let analyzer = workspace.analyzer();
+        let inventory = analyzer.indexed_source_files();
+        assert!(inventory.complete, "{inventory:?}");
+        assert!(
+            inventory
+                .rows
+                .iter()
+                .all(|file| file.rel_path() != std::path::Path::new("ignored.js"))
+        );
+        let (base, _) = js_ts_mutation_answer_with_work_for_test(analyzer);
+        assert!(
+            base.is_some(),
+            "the clean selected generation must have an answer"
+        );
+        let file = project.file("selected.js");
+        file.write("const cp = require('child_process'); cp.execSync = replacement;\n")
+            .unwrap();
+        assert_eq!(js_ts_mutation_answer_with_work_for_test(analyzer).0, base);
+        let updated = workspace.update(&std::collections::BTreeSet::from([file]));
+        let changed = js_ts_mutation_answer_with_work_for_test(updated.analyzer()).0;
+        assert!(changed.is_some());
+        assert_ne!(changed, base, "only the selected writer changes the answer");
+    }
+
+    #[test]
+    fn warm_mutation_index_rejects_cross_file_edit_and_isolates_views() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{
+            AnalyzerQueryScope, capture_query_reads,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::js_ts_mutation_closure_for_test;
+        let project = InlineTestProject::new()
+            .file(
+                "app.js",
+                "const forge = require('node-forge'); forge.pki.f();",
+            )
+            .file("other.js", "const marker = 0;")
+            .file("peer.ts", "const marker = 0;")
+            .build();
+        let original = project.certified_workspace_analyzer(Default::default());
+        let ask = |workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer| {
+            let analyzer = workspace.analyzer();
+            let _request = AnalyzerQueryScope::new(analyzer);
+            capture_query_reads(analyzer, || {
+                js_ts_mutation_closure_for_test(analyzer, "node-forge", "pki", true)
+            })
+        };
+        let (first, first_reads) = ask(&original);
+        let (warm, warm_reads) = ask(&original);
+        assert!(first.0 && warm.0);
+        assert!(first.1 > 0 && first.2.is_some_and(|work| work > 0));
+        assert_eq!(first, warm);
+        assert_eq!(first_reads.keys(), warm_reads.keys());
+        let changed = project.file("other.js");
+        changed
+            .write("const p = require('node-forge').pki; p.f = replacement;")
+            .unwrap();
+        let updated = original.update(&std::collections::BTreeSet::from([changed]));
+        let fresh = project.certified_workspace_analyzer(Default::default());
+        let (updated_answer, _) = ask(&updated);
+        let (fresh_answer, _) = ask(&fresh);
+        assert!(!updated_answer.0);
+        assert_eq!(updated_answer.0, fresh_answer.0);
+        let view = updated
+            .pin_current_view(&brokk_bifrost_core::CancellationToken::new())
+            .unwrap();
+        assert!(!ask(view.analyzer()).0.0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22474: runtime footprint scans included ignored and unpublished writer bytes"
+    )]
+    fn runtime_footprint_uses_selected_generation_and_excludes_ignored_writer() {
+        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::runtime_values::runtime_footprint_answer_for_test;
+        let project = InlineTestProject::new()
+            .file(".bifrostignore", "ignored.js\n")
+            .file("app.js", "console.log(process.env.PATH);\n")
+            .file("writer.js", "const marker = 0;\n")
+            .file("peer.ts", "const marker = 0;\n")
+            .file("ignored.js", "process.env.PATH = 'ignored';\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let app = project.file("app.js");
+        let before = runtime_footprint_answer_for_test(&workspace, &app);
+        assert!(before.is_some());
+        let writer = project.file("writer.js");
+        writer.write("process.env.PATH = 'changed';\n").unwrap();
+        assert_eq!(runtime_footprint_answer_for_test(&workspace, &app), before);
+        let updated = workspace.update(&std::collections::BTreeSet::from([writer]));
+        let after = runtime_footprint_answer_for_test(&updated, &app);
+        assert!(after.is_some());
+        assert_ne!(after, before);
+        use brokk_bifrost_analysis::analyzer::read_verification::{
+            NoSummaryAnswers, replay_lookup,
+        };
+        use brokk_bifrost_analysis::analyzer::{
+            FactSubject, LookupKind, LookupQuestion, WorkspaceFactFamily,
+        };
+        let question = LookupQuestion::WorkspaceFact {
+            family: WorkspaceFactFamily::RuntimeRootWriteFootprint,
+            language: Language::JavaScript,
+            subject: FactSubject::File {
+                rel_path: "app.js".into(),
+            },
+        };
+        let replay = |workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer| {
+            replay_lookup(
+                workspace,
+                LookupKind::WorkspaceFact,
+                &question,
+                Default::default(),
+                &NoSummaryAnswers,
+            )
+        };
+        assert_eq!(replay(&updated), after);
+        std::fs::remove_file(app.abs_path()).unwrap();
+        assert_eq!(
+            replay(&updated),
+            after,
+            "the selected current module remains owned until update"
+        );
+        let removed = updated.update(&std::collections::BTreeSet::from([app]));
+        assert_eq!(replay(&removed), None);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22474: JS inventory receipts verified mutable workspace listings"
+    )]
+    fn selected_inventory_receipt_tracks_generation_add_and_remove() {
+        use brokk_bifrost_analysis::analyzer::read_verification::{
+            NoSummaryAnswers, replay_lookup,
+        };
+        use brokk_bifrost_analysis::analyzer::{
+            FactSubject, LookupKind, LookupQuestion, WorkspaceFactFamily,
+        };
+        let project = InlineTestProject::new()
+            .file("app.js", "const marker = 0;\n")
+            .file("peer.ts", "const marker = 0;\n")
+            .build();
+        let base = project.certified_workspace_analyzer(Default::default());
+        let question = LookupQuestion::WorkspaceFact {
+            family: WorkspaceFactFamily::SelectedLanguageFileInventory,
+            language: Language::JavaScript,
+            subject: FactSubject::Whole,
+        };
+        let read = |workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer| {
+            replay_lookup(
+                workspace,
+                LookupKind::WorkspaceFact,
+                &question,
+                Default::default(),
+                &NoSummaryAnswers,
+            )
+        };
+        let before = read(&base);
+        assert!(before.is_some());
+        let added = project.file("added.js");
+        added.write("const value = 1;\n").unwrap();
+        base.analyzer().project().invalidate_cached_file_listing();
+        assert_eq!(read(&base), before);
+        let added_generation = base.update(&std::collections::BTreeSet::from([added.clone()]));
+        let with_added = read(&added_generation);
+        assert!(with_added.is_some());
+        assert_ne!(with_added, before);
+        std::fs::remove_file(added.abs_path()).unwrap();
+        assert_eq!(read(&added_generation), with_added);
+        let removed_generation =
+            added_generation.update(&std::collections::BTreeSet::from([added]));
+        assert_eq!(read(&removed_generation), before);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22474: a strict source read replayed an unselected current-source cache entry"
+    )]
+    fn selected_generation_reader_never_replays_unselected_current_source() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerQueryScope, IAnalyzer};
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+        let project = InlineTestProject::new()
+            .file("app.js", "const marker = 0;\n")
+            .file("peer.ts", "const marker = 0;\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let WorkspaceAnalyzer::Multi(multi) = &workspace else {
+            panic!("expected delegates")
+        };
+        let js = multi.delegates()[&Language::JavaScript]
+            .as_any()
+            .downcast_ref::<crate::JavascriptAnalyzer>()
+            .unwrap();
+        let first = project.file("added-first.js");
+        let second = project.file("added-second.js");
+        first.write("const added = 1;\n").unwrap();
+        second.write("const added = 2;\n").unwrap();
+        let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+        assert!(
+            js.inner()
+                .source_snapshot_limited(&first, 1024)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            js.selected_generation_source(&first, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            js.selected_generation_source(&second, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            js.inner()
+                .source_snapshot_limited(&second, 1024)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22474: missing mutation documents fell back to unpublished disk bytes"
+    )]
+    fn mutation_fallback_refuses_disk_drift_until_update() {
+        use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::{
+            js_ts_mutation_answer_with_work_for_test, take_mutation_source_reads_for_test,
+        };
+        let project = InlineTestProject::new()
+            .file("caller.js", "const marker = 0;\n")
+            .file("peer.ts", "const marker = 0;\n")
+            .file(
+                "writer.js",
+                "const cp = require('child_process'); cp.execSync = replacement;\n",
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        let writer = project.file("writer.js");
+        take_mutation_source_reads_for_test();
+        let original = js_ts_mutation_answer_with_work_for_test(workspace.analyzer()).0;
+        assert!(original.is_some());
+        assert!(
+            take_mutation_source_reads_for_test() > 0,
+            "the initial scan must miss the persisted document"
+        );
+        writer
+            .write("const cp = require('child_process'); cp.execSync('safe');\n")
+            .unwrap();
+        take_mutation_source_reads_for_test();
+        let drift = js_ts_mutation_answer_with_work_for_test(workspace.analyzer()).0;
+        assert!(
+            take_mutation_source_reads_for_test() > 0,
+            "the drifted scan must take the source fallback"
+        );
+        assert!(drift.is_none() || drift == original);
+        std::fs::remove_file(writer.abs_path()).unwrap();
+        let deleted = js_ts_mutation_answer_with_work_for_test(workspace.analyzer()).0;
+        assert!(deleted.is_none() || deleted == original);
+        let updated = workspace.update(&std::collections::BTreeSet::from([writer]));
+        let clean = js_ts_mutation_answer_with_work_for_test(updated.analyzer()).0;
+        assert!(clean.is_some());
+        assert_ne!(clean, original);
+        let added = project.file("added.js");
+        added
+            .write("const cp = require('child_process'); cp.execSync = replacement;\n")
+            .unwrap();
+        assert_eq!(
+            js_ts_mutation_answer_with_work_for_test(updated.analyzer()).0,
+            clean
+        );
+        let next = updated.update(&std::collections::BTreeSet::from([added]));
+        assert_eq!(
+            js_ts_mutation_answer_with_work_for_test(next.analyzer()).0,
+            original
+        );
     }
 }

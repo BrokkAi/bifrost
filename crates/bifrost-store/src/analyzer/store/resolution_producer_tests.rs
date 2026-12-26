@@ -488,7 +488,7 @@ fn typed_relation_answers(
         TypedFactRelation::EmbeddedTypeLookup
         | TypedFactRelation::InterfaceMethodLookup
         | TypedFactRelation::SupertypeNameLookup => false,
-        TypedFactRelation::AliasTargetLookup => false,
+        TypedFactRelation::AliasTargetLookup | TypedFactRelation::UnderlyingTypeNameLookup => false,
         TypedFactRelation::RustReferenceContext => {
             answered!(visit_rust_reference_context_pages, semantic)
         }

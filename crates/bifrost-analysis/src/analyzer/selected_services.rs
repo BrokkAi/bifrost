@@ -1194,7 +1194,7 @@ impl super::store::selected_read::SelectedReadRecording for AnalyzerSelectedServ
         heap.bytes() + std::mem::size_of::<super::i_analyzer::QueryReadReceipt>()
     }
     fn failed(&self, error: &brokk_bifrost_store_api::error::StoreError, cancelled: bool) {
-        if cancelled {
+        if cancelled || error.is_cancelled() {
             self.0
                 .record_query_incomplete(super::QueryReadIncomplete::Cancelled);
         } else {

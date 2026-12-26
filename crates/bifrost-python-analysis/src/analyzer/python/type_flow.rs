@@ -26,15 +26,17 @@ use brokk_bifrost_python::declarations::{
 };
 use brokk_bifrost_python::diagnostics::is_python_builtin_or_constant;
 use brokk_bifrost_python::source_facts::python_module_binding_unmutated_at_bounded;
+use brokk_bifrost_python::structural::python_unwrap_parenthesized;
 use brokk_bifrost_python::syntax::{
-    python_deferred_annotation_tree, python_plain_string_literal, python_static_attribute_path,
+    python_binding_operation, python_deferred_annotation_tree, python_plain_string_literal,
+    python_static_attribute_pair, python_static_attribute_path,
 };
 use tree_sitter::Node;
 
 use crate::analyzer::python::PythonAnalyzer;
 use crate::analyzer::python::hierarchy::WalkRead;
 use crate::analyzer::python::native_request::definition_lookup::{
-    PythonReceiverRequest, definition_at_range_with_request,
+    PythonReceiverRequest, definition_at_range_with_request, value_definition_at_range_with_request,
 };
 use crate::analyzer::python::{NativeImportedSymbol, python_native_imported_symbol};
 
@@ -479,6 +481,13 @@ fn class_node_for_ranges<'tree>(
     None
 }
 
+/// The `decorated_definition` around a class that has decorators.
+fn class_decoration(class: Node<'_>) -> Option<Node<'_>> {
+    class
+        .parent()
+        .filter(|parent| parent.kind() == "decorated_definition")
+}
+
 fn definition_name<'source>(node: Node<'_>, source: &'source str) -> Option<&'source str> {
     let definition = if node.kind() == "decorated_definition" {
         let mut cursor = node.walk();
@@ -614,9 +623,15 @@ fn instance_dict_mutation(call: Node<'_>, source: &str, receiver: &str) -> bool 
             .child_by_field_name("attribute")
             .and_then(|member| member.utf8_text(source.as_bytes()).ok())
             == Some("__dict__")
-        && object.child_by_field_name("object").is_some_and(|base| {
-            base.kind() == "identifier" && base.utf8_text(source.as_bytes()) == Ok(receiver)
-        })
+        && object
+            .child_by_field_name("object")
+            .is_some_and(|base| names_receiver(base, source, receiver))
+}
+
+/// Whether an expression is the bare name `receiver`, parenthesized or not.
+fn names_receiver(expression: Node<'_>, source: &str, receiver: &str) -> bool {
+    let expression = python_unwrap_parenthesized(expression);
+    expression.kind() == "identifier" && expression.utf8_text(source.as_bytes()) == Ok(receiver)
 }
 
 /// Whether a call's first positional argument names `receiver`.
@@ -628,9 +643,7 @@ fn call_receiver_argument_is(call: Node<'_>, source: &str, receiver: &str) -> bo
     arguments
         .named_children(&mut cursor)
         .next()
-        .is_some_and(|first| {
-            first.kind() == "identifier" && first.utf8_text(source.as_bytes()) == Ok(receiver)
-        })
+        .is_some_and(|first| names_receiver(first, source, receiver))
 }
 
 /// Whether a `receiver.__dict__[...] = ...` assignment targets `receiver`.
@@ -638,9 +651,7 @@ fn dictionary_write_receiver_is(node: Node<'_>, source: &str, receiver: &str) ->
     node.child_by_field_name("left")
         .and_then(|left| left.child_by_field_name("value"))
         .and_then(|value| value.child_by_field_name("object"))
-        .is_some_and(|object| {
-            object.kind() == "identifier" && object.utf8_text(source.as_bytes()) == Ok(receiver)
-        })
+        .is_some_and(|object| names_receiver(object, source, receiver))
 }
 
 #[derive(Clone)]
@@ -720,7 +731,7 @@ fn dynamic_field_name_set_at(
     if depth == 32 {
         return DynamicFieldNameSet::Any;
     }
-    let expression = unwrap_parenthesized(expression);
+    let expression = python_unwrap_parenthesized(expression);
     let source = prepared.source();
     if let Some(name) = python_plain_string_literal(expression, source) {
         return DynamicFieldNameSet::Exact(vec![name.into()]);
@@ -993,38 +1004,26 @@ fn class_attribute_assignment_value<'tree>(
             {
                 continue;
             }
-            if matches!(node.kind(), "assignment" | "augmented_assignment")
-                && let Some(left) = node.child_by_field_name("left")
-                && left.kind() == "attribute"
-                && left.child_by_field_name("object").is_some_and(|object| {
-                    object.kind() == "identifier"
-                        && object.utf8_text(source.as_bytes()).ok() == Some(receiver_name)
-                })
-                && left
+            if node.kind() == "attribute"
+                && node
+                    .child_by_field_name("object")
+                    .is_some_and(|object| names_receiver(object, source, receiver_name))
+                && node
                     .child_by_field_name("attribute")
                     .and_then(|attribute| attribute.utf8_text(source.as_bytes()).ok())
                     == Some(member)
+                && let Some(operation) = python_binding_operation(node)
             {
-                if node.kind() != "assignment" || value.is_some() {
+                // Only a lone bare `self.member` target proves which value it gets.
+                if operation.kind() != "assignment"
+                    || operation.child_by_field_name("left") != Some(node)
+                    || python_static_attribute_pair(node).is_none()
+                    || value.is_some()
+                {
                     return None;
                 }
-                value = node.child_by_field_name("right");
+                value = operation.child_by_field_name("right");
                 value?;
-            }
-            if node.kind() == "delete_statement"
-                && named_children(node).into_iter().any(|target| {
-                    target.kind() == "attribute"
-                        && target.child_by_field_name("object").is_some_and(|object| {
-                            object.kind() == "identifier"
-                                && object.utf8_text(source.as_bytes()).ok() == Some(receiver_name)
-                        })
-                        && target
-                            .child_by_field_name("attribute")
-                            .and_then(|attribute| attribute.utf8_text(source.as_bytes()).ok())
-                            == Some(member)
-                })
-            {
-                return None;
             }
             if node.kind() == "call"
                 && dynamic_mutation_targets_receiver(node, source, receiver_name, member)
@@ -1084,8 +1083,7 @@ fn dynamic_mutation_targets_receiver(
     let Some(object) = function.child_by_field_name("object") else {
         return false;
     };
-    if object.kind() == "identifier"
-        && object.utf8_text(source.as_bytes()).ok() == Some(receiver)
+    if names_receiver(object, source, receiver)
         && let Some(method) = function
             .child_by_field_name("attribute")
             .and_then(|attribute| attribute.utf8_text(source.as_bytes()).ok())
@@ -1104,9 +1102,9 @@ fn dynamic_mutation_targets_receiver(
             .child_by_field_name("attribute")
             .and_then(|attribute| attribute.utf8_text(source.as_bytes()).ok())
             == Some("__dict__")
-        && object.child_by_field_name("object").is_some_and(|base| {
-            base.kind() == "identifier" && base.utf8_text(source.as_bytes()).ok() == Some(receiver)
-        })
+        && object
+            .child_by_field_name("object")
+            .is_some_and(|base| names_receiver(base, source, receiver))
         && dynamic_call_write(call, source).is_some())
         || (object.kind() == "call"
             && object
@@ -1131,15 +1129,6 @@ fn dynamic_mutation_targets_receiver(
                             | "__delitem__"
                     )
                 }))
-}
-
-fn unwrap_parenthesized(mut node: Node<'_>) -> Node<'_> {
-    while node.kind() == "parenthesized_expression" && node.named_child_count() == 1 {
-        node = node
-            .named_child(0)
-            .expect("one parenthesized expression child");
-    }
-    node
 }
 
 fn string_expression_name_set(node: Node<'_>, source: &str) -> DynamicFieldNameSet {
@@ -1235,7 +1224,7 @@ fn f_string_literal_prefix(node: Node<'_>, source: &str) -> Option<(String, bool
 }
 
 fn literal_string_sequence(node: Node<'_>, source: &str) -> Option<Vec<Box<str>>> {
-    let node = unwrap_parenthesized(node);
+    let node = python_unwrap_parenthesized(node);
     if !matches!(node.kind(), "list" | "tuple") {
         return None;
     }
@@ -1407,7 +1396,7 @@ fn enum_class_member_names(class: Node<'_>, source: &str) -> Option<Vec<Box<str>
 }
 
 fn enum_literal_value_identity(node: Node<'_>, source: &str) -> Option<Box<str>> {
-    let node = unwrap_parenthesized(node);
+    let node = python_unwrap_parenthesized(node);
     if let Some(value) = python_plain_string_literal(node, source) {
         return Some(format!("str:{}:{value}", value.len()).into());
     }
@@ -2493,7 +2482,7 @@ fn selected_definition_at_node(
     // A budget stop, a cancellation or a store error yields no outcome, which
     // the caller treats as no proof; the enclosing solve observes the same
     // cancellation token and stops.
-    let (outcome, _) = definition_at_range_with_request(
+    let (outcome, _) = value_definition_at_range_with_request(
         request,
         python,
         file,
@@ -2516,10 +2505,7 @@ fn class_decorators_preserve_identity(
     prepared: &PreparedSyntaxTree,
     class: Node<'_>,
 ) -> Option<bool> {
-    let Some(decorated) = class
-        .parent()
-        .filter(|node| node.kind() == "decorated_definition")
-    else {
+    let Some(decorated) = class_decoration(class) else {
         return Some(true);
     };
     let snapshot = workspace.analyzer().active_semantic_model_snapshot()?;
@@ -3778,9 +3764,10 @@ pub(crate) fn exact_external_base_node_with_lookup<E>(
     // caller-module check; source export admission still checks its owner.
     if local.is_none() {
         let Some(path) =
-            brokk_bifrost_python::syntax::python_static_attribute_path_bounded(base, || {
+            brokk_bifrost_python::syntax::python_static_value_path_bounded(base, || {
                 session.scope_step()
             })
+            .flatten()
         else {
             return Ok(None);
         };
@@ -4459,16 +4446,21 @@ fn module_global_initializer_seed(
     let Some(range) = facts.initializer_range(name) else {
         return ClassSeed::Unknown(UnknownReason::UncertainFlow);
     };
+    let Some(selected_module) = super::mutation_facts::selected_module_name(python, file) else {
+        return ClassSeed::Unknown(UnknownReason::UncertainFlow);
+    };
     if !python.cached_module_member_mutation_free(
-        &brokk_bifrost_python::declarations::python_module_name(python.inner.adapter().project(), file),
+        &selected_module,
         name,
         || {
             brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::python_workspace_module_member_mutation_free(
                 workspace.analyzer(),
-                &brokk_bifrost_python::declarations::python_module_name(python.inner.adapter().project(), file),
+                &selected_module,
                 name,
                 200_000,
-                &|| session.scope_step(),
+                // A free stop check: the proof's own checks must not charge
+                // this session, which the caller bounds by its own work.
+                &|| session.observe_cancellation(),
             )
         },
     ) {
@@ -7579,9 +7571,7 @@ fn workspace_instance_method_surface_is_closed(
         return false;
     };
     if class_node.child_by_field_name("superclasses").is_some()
-        || class_node
-            .parent()
-            .is_some_and(|parent| parent.kind() == "decorated_definition")
+        || class_decoration(class_node).is_some()
         || !workspace_class_uses_ordinary_metaclass(
             workspace,
             python,
@@ -8861,7 +8851,7 @@ impl<'a> PythonDefinitionBatchOperation<'a> {
         let python = python_analyzer(workspace);
         let cancellation = python.inner.active_query_cancellation();
         let request = self.open_type_query(workspace);
-        let answer = definition_at_range_with_request(
+        let answer = value_definition_at_range_with_request(
             request,
             workspace.analyzer(),
             file,
@@ -8897,7 +8887,7 @@ impl<'a> PythonDefinitionBatchOperation<'a> {
                             outcome.modeled_definitions.as_slice(),
                         ) {
                             ([definition], []) if definition.is_class() => {
-                                ClassSeed::Class(ClassIdentity::Workspace(definition.clone()))
+                                self.workspace_construction_seed(workspace, definition)
                             }
                             // A class an active semantic model declares.
                             ([], [symbol])
@@ -8938,6 +8928,35 @@ impl<'a> PythonDefinitionBatchOperation<'a> {
             self.release_request();
         }
         seed
+    }
+
+    /// The seed for a constructor callee that names one workspace class. A
+    /// class decorator may replace the class, so a decorated class is exact
+    /// only when its creation is proven (#10484).
+    fn workspace_construction_seed(
+        &mut self,
+        workspace: &WorkspaceAnalyzer,
+        class: &CodeUnit,
+    ) -> ClassSeed {
+        let identity = ClassIdentity::Workspace(class.clone());
+        let python = python_analyzer(workspace);
+        let undecorated =
+            current_indexed_prepared(python, class.source()).is_some_and(|prepared| {
+                class_node_for_unit(python, &prepared, class)
+                    .is_some_and(|node| class_decoration(node).is_none())
+            });
+        if undecorated {
+            return ClassSeed::Class(identity);
+        }
+        let cancellation = python.inner.active_query_cancellation().unwrap_or_default();
+        if self
+            .request_in_capture(Some(&cancellation))
+            .class_creation_proven(workspace.analyzer(), class, &cancellation)
+        {
+            ClassSeed::Class(identity)
+        } else {
+            ClassSeed::ClassWithOpenBound(identity)
+        }
     }
 
     /// The seed for a constructor callee whose native definition is not a
@@ -10015,9 +10034,11 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
         // definition did not classify descriptor attributes the way the descriptor regressions require.
         // #5658 M8 native type switch: type answers, constructor probes and call-position probes come from
         // the native engine, so seeded class sets change for unchanged bytes.
+        // #3283: every unmodeled call that is handed a value constrains it, and a guard remainder
+        // outlives a guard whose other arm throws, diverges or loops back.
         AdapterSemanticsVersion::hash_bytes(
             "python-type-flow",
-            b"python-type-flow-unmodeled-guards-scoped-dynamic-writes-dict-read-methods-bounded-receiver-scopes-subscripted-annotation-outer-class-class-object-reference-imports-unmodeled-predicate-type-is-guard-exact-binding-replacement-stable-receiver-entry-implicit-tuples-closed-native-members-sequence-initializers-module-binding-reuse-comprehension-scope-closed-sequence-loads-implicit-none-returns-returned-sequence-loads-arm-proven-classes-reach-joins-class-body-member-binding-import-bound-bases-importing-source-root-established-source-root-modules-declared-project-root-authority-package-path-extension-executed-typed-numeric-literals-partial-modeled-surface-hook-safety-variadic-container-classes-dynamic-write-name-sets-structured-dynamic-receiver-type-parameter-bounds-dynamic-type-write-bounds-nonescaping-nested-write-bounds-runtime-created-class-exclusion-loop-name-list-bounds-postponed-and-type-checking-annotation-bounds-field-slot-class-value-bounds-quoted-receiver-annotation-name-resolution-field-content-deletion-receivers-declared-parameter-conditional-closed-world-property-descriptor-field-slots-v82-same-name-external-class-records-external-module-value-types-exact-constructor-instance-dispatch-python-c3-class-member-replacement-scan-rql-inherited-external-member-exact-factory-and-access-return-class-sets-stable-local-multi-target-flow-dynamic-any-is-not-a-runtime-class-uncertain-constructor-call-shapes-once-bound-module-global-initializer-class-seeds-exact-partial-field-values-workspace-receiver-and-proxy-access-calls-trivia-covered-reference-sites-exact-method-result-origins-shared-direct-receiver-proof-5511-lexical-class-object-bindings-5721-bounded-local-import-bases-5738-intrinsic-root-evidence-5745-runtime-class-binding-mutation-5751-module-class-object-aliases-3488-module-field-value-receivers-3800-module-global-name-loads-5658-native-point-lookups-5658-legacy-attribute-callee-kinds-5658-classmethod-receiver-gaps-5658-annotation-application-heads-5658-callee-callable-result-only-5658-native-type-switch-18304-module-variable-slots-5658-r1-native-guards-5658-r3-type-flow-probes-5658-c-open-constructor-seeds-5658-r4-type-fallback-removal-20665-preserve-open-constructor-reason-5658-r3b-type-checking-open-21150-reader-typed-hierarchy-21006-open-hierarchy-assertion-uncertainty",
+            b"python-type-flow-unmodeled-guards-scoped-dynamic-writes-dict-read-methods-bounded-receiver-scopes-subscripted-annotation-outer-class-class-object-reference-imports-unmodeled-predicate-type-is-guard-exact-binding-replacement-stable-receiver-entry-implicit-tuples-closed-native-members-sequence-initializers-module-binding-reuse-comprehension-scope-closed-sequence-loads-implicit-none-returns-returned-sequence-loads-arm-proven-classes-reach-joins-class-body-member-binding-import-bound-bases-importing-source-root-established-source-root-modules-declared-project-root-authority-package-path-extension-executed-typed-numeric-literals-partial-modeled-surface-hook-safety-variadic-container-classes-dynamic-write-name-sets-structured-dynamic-receiver-type-parameter-bounds-dynamic-type-write-bounds-nonescaping-nested-write-bounds-runtime-created-class-exclusion-loop-name-list-bounds-postponed-and-type-checking-annotation-bounds-field-slot-class-value-bounds-quoted-receiver-annotation-name-resolution-field-content-deletion-receivers-declared-parameter-conditional-closed-world-property-descriptor-field-slots-v82-same-name-external-class-records-external-module-value-types-exact-constructor-instance-dispatch-python-c3-class-member-replacement-scan-rql-inherited-external-member-exact-factory-and-access-return-class-sets-stable-local-multi-target-flow-dynamic-any-is-not-a-runtime-class-uncertain-constructor-call-shapes-once-bound-module-global-initializer-class-seeds-exact-partial-field-values-workspace-receiver-and-proxy-access-calls-trivia-covered-reference-sites-exact-method-result-origins-shared-direct-receiver-proof-5511-lexical-class-object-bindings-5721-bounded-local-import-bases-5738-intrinsic-root-evidence-5745-runtime-class-binding-mutation-5751-module-class-object-aliases-3488-module-field-value-receivers-3800-module-global-name-loads-5658-native-point-lookups-5658-legacy-attribute-callee-kinds-5658-classmethod-receiver-gaps-5658-annotation-application-heads-5658-callee-callable-result-only-5658-native-type-switch-18304-module-variable-slots-5658-r1-native-guards-5658-r3-type-flow-probes-5658-c-open-constructor-seeds-5658-r4-type-fallback-removal-20665-preserve-open-constructor-reason-5658-r3b-type-checking-open-21150-reader-typed-hierarchy-21006-open-hierarchy-assertion-uncertainty-10484-decorated-class-constructors-3283-unmodeled-predicate-guard-join",
         )
         .expect("adapter name is non-empty")
     }
@@ -10923,10 +10944,7 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
         };
         // A class decorator can return a different class, so this body does
         // not state what any member of the runtime class binds.
-        if class
-            .parent()
-            .is_some_and(|parent| parent.kind() == "decorated_definition")
-        {
+        if class_decoration(class).is_some() {
             return ClassBodyMemberBinding::Unclassified;
         }
         let Some(body) = class.child_by_field_name("body") else {
@@ -11661,16 +11679,7 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
         let Some(receiver) = python_refinement_receiver(procedure, call) else {
             return Vec::new();
         };
-        if call.arguments.is_empty()
-            || call.arguments.iter().any(|argument| {
-                !matches!(
-                    argument.expansion,
-                    brokk_bifrost_analysis::analyzer::semantic::CallArgumentExpansion::Direct(
-                        brokk_bifrost_analysis::analyzer::semantic::ArgumentDomain::Positional
-                    )
-                )
-            })
-        {
+        if call.arguments.is_empty() {
             return Vec::new();
         }
         let Some((owner, member)) =
@@ -11759,8 +11768,61 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
         if provenance.ambiguous || provenance.completeness != SemanticModelCompleteness::Complete {
             return Vec::new();
         }
+        let target = &selected.record.target;
+        let mapping = if target.formals.is_empty() {
+            use brokk_bifrost_analysis::analyzer::semantic::{
+                ArgumentDomain, CallArgumentExpansion,
+            };
+            if !target.accepts_parameter_count(arity)
+                || call.arguments.iter().any(|arg| {
+                    arg.keyword.is_some()
+                        || arg.expansion
+                            != CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+                })
+            {
+                return Vec::new();
+            }
+            let last = if target.variadic {
+                let Some(last) = target.parameter_count.checked_sub(1) else {
+                    return Vec::new();
+                };
+                Some(last)
+            } else {
+                None
+            };
+            (0..arity)
+                .map(|index| last.map_or(index, |last| index.min(last)))
+                .collect::<Vec<_>>()
+                .into_boxed_slice()
+        } else {
+            let Some(layout) = brokk_bifrost_semantic_model::analyzer::semantic_model::runtime::summary_formal_layout(target) else { return Vec::new(); };
+            let Some(mapping) = brokk_bifrost_semantic::analyzer::semantic::call_binding::bind_semantic_call_arguments(&call.arguments, &layout) else { return Vec::new(); };
+            if mapping.len() != call.arguments.len() {
+                return Vec::new();
+            }
+            mapping
+        };
         let mut constraints = Vec::new();
         for refinement in selected.normal_return_type_refinements() {
+            let unique_actual = |formal| {
+                let mut matches = mapping
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mapped)| **mapped == formal);
+                match (matches.next(), matches.next()) {
+                    (None, _) => Ok(None),
+                    (Some((index, _)), None) => Ok(Some(index)),
+                    _ => Err(()),
+                }
+            };
+            let (subject, class_parameter) = match (
+                unique_actual(refinement.parameter_ordinal),
+                unique_actual(refinement.class_parameter_ordinal),
+            ) {
+                (Err(()), _) | (_, Err(())) => return Vec::new(),
+                (Ok(Some(subject)), Ok(Some(class_parameter))) => (subject, class_parameter),
+                _ => continue,
+            };
             if refinement.required_receiver_members.iter().any(|required| {
                 let required = required.as_ref();
                 let MemberLookup::Present(required_hit) = self.member_lookup(
@@ -11798,8 +11860,6 @@ impl TypeFlowAdapter for PythonTypeFlowAdapter {
             }) {
                 return Vec::new();
             }
-            let subject = refinement.parameter_ordinal as usize;
-            let class_parameter = refinement.class_parameter_ordinal as usize;
             if subject == class_parameter
                 || subject >= call.arguments.len()
                 || class_parameter >= call.arguments.len()
@@ -12072,10 +12132,7 @@ fn class_may_define_descriptor(
         let Some(class_node) = class_node_for_unit(python, &prepared, unit) else {
             return DescriptorAnswer::Unknown;
         };
-        if class_node
-            .parent()
-            .is_some_and(|parent| parent.kind() == "decorated_definition")
-        {
+        if class_decoration(class_node).is_some() {
             return DescriptorAnswer::Unknown;
         }
     }
@@ -12135,6 +12192,234 @@ fn test_domain_memo<M: brokk_bifrost_core::domain_memo::DomainMemo>() -> M {
 
 #[cfg(test)]
 mod tests {
+
+    /// The proof scan's stop checks are free: a caller whose session has
+    /// exactly the work it spent before the proof still gets the proof, and
+    /// the write a second file makes is still reported.
+    #[test]
+    fn a_module_global_initializer_proof_asks_the_session_for_no_work() {
+        use super::*;
+        let source = "class Holder:\n    pass\n\nvalue = Holder()\n";
+        let build = |writer: Option<&str>| {
+            let mut project =
+                InlineTestProject::with_language(Language::Python).file("app.py", source);
+            if let Some(writer) = writer {
+                project = project.file("writer.py", writer);
+            }
+            let project = project.build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::prepare_python_workspace_for_test(&workspace);
+            let python = super::python_analyzer(&workspace);
+            let file = project.file("app.py");
+            let prepared = super::current_indexed_prepared(python, &file).expect("fixture syntax");
+            (workspace, file, prepared)
+        };
+        for (what, writer, expects_write) in [
+            ("a module nothing writes", None, false),
+            (
+                "a module another file writes",
+                Some("import app\n\napp.value = 1\n"),
+                true,
+            ),
+        ] {
+            // Measure the work the caller spends before the proof on its own
+            // workspace, so the cap is exactly that and nothing is hard-coded.
+            let (probe_workspace, probe_file, probe_prepared) = build(writer);
+            let probe_python = super::python_analyzer(&probe_workspace);
+            let probe = ResolutionSession::bounded(INTERACTIVE_TYPE_LOOKUP_BUDGET, None);
+            {
+                let _request = AnalyzerQueryScope::new(probe_python);
+                assert!(
+                    probe_python
+                        .module_global_source_facts(&probe_file, &probe_prepared, &|| {
+                            probe.scope_step()
+                        })
+                        .is_some(),
+                    "{what}: the caller gets its module-global source facts"
+                );
+            }
+            let before_proof = probe.scope_step_calls();
+
+            let (workspace, file, prepared) = build(writer);
+            let python = super::python_analyzer(&workspace);
+            let session = ResolutionSession::bounded_with_total_work(
+                INTERACTIVE_TYPE_LOOKUP_BUDGET,
+                before_proof,
+                None,
+            );
+            let seed = {
+                let _request = AnalyzerQueryScope::new(python);
+                super::module_global_initializer_seed(
+                    &workspace, &file, &prepared, "value", &session,
+                )
+            };
+            assert_eq!(
+                session.scope_step_calls(),
+                before_proof,
+                "{what}: the proof's stop checks charge no work"
+            );
+            assert!(!session.is_stopped(), "{what}: the proof stops no session");
+            assert_eq!(
+                matches!(seed, ClassSeed::Unknown(UnknownReason::UncertainFlow)),
+                expects_write,
+                "{what}: {seed:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22157: Python modeled return type constraints bind structured formal ordinals to actuals"
+    )]
+    fn normal_return_type_refinement_binds_structured_arguments() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogCoordinate, CatalogOptions, CompilerOptions, HostActivationContext,
+            SemanticModelActivationEvidence, SemanticModelActivationRequest,
+            SemanticModelRuntimeLimits, SemanticModelRuntimeOutcome, SemanticPackCatalog,
+            SessionPackSource, SessionPackSourceKind, SourceFormat, acquire_active_semantic_models,
+            compile_source,
+        };
+        const PACK: &str = r#"{"schema_version":2,"pack_id":"fixture.type-flow-builtins","version":"2026.9.2","producer":{"name":"bifrost-fixture","version":"1.0.0"},"language":"python","ecosystem":"python","compatibility":{"bifrost":">=0.8.0, <1.0.0","toolchains":[{"name":"cpython","requirement":">=3.10.0, <3.15.0"}]},"provenance":{"source":"checked-in test source","revision":"fixture-v1"},"license":"Apache-2.0","completeness":"complete","safety":{"generated_code_only":false,"review_required":false},"shards":[{"id":"python.builtins","activation":[{"toolchain":{"name":"cpython","version":">=3.10.0, <3.15.0"},"targets":[]}],"payload":{"kind":"declaration_facts","types":[{"id":"type.builtins-object","name":"builtins.object","type_kind":"class","visibility":"public","type_parameters":[],"hierarchy":[],"aliases":[],"extension_surfaces":[],"locator":{"kind":"artifact","path":"builtins.pyi","symbol":"builtins.object"}},{"id":"type.unittest-testcase","name":"unittest.case.TestCase","type_kind":"class","visibility":"public","hierarchy":[{"hierarchy_kind":"extends","target":{"kind":"named","name":"builtins.object"}}],"aliases":["unittest.TestCase"],"locator":{"kind":"artifact","path":"unittest/case.pyi","symbol":"unittest.case.TestCase"}}],"members":[{"id":"member.builtins-object.class","owner":"type.builtins-object","name":"__class__","member_kind":"property","visibility":"public","is_static":false,"locator":{"kind":"artifact","path":"builtins.pyi","symbol":"builtins.object.__class__"}},{"id":"member.builtins-object.eq","owner":"type.builtins-object","name":"__eq__","member_kind":"method","visibility":"public","is_static":false,"locator":{"kind":"artifact","path":"builtins.pyi","symbol":"builtins.object.__eq__"}},{"id":"member.unittest-testcase.assert-is-instance","owner":"type.unittest-testcase","name":"assertIsInstance","member_kind":"method","visibility":"public","is_static":false,"signature":{"parameters":[{"name":"obj","type":{"kind":"named","name":"builtins.object"}},{"name":"cls","type":{"kind":"named","name":"builtins.object"}},{"name":"msg","type":{"kind":"named","name":"builtins.str"},"optional":true}]},"locator":{"kind":"artifact","path":"unittest/case.pyi","symbol":"unittest.case.TestCase.assertIsInstance"}},{"id":"member.unittest-testcase.fail","owner":"type.unittest-testcase","name":"fail","member_kind":"method","visibility":"public","is_static":false,"signature":{"parameters":[{"name":"msg","type":{"kind":"named","name":"builtins.str"},"optional":true}]},"locator":{"kind":"artifact","path":"unittest/case.pyi","symbol":"unittest.case.TestCase.fail"}}],"relations":[]}},{"id":"python.builtins.summaries","activation":[{"toolchain":{"name":"cpython","version":">=3.10.0, <3.15.0"},"targets":[]}],"payload":{"kind":"procedure_summaries","summaries":[{"id":"summary.unittest-assert-instance","transfers":[],"target":{"path":"unittest/case.pyi","symbol":"unittest.case.TestCase.assertIsInstance(obj, cls)","has_receiver":true,"parameter_count":3,"formals":[{"name":"obj"},{"name":"msg","optional":true},{"name":"cls"}]},"completeness":"complete","normal_return_type_refinements":[{"parameter_ordinal":0,"class_parameter_ordinal":2,"required_receiver_members":["fail"]}]}]}}]}"#;
+        for (call_text, legacy, expected) in [
+            ("self.assertIsInstance(obj, cls=Present)", false, true),
+            ("self.assertIsInstance(cls=Present, obj=obj)", false, true),
+            ("self.assertIsInstance(cls=Present)", false, false),
+            ("self.assertIsInstance(obj=obj, cls=Present)", true, false),
+        ] {
+            let mut pack: serde_json::Value = serde_json::from_str(PACK).unwrap();
+            pack["schema_version"] = 11.into();
+            pack["compatibility"]
+                .as_object_mut()
+                .unwrap()
+                .remove("bifrost");
+            if !legacy {
+                let params = pack["shards"][0]["payload"]["members"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|member| member["name"] == "assertIsInstance")
+                    .unwrap()["signature"]["parameters"]
+                    .as_array_mut()
+                    .unwrap();
+                params.swap(1, 2);
+                pack["shards"][1]["payload"]["summaries"][0]["normal_return_type_refinements"].as_array_mut().unwrap().push(serde_json::json!({"parameter_ordinal":1,"class_parameter_ordinal":2,"required_receiver_members":["fail"]}));
+            }
+            if legacy {
+                let target = &mut pack["shards"][1]["payload"]["summaries"][0]["target"];
+                target["parameter_count"] = 2.into();
+                target.as_object_mut().unwrap().remove("formals");
+                pack["shards"][1]["payload"]["summaries"][0]["normal_return_type_refinements"][0]
+                    ["class_parameter_ordinal"] = 1.into();
+            }
+            let source = format!(
+                "import unittest\nclass Present: pass\nclass Checks(unittest.TestCase):\n    def check(self, obj):\n        {call_text}\n"
+            );
+            let project = InlineTestProject::with_language(Language::Python)
+                .file("app.py", &source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+            let compiled = compile_source(
+                SourceFormat::Json,
+                serde_json::to_string(&pack).unwrap().as_bytes(),
+                &CompilerOptions::default(),
+            )
+            .unwrap_or_else(|diagnostics| panic!("pack: {diagnostics:#?}"));
+            catalog
+                .register_session_pack(
+                    &compiled,
+                    &SessionPackSource {
+                        kind: SessionPackSourceKind::Embedded,
+                        source_id: "test:22157".into(),
+                    },
+                )
+                .unwrap();
+            let request = SemanticModelActivationRequest {
+                release_selection: Default::default(),
+                host_activation: HostActivationContext::library_none(),
+                approximate_standard_libraries: Vec::new(),
+                bifrost_version: env!("CARGO_PKG_VERSION").parse().unwrap(),
+                evidence: vec![SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "python".into(),
+                    ecosystem: "python".into(),
+                    package: None,
+                    module: None,
+                    toolchain: Some(CatalogCoordinate {
+                        name: "cpython".into(),
+                        version: Some("3.12.0".parse().unwrap()),
+                    }),
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                }],
+                controls: Vec::new(),
+                limits: SemanticModelRuntimeLimits::default(),
+            };
+            let cancellation = CancellationToken::default();
+            let outcome = acquire_active_semantic_models(
+                workspace.analyzer(),
+                &catalog,
+                None,
+                &request,
+                &cancellation,
+            );
+            assert!(
+                matches!(outcome, SemanticModelRuntimeOutcome::Ready { .. }),
+                "{outcome:?}"
+            );
+            crate::prepare_python_workspace_for_test(&workspace);
+            let file = project.file("app.py");
+            let mut budget = SemanticBudget::default();
+            let artifact = workspace
+                .materialize_program_semantics(
+                    &file,
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .unwrap()
+                .available_value()
+                .cloned()
+                .expect("artifact");
+            let procedure = artifact
+                .procedures()
+                .iter()
+                .find(|procedure| {
+                    procedure
+                        .locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|segment| segment.name())
+                        == Some("check")
+                })
+                .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+                .expect("check procedure");
+            let call = procedure
+                .semantics()
+                .call_sites()
+                .first()
+                .expect("assertion call");
+            let constraints =
+                PythonTypeFlowAdapter.normal_return_type_constraints(&workspace, &procedure, call);
+            assert_eq!(
+                !constraints.is_empty(),
+                expected,
+                "{call_text}: {constraints:?}"
+            );
+            if expected {
+                let subject = call
+                    .arguments
+                    .iter()
+                    .find(|argument| argument.keyword.as_deref() == Some("obj"))
+                    .or_else(|| call.arguments.first())
+                    .unwrap()
+                    .value;
+                assert_eq!(constraints[0].subject, subject);
+            }
+        }
+    }
 
     #[test]
     fn raw_supertype_value_with_failed_read_is_not_a_negative_proof() {
@@ -12508,6 +12793,7 @@ mod tests {
         let workspace = project.workspace_analyzer(AnalyzerConfig::default());
         crate::prepare_python_workspace_for_test(&workspace);
         let python = python_analyzer(&workspace);
+        python.isolate_input_epoch_for_test();
         let child = python
             .top_level_declarations(&project.file("app.py"))
             .into_iter()
@@ -12515,8 +12801,9 @@ mod tests {
             .expect("child");
         let _ = python.get_direct_descendants(&child);
         let identity = ClassIdentity::Workspace(child);
+        // The warm pass reuses the whole walk.
+        WALK_TEST_DIRECT_READS.with(|count| count.set(0));
         for _ in 0..2 {
-            WALK_TEST_DIRECT_READS.with(|count| count.set(0));
             let result = PythonTypeFlowAdapter.class_hierarchy(&workspace, &identity);
             assert!(!result.unresolved_base, "{result:?}");
             assert_eq!(result.ancestors.len(), 2);
@@ -12737,6 +13024,12 @@ mod tests {
             (
                 "open abc spelling",
                 "import abc\nclass C:\n    @abc.abstractmethod\n    def m(self):\n        pass\n",
+                true,
+            ),
+            // The attribute's declaration is proven, its value is not (#21554).
+            (
+                "class attribute that holds the abc marker",
+                "import abc\nclass K:\n    mark = abc.abstractmethod\nclass C:\n    @K.mark\n    def m(self):\n        pass\n",
                 true,
             ),
             (
@@ -14005,6 +14298,53 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#12618: a grouped or unpacked rebinding of self.NAME left setattr(other, self.NAME) with a stale exact name"
+    )]
+    fn rebound_receiver_field_has_no_exact_dynamic_name() {
+        for (rebinding, exact) in [
+            ("pass", true),
+            ("(self).other = name", true),
+            ("self.field = name", false),
+            ("(self).field = name", false),
+            ("for (self).field in name:\n            pass", false),
+            ("with name as (self.field):\n            pass", false),
+            ("(self.field) = name", false),
+            ("self.field, other = name, name", false),
+            ("del self.field", false),
+            ("del (self.field)", false),
+            ("del other, (self.field)", false),
+        ] {
+            let project = InlineTestProject::with_language(Language::Python)
+                .file(
+                    "app.py",
+                    format!(
+                        "class C:\n    def go(self, name, other):\n        self.field = \"a\"\n        {rebinding}\n        setattr(other, self.field, 1)\n"
+                    ),
+                )
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::prepare_python_workspace_for_test(&workspace);
+            let file = project.file("app.py");
+            let python = super::python_analyzer(&workspace);
+            let prepared = super::current_indexed_prepared(python, &file).unwrap();
+            let start = prepared.source().rfind("self.field").unwrap();
+            let field = prepared
+                .tree()
+                .root_node()
+                .named_descendant_for_byte_range(start, start + "self.field".len())
+                .unwrap();
+            let names = super::dynamic_field_name_set(&workspace, &file, field, &prepared);
+            let expected = if exact {
+                DynamicFieldNameSet::Exact(vec!["a".into()])
+            } else {
+                DynamicFieldNameSet::Any
+            };
+            assert_eq!(names, expected, "{rebinding}");
+        }
+    }
+
+    #[test]
     fn type_only_generic_bound_reaches_consumer_as_incomplete() {
         let project = InlineTestProject::with_language(Language::Python)
             .file("agent.py", "class Agent:\n    pass\n")
@@ -14843,7 +15183,9 @@ mod tests {
     /// reached through self or cls stay uncertain, and anything else is not a
     /// constructor.
     #[test]
-    #[hardwon("#10621: transparent module-root parentheses lost native constructor class proofs")]
+    #[hardwon(
+        "#10621: transparent module-root parentheses lost native constructor class proofs; #12618: a parenthesized self or cls proved the nested class an override can replace"
+    )]
     fn constructed_class_probes_only_name_path_callees() {
         enum Expected {
             Class(&'static str),
@@ -14909,6 +15251,22 @@ mod tests {
             (
                 "import models\ndef make():\n    return models.Widget()\n",
                 Expected::Class("models.Widget"),
+            ),
+            (
+                "class Outer:\n    class Inner:\n        pass\n\n    def make(self):\n        return (self).Inner()\n",
+                Expected::UncertainFlow,
+            ),
+            (
+                "class Outer:\n    class Inner:\n        pass\n\n    def make(self):\n        return ((self)).Inner()\n",
+                Expected::UncertainFlow,
+            ),
+            (
+                "class Outer:\n    class Inner:\n        pass\n\n    def make(self):\n        return ( # c\n            self).Inner()\n",
+                Expected::UncertainFlow,
+            ),
+            (
+                "class Outer:\n    class Inner:\n        pass\n\n    @classmethod\n    def make(cls):\n        return (cls).Inner()\n",
+                Expected::UncertainFlow,
             ),
             (
                 "class Outer:\n    class Inner:\n        pass\n\n    def make(self):\n        self.Inner = object\n        return self.Inner()\n",
@@ -15145,6 +15503,57 @@ mod tests {
         }
     }
 
+    /// The seed of the last call in the only calling function of `consumer`,
+    /// beside a `models.py` that declares `Widget`.
+    fn last_constructor_seed(consumer: &str) -> ClassSeed {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("models.py", "class Widget:\n    pass\n")
+            .file("consumer.py", consumer)
+            .build();
+        let file = project.file("consumer.py");
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::prepare_python_workspace_for_test(&workspace);
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .expect("Python semantic materialization succeeds")
+            .available_value()
+            .cloned()
+            .expect("Python semantic artifact is available");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| {
+                matches!(
+                    procedure.kind(),
+                    ProcedureKind::Function | ProcedureKind::Method | ProcedureKind::LocalFunction
+                ) && !procedure.call_sites().is_empty()
+            })
+            .and_then(|procedure| artifact.procedure_handle(procedure.id()))
+            .expect("fixture has a make callable");
+        // The outermost, last call: the callee that ends last.
+        let semantics = procedure.semantics();
+        let call = semantics
+            .call_sites()
+            .iter()
+            .max_by_key(|call| {
+                let callee = semantics.value(call.callee).expect("retained callee");
+                semantics
+                    .source_mapping(callee.source)
+                    .expect("callee source mapping")
+                    .locator
+                    .anchor()
+                    .span()
+                    .end_byte()
+            })
+            .expect("make has a call");
+        PythonTypeFlowAdapter.constructed_class(&workspace, &procedure, call)
+    }
+
     /// An open constructor definition seeds an explicit Unknown, never
     /// `NotApplicable`, so a class cannot drop out of a class set silently; a
     /// callee decided not to be a class stays `NotApplicable` (slice C of
@@ -15218,6 +15627,22 @@ mod tests {
                 "local known import",
                 "def make():\n    from models import Widget\n    return Widget()\n",
                 Expected::Class("models.Widget"),
+            ),
+            // A class attribute has a proven declaration and an unknown value (#21554).
+            (
+                "class attribute that holds a class",
+                "class W:\n    pass\nclass K:\n    factory = W\ndef make():\n    return K.factory()\n",
+                Expected::Unknown(UnknownReason::UnresolvedCall),
+            ),
+            (
+                "instance read of a class attribute",
+                "class W:\n    pass\nclass K:\n    factory = W\nk = K()\ndef make():\n    return k.factory()\n",
+                Expected::Unknown(UnknownReason::UnresolvedCall),
+            ),
+            (
+                "class attribute that holds a typing form",
+                "import typing\nclass K:\n    O = typing.Optional\ndef make():\n    return K.O(int)\n",
+                Expected::Unknown(UnknownReason::UnresolvedCall),
             ),
             // Decided: not a class.
             (
@@ -15298,54 +15723,7 @@ mod tests {
             ),
         ];
         for (label, consumer, expected) in cases {
-            let project = InlineTestProject::with_language(Language::Python)
-                .file("models.py", "class Widget:\n    pass\n")
-                .file("consumer.py", *consumer)
-                .build();
-            let file = project.file("consumer.py");
-            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
-            crate::prepare_python_workspace_for_test(&workspace);
-            let cancellation = CancellationToken::default();
-            let mut budget = SemanticBudget::default();
-            let artifact = workspace
-                .materialize_program_semantics(
-                    &file,
-                    &mut SemanticRequest::new(&mut budget, &cancellation),
-                )
-                .expect("Python semantic materialization succeeds")
-                .available_value()
-                .cloned()
-                .expect("Python semantic artifact is available");
-            let procedure = artifact
-                .procedures()
-                .iter()
-                .find(|procedure| {
-                    matches!(
-                        procedure.kind(),
-                        ProcedureKind::Function
-                            | ProcedureKind::Method
-                            | ProcedureKind::LocalFunction
-                    ) && !procedure.call_sites().is_empty()
-                })
-                .and_then(|procedure| artifact.procedure_handle(procedure.id()))
-                .expect("fixture has a make callable");
-            // The outermost, last call: the callee that ends last.
-            let semantics = procedure.semantics();
-            let call = semantics
-                .call_sites()
-                .iter()
-                .max_by_key(|call| {
-                    let callee = semantics.value(call.callee).expect("retained callee");
-                    semantics
-                        .source_mapping(callee.source)
-                        .expect("callee source mapping")
-                        .locator
-                        .anchor()
-                        .span()
-                        .end_byte()
-                })
-                .expect("make has a call");
-            let seed = PythonTypeFlowAdapter.constructed_class(&workspace, &procedure, call);
+            let seed = last_constructor_seed(consumer);
             match expected {
                 Expected::Unknown(reason) => {
                     assert_eq!(seed, ClassSeed::Unknown(reason.clone()), "{label}")
@@ -15358,6 +15736,106 @@ mod tests {
                     assert_eq!(class.qualified_name(), *name, "{label}");
                 }
             }
+        }
+    }
+
+    #[hardwon(
+        "#10484: a call of a class under an unproven decorator was seeded as exactly that class"
+    )]
+    #[test]
+    fn decorated_class_constructors_are_exact_only_when_the_decorator_is_proven() {
+        const PRELUDE: &str = "from abc import ABC, ABCMeta\nfrom dataclasses import dataclass\nfrom functools import total_ordering\nfrom missing_pkg import external\nclass Other:\n    pass\ndef replace(cls):\n    return Other\n";
+        for (label, class, exact) in [
+            ("undecorated", "class Target:", true),
+            ("external", "@external\nclass Target:", false),
+            (
+                "external factory",
+                "@external('name')\nclass Target:",
+                false,
+            ),
+            ("replacing", "@replace\nclass Target:", false),
+            ("dataclass", "@dataclass\nclass Target:", true),
+            (
+                "dataclass factory",
+                "@dataclass(frozen=True)\nclass Target:",
+                true,
+            ),
+            // A new class, but one built from this declaration.
+            (
+                "slots dataclass",
+                "@dataclass(slots=True)\nclass Target:",
+                true,
+            ),
+            // The class exists whatever its bases are.
+            ("proven with base", "@dataclass\nclass Target(ABC):", true),
+            (
+                "proven with unresolved base",
+                "@dataclass\nclass Target(external):",
+                true,
+            ),
+            (
+                "proven beside a parent write",
+                "class Moved:\n    pass\nMoved.__bases__ = (Other,)\n@dataclass\nclass Target:",
+                true,
+            ),
+            (
+                "replacing beside a parent write",
+                "class Moved:\n    pass\nMoved.__bases__ = (Other,)\n@replace\nclass Target:",
+                false,
+            ),
+            // A PEP 695 class appends `typing.Generic`, whose operand needs its bases.
+            (
+                "proven generic with base",
+                "@dataclass\nclass Target[T](ABC):",
+                true,
+            ),
+            (
+                "proven generic with subscript base",
+                "@dataclass\nclass Target[T](list[T]):",
+                true,
+            ),
+            (
+                "proven generic with unresolved base",
+                "@dataclass\nclass Target[T](external):",
+                true,
+            ),
+            (
+                "replacing generic with base",
+                "@replace\nclass Target[T](ABC):",
+                false,
+            ),
+            // The store does not decide a header with a metaclass.
+            (
+                "proven with metaclass",
+                "@dataclass\nclass Target(metaclass=ABCMeta):",
+                false,
+            ),
+            (
+                "stacked proven",
+                "@total_ordering\n@dataclass\nclass Target:",
+                true,
+            ),
+            (
+                "unproven above proven",
+                "@replace\n@dataclass\nclass Target:",
+                false,
+            ),
+            (
+                "unproven below proven",
+                "@dataclass\n@replace\nclass Target:",
+                false,
+            ),
+        ] {
+            let seed = last_constructor_seed(&format!(
+                "{PRELUDE}{class}\n    value: int = 0\ndef make():\n    return Target()\n"
+            ));
+            let class = match (&seed, exact) {
+                (ClassSeed::Class(class), true) | (ClassSeed::ClassWithOpenBound(class), false) => {
+                    class
+                }
+                _ => panic!("{label}: got {seed:?}"),
+            };
+            assert_eq!(class.qualified_name(), "consumer.Target", "{label}");
         }
     }
 }

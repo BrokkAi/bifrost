@@ -502,8 +502,9 @@ pub struct GoDependencyDiscoveryConfig {
     /// Curated-pack discovery invokes the configured Go toolchain. Full
     /// production can additionally index a large local module graph.
     pub mode: GoDependencyDiscoveryMode,
-    /// Go executable to use. Relative names are resolved by the parent
-    /// process before the hardened child environment is installed.
+    /// Go executable to use: an absolute path, or a bare name that is found on
+    /// PATH. Discovery refuses any other relative path and reports itself
+    /// incomplete, because the analyzed repository could supply that file.
     pub go_executable: Option<PathBuf>,
     /// Package patterns passed directly to `go list`.
     pub workspace_patterns: Vec<String>,

@@ -15,8 +15,7 @@ pub(crate) const SEMANTIC_SITES_3_SQL: &str = "SELECT s.site, s.namespace FROM s
 
 pub(crate) const SCOPE_ORDINALS_SQL: &str = "SELECT local_key, source_scope, identity_digest FROM resolution_node_catalog WHERE blob_id=?1 AND local_key IN (SELECT value FROM json_each(?2)) ORDER BY local_key";
 
-pub(crate) const SEMANTIC_FOR_IDENTITY_SQL: &str =
-    "SELECT local_key FROM resolution_semantic_catalog WHERE blob_id=?1 AND identity_digest=?2";
+pub(crate) const SEMANTIC_FOR_IDENTITY_SQL: &str = "SELECT local_key FROM resolution_semantic_catalog WHERE blob_id=?1 AND likelihood(identity_digest=?2,0.000001)";
 
 pub(crate) const SEMANTIC_FOR_IDENTITY_2_SQL: &str = "SELECT shared_identity FROM resolution_semantic_catalog WHERE blob_id=?1 AND shared_identity=?2";
 

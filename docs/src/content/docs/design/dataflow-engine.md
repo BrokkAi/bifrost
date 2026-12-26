@@ -653,7 +653,13 @@ evidence. Negation and short-circuit expressions use the predicate's structured
 edge mapping, so the remainder follows the arm conditioned on the unmodeled
 check. The temporary remainder on the guarded binding ends when control
 reaches the false arm or the branches rejoin; assignments can replace it
-earlier. Class-set rows and explanations retain the named reason, separately
+earlier. The branches rejoin only where each arm arrives on its own. If one arm
+always throws, diverges, or returns to the guard, as in `assert`, a raising
+check, or `while True: if p(x): break`, the code right after the guard runs only
+when the other arm was taken, so the remainder stays. It then lasts until an
+assignment replaces it, even past an enclosing branch that could have skipped
+the guard. That can withhold an absent-member finding but cannot cause one.
+Class-set rows and explanations retain the named reason, separately
 from dynamic-attribute uncertainty. Policy candidate explanations can replay
 the corresponding class-set projection within their query budget to show
 these reasons without changing the policy verdict.
@@ -684,6 +690,14 @@ cannot decide them, preserving both outcomes. These summaries are derived
 from current indexed syntax during plan construction. Their edge removals
 participate in the existing reusable solver identity; no separate guard-summary
 table is persisted.
+
+Any other call used as a condition is an unmodeled predicate. It adds an
+`unmodeled_predicate` remainder to every directly passed argument, on both arms,
+because the condition says something about those values that the class domain
+cannot express. This does not depend on how the callee is spelled: methods,
+nested module members, local imports, parameters, rebound names, and computed
+callees all count. A method call constrains its arguments, not its receiver, so
+`if x.is_ready()` leaves the class set of `x` unchanged.
 
 ### Python module-global seeds and `with` suppression
 
@@ -1368,6 +1382,19 @@ not hide already-lowered receiver and argument operands. Reusable taint
 transfers include the query's local-value read points in propagation validity,
 while sink identities, accepted labels, and presentation remain observer
 overlays. These liveness results are never persisted or retained across queries.
+
+Class-set type flow prunes dead procedure-local values in every solve of a root
+as well, so one large procedure does not carry each local to its exit. It takes
+both the reads and the overwrites from the plan rules the solve executes, and it
+declares each fact that source refinement reads from the solved relation. An IR
+definition without a plan rule therefore never ends a value's life, and
+procedures with incomplete semantics can be pruned. The tables of one plan share
+a memory limit, and the smallest are admitted first. Admission depends only on
+the bodies the plan holds, not on the order in which solves enter them; a body
+without a table keeps its local values and gives the same answers. Return edges
+read only ports and locations. At an exit a local value is therefore kept only
+if something reads it there, with or without a table, so a published summary's
+exits do not depend on which root solved the callee.
 
 ## Maturity and limits
 

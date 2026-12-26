@@ -76,6 +76,9 @@ fn fingerprint_opened_file(
 enum DocumentOwnership {
     Static(std::sync::Arc<brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths>),
     Live(std::sync::Arc<dyn crate::analyzer::Project>),
+    /// The root is not a source tree, so nothing in it is refused as
+    /// analyzer-owned.
+    NotSource,
 }
 
 pub struct WorkspaceRoot {
@@ -97,12 +100,14 @@ struct DiskRoot {
 }
 
 impl DiskRoot {
+    /// `None` for a root that is not a source tree.
     fn current_owned_paths(
         &self,
-    ) -> std::sync::Arc<brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths> {
+    ) -> Option<std::sync::Arc<brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths>> {
         match &self.ownership {
-            DocumentOwnership::Static(owned) => owned.clone(),
-            DocumentOwnership::Live(project) => project.analyzer_owned_paths(),
+            DocumentOwnership::Static(owned) => Some(owned.clone()),
+            DocumentOwnership::Live(project) => Some(project.analyzer_owned_paths()),
+            DocumentOwnership::NotSource => None,
         }
     }
 }
@@ -127,10 +132,10 @@ impl WorkspaceRoot {
                 };
             }
         };
-        match disk
-            .current_owned_paths()
-            .live_path_class_in_root(&disk.contained, relative_path)
-        {
+        let Some(owned_paths) = disk.current_owned_paths() else {
+            return Ok(());
+        };
+        match owned_paths.live_path_class_in_root(&disk.contained, relative_path) {
             Ok(None) => Ok(()),
             Ok(Some(class)) => Err(WorkspaceDocumentError::AnalyzerOwned {
                 path: relative_path.to_path_buf(),
@@ -193,12 +198,21 @@ impl WorkspaceRoot {
     pub fn open(path: &Path) -> Result<Self, WorkspaceDocumentError> {
         Self::open_with_owned(
             path,
-            std::sync::Arc::new(
+            DocumentOwnership::Static(std::sync::Arc::new(
                 brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths::lexical_namespace(
                     path,
                 ),
-            ),
+            )),
         )
+    }
+
+    /// Open the directory that holds installed rule packs. Its files are not
+    /// workspace source, and Bifrost downloads packs into its own cache, so the
+    /// analyzer-owned namespace does not apply. Every other check does: a
+    /// document must stay beneath the root and be a regular UTF-8 file with an
+    /// allowed extension and size. Never use this for a directory to analyze.
+    pub fn open_installed_packs(path: &Path) -> Result<Self, WorkspaceDocumentError> {
+        Self::open_with_owned(path, DocumentOwnership::NotSource)
     }
 
     /// Reuse the live project's configured namespace without parsing config
@@ -212,17 +226,12 @@ impl WorkspaceRoot {
                 source: RootSource::Tree(project),
             });
         }
-        let mut root = Self::open_with_owned(project.root(), project.analyzer_owned_paths())?;
-        let RootSource::Disk(disk) = &mut root.source else {
-            unreachable!("open_with_owned opens a disk root");
-        };
-        disk.ownership = DocumentOwnership::Live(project);
-        Ok(root)
+        Self::open_with_owned(project.root(), DocumentOwnership::Live(project.clone()))
     }
 
     fn open_with_owned(
         path: &Path,
-        owned_paths: std::sync::Arc<brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedPaths>,
+        ownership: DocumentOwnership,
     ) -> Result<Self, WorkspaceDocumentError> {
         let directory = Dir::open_ambient_dir(path, ambient_authority()).map_err(|source| {
             WorkspaceDocumentError::OpenWorkspace {
@@ -245,7 +254,7 @@ impl WorkspaceRoot {
         Ok(Self {
             display_path: path.to_path_buf(),
             source: RootSource::Disk(DiskRoot {
-                ownership: DocumentOwnership::Static(owned_paths),
+                ownership,
                 contained: brokk_bifrost_core::contained_read::ContainedRoot::open(path).map_err(
                     |source| WorkspaceDocumentError::OpenWorkspace {
                         path: path.to_path_buf(),
@@ -757,7 +766,7 @@ impl WorkspaceDirectory {
         project: &std::sync::Arc<dyn crate::analyzer::Project>,
         remaining: &mut usize,
     ) -> Result<Option<Vec<WorkspaceDirectoryEntry>>, WorkspaceDocumentError> {
-        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::analyzer::project::DirectoryEntryKind;
         let entries = project
             .directory_entries(&self.relative_path)
             .map_err(|source| WorkspaceDocumentError::ReadDirectory {
@@ -773,13 +782,15 @@ impl WorkspaceDirectory {
         Ok(Some(
             entries
                 .into_iter()
-                .map(|entry| {
+                .map(|(entry, kind)| {
                     let relative_path = entry.rel_path().to_path_buf();
-                    let kind = match project.path_kind(&relative_path) {
-                        WorkspacePathKind::File => WorkspaceDirectoryEntryKind::File,
-                        WorkspacePathKind::Directory => WorkspaceDirectoryEntryKind::Directory,
-                        WorkspacePathKind::Refused => WorkspaceDirectoryEntryKind::Symlink,
-                        _ => WorkspaceDirectoryEntryKind::Other,
+                    let kind = match kind {
+                        DirectoryEntryKind::File => WorkspaceDirectoryEntryKind::File,
+                        DirectoryEntryKind::Directory => WorkspaceDirectoryEntryKind::Directory,
+                        DirectoryEntryKind::Symlink => WorkspaceDirectoryEntryKind::Symlink,
+                        DirectoryEntryKind::Gitlink
+                        | DirectoryEntryKind::Other
+                        | DirectoryEntryKind::Unknown => WorkspaceDirectoryEntryKind::Other,
                     };
                     WorkspaceDirectoryEntry {
                         relative_path,

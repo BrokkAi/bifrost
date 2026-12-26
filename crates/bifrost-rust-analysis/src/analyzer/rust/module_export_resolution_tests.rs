@@ -813,22 +813,6 @@ impl brokk_bifrost_rust::graph_support::RustFactSource for ExportWalkSource {
         unimplemented!()
     }
 
-    fn rust_item_macro_decisions(
-        &self,
-        _: &ProjectFile,
-    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustItemMacroDecision>, RustCargoRouteError>
-    {
-        unimplemented!()
-    }
-
-    fn rust_macro_expansion_blobs(
-        &self,
-        _: &[String],
-    ) -> Result<Vec<brokk_bifrost_rust::graph_support::RustMacroExpansionBlob>, RustCargoRouteError>
-    {
-        unimplemented!()
-    }
-
     fn rust_trait_impl_spellings(
         &self,
         _: &brokk_bifrost_rust::graph_support::RustPlacedDeclaration,
@@ -1020,5 +1004,91 @@ fn silent_incomplete_reaching_files_triggers_fallback_guard() {
                     && msg.contains("src/lib.rs")
         )),
         "fallback guard must fire when a RustSource returns incomplete with LeafCompletion::Closed: {replayed:?}"
+    );
+}
+
+#[test]
+fn request_pin_pending_work_is_discharged_only_by_its_owner() {
+    use brokk_bifrost_analysis::analyzer::IAnalyzer;
+    let (_fixture, source) = super::test_support::certified_project(&[
+        (
+            "Cargo.toml",
+            "[package]\nname='owner_fence'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        ("src/lib.rs", "pub struct Marker;\n"),
+    ]);
+    let root = source.inner.project().root().to_path_buf();
+    let mut owner = source.clone();
+    source.carry_pending_non_rs_changes(
+        &mut owner,
+        &BTreeSet::from([ProjectFile::new(root, ".bifrostignore")]),
+    );
+    let mut pin = owner.clone();
+    pin.detach_resolution_context();
+    let sibling = source.clone();
+    let token = brokk_bifrost_core::CancellationToken::new();
+    assert!(matches!(
+        sibling.ensure_resolution_for_tool(&token, &token).unwrap(),
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionEnsureOutcome::Ready(_)
+    ));
+    assert!(
+        pin.resolution_context
+            .read()
+            .unwrap()
+            .pending_non_rs_changes
+            .contains(".bifrostignore")
+    );
+    assert!(matches!(
+        owner.ensure_resolution_for_tool(&token, &token).unwrap(),
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionEnsureOutcome::Ready(_)
+    ));
+    pin.inherit_request_preparation(&owner);
+    assert!(
+        pin.resolution_context
+            .read()
+            .unwrap()
+            .pending_non_rs_changes
+            .is_empty()
+    );
+}
+
+#[test]
+fn request_pin_inherits_owner_overflow_discharge() {
+    use brokk_bifrost_analysis::analyzer::IAnalyzer;
+    let (_fixture, mut owner) = super::test_support::certified_project(&[
+        (
+            "Cargo.toml",
+            "[package]\nname='overflow_pin'\nversion='0.1.0'\nedition='2021'\n",
+        ),
+        ("src/lib.rs", "pub struct Marker;\n"),
+    ]);
+    let root = owner.inner.project().root().to_path_buf();
+    for n in 0..(super::RUST_PENDING_NON_RS_CHANGE_LIMIT + 1) {
+        let mut next = owner.clone();
+        owner.carry_pending_non_rs_changes(
+            &mut next,
+            &BTreeSet::from([ProjectFile::new(root.clone(), format!("change{n}.txt"))]),
+        );
+        owner = next;
+    }
+    let mut pin = owner.clone();
+    pin.detach_resolution_context();
+    assert!(
+        pin.resolution_context
+            .read()
+            .unwrap()
+            .pending_non_rs_overflow
+    );
+    let token = brokk_bifrost_core::CancellationToken::new();
+    assert!(matches!(
+        owner.ensure_resolution_for_tool(&token, &token).unwrap(),
+        brokk_bifrost_analysis::analyzer::resolution_backfill::ResolutionEnsureOutcome::Ready(_)
+    ));
+    pin.inherit_request_preparation(&owner);
+    assert!(
+        !pin.resolution_context
+            .read()
+            .unwrap()
+            .pending_non_rs_overflow
     );
 }

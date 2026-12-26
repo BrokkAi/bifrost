@@ -68,12 +68,26 @@ pub(crate) struct ResolvedSelectorLoad {
     pub(crate) referenced: Option<ResolvedReferencedRql>,
 }
 
+/// The query of an inline selector. Callers clone it before they bind the
+/// selector's locators in place.
+pub(crate) fn inline_selector_query(selector: &PolicySelector) -> Option<&CodeQuery> {
+    match selector {
+        PolicySelector::Inline { query, .. } => Some(query),
+        PolicySelector::File { .. } | PolicySelector::DeclarationSelection(_) => None,
+    }
+}
+
 /// Resolve a selector from one already parsed policy/endpoint document.
+///
+/// An inline `selector` arrives with its locators bound, so the caller supplies
+/// its `pre_binding` query. `None` means no endpoint identity reads the inline
+/// selector. A file selector is bound here and captures its own.
 pub(crate) fn resolve_parsed_selector(
     root: Option<&WorkspaceRoot>,
     parsed: &ParsedRqlpDocument,
     selector_path: PolicySelectorPath,
     selector: &PolicySelector,
+    pre_binding: Option<CodeQuery>,
     locators: LocatorResolution<'_>,
 ) -> Result<ResolvedSelectorLoad, SelectorLoadError> {
     match selector {
@@ -82,10 +96,11 @@ pub(crate) fn resolve_parsed_selector(
             query,
             resolved_locators,
         } => {
-            let selector = ResolvedPolicySelector::try_new_with_locators(
+            let selector = ResolvedPolicySelector::try_new_with_pre_binding(
                 selector_path,
                 *schema,
                 query.clone(),
+                pre_binding.unwrap_or_else(|| query.clone()),
                 SelectorOrigin::Document {
                     source: parsed.identity().clone(),
                 },
@@ -130,16 +145,18 @@ pub(crate) fn resolve_parsed_selector(
                     format!("referenced {feature} requires an explicit policy schema pin; set :schema-version {required_schema} or newer"),
                 ).into());
             }
+            let pre_binding_query = referenced.query.clone();
             let mut resolved_locators = Vec::new();
             super::super::locator::resolve_query_locators(
                 &mut referenced.query,
                 &mut resolved_locators,
                 locators,
             )?;
-            let selector = ResolvedPolicySelector::try_new_with_locators(
+            let selector = ResolvedPolicySelector::try_new_with_pre_binding(
                 selector_path,
                 referenced.schema_resolution,
                 referenced.query.clone(),
+                pre_binding_query,
                 SelectorOrigin::ReferencedFile {
                     reference: path.clone(),
                     source: referenced.source_identity.clone(),

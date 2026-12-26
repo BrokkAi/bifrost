@@ -99,6 +99,9 @@ pub struct OverlayPlacementSource {
 pub trait FileDeclarationPlacements: Send + Sync {
     fn is_empty(&self) -> bool;
 
+    /// Whether any selected placement splices this file into another source.
+    fn has_include_placement(&self) -> bool;
+
     /// Canonical read-ledger observation for this file's placement set.
     fn read_key(&self, rel_path: &Path) -> ReadKey;
 

@@ -38,16 +38,17 @@
 //!   becomes a fact, so `{kind: numeric_literal}` yields one match per literal.
 
 use brokk_bifrost_core::analyzer::semantic_diagnostics::contains_node as contains;
+use brokk_bifrost_core::analyzer::structural::adapter_helpers::nth_non_extra_named_child;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     attach_argument_role_with_derived_name, attach_decorators_under, attach_operator_role,
-    attach_role_with_derived_name, attach_terminal_callee, first_named_child,
+    attach_role_with_derived_name, attach_terminal_callee, first_non_extra_named_child,
 };
 use brokk_bifrost_core::analyzer::structural::callable::CallSiteContext;
 use brokk_bifrost_core::analyzer::structural::edges::{
     DEEP_REFERENCE_EDGE_SUPPORT, ReferenceEdgeSupport,
 };
 use brokk_bifrost_core::analyzer::structural::facts::Span;
-use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+use brokk_bifrost_core::analyzer::structural::kinds::{KindRoleSupport, NormalizedKind, Role};
 use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, NO_MATERIALIZATION_SUPPORT,
 };
@@ -61,7 +62,7 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     IdentityRouteSupport, NO_IDENTITY_ROUTE_SUPPORT,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    LoopChildFrequency, RoleSink, StructuralSpec,
+    KindRoleCapabilityTable, LoopChildFrequency, RoleSink, StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::tree_walk::{
     first_named_child_of_kind, named_children, node_range,
@@ -71,8 +72,8 @@ use tree_sitter::Node;
 
 use crate::kotlin::syntax::{
     is_kotlin_wildcard, kotlin_binding_name_nodes, kotlin_binding_node,
-    kotlin_call_trailing_lambda_body as trailing_lambda, kotlin_callee,
-    kotlin_first_token as jump_keyword, kotlin_import_header_segments, kotlin_named_argument_label,
+    kotlin_call_trailing_lambda_body as trailing_lambda, kotlin_first_token as jump_keyword,
+    kotlin_import_header_segments, kotlin_named_argument_label,
     kotlin_navigation_member as navigation_member, kotlin_navigation_receiver,
     kotlin_property_delegate_expression, kotlin_user_type_segments, kotlin_value_arguments,
 };
@@ -93,6 +94,80 @@ static KOTLIN_OCCURRENCE_ROLE_SUPPORT: OccurrenceRoleSupport = OccurrenceRoleSup
     .supported(OccurrenceRole::ReceiverPosition)
     .supported(OccurrenceRole::MemberPosition)
     .supported(OccurrenceRole::ValueReference);
+
+pub const KOTLIN_KIND_ROLE_CAPABILITIES: KindRoleCapabilityTable = KindRoleCapabilityTable::new(&[
+    (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Receiver, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Arg, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Kwarg, KindRoleSupport::Total),
+    (NormalizedKind::Decorator, Role::Arg, KindRoleSupport::Total),
+    (
+        NormalizedKind::Decorator,
+        Role::Kwarg,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Declaration,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Function,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Method,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Constructor,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Class,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Import,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Lambda,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Import, Role::Module, KindRoleSupport::Total),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Object,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Field,
+        KindRoleSupport::Total,
+    ),
+]);
 
 pub const KOTLIN_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     ("line_comment", NormalizedKind::Comment),
@@ -128,6 +203,7 @@ pub const KOTLIN_KIND_TABLE: &[(&str, NormalizedKind)] = &[
     // annotations
     ("annotation", NormalizedKind::Decorator),
     ("file_annotation", NormalizedKind::Decorator),
+    ("user_type", NormalizedKind::Decorator),
     // references
     ("simple_identifier", NormalizedKind::Identifier),
     ("type_identifier", NormalizedKind::Identifier),
@@ -171,10 +247,78 @@ fn add_kotlin_binding_names(sink: &mut RoleSink<'_>, binding: Node<'_>) {
 
 /// The named node an annotation applies, skipping a `@file:`-style use-site
 /// target.
-fn annotation_subject<'tree>(annotation: Node<'tree>) -> Option<Node<'tree>> {
+fn annotation_subjects(annotation: Node<'_>) -> Vec<Node<'_>> {
     named_children(annotation)
         .into_iter()
-        .find(|child| child.kind() != "use_site_target")
+        .filter(|child| !child.is_extra() && child.kind() != "use_site_target")
+        .collect()
+}
+
+fn annotation_subject(annotation: Node<'_>) -> Option<Node<'_>> {
+    annotation_subjects(annotation).into_iter().next()
+}
+
+fn grouped_annotation_subject(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        matches!(parent.kind(), "annotation" | "file_annotation")
+            && brokk_bifrost_core::analyzer::tree_walk::named_children_iter(parent)
+                .filter(|child| !child.is_extra() && child.kind() != "use_site_target")
+                .take(2)
+                .count()
+                > 1
+    })
+}
+
+/// One transparent grammar wrapper, shared by role projection and annotation ownership.
+fn transparent_value_wrapper_payload<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
+    use brokk_bifrost_core::analyzer::tree_walk::{
+        named_children_iter, single_named_child_matching,
+    };
+    match node.kind() {
+        "parenthesized_expression" => single_named_child_matching(node, |child| !child.is_extra()),
+        "annotated_lambda" => {
+            named_children_iter(node).find(|child| child.kind() == "lambda_literal")
+        }
+        "prefix_expression" => {
+            let mut cursor = node.walk();
+            if node.children(&mut cursor).any(|child| {
+                !child.is_extra()
+                    && matches!(
+                        child.kind(),
+                        "!" | "+" | "-" | "++" | "--" | "prefix_unary_operator" | "prefix_operator"
+                    )
+            }) {
+                return None;
+            }
+            let mut prefixed = false;
+            let mut payload = None;
+            for child in named_children_iter(node).filter(|child| !child.is_extra()) {
+                if matches!(child.kind(), "annotation" | "label") {
+                    prefixed = true;
+                } else if payload.is_none() {
+                    payload = Some(child);
+                } else {
+                    return None;
+                }
+            }
+            prefixed.then_some(payload).flatten()
+        }
+        _ => None,
+    }
+}
+
+fn unwrap_transparent_value_wrappers<'tree>(mut node: Node<'tree>) -> Node<'tree> {
+    while let Some(inner) = transparent_value_wrapper_payload(node) {
+        node = inner;
+    }
+    node
+}
+
+fn last_navigation_member(navigation: Node<'_>) -> Option<Node<'_>> {
+    brokk_bifrost_core::analyzer::tree_walk::named_children_iter(navigation)
+        .filter(|child| child.kind() == "navigation_suffix")
+        .last()
+        .and_then(|suffix| first_named_child_of_kind(suffix, "simple_identifier"))
 }
 
 /// The terminal identifier that names an expression, or `None` when the shape
@@ -188,22 +332,24 @@ pub fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree
             }
             "navigation_expression" => current = navigation_member(current)?,
             "directly_assignable_expression" => {
-                current = navigation_member(current).or_else(|| first_named_child(current))?;
+                current = last_navigation_member(current)
+                    .or_else(|| first_non_extra_named_child(current))?;
             }
-            "call_expression" => current = kotlin_callee(current)?,
+            "call_expression" => current = structural_kotlin_callee(current)?,
             "constructor_invocation" => current = first_named_child_of_kind(current, "user_type")?,
             "user_type" => current = kotlin_user_type_segments(current).last().copied()?,
             "annotation" | "file_annotation" => current = annotation_subject(current)?,
-            "infix_expression" => current = current.named_child(1)?,
-            "parenthesized_expression"
-            | "spread_expression"
+            "infix_expression" => current = nth_non_extra_named_child(current, 1)?,
+            "prefix_expression" => current = transparent_value_wrapper_payload(current)?,
+            "parenthesized_expression" => current = transparent_value_wrapper_payload(current)?,
+            "spread_expression"
             | "as_expression"
             | "postfix_expression"
             | "check_expression"
             | "indexing_expression"
             | "nullable_type"
             | "not_nullable_type"
-            | "parenthesized_type" => current = first_named_child(current)?,
+            | "parenthesized_type" => current = first_non_extra_named_child(current)?,
             _ => return None,
         }
     }
@@ -214,7 +360,7 @@ fn named_child_after_token<'tree>(node: Node<'tree>, token: &str) -> Option<Node
     let mut cursor = node.walk();
     let mut past_token = false;
     for child in node.children(&mut cursor) {
-        if past_token && child.is_named() {
+        if past_token && child.is_named() && !child.is_extra() {
             return Some(child);
         }
         if !child.is_named() && child.kind() == token {
@@ -239,7 +385,7 @@ pub(crate) fn property_value_node<'tree>(property: Node<'tree>) -> Option<Node<'
 /// assignments alike spell their operator as an anonymous token, so the value
 /// is simply the second named child.
 fn assignment_value_node<'tree>(assignment: Node<'tree>) -> Option<Node<'tree>> {
-    assignment.named_child(1)
+    nth_non_extra_named_child(assignment, 1)
 }
 
 fn is_numeric_literal_node(node: Node<'_>) -> bool {
@@ -338,7 +484,13 @@ pub fn kotlin_occurrence_role(node: Node<'_>) -> Option<OccurrenceRole> {
 /// Whether a `prefix_expression` is the sign of a numeric literal (`-3`,
 /// `+2.5`) rather than some other unary form (`!flag`, `++index`).
 fn is_signed_numeric_prefix(node: Node<'_>) -> bool {
-    if node.kind() != "prefix_expression" || node.named_child_count() != 1 {
+    if node.kind() != "prefix_expression"
+        || brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node)
+            .filter(|child| !child.is_extra())
+            .take(2)
+            .count()
+            != 1
+    {
         return false;
     }
     let operator = (0..node.child_count())
@@ -346,7 +498,7 @@ fn is_signed_numeric_prefix(node: Node<'_>) -> bool {
         .find(|child| !child.is_named() && matches!(child.kind(), "+" | "-"))
         .map(|child| child.kind());
     brokk_bifrost_core::analyzer::tree_walk::is_signed_numeric_operand(
-        node.named_child(0),
+        first_non_extra_named_child(node),
         operator,
         is_numeric_literal_node,
     )
@@ -407,33 +559,75 @@ fn declaration_name_node<'tree>(declaration: Node<'tree>) -> Option<Node<'tree>>
 
 /// Annotations hang off a declaration's `modifiers` node rather than off the
 /// declaration directly, exactly as they do in Java.
+fn attach_annotation(sink: &mut RoleSink<'_>, annotation: Node<'_>) {
+    let subjects = annotation_subjects(annotation);
+    if subjects.len() > 1 {
+        for subject in subjects {
+            attach_role_with_derived_name(sink, Role::Decorator, subject, expression_name_node);
+        }
+    } else {
+        attach_role_with_derived_name(sink, Role::Decorator, annotation, expression_name_node);
+    }
+}
+
 fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
-    attach_decorators_under(
-        sink,
-        declaration,
-        "modifiers",
-        &["annotation"],
-        expression_name_node,
-    );
+    let modifiers = named_children(declaration)
+        .into_iter()
+        .find(|child| child.kind() == "modifiers");
+    if let Some(modifiers) = modifiers
+        && named_children(modifiers)
+            .iter()
+            .any(|a| a.kind() == "annotation" && annotation_subjects(*a).len() > 1)
+    {
+        for annotation in named_children(modifiers)
+            .into_iter()
+            .filter(|child| child.kind() == "annotation")
+        {
+            attach_annotation(sink, annotation);
+        }
+    } else {
+        attach_decorators_under(
+            sink,
+            declaration,
+            "modifiers",
+            &["annotation"],
+            expression_name_node,
+        );
+    }
 }
 
 fn attach_argument(sink: &mut RoleSink<'_>, argument: Node<'_>) {
     attach_argument_role_with_derived_name(sink, argument, expression_name_node);
 }
 
-/// The label/value split of a `value_argument`, routed through the shared
-/// positional read so this adapter and the usage graphs agree about which
-/// arguments are named.
-fn named_argument_parts<'tree>(argument: Node<'tree>) -> Option<(Node<'tree>, Node<'tree>)> {
-    let children: Vec<_> = named_children(argument)
-        .into_iter()
+struct ValueArgumentParts<'tree> {
+    annotations: Vec<Node<'tree>>,
+    keyword: Option<Node<'tree>>,
+    value: Option<Node<'tree>>,
+}
+
+fn split_value_argument(argument: Node<'_>) -> ValueArgumentParts<'_> {
+    let mut annotations = Vec::new();
+    let mut children = Vec::new();
+    for child in brokk_bifrost_core::analyzer::tree_walk::named_children_iter(argument)
         .filter(|child| !child.is_extra())
-        .collect();
-    let keyword = children.first().copied()?;
-    if !kotlin_named_argument_label(argument, keyword) {
-        return None;
+    {
+        if child.kind() == "annotation" {
+            annotations.push(child);
+        } else {
+            children.push(child);
+        }
     }
-    Some((keyword, children.get(1).copied()?))
+    let keyword = children
+        .first()
+        .copied()
+        .filter(|node| kotlin_named_argument_label(argument, *node));
+    let value = children.get(usize::from(keyword.is_some())).copied();
+    ValueArgumentParts {
+        annotations,
+        keyword,
+        value,
+    }
 }
 
 /// The `lambda_literal` a call passes outside its parentheses, if any.
@@ -443,6 +637,12 @@ fn named_argument_parts<'tree>(argument: Node<'tree>) -> Option<(Node<'tree>, No
 /// targeting it lets `args: [{kind: lambda, …}]` and `has:` constraints reach
 /// the lambda body.
 fn attach_call_arguments(sink: &mut RoleSink<'_>, call: Node<'_>) {
+    if call.kind() == "constructor_invocation"
+        && grouped_annotation_subject(call)
+        && let Some(name) = expression_name_node(call)
+    {
+        sink.set_name(name);
+    }
     if let Some(arguments) = kotlin_value_arguments(call) {
         for argument in named_children(arguments) {
             if !sink.should_continue() {
@@ -451,15 +651,13 @@ fn attach_call_arguments(sink: &mut RoleSink<'_>, call: Node<'_>) {
             if argument.kind() != "value_argument" {
                 continue;
             }
-            match named_argument_parts(argument) {
-                Some((keyword, value)) => sink.kwarg(keyword, value),
-                None => {
-                    if let Some(value) = named_children(argument)
-                        .into_iter()
-                        .find(|child| !child.is_extra())
-                    {
-                        attach_argument(sink, value);
-                    }
+            let parts = split_value_argument(argument);
+            if let Some(value) = parts.value {
+                let value = unwrap_transparent_value_wrappers(value);
+                if let Some(keyword) = parts.keyword {
+                    sink.kwarg(keyword, value);
+                } else {
+                    attach_argument(sink, value);
                 }
             }
         }
@@ -474,15 +672,47 @@ fn attach_call_arguments(sink: &mut RoleSink<'_>, call: Node<'_>) {
 /// `a to b` and other user-defined infix calls: `(infix_expression left
 /// operator right)`, with the operator spelled as a `simple_identifier`.
 fn attach_infix_call(sink: &mut RoleSink<'_>, node: Node<'_>) {
-    let children = named_children(node);
+    let children = named_children(node)
+        .into_iter()
+        .filter(|child| !child.is_extra())
+        .collect::<Vec<_>>();
     if let Some(operator) = children.get(1).copied() {
         attach_terminal_callee(sink, operator, expression_name_node(operator));
     }
     if let Some(receiver) = children.first().copied() {
-        attach_role_with_derived_name(sink, Role::Receiver, receiver, expression_name_node);
+        attach_role_with_derived_name(
+            sink,
+            Role::Receiver,
+            unwrap_transparent_value_wrappers(receiver),
+            expression_name_node,
+        );
     }
     if let Some(argument) = children.get(2).copied() {
-        attach_argument(sink, argument);
+        attach_argument(sink, unwrap_transparent_value_wrappers(argument));
+    }
+}
+
+fn structural_kotlin_callee(call: Node<'_>) -> Option<Node<'_>> {
+    brokk_bifrost_core::analyzer::tree_walk::named_children_iter(call).find(|child| {
+        !child.is_extra() && !matches!(child.kind(), "call_suffix" | "value_arguments")
+    })
+}
+
+fn kotlin_callee_name_node(mut current: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        if let Some(inner) = transparent_value_wrapper_payload(current) {
+            current = inner;
+            continue;
+        }
+        match current.kind() {
+            "simple_identifier" | "type_identifier" | "this_expression" | "super_expression" => {
+                return Some(current);
+            }
+            "navigation_expression" => return last_navigation_member(current),
+            "constructor_invocation" => current = first_named_child_of_kind(current, "user_type")?,
+            "user_type" => return kotlin_user_type_segments(current).last().copied(),
+            _ => return None,
+        }
     }
 }
 
@@ -504,7 +734,8 @@ fn attach_import_modules(sink: &mut RoleSink<'_>, header: Node<'_>) {
     // imported, so the alias is attached in addition to it rather than
     // instead of it.
     if let Some(alias) = first_named_child_of_kind(header, "import_alias")
-        && let Some(name) = first_named_child(alias)
+        && let Some(name) = first_named_child_of_kind(alias, "type_identifier")
+            .or_else(|| first_non_extra_named_child(alias))
     {
         sink.role_named(Role::Module, alias, name);
     }
@@ -602,6 +833,30 @@ fn kotlin_binding_activation(binder: Node<'_>, scope: Range) -> Option<BindingAc
 }
 
 impl StructuralSpec for KotlinStructuralSpec {
+    /// Names Kotlin resolves without a source token naming them (#21856): the
+    /// unnamed companion, data-class `componentN` and `copy`, and the enum
+    /// helpers. File facades (`<Stem>Kt`) are not names: no name tool returns
+    /// one.
+    fn is_synthesized_name(&self, terminal: &str) -> bool {
+        matches!(
+            terminal,
+            "Companion" | "copy" | "values" | "valueOf" | "entries"
+        ) || terminal.strip_prefix("component").is_some_and(|index| {
+            !index.is_empty() && index.bytes().all(|byte| byte.is_ascii_digit())
+        })
+    }
+
+    fn synthesized_name_vocabulary(&self) -> &'static [&'static str] {
+        &[
+            "Companion",
+            "copy",
+            "values",
+            "valueOf",
+            "entries",
+            "component",
+        ]
+    }
+
     fn boolean_literal_is_reserved(&self) -> bool {
         true
     }
@@ -696,12 +951,27 @@ impl StructuralSpec for KotlinStructuralSpec {
         // `Assignment` for `:left`/`:right` queries and also satisfies
         // `Declaration` (#15165). Uninitialized properties refine to
         // `Declaration` alone, and `assignment` stays `Assignment` alone.
-        (primary_kind == NormalizedKind::Assignment && node.kind() == "property_declaration")
-            .then_some(NormalizedKind::Declaration)
+        if primary_kind == NormalizedKind::Call
+            && node.kind() == "constructor_invocation"
+            && grouped_annotation_subject(node)
+        {
+            Some(NormalizedKind::Decorator)
+        } else {
+            (primary_kind == NormalizedKind::Assignment && node.kind() == "property_declaration")
+                .then_some(NormalizedKind::Declaration)
+        }
     }
 
     fn should_extract(&self, node: Node<'_>, kind: NormalizedKind) -> bool {
         match kind {
+            NormalizedKind::Decorator if node.kind() == "user_type" => {
+                grouped_annotation_subject(node)
+            }
+            NormalizedKind::Decorator
+                if matches!(node.kind(), "annotation" | "file_annotation") =>
+            {
+                annotation_subjects(node).len() <= 1
+            }
             NormalizedKind::NumericLiteral => {
                 if node.kind() == "prefix_expression" {
                     is_signed_numeric_prefix(node)
@@ -728,6 +998,10 @@ impl StructuralSpec for KotlinStructuralSpec {
             ],
             self.kind_table(),
         )
+    }
+
+    fn kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        Some(&KOTLIN_KIND_ROLE_CAPABILITIES)
     }
 
     fn supported_kind_roles(&self) -> &'static [(NormalizedKind, Role)] {
@@ -784,15 +1058,25 @@ impl StructuralSpec for KotlinStructuralSpec {
                     attach_infix_call(sink, node);
                     return;
                 }
-                if let Some(callee) = kotlin_callee(node) {
-                    attach_terminal_callee(sink, callee, expression_name_node(callee));
+                if let Some(callee) = structural_kotlin_callee(node) {
+                    let name = kotlin_callee_name_node(callee);
+                    let target = if name.is_none() {
+                        unwrap_transparent_value_wrappers(callee)
+                    } else {
+                        callee
+                    };
+                    attach_terminal_callee(sink, target, name);
                     if callee.kind() == "navigation_expression"
-                        && let Some(receiver) = kotlin_navigation_receiver(callee)
+                        && let Some(receiver) =
+                            brokk_bifrost_core::analyzer::tree_walk::named_children_iter(callee)
+                                .find(|child| {
+                                    !child.is_extra() && child.kind() != "navigation_suffix"
+                                })
                     {
                         attach_role_with_derived_name(
                             sink,
                             Role::Receiver,
-                            receiver,
+                            unwrap_transparent_value_wrappers(receiver),
                             expression_name_node,
                         );
                     }
@@ -804,8 +1088,16 @@ impl StructuralSpec for KotlinStructuralSpec {
                     sink.set_name(field);
                     sink.role_named(Role::Field, field, field);
                 }
-                if let Some(object) = kotlin_navigation_receiver(node) {
-                    attach_role_with_derived_name(sink, Role::Object, object, expression_name_node);
+                if let Some(object) =
+                    brokk_bifrost_core::analyzer::tree_walk::named_children_iter(node)
+                        .find(|child| !child.is_extra() && child.kind() != "navigation_suffix")
+                {
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Object,
+                        unwrap_transparent_value_wrappers(object),
+                        expression_name_node,
+                    );
                 }
             }
             NormalizedKind::Function
@@ -817,6 +1109,50 @@ impl StructuralSpec for KotlinStructuralSpec {
                     sink.set_name(name);
                 }
                 attach_decorators(sink, node);
+                if kind == NormalizedKind::Lambda || node.kind() == "object_literal" {
+                    let mut annotations = Vec::new();
+                    let mut current = node;
+                    while let Some(parent) = current.parent() {
+                        if transparent_value_wrapper_payload(parent) == Some(current) {
+                            annotations.extend(
+                                brokk_bifrost_core::analyzer::tree_walk::named_children_iter(
+                                    parent,
+                                )
+                                .filter(|child| child.kind() == "annotation"),
+                            );
+                            current = parent;
+                        } else if parent.kind() == "value_argument" {
+                            let parts = split_value_argument(parent);
+                            if parts.value == Some(current) {
+                                annotations.extend(parts.annotations);
+                            }
+                            break;
+                        } else {
+                            break;
+                        }
+                    }
+                    if current.parent().is_some_and(|parent| {
+                        matches!(parent.kind(), "statements" | "control_structure_body")
+                    }) {
+                        let mut sibling = current.prev_sibling();
+                        while let Some(previous) = sibling {
+                            sibling = previous.prev_sibling();
+                            if previous.is_extra() {
+                                continue;
+                            }
+                            match previous.kind() {
+                                "annotation" => annotations.push(previous),
+                                "label" => {}
+                                _ => break,
+                            }
+                        }
+                    }
+                    annotations.sort_by_key(|annotation| annotation.start_byte());
+                    annotations.dedup_by_key(|annotation| annotation.start_byte());
+                    for annotation in annotations {
+                        attach_annotation(sink, annotation);
+                    }
+                }
             }
             NormalizedKind::Declaration => {
                 if node.kind() == "property_declaration" {
@@ -845,14 +1181,14 @@ impl StructuralSpec for KotlinStructuralSpec {
                             attach_role_with_derived_name(
                                 sink,
                                 Role::Right,
-                                value,
+                                unwrap_transparent_value_wrappers(value),
                                 expression_name_node,
                             );
                         }
                         attach_decorators(sink, node);
                     }
                     _ => {
-                        if let Some(left) = first_named_child(node) {
+                        if let Some(left) = first_non_extra_named_child(node) {
                             attach_role_with_derived_name(
                                 sink,
                                 Role::Left,
@@ -867,7 +1203,7 @@ impl StructuralSpec for KotlinStructuralSpec {
                             attach_role_with_derived_name(
                                 sink,
                                 Role::Right,
-                                right,
+                                unwrap_transparent_value_wrappers(right),
                                 expression_name_node,
                             );
                         }
@@ -879,9 +1215,15 @@ impl StructuralSpec for KotlinStructuralSpec {
                 if let Some(name) = expression_name_node(node) {
                     sink.set_name(name);
                 }
-                if let Some(invocation) = first_named_child_of_kind(node, "constructor_invocation")
-                {
-                    attach_call_arguments(sink, invocation);
+                if node.kind() == "constructor_invocation" {
+                    attach_call_arguments(sink, node);
+                } else {
+                    for invocation in named_children(node)
+                        .into_iter()
+                        .filter(|c| c.kind() == "constructor_invocation")
+                    {
+                        attach_call_arguments(sink, invocation);
+                    }
                 }
             }
             NormalizedKind::Identifier => sink.set_name(node),
@@ -1120,6 +1462,23 @@ mod grammar_boundary_tests {
         );
         for kind in [NormalizedKind::SyntaxError, NormalizedKind::Call] {
             assert!(KOTLIN_STRUCTURAL_SPEC.supports_kind(kind), "{kind:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod kind_role_table_invariants {
+    use super::*;
+
+    #[test]
+    fn declared_pairs_are_reachable_valid_and_well_typed() {
+        for spec in [&KOTLIN_STRUCTURAL_SPEC as &dyn StructuralSpec] {
+            let table = spec.kind_role_capabilities().expect("adapter opted in");
+            for &(kind, role, support) in table.entries() {
+                assert!(spec.emits_kind(kind), "{:?} {:?}", kind, role);
+                assert!(role.valid_for(kind), "{:?} {:?}", kind, role);
+                assert!(support.valid_for_role(role), "{:?} {:?}", kind, role);
+            }
         }
     }
 }

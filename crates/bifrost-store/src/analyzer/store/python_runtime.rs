@@ -774,6 +774,7 @@ impl AnalyzerStore {
                         &closed,
                         replacement.as_slice(),
                         &Default::default(),
+                        &Default::default(),
                         None,
                     )?;
                 }

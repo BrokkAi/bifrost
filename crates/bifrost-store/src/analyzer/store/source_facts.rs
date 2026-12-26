@@ -1694,6 +1694,7 @@ fn source_fact_cost_with_storage(
         // One source_structural_facts row holds every node and role of the blob.
         .saturating_add(1)
         .saturating_add(facts.structural.recovered_regions().len())
+        .saturating_add(facts.structural.recovered_words().len())
         .saturating_add(imports.parents)
         .saturating_add(imports.segments)
         .saturating_add(imports.scopes)
@@ -1716,6 +1717,12 @@ fn source_fact_cost_with_storage(
                             + attributes.type_kind.as_ref().map_or(0, String::len)
                     })
         })
+        .fold(0usize, usize::saturating_add);
+    let recovered_word_payload = facts
+        .structural
+        .recovered_words()
+        .iter()
+        .map(|word| word.len())
         .fold(0usize, usize::saturating_add);
     let lexical_declaration_payload = facts
         .occurrences
@@ -1760,6 +1767,7 @@ fn source_fact_cost_with_storage(
     (
         logical_rows,
         node_payload
+            .saturating_add(recovered_word_payload)
             .saturating_add(import_payload)
             .saturating_add(lexical_declaration_payload)
             .saturating_add(family_payload)
@@ -2180,6 +2188,12 @@ pub(super) fn insert_source_facts_with_storage_tx(
             ])?;
         }
     }
+    super::recovered_words::insert_recovered_words(
+        tx,
+        blob_id,
+        facts.structural.recovered_words(),
+        cancellation,
+    )?;
 
     check_cancelled(cancellation)?;
     let identity_matches: bool = tx.query_row(
@@ -2513,6 +2527,85 @@ mod roundtrip_properties {
         });
         }
     }
+    /// The words a malformed blob persists (#21856): written through the common
+    /// structural insert, read back equal to what the collector produced, shared
+    /// by every path of the blob, and gone with the blob.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn recovered_words_roundtrip_and_leave_with_their_blob() {
+        let identity = structural_format_identity(Language::Python);
+        let mut facts = seal_fixture_facts();
+        let words: Vec<Box<str>> = ["Foo", "bar", "caf\u{e9}", "x_1"]
+            .into_iter()
+            .map(Box::from)
+            .collect();
+        let mut sorted = words.clone();
+        sorted.sort_unstable();
+        facts.structural = facts.structural.with_recovered_words(sorted.clone());
+        let (rows, payload) = source_fact_cost_with_storage(None, &facts, &[], &[]);
+        let (healthy_rows, healthy_payload) =
+            source_fact_cost_with_storage(None, &seal_fixture_facts(), &[], &[]);
+        assert_eq!(rows, healthy_rows + sorted.len());
+        assert_eq!(
+            payload,
+            healthy_payload + sorted.iter().map(|word| word.len()).sum::<usize>()
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("words.db");
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let blob_id = store.conn.execute(move |conn| {
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO blobs(blob_oid, lang) VALUES(?1, 'python')",
+                ["1111111111111111111111111111111111111111"],
+            )
+            .unwrap();
+            let blob_id = tx.last_insert_rowid();
+            tx.execute("INSERT INTO blob_meta(blob_id, lang, contains_tests, content_package,
+                stored_unit_count, range_count, signature_count, signature_metadata_count,
+                supertype_count, child_count, import_statement_count, type_identifier_count, is_complete, source_facts_version)
+                VALUES(?1, (SELECT lang FROM blobs WHERE id = ?1), 0, '', 0, 0, 0, 0, 0, 0, 0, 0, 1, ?2)",
+                params![blob_id, identity.facts_version]).unwrap();
+            insert_source_facts_tx(
+                None,
+                &tx,
+                blob_id,
+                identity,
+                &facts,
+                SourceDeclarationLinks::default(),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            blob_id
+        });
+        drop(store);
+        let store = AnalyzerStore::open_persistent(&path).unwrap();
+        let read_words = |store: &AnalyzerStore| -> Vec<Box<str>> {
+            let mut conn = store.read_conn().unwrap();
+            let tx = conn.transaction().unwrap();
+            let mut statement = tx
+                .prepare("SELECT word FROM source_structural_recovered_words WHERE blob_id=?1 ORDER BY word")
+                .unwrap();
+            statement
+                .query_map([blob_id], |row| row.get::<_, String>(0))
+                .unwrap()
+                .map(|word| word.unwrap().into())
+                .collect()
+        };
+        assert_eq!(read_words(&store), sorted);
+        store.conn.execute(move |conn| {
+            super::super::sealed_families::fixture_rows(conn, |conn| {
+                conn.execute("DELETE FROM blobs WHERE id=?1", [blob_id])
+                    .unwrap();
+            });
+        });
+        assert_eq!(read_words(&store), Vec::<Box<str>>::new());
+    }
+
     #[test]
     #[expect(
         clippy::disallowed_methods,

@@ -206,7 +206,8 @@ pub fn classify_model_type_owner<'a>(
 /// #21138: a donor family or exact-return claim transfers only when donor,
 /// receiving artifact and composed provenance are effectively Complete.
 /// #21381: compare JVM artifact declarations using each provider's effective completeness claims.
-pub const MODEL_COMPOSITION_VERSION: u32 = 12;
+/// #22949: a Go type implements an interface through its pointer-receiver methods.
+pub const MODEL_COMPOSITION_VERSION: u32 = 13;
 
 /// The caller compilation's providers, canonicalized before hashing.
 #[derive(Debug, Clone)]
@@ -2611,14 +2612,15 @@ pub fn augment_go_overlay_surface(
                     "implements".to_owned(),
                 ))
                 || !required_methods.iter().all(|required| {
+                    // `T` implements an interface when `T` or `*T` does, so
+                    // pointer-receiver methods count.
                     candidate_methods.iter().any(|method| {
-                        !method.receiver.is_some_and(|receiver| receiver.pointer)
-                            && go_method_signatures_match(
-                                &method.name,
-                                method.structured_signature.as_ref(),
-                                &required.name,
-                                required.structured_signature.as_ref(),
-                            )
+                        go_method_signatures_match(
+                            &method.name,
+                            method.structured_signature.as_ref(),
+                            &required.name,
+                            required.structured_signature.as_ref(),
+                        )
                     })
                 })
             {

@@ -44,6 +44,39 @@ pub enum GoPreparedContextKind {
     File,
 }
 
+/// A selected Go compilation world within one published context.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum GoBuildWorld {
+    Production,
+    Test { tested_ordinary_package_id: i64 },
+}
+
+/// Availability of one declaration's package in the active Go world.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GoDeclaringPackage {
+    /// This source does not implement world-aware package selection.
+    Unsupported,
+    /// The selected world cannot prove a unique package for this declaration.
+    Indeterminate,
+    /// A test-world authority is missing or incomplete.
+    UnattestedTestWorld,
+    /// The declaration is not part of this complete world.
+    Excluded,
+    /// Exact package instance in the selected world.
+    Selected(i64),
+}
+
+/// One selected source's exact placement in a build world.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct GoWorldPlacement {
+    pub world: GoBuildWorld,
+    pub context_id: i64,
+    pub package_id: i64,
+    pub mount: SelectedResolutionMountOrdinal,
+    pub file_version_id: Option<i64>,
+    pub source_role: String,
+}
+
 /// Exact preparation authority. Scope and staged content can change while an
 /// operation prepares more than one file; published context paths are not
 /// staged source content and do not change this identity.
@@ -52,6 +85,8 @@ pub struct GoPreparedContextKey {
     pub kind: GoPreparedContextKind,
     pub stage: GoPreparationStage,
     pub context_id: i64,
+    pub world: Option<GoBuildWorld>,
+    pub caller_package_id: Option<i64>,
     pub caller_mount: SelectedResolutionMountOrdinal,
     pub caller_path: String,
     pub source_role: String,

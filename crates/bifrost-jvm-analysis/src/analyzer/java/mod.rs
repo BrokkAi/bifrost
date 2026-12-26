@@ -112,6 +112,8 @@ pub(super) mod selected_reverse {
     #[cfg(test)]
     mod tests;
 }
+#[cfg(test)]
+mod malformed_name_overlay_tests;
 mod semantic;
 #[doc(hidden)]
 pub mod source_facts;
@@ -463,62 +465,6 @@ impl JavaAnalyzer {
             self.memo_caches.reverse_import_index.is_ready(),
             self.memo_caches.same_package_reference_index.is_ready(),
         )
-    }
-
-    pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        clone.memo_caches = Arc::new(JavaMemoCaches::new(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_caches.budget_bytes(),
-        ));
-        clone.external_root_hierarchy_index = cache::fresh_external_root_hierarchy_index(
-            clone.inner.analyzer_store().retention_budget(),
-        );
-        clone.external_root_descendants = hierarchy::fresh_external_root_descendants(
-            self.inner.analyzer_store().retention_budget(),
-            self.memo_caches.budget_bytes(),
-        );
-        clone.selection_authority =
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
-                clone.java_config.clone(),
-                clone.inner.shared_project(),
-                clone.inner.analyzer_store(),
-            );
-        clone.import_inventory =
-            fresh_import_inventory(clone.inner.analyzer_store().retention_budget());
-        clone.external_index = crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
-            self.inner.analyzer_store().retention_budget(),
-            self.memo_caches.budget_bytes(),
-        );
-        clone
-    }
-
-    pub(crate) fn clone_for_index_warm(&self, project: Arc<dyn Project>) -> Self {
-        // Unlike an overlay clone, this keeps the import inventory, which
-        // depends on the discovered JDK environment. That is valid only for a
-        // project of the same source generation.
-        debug_assert_eq!(
-            self.project().analysis_generation(),
-            project.analysis_generation(),
-            "an index-warm clone shares its generation's import inventory"
-        );
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        clone.external_root_hierarchy_index = cache::fresh_external_root_hierarchy_index(
-            clone.inner.analyzer_store().retention_budget(),
-        );
-        clone.external_root_descendants = hierarchy::fresh_external_root_descendants(
-            self.inner.analyzer_store().retention_budget(),
-            self.memo_caches.budget_bytes(),
-        );
-        clone.selection_authority =
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
-                clone.java_config.clone(),
-                clone.inner.shared_project(),
-                clone.inner.analyzer_store(),
-            );
-        clone
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1479,6 +1425,12 @@ impl CodeUnitIndex for JavaAnalyzer {
 }
 
 impl IAnalyzer for JavaAnalyzer {
+    delegate_inner_methods! {
+        fn indexed_source_files_of(&self, language: Language) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn selected_generation_ignore_rules(&self, language: Language) -> Option<[u8; 32]>;
+        fn selected_generation_source(&self, file: &ProjectFile, max_source_bytes: Option<usize>) -> Result<Option<(git2::Oid, brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot)>, brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSourceFailure>;
+    }
+
     fn ensure_resolution_for_tool(
         &self,
         build: &brokk_bifrost_analysis::CancellationToken,
@@ -1997,7 +1949,7 @@ impl IAnalyzer for JavaAnalyzer {
     }
 
     fn is_access_expression(&self, file: &ProjectFile, start_byte: usize, end_byte: usize) -> bool {
-        let Ok(source) = self.inner.project().read_source(file) else {
+        let Some(source) = self.inner.file_source(file) else {
             return true;
         };
         let Some(tree) = parse_tree(&source) else {
@@ -2070,9 +2022,7 @@ impl IAnalyzer for JavaAnalyzer {
         end_byte: usize,
         ident: &str,
     ) -> Option<brokk_bifrost_core::analyzer::model::DeclarationInfo> {
-        let Ok(source) = self.inner.project().read_source(file) else {
-            return None;
-        };
+        let source = self.inner.file_source(file)?;
         let tree = parse_tree(&source)?;
         let root = tree.root_node();
         let node = root.named_descendant_for_byte_range(start_byte, end_byte)?;
@@ -2111,13 +2061,10 @@ impl IAnalyzer for JavaAnalyzer {
                 ),
             };
         }
-        let source = match self.inner.project().read_source(file) {
-            Ok(source) => source,
-            Err(error) => {
-                return ExceptionHandlingAnalysis::Failed {
-                    message: format!("failed to read {}: {error}", file.rel_path().display()),
-                };
-            }
+        let Some(source) = self.inner.file_source(file) else {
+            return ExceptionHandlingAnalysis::Failed {
+                message: format!("source unavailable for {}", file.rel_path().display()),
+            };
         };
         if is_unparseable_source(&source) {
             return ExceptionHandlingAnalysis::Failed {
@@ -2360,20 +2307,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for Java
         &self,
     ) -> &dyn brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider {
         self
-    }
-
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(JavaAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(JavaAnalyzer::clone_for_index_warm(self, project))
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
@@ -3801,6 +3734,7 @@ impl LanguageSupport for JavaSupport {
         &self,
         analyzer: &dyn IAnalyzer,
         candidates: &[CodeUnit],
+        file_cap: usize,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage,
     > {
@@ -3811,7 +3745,7 @@ impl LanguageSupport for JavaSupport {
                 "resolved Java analyzer unavailable for dead-code vetoes",
             )
         })?;
-        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates)
+        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates, file_cap)
     }
 }
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavaSupport {
@@ -3875,6 +3809,36 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavaSuppo
         Ok(())
     }
 
+    fn captures_unavailable_configuration_inputs(&self) -> bool {
+        true
+    }
+
+    fn configuration_input_max_bytes(&self, rel_path: &std::path::Path) -> Option<usize> {
+        crate::analyzer::jvm::jvm_configuration_input_max_bytes(rel_path)
+    }
+
+    fn include_native_metadata_paths_capturing_unavailable(
+        &self,
+        project: &dyn brokk_bifrost_analysis::analyzer::Project,
+        _files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+        unavailable: &mut std::collections::BTreeMap<
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+        >,
+    ) -> std::io::Result<()> {
+        crate::analyzer::jvm::dependency_evidence::include_runtime_pins_capturing_unavailable(
+            project,
+            inputs,
+            unavailable,
+        );
+        Ok(())
+    }
+
+    fn tracks_dependency_evidence_unavailable_path(&self, path: &std::path::Path) -> bool {
+        crate::analyzer::jvm::dependency_evidence::is_dependency_evidence_input(path)
+    }
+
     fn selected_dependency_file_evidence(
         &self,
         _root: &std::path::Path,
@@ -3889,8 +3853,34 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavaSuppo
             .iter()
             .map(|(file, source, _)| (file.clone(), source.clone()))
             .collect::<Vec<_>>();
-        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence(
-            &selected, limits,
+        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence_with_unavailable(
+            &selected,
+            Default::default(),
+            limits,
+        )
+    }
+
+    fn selected_dependency_file_evidence_with_unavailable(
+        &self,
+        _root: &std::path::Path,
+        selected: &[(
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::ProjectSourceSnapshot,
+            Option<bool>,
+        )],
+        unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<
+            '_,
+        >,
+        limits: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidenceLimits,
+    ) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence {
+        let selected = selected
+            .iter()
+            .map(|(file, source, _)| (file.clone(), source.clone()))
+            .collect::<Vec<_>>();
+        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence_with_unavailable(
+            &selected,
+            unavailable,
+            limits,
         )
     }
     fn type_in_call_position(
@@ -3931,8 +3921,14 @@ impl LanguageEdgePass for JavaEdgePass {
     }
 
     fn edge_weights(&self, ctx: &EdgeWeightScanCtx<'_>) -> Option<LanguageEdgeWeights> {
-        build_java_usage_edge_weights(ctx.analyzer, ctx.fqns, ctx.keep_file)
-            .map(LanguageEdgeWeights::Fqn)
+        build_java_usage_edge_weights(
+            ctx.analyzer,
+            ctx.fqns,
+            ctx.declaration_kinds,
+            ctx.declaration_units,
+            ctx.keep_file,
+        )
+        .map(LanguageEdgeWeights::Fqn)
     }
 }
 
@@ -4019,7 +4015,10 @@ impl DeadCodeBulkProof for JavaDeadCodeBulk {
             analyzer,
             Language::Java,
             candidates,
-            |analyzer, nodes, _kinds| build_java_usage_edges(analyzer, nodes, |_| true),
+            |analyzer, nodes, kinds, units| {
+                let units = units.iter().collect::<Vec<_>>();
+                build_java_usage_edges(analyzer, nodes, kinds, &units, |_| true)
+            },
         )
     }
 }
@@ -4148,32 +4147,5 @@ impl brokk_bifrost_resolution::resolution::solver_language_hooks::SolverLanguage
         &self,
     ) -> Option<&'static dyn brokk_bifrost_resolution::resolution::fact_resolution::call_applicability::CallApplicabilityAdapter>{
         Some(&call_applicability::JAVA_CALL_APPLICABILITY_ADAPTER)
-    }
-}
-
-#[cfg(test)]
-mod view_cache_isolation_tests {
-    use super::*;
-
-    #[test]
-    fn project_clones_keep_external_hierarchy_memos_view_local() {
-        let project = crate::inline_project::InlineTestProject::with_language(Language::Java)
-            .file("Example.java", "class Example {}\n")
-            .build();
-        let analyzer = JavaAnalyzer::new(project.project_arc());
-        let overlay = analyzer.clone_with_project(project.project_arc());
-        let warm = analyzer.clone_for_index_warm(project.project_arc());
-        assert!(!Arc::ptr_eq(&analyzer.memo_caches, &overlay.memo_caches));
-        assert!(Arc::ptr_eq(&analyzer.memo_caches, &warm.memo_caches));
-        for clone in [&overlay, &warm] {
-            assert!(!Arc::ptr_eq(
-                &analyzer.external_root_hierarchy_index,
-                &clone.external_root_hierarchy_index
-            ));
-            assert!(!Arc::ptr_eq(
-                &analyzer.external_root_descendants,
-                &clone.external_root_descendants,
-            ));
-        }
     }
 }

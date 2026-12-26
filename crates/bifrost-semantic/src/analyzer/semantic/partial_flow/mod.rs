@@ -48,11 +48,10 @@ pub use crate::analyzer::semantic::partial_flow::fixpoint::SEED_EVENT;
 pub use crate::analyzer::semantic::partial_flow::fixpoint::WitnessStep;
 
 pub use crate::analyzer::semantic::partial_flow::fixpoint::{
-    caller_exact_read_location, caller_read_location,
+    CallerMemberIndex, caller_exact_read_location, caller_read_location,
 };
 
 pub use crate::analyzer::semantic::partial_flow::fixpoint::caller_location_carriers;
-pub use crate::analyzer::semantic::partial_flow::fixpoint::caller_returned_member_locator;
 
 pub use crate::analyzer::semantic::partial_flow::fixpoint::compute_partial_flows;
 

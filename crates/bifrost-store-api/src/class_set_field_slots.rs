@@ -18,6 +18,7 @@ pub struct ClassSetFieldSlotArtifactRow {
     pub rel_path: String,
     pub public_digest: ClassSetFieldSlotDigest,
     pub work: SemanticWork,
+    pub construction_peak: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +201,7 @@ impl ClassSetFieldSlotIndexRow {
                 !crate::class_set_summaries::valid_workspace_relative_path(Path::new(
                     &artifact.rel_path,
                 )) || artifact.work.source_bytes != 0
+                    || i64::try_from(artifact.construction_peak).is_err()
             })
         {
             return Err(StoreError::new(
@@ -227,7 +229,7 @@ impl ClassSetFieldSlotIndexRow {
         &self,
         cancellation: Option<&CancellationToken>,
     ) -> Result<ClassSetFieldSlotDigest> {
-        let mut hash = FieldSlotDigest::new(b"bifrost-class-set-field-slot-store-v2");
+        let mut hash = FieldSlotDigest::new(b"bifrost-class-set-field-slot-store-v3");
         hash.text(self.key.language.config_label());
         hash.bytes(&self.key.workspace_content_digest);
         hash.bytes(&self.key.provider_behavior_digest);
@@ -253,6 +255,7 @@ impl ClassSetFieldSlotIndexRow {
             hash.text(&artifact.rel_path);
             hash.bytes(&artifact.public_digest);
             hash.semantic_work(artifact.work);
+            hash.u64(artifact.construction_peak);
         }
         hash.u64(self.slots.len() as u64);
         for slot in &self.slots {

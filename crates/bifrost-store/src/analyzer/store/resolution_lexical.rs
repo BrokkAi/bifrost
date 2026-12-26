@@ -1301,6 +1301,8 @@ pub struct SelectedResolutionLexicalSource<'selection, 'store> {
     selection: &'selection SelectedResolutionMountInventory<'store>,
     typed: SelectedResolutionTypedSource<'selection, 'store>,
     forward_reference_fragments: Option<&'selection crate::hash::HashSet<BindingFragmentId>>,
+    /// Sorted, disjoint byte ranges that default forward seeds must start in.
+    forward_reference_starts: Option<&'selection [std::ops::Range<usize>]>,
     selected_interiors_validated: OnceCell<()>,
     /// Immutable SQL payloads demanded by this lexical source. Classification
     /// against mutable staged endpoints is recomputed after every lookup.
@@ -2515,6 +2517,22 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
         self
     }
 
+    /// Restrict default forward seed enumeration to references that start in
+    /// `starts`. A reference without a source site stays enumerated.
+    #[doc(hidden)]
+    pub fn with_forward_reference_starts(
+        mut self,
+        starts: &'selection [std::ops::Range<usize>],
+    ) -> Self {
+        assert!(
+            starts.iter().all(|range| range.start < range.end)
+                && starts.windows(2).all(|pair| pair[0].end <= pair[1].start),
+            "selected reference starts are sorted, disjoint and nonempty: {starts:?}"
+        );
+        self.forward_reference_starts = Some(starts);
+        self
+    }
+
     #[doc(hidden)]
     pub fn new_on_demand(selection: &'selection SelectedResolutionMountInventory<'store>) -> Self {
         Self::with_authority(
@@ -2628,6 +2646,7 @@ impl<'selection, 'store> SelectedResolutionLexicalSource<'selection, 'store> {
                 std::rc::Rc::clone(&authority),
             ),
             forward_reference_fragments: None,
+            forward_reference_starts: None,
             selected_interiors_validated: OnceCell::new(),
             candidate_path_read_memo: std::rc::Rc::default(),
             jvm_root_presence_memo: std::rc::Rc::new(RefCell::new(JvmRootPresenceReadMemo::new(
@@ -5260,34 +5279,31 @@ JOIN temp.selected_resolution_stage_recipes recipe
             (1..=crate::analyzer::resolution::MAX_REFERENCE_SEEDS_PER_BATCH)
                 .contains(&maximum_batch_size)
         );
-        let (queries, completion, cancelled) =
-            stage::reference_inventory(self.selection, fragments, cancellation)?;
+        let (windows, completion, cancelled) = stage::reference_inventory_windows(
+            self.selection,
+            fragments,
+            maximum_batch_size,
+            cancellation,
+        )?;
         if cancelled {
             return Ok(with_cancelled(completion));
         }
-        for chunk in queries.chunks(maximum_batch_size) {
-            let seeds = self.persisted_reference_seeds(chunk, cancellation)?;
+        for window in windows {
+            let seeds = self.persisted_reference_seeds(&window, cancellation)?;
             if seeds.is_cancelled() {
                 return Ok(with_cancelled(completion.combine(seeds.evidence())));
             }
-            let seeds = seeds
-                .rows()
-                .iter()
-                .map(|row| {
-                    row.seed()
-                        .expect("enumerated actual reference has a seed")
-                        .clone()
-                })
-                .collect::<Vec<_>>();
-            for host_seeds in seeds.chunk_by(|left, right| left.fragment() == right.fragment()) {
-                let batch = ReferenceSeedBatch::new(host_seeds.iter().cloned());
-                let keep_going = visitor(&batch)?;
-                if cancellation.is_cancelled() {
-                    return Ok(with_cancelled(completion));
-                }
-                if !keep_going {
-                    return Ok(completion);
-                }
+            let batch = ReferenceSeedBatch::new(seeds.rows().iter().map(|row| {
+                row.seed()
+                    .expect("enumerated actual reference has a seed")
+                    .clone()
+            }));
+            let keep_going = visitor(&batch)?;
+            if cancellation.is_cancelled() {
+                return Ok(with_cancelled(completion));
+            }
+            if !keep_going {
+                return Ok(completion);
             }
         }
         Ok(if cancellation.is_cancelled() {
@@ -7168,11 +7184,36 @@ impl BatchResolutionFragmentSource for SelectedResolutionLexicalSource<'_, '_> {
         cancellation: &CancellationToken,
         visitor: &mut dyn FnMut(&ReferenceSeedBatch) -> StoreResult<bool>,
     ) -> StoreResult<ResolutionCompletion> {
+        let Some(starts) = self.forward_reference_starts else {
+            return self.visit_reference_inventory(
+                self.forward_reference_fragments,
+                maximum_batch_size,
+                cancellation,
+                visitor,
+            );
+        };
         self.visit_reference_inventory(
             self.forward_reference_fragments,
             maximum_batch_size,
             cancellation,
-            visitor,
+            &mut |batch| {
+                let selected = batch
+                    .seeds()
+                    .iter()
+                    .filter(|seed| {
+                        seed.site_metadata().is_none_or(|site| {
+                            let start = site.start_byte();
+                            let next = starts.partition_point(|range| range.end <= start);
+                            starts.get(next).is_some_and(|range| range.start <= start)
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if selected.is_empty() {
+                    return Ok(true);
+                }
+                visitor(&ReferenceSeedBatch::new(selected))
+            },
         )
     }
 

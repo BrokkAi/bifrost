@@ -26,7 +26,7 @@ use crate::analyzer::semantic_model::CompiledConditionalResultRefinement;
 
 use crate::analyzer::semantic_model::CompiledPackManifest;
 
-use crate::analyzer::semantic_model::CompiledProcedureSummary;
+use crate::analyzer::semantic_model::{CompiledProcedureSummary, CompiledSummaryEffect};
 
 use crate::analyzer::semantic_model::CompiledProcedureTarget;
 
@@ -1219,6 +1219,319 @@ pub struct UnmaterializedExternalSummaryCallShapeBinding {
     pub possible_runtime_target: bool,
 }
 
+/// A summary port's root for validating an actual-to-formal mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappedSummaryPortKind {
+    Parameter(u32),
+    Receiver,
+    Return,
+    UnsupportedMappedRoot,
+    OtherAllowed,
+}
+
+/// Whether written actuals bind to the same-numbered formals.
+pub fn is_identity_actual_to_formal_mapping(mapping: &[u32]) -> bool {
+    mapping
+        .iter()
+        .enumerate()
+        .all(|(actual, formal)| usize::try_from(*formal).ok() == Some(actual))
+}
+
+/// Check whether mapped call-site readers can translate every summary port.
+pub fn mapped_summary_ports_supported(
+    ports: impl IntoIterator<Item = MappedSummaryPortKind>,
+    has_concurrency_effect: bool,
+    formal_count: usize,
+    mapping: &[u32],
+) -> bool {
+    if has_concurrency_effect {
+        return false;
+    }
+    let mut multiplicity = vec![0_usize; formal_count];
+    for &formal in mapping {
+        let Ok(formal) = usize::try_from(formal) else {
+            return false;
+        };
+        let Some(count) = multiplicity.get_mut(formal) else {
+            return false;
+        };
+        *count = count.saturating_add(1);
+    }
+    ports.into_iter().all(|port| match port {
+        MappedSummaryPortKind::Parameter(ordinal) => usize::try_from(ordinal)
+            .ok()
+            .and_then(|index| multiplicity.get(index))
+            .is_some_and(|count| *count <= 1),
+        MappedSummaryPortKind::UnsupportedMappedRoot => false,
+        MappedSummaryPortKind::Receiver
+        | MappedSummaryPortKind::Return
+        | MappedSummaryPortKind::OtherAllowed => true,
+    })
+}
+
+/// Validate a reduced-form extension alias using its declared arity.
+pub fn receiver_first_alias_supported(
+    actual: &SemanticLocator,
+    formal: &SemanticLocator,
+    mapping: &[u32],
+) -> bool {
+    use brokk_bifrost_semantic_api::analyzer::semantic::SemanticRole;
+    use brokk_bifrost_semantic_api::analyzer::semantic::ids::DeclarationSegmentKind;
+    if actual.mount() != formal.mount()
+        || actual.path() != formal.path()
+        || actual.language() != formal.language()
+        || actual.role() != SemanticRole::Procedure
+        || formal.role() != SemanticRole::Procedure
+    {
+        return false;
+    }
+    let actual_segments = actual.declaration().segments();
+    let formal_segments = formal.declaration().segments();
+    let (Some(actual_last), Some(formal_last)) = (actual_segments.last(), formal_segments.last())
+    else {
+        return false;
+    };
+    let formal_count = formal_last.sibling_ordinal();
+    actual_segments.len() == formal_segments.len() + 1
+        && actual_segments.ends_with(formal_segments)
+        && actual_segments.first().is_some_and(|segment| {
+            segment.kind() == DeclarationSegmentKind::Namespace
+                && segment
+                    .name()
+                    .is_some_and(|name| name.starts_with("bifrost.call-shape.v1."))
+        })
+        && actual_last.sibling_ordinal() == formal_count
+        && mapping
+            .iter()
+            .all(|ordinal| *ordinal > 0 && *ordinal < formal_count)
+}
+
+/// Validate the declared shape shared by mapped and positional aliases.
+pub fn summary_call_shape_alias_supported(
+    actual: &SemanticLocator,
+    formal: &SemanticLocator,
+    mapping: Option<&[u32]>,
+) -> bool {
+    use brokk_bifrost_semantic_api::analyzer::semantic::SemanticRole;
+    if actual.mount() != formal.mount()
+        || actual.path() != formal.path()
+        || actual.language() != formal.language()
+        || actual.role() != SemanticRole::Procedure
+        || formal.role() != SemanticRole::Procedure
+    {
+        return false;
+    }
+    let actual_segments = actual.declaration().segments();
+    let formal_segments = formal.declaration().segments();
+    let (Some((actual_last, actual_prefix)), Some((formal_last, formal_prefix))) =
+        (actual_segments.split_last(), formal_segments.split_last())
+    else {
+        return false;
+    };
+    if actual_last.kind() != formal_last.kind()
+        || actual_last.name() != formal_last.name()
+        || actual_last.anchor() != formal_last.anchor()
+    {
+        return false;
+    }
+    match mapping {
+        None => actual_prefix == formal_prefix,
+        Some(mapping) => {
+            u32::try_from(mapping.len()).ok() == Some(actual_last.sibling_ordinal())
+                && (is_identity_actual_to_formal_mapping(mapping)
+                    || mapping
+                        .iter()
+                        .all(|ordinal| *ordinal < formal_last.sibling_ordinal()))
+        }
+    }
+}
+
+/// Check the compiled claim and its resolver-owned call-shape alias.
+pub fn compiled_summary_supports_call_shape_binding(
+    summary: &CompiledProcedureSummary,
+    actual: &SemanticLocator,
+    formal: &SemanticLocator,
+    actual_to_formal: Option<&[u32]>,
+    receiver_binds_first_formal: bool,
+) -> bool {
+    use crate::analyzer::semantic_model::{
+        CompiledSummaryEffect as Effect, CompiledSummaryInput as Input,
+        CompiledSummaryOutput as Output,
+    };
+    let CompiledProcedureSummary {
+        id: _,
+        model_id: _,
+        contract_version: _,
+        content_sha256: _,
+        target,
+        completeness: _,
+        ordinary_heap_unchanged: _,
+        no_concurrency_effects: _,
+        covers_overrides: _,
+        normal_continuation_absent: _,
+        normal_result_count: _,
+        locations: _,
+        transfers,
+        transfer_partitions: _,
+        effects,
+        concurrency_effects,
+        returned_callables: _,
+        declared_effects: _,
+        subject_effects: _,
+        lifecycle_coverage: _,
+        preconditions: _,
+        result_contracts: _,
+        result_use_obligations: _,
+        conditional_result_refinements: _,
+        conditional_indirect_writes: _,
+        normal_return_refinements: _,
+        normal_return_type_refinements: _,
+        class_decorator_identity: _,
+    } = summary;
+    let Some(formal_count) = usize::try_from(target.parameter_count).ok() else {
+        return false;
+    };
+    if formal
+        .declaration()
+        .segments()
+        .last()
+        .is_none_or(|segment| segment.sibling_ordinal() != target.parameter_count)
+    {
+        return false;
+    }
+    let shape_ok = if receiver_binds_first_formal {
+        actual_to_formal
+            .is_some_and(|mapping| receiver_first_alias_supported(actual, formal, mapping))
+    } else {
+        summary_call_shape_alias_supported(actual, formal, actual_to_formal)
+    };
+    if !shape_ok {
+        return false;
+    }
+    let Some(mapping) = actual_to_formal else {
+        return !receiver_binds_first_formal;
+    };
+    if !receiver_binds_first_formal && is_identity_actual_to_formal_mapping(mapping) {
+        return true;
+    }
+    // Only transfers, effects and concurrency effects lower into this summary.
+    let input = |input: &Input| match input {
+        Input::Receiver { .. } => MappedSummaryPortKind::Receiver,
+        Input::Parameter { ordinal, .. } => MappedSummaryPortKind::Parameter(*ordinal),
+    };
+    let output = |output: &Output| match output {
+        Output::Receiver { .. } => MappedSummaryPortKind::Receiver,
+        Output::NormalReturn { .. }
+        | Output::IndexedNormalReturn { .. }
+        | Output::ExceptionalReturn { .. } => MappedSummaryPortKind::Return,
+        Output::Capture { .. } | Output::Heap { .. } => {
+            MappedSummaryPortKind::UnsupportedMappedRoot
+        }
+    };
+    let mut ports = Vec::new();
+    for transfer in transfers {
+        ports.push(input(&transfer.input));
+        ports.push(output(&transfer.output));
+    }
+    for effect in effects {
+        match effect {
+            Effect::Allocation { output: port, .. } => ports.push(output(port)),
+            Effect::Escape { input: port, .. }
+            | Effect::UnknownCall { input: port, .. }
+            | Effect::AmbiguousCall { input: port, .. } => ports.push(input(port)),
+            Effect::Sanitize {
+                input: a,
+                output: b,
+                ..
+            } => {
+                ports.push(input(a));
+                ports.push(output(b));
+            }
+            Effect::Call { .. } | Effect::UnknownCallBoundary { .. } => {}
+        }
+    }
+    use crate::analyzer::semantic_model::{
+        CompiledConcurrencyEffect as C, CompiledSummaryPort as P,
+    };
+    let port = |value: &P| match value {
+        P::Input { input: value } => input(value),
+        P::Output { output: value } => output(value),
+    };
+    for effect in concurrency_effects {
+        match effect {
+            C::Unsupported { .. } => {}
+            C::TaskSpawn {
+                callable,
+                group,
+                timer,
+                ..
+            } => {
+                ports.push(input(callable));
+                if let Some(value) = group {
+                    ports.push(input(value));
+                }
+                if let Some(value) = timer {
+                    ports.push(output(value));
+                }
+            }
+            C::TaskJoin { group } | C::WaitGroupDone { group } | C::WaitGroupWait { group } => {
+                ports.push(input(group))
+            }
+            C::OnceDo { once, callable } => {
+                ports.push(input(once));
+                ports.push(input(callable));
+            }
+            C::LockAcquire { lock, .. } | C::LockRelease { lock, .. } => ports.push(input(lock)),
+            C::WaitGroupAdd { group, delta } => {
+                ports.push(input(group));
+                ports.push(input(delta));
+            }
+            C::Atomic { location, .. } => ports.push(input(location)),
+            C::CondBind { condition, lock } => {
+                ports.push(output(condition));
+                ports.push(input(lock));
+            }
+            C::CondWait { condition } | C::CondNotify { condition, .. } => {
+                ports.push(input(condition))
+            }
+            C::SyncMap { map, key, .. } => {
+                ports.push(input(map));
+                if let Some(value) = key {
+                    ports.push(input(value));
+                }
+            }
+            C::TimerStop { timer } | C::TimerReset { timer } => ports.push(input(timer)),
+            C::ChannelClose { channel, .. } | C::ChannelCloseAsync { channel, .. } => {
+                ports.push(port(channel))
+            }
+            C::ChannelClosePropagate { source, target, .. } => {
+                ports.push(port(source));
+                ports.push(port(target));
+            }
+            C::SubtestRun { callable, group } | C::SubtestCleanup { callable, group } => {
+                ports.push(input(callable));
+                ports.push(input(group));
+            }
+            C::SubtestParallel { receiver } => ports.push(input(receiver)),
+        }
+    }
+    mapped_summary_ports_supported(
+        ports,
+        receiver_binds_first_formal && !concurrency_effects.is_empty(),
+        formal_count,
+        mapping,
+    )
+}
+
+/// Flow consumers cannot lower non-identity mapped concurrency effects.
+pub fn compiled_summary_supports_flow_mapping(
+    summary: &CompiledProcedureSummary,
+    actual_to_formal: Option<&[u32]>,
+) -> bool {
+    summary.concurrency_effects.is_empty()
+        || actual_to_formal.is_none_or(is_identity_actual_to_formal_mapping)
+}
+
 impl UnmaterializedExternalSummaryCallShapeBinding {
     pub fn actual_locator(&self) -> &SemanticLocator {
         &self.actual_locator
@@ -1535,6 +1848,24 @@ pub fn insert_member_name(
     )
 }
 
+/// Callee summary IDs referenced by an authored call effect.
+pub fn compiled_summary_callee_ids(
+    summary: &CompiledProcedureSummary,
+) -> impl Iterator<Item = &str> {
+    summary.effects.iter().flat_map(|effect| {
+        let callees: &[String] = match effect {
+            CompiledSummaryEffect::Call { callee, .. } => std::slice::from_ref(callee),
+            CompiledSummaryEffect::AmbiguousCall { candidates, .. } => candidates,
+            _ => &[],
+        };
+        callees.iter().map(String::as_str)
+    })
+}
+
+pub fn compiled_summary_has_callee_dependencies(summary: &CompiledProcedureSummary) -> bool {
+    compiled_summary_callee_ids(summary).next().is_some()
+}
+
 /// Whether two activated records make all the same consumer-observable claims.
 /// Identity fields (`id`, `model_id`, `content_sha256`) and the target spelling
 /// are excluded, because they differ between records that nevertheless behave
@@ -1553,7 +1884,8 @@ pub fn procedure_claims_agree(
     left: &CompiledProcedureSummary,
     right: &CompiledProcedureSummary,
 ) -> bool {
-    left.completeness == right.completeness
+    crate::analyzer::semantic_model::compiled_flow_claims_agree(left, right)
+        && left.completeness == right.completeness
         && left.ordinary_heap_unchanged == right.ordinary_heap_unchanged
         && left.no_concurrency_effects == right.no_concurrency_effects
         && left.covers_overrides == right.covers_overrides
@@ -4222,5 +4554,206 @@ mod rest_formal_mapping_tests {
         assert!(summary_has_non_transfer_post_rest_formal_claim(&summary));
         summary.target.formals.clear();
         assert!(!summary_has_non_transfer_post_rest_formal_claim(&summary));
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: unsupported mapped summary ports must not close a call"
+    )]
+    fn mapped_summary_port_compatibility_rejects_unsupported_shapes() {
+        use MappedSummaryPortKind::*;
+        assert!(is_identity_actual_to_formal_mapping(&[0, 1, 2]));
+        assert!(!is_identity_actual_to_formal_mapping(&[0, 2]));
+        assert!(mapped_summary_ports_supported(
+            [Parameter(0), Parameter(2), Return],
+            false,
+            3,
+            &[0, 2]
+        ));
+        assert!(!mapped_summary_ports_supported(
+            [UnsupportedMappedRoot],
+            false,
+            3,
+            &[0, 2]
+        ));
+        assert!(!mapped_summary_ports_supported(
+            [Parameter(0)],
+            true,
+            3,
+            &[0, 2]
+        ));
+        assert!(!mapped_summary_ports_supported(
+            [Parameter(2)],
+            false,
+            3,
+            &[0, 2, 2]
+        ));
+        assert!(!mapped_summary_ports_supported(
+            [Parameter(3)],
+            false,
+            3,
+            &[0, 2]
+        ));
+        assert!(!mapped_summary_ports_supported([Return], false, 3, &[0, 3]));
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22120: mapped aliases must not admit untranslatable summary claims"
+    )]
+    fn compiled_mapped_aliases_check_ports_and_receiver_arity() {
+        use brokk_bifrost_semantic_api::analyzer::semantic::ids::DeclarationSegmentKind;
+        use brokk_bifrost_semantic_api::analyzer::semantic::{
+            DeclarationLocator, DeclarationSegment, SemanticLanguage, SemanticRole, SourceAnchor,
+            SourcePosition, SourceSpan, WorkspaceMountId, WorkspaceRelativePath,
+        };
+        let span =
+            SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(1, 0, 1)).unwrap();
+        let anchor = SourceAnchor::new(span, 0);
+        let mount = WorkspaceMountId::hash_bytes(b"22120");
+        let path = WorkspaceRelativePath::new("external.cs").unwrap();
+        let language = SemanticLanguage::Standard(Language::CSharp);
+        let segment = |arity| {
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "M", anchor, arity).unwrap()
+        };
+        let locator = |segments| {
+            SemanticLocator::new(
+                mount,
+                path.clone(),
+                language,
+                DeclarationLocator::new(segments).unwrap(),
+                SemanticRole::Procedure,
+                anchor,
+            )
+        };
+        let formal = locator(vec![segment(3)]);
+        let mapped = locator(vec![segment(2)]);
+        let receiver = locator(vec![
+            DeclarationSegment::named(
+                DeclarationSegmentKind::Namespace,
+                "bifrost.call-shape.v1.test",
+                anchor,
+                0,
+            )
+            .unwrap(),
+            segment(3),
+        ]);
+        let mut summary: CompiledProcedureSummary = serde_json::from_value(serde_json::json!({
+            "id":"x", "model_id":"x", "contract_version":1, "content_sha256":"0", "target": {"path":"x", "symbol":"x", "has_receiver":false, "parameter_count":3},
+            "completeness":"complete", "locations":[], "transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}], "effects":[]
+        })).unwrap();
+        assert!(compiled_summary_supports_call_shape_binding(
+            &summary,
+            &mapped,
+            &formal,
+            Some(&[0, 2]),
+            false
+        ));
+        summary.transfers[0].output =
+            serde_json::from_value(serde_json::json!({"kind":"capture","location":"c"})).unwrap();
+        assert!(!compiled_summary_supports_call_shape_binding(
+            &summary,
+            &mapped,
+            &formal,
+            Some(&[0, 2]),
+            false
+        ));
+        summary.transfers[0].output =
+            serde_json::from_value(serde_json::json!({"kind":"heap","location":"h"})).unwrap();
+        assert!(!compiled_summary_supports_call_shape_binding(
+            &summary,
+            &mapped,
+            &formal,
+            Some(&[0, 2]),
+            false
+        ));
+        summary.transfers[0].output =
+            serde_json::from_value(serde_json::json!({"kind":"normal_return"})).unwrap();
+        assert!(receiver_first_alias_supported(&receiver, &formal, &[1, 2]));
+        assert!(receiver_first_alias_supported(&receiver, &formal, &[2, 1]));
+        assert!(receiver_first_alias_supported(&receiver, &formal, &[1, 1]));
+        assert!(receiver_first_alias_supported(&receiver, &formal, &[1]));
+        assert!(receiver_first_alias_supported(
+            &receiver,
+            &formal,
+            &[1, 2, 2]
+        ));
+        assert!(!receiver_first_alias_supported(&receiver, &formal, &[0, 1]));
+        assert!(compiled_summary_supports_call_shape_binding(
+            &summary,
+            &receiver,
+            &formal,
+            Some(&[1, 2]),
+            true
+        ));
+        assert!(compiled_summary_supports_call_shape_binding(
+            &summary,
+            &receiver,
+            &formal,
+            Some(&[1, 1]),
+            true
+        ));
+        assert!(compiled_summary_supports_call_shape_binding(
+            &summary,
+            &receiver,
+            &formal,
+            Some(&[1; 7]),
+            true
+        ));
+        summary.effects = serde_json::from_value(serde_json::json!([{"kind":"escape","event":"e","input":{"kind":"parameter","ordinal":1}}])).unwrap();
+        assert!(!compiled_summary_supports_call_shape_binding(
+            &summary,
+            &receiver,
+            &formal,
+            Some(&[1, 1]),
+            true
+        ));
+        summary.effects.clear();
+
+        summary.concurrency_effects = serde_json::from_value(
+            serde_json::json!([{"kind":"task_join","group":{"kind":"parameter","ordinal":2}}]),
+        )
+        .unwrap();
+        assert!(compiled_summary_supports_call_shape_binding(
+            &summary,
+            &mapped,
+            &formal,
+            Some(&[0, 2]),
+            false
+        ));
+        assert!(!compiled_summary_supports_call_shape_binding(
+            &summary,
+            &mapped,
+            &formal,
+            Some(&[2, 2]),
+            false
+        ));
+        assert!(!compiled_summary_supports_call_shape_binding(
+            &summary,
+            &receiver,
+            &formal,
+            Some(&[1, 2]),
+            true
+        ));
+        assert!(!compiled_summary_supports_flow_mapping(
+            &summary,
+            Some(&[0, 2])
+        ));
+        assert!(compiled_summary_supports_flow_mapping(&summary, None));
+        assert!(compiled_summary_supports_flow_mapping(
+            &summary,
+            Some(&[0, 1, 2])
+        ));
+        summary.concurrency_effects = serde_json::from_value(serde_json::json!([{"kind":"cond_bind","condition":{"kind":"heap","location":"h"},"lock":{"kind":"parameter","ordinal":0}}])).unwrap();
+        assert!(!compiled_summary_supports_call_shape_binding(
+            &summary,
+            &mapped,
+            &formal,
+            Some(&[0, 2]),
+            false
+        ));
+        summary.concurrency_effects.clear();
+        assert!(compiled_summary_supports_flow_mapping(
+            &summary,
+            Some(&[0, 2])
+        ));
     }
 }

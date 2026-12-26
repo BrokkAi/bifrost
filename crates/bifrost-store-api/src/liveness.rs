@@ -444,6 +444,10 @@ struct PathState {
     /// Only an identity taken from disk has one; an overlay's content is not a
     /// function of anything on disk, so no disk stat can confirm it.
     capture_stat: Option<WorkingTreeFileStat>,
+    /// Length of the bytes this OID names, from the stat the caller resolved
+    /// the identity with. A stat taken here later could describe other bytes,
+    /// so it never supplies one.
+    selected_byte_len: Option<u64>,
     /// The analyzer owns this entry's generation and advances it only through
     /// an explicit refresh. Such an entry is a sound content-reuse token for
     /// the lifetime of the generation without a filesystem stat: an
@@ -472,11 +476,20 @@ fn reconcile_path_state(
     state: Option<PathState>,
 ) -> bool {
     match state {
-        Some(state) if paths.get(&file) != Some(&state) => {
-            paths.insert(file, state);
-            true
+        Some(mut state) => {
+            let old = paths.get(&file);
+            if let Some(old) = old.filter(|old| old.oid == state.oid) {
+                state.selected_byte_len = old.selected_byte_len.or(state.selected_byte_len);
+            }
+            if old != Some(&state)
+                || old.is_some_and(|old| old.selected_byte_len != state.selected_byte_len)
+            {
+                paths.insert(file, state);
+                true
+            } else {
+                false
+            }
         }
-        Some(_) => false,
         None => paths.remove(&file).is_some(),
     }
 }
@@ -555,6 +568,7 @@ impl PathState {
             owning_rel_path: entry.owning_rel_path.clone(),
             stat,
             capture_stat,
+            selected_byte_len: entry.stat.as_ref().map(WorkingTreeFileStat::len),
             generation_trusted: !revalidate_filesystem && entry.validation.is_filesystem(),
             validated: false,
         })
@@ -601,7 +615,9 @@ pub struct LivePathEntry {
     /// The stat captured with this identity, when the resolver observed one.
     /// Disk admission uses it instead of taking a fresh stat, so a swap
     /// between resolution and admission cannot pair this OID with another
-    /// file's stamp.
+    /// file's stamp. Its length is the length of the bytes the OID names: a
+    /// resolved working-tree identity either hashed exactly those bytes or
+    /// proved them clean against an index blob of the same size.
     stat: Option<WorkingTreeFileStat>,
 }
 
@@ -766,10 +782,10 @@ impl LivePathMap {
 
     /// Fork this mutable projection from one immutable analyzer generation.
     ///
-    /// Query-time source reads may refresh the map owned by an older analyzer.
-    /// A later analyzer generation must not inherit those observations for
-    /// files it did not reconcile, because their indexed state still belongs
-    /// to `snapshot`.
+    /// The mutable map an older analyzer owns may have changed in place since
+    /// `snapshot` was taken. A later analyzer generation must not inherit
+    /// those changes for files it did not reconcile, because their indexed
+    /// state still belongs to `snapshot`.
     pub fn fork_from_snapshot(&self, snapshot: Arc<LiveSnapshot>) -> Self {
         Self {
             revalidate_filesystem: self.revalidate_filesystem,
@@ -814,6 +830,9 @@ impl LivePathMap {
         let mut guard = self.state.lock().expect("live path map mutex poisoned");
         let mut changed = false;
         for entry in entries {
+            if brokk_bifrost_core::path_utils::exact_rel_path_key(entry.file.rel_path()).is_none() {
+                continue;
+            }
             let file = entry.file.clone();
             guard.ever_lossy_native_path |= native_path_is_lossy(&file);
             let path_state = PathState::new(&entry, self.revalidate_filesystem);
@@ -834,6 +853,9 @@ impl LivePathMap {
         let mut next_paths = HashMap::default();
         let mut ever_lossy_native_path = false;
         for entry in entries {
+            if brokk_bifrost_core::path_utils::exact_rel_path_key(entry.file.rel_path()).is_none() {
+                continue;
+            }
             ever_lossy_native_path |= native_path_is_lossy(&entry.file);
             if let Some(path_state) = PathState::new(&entry, self.revalidate_filesystem) {
                 next_paths.insert(entry.file.clone(), path_state);
@@ -842,7 +864,14 @@ impl LivePathMap {
 
         let mut guard = self.state.lock().expect("live path map mutex poisoned");
         guard.ever_lossy_native_path |= ever_lossy_native_path;
-        if guard.paths.as_ref() != &next_paths {
+        let mut length_changed = false;
+        for (file, next) in &mut next_paths {
+            if let Some(old) = guard.paths.get(file).filter(|old| old.oid == next.oid) {
+                next.selected_byte_len = old.selected_byte_len.or(next.selected_byte_len);
+                length_changed |= old.selected_byte_len != next.selected_byte_len;
+            }
+        }
+        if length_changed || guard.paths.as_ref() != &next_paths {
             guard.paths = Arc::new(next_paths);
             let LivePathMapState {
                 paths,
@@ -872,6 +901,9 @@ impl LivePathMap {
         let mut changed = false;
         let mut refreshed = std::collections::HashSet::new();
         for entry in entries {
+            if brokk_bifrost_core::path_utils::exact_rel_path_key(entry.file.rel_path()).is_none() {
+                continue;
+            }
             let file = entry.file.clone();
             guard.ever_lossy_native_path |= native_path_is_lossy(&file);
             refreshed.insert(file.clone());
@@ -923,6 +955,9 @@ impl LivePathMap {
         let mut changed = false;
         let mut refreshed = std::collections::HashSet::new();
         for entry in entries {
+            if brokk_bifrost_core::path_utils::exact_rel_path_key(entry.file.rel_path()).is_none() {
+                continue;
+            }
             let file = entry.file.clone();
             guard.ever_lossy_native_path |= native_path_is_lossy(&file);
             refreshed.insert(file.clone());
@@ -994,6 +1029,9 @@ impl LivePathMap {
         }
         Arc::make_mut(&mut guard.additional_mounts).retain(|_, mounts| !mounts.is_empty());
         for file in files {
+            if brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path()).is_none() {
+                continue;
+            }
             if guard.paths.contains_key(&file) {
                 changed |= Arc::make_mut(&mut guard.additional_mounts)
                     .entry(file)
@@ -1106,6 +1144,14 @@ impl LiveSnapshot {
             .capture_stat
             .as_ref()
             .map(WorkingTreeFileStat::len)
+    }
+
+    /// Length paired with this exact selected OID, without reading the file.
+    pub fn selected_byte_len(&self, file: &ProjectFile, oid: Oid) -> Option<u64> {
+        let state = self.path_to_state.get(file)?;
+        (state.oid == oid)
+            .then_some(state.selected_byte_len)
+            .flatten()
     }
 
     #[doc(hidden)]
@@ -1355,6 +1401,7 @@ fn build_snapshot(
                 owning_root: root.clone(),
                 owning_rel_path,
                 stat: Some(stat.clone()),
+                selected_byte_len: Some(stat.len()),
                 capture_stat: Some(stat),
                 generation_trusted: false,
                 // `Liveness::snapshot()` intentionally never promotes to
@@ -1573,38 +1620,24 @@ mod arc_map_tests {
 
     #[cfg(unix)]
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: every live path mutation rejects non-exact paths"
+    )]
     fn lossy_guard_covers_mutation_and_fork_paths() {
-        let normal = ProjectFile::new(
-            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
-            "src/main.rs",
-        );
-        let lossy = ProjectFile::new(
-            brokk_bifrost_core::test_support::absolute_test_root("workspace"),
-            r"src\main.rs",
-        );
+        let root = brokk_bifrost_core::test_support::absolute_test_root("workspace");
+        let normal = ProjectFile::new(&root, "src/main.rs");
+        let lossy = ProjectFile::new(&root, r"src\main.rs");
         let entry = |file| LivePathEntry::overlay(file, git2::Oid::zero());
         let map = LivePathMap::default();
-        map.replace_all([entry(normal)]);
-        assert!(!map.may_have_lossy_native_path());
+        map.replace_all([entry(normal.clone()), entry(lossy.clone())]);
         let fork = map.fork();
         fork.refresh([entry(lossy.clone())]);
-        assert!(fork.may_have_lossy_native_path());
+        fork.refresh_and_retire_disk([entry(lossy.clone())], []);
+        fork.refresh_and_retire([entry(lossy.clone())], [], []);
+        fork.replace_additional_mounts("rust", [lossy.clone()]);
+        assert!(fork.snapshot().oid_for_path(&normal).is_some());
+        assert!(fork.snapshot().oid_for_path(&lossy).is_none());
+        assert!(!fork.may_have_lossy_native_path());
         assert!(!map.may_have_lossy_native_path());
-        let snapshot = fork.snapshot();
-        assert!(
-            fork.fork_from_snapshot(snapshot)
-                .may_have_lossy_native_path()
-        );
-        fork.remove([lossy.clone()]);
-        assert!(fork.may_have_lossy_native_path());
-        let second = LivePathMap::default();
-        second.refresh_and_retire_disk([entry(lossy.clone())], []);
-        assert!(second.may_have_lossy_native_path());
-        let third = LivePathMap::default();
-        third.refresh_and_retire([entry(lossy.clone())], [], []);
-        assert!(third.may_have_lossy_native_path());
-        let fourth = LivePathMap::default();
-        fourth.replace_all([entry(lossy)]);
-        assert!(fourth.may_have_lossy_native_path());
     }
 }

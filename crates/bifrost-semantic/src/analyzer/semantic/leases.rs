@@ -2116,10 +2116,6 @@ impl LeaseWindowState {
         }
     }
 
-    fn observe_complete(&mut self, file: &ProjectFile, artifact: &Arc<SemanticArtifact>) {
-        self.retain_exact(file, artifact, None);
-    }
-
     fn retain_exact(
         &mut self,
         file: &ProjectFile,
@@ -2479,22 +2475,19 @@ impl SemanticArtifactCollector {
                 let mut state = state
                     .lock()
                     .expect("semantic artifact collector mutex poisoned");
-                if state.overflow.is_some() {
-                    return;
-                }
-                // A repeated observation retains only what is new, such as an
-                // arena attached since the first one.
-                if let Err(error) = state.storage.try_insert(SemanticArtifactLease::new(
-                    file.clone(),
-                    Arc::clone(artifact),
-                )) {
+                if state.overflow.is_none()
+                    && let Err(error) = state.storage.try_insert(SemanticArtifactLease::new(
+                        file.clone(),
+                        Arc::clone(artifact),
+                    ))
+                {
                     state.overflow = Some(error);
                 }
             }
             SemanticArtifactCollectorState::Bounded(state) => state
                 .lock()
                 .expect("semantic artifact lease window mutex poisoned")
-                .observe_complete(file, artifact),
+                .retain_exact(file, artifact, None),
         }
     }
 

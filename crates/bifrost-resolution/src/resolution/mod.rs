@@ -731,12 +731,13 @@ pub use fact_resolution::with_full_typed_pass_for_test;
 pub use fact_resolution::{
     CloseContinuationId, CloseProgress, CloseResume, CompleteSelection, HierarchyCursorScope,
     HierarchyDemandRequest, HierarchyLinearizationPolicy, HierarchyOrderBudget,
-    HierarchyOrderDecision, HierarchyOrderFrontier, HierarchyOrderHead, HierarchyOrderOutcome,
-    HierarchyOrderOutcomeId, HierarchyOrderPolicyId, HierarchyOrderRequest, HierarchyOrderStatus,
-    HierarchyOrderedOwner, HierarchyProvenanceView, HierarchyProviderAuthority,
-    HierarchyProviderKey, HierarchyProviderObservation, HierarchyProviderOperand,
-    HierarchyProviderVisit, HierarchySelectionProvenance, HierarchySequenceId,
-    HierarchySequenceRole, HierarchyTailMembership, ProviderObservationStore, RootClosure,
+    HierarchyOrderCoverage, HierarchyOrderDecision, HierarchyOrderFrontier, HierarchyOrderHead,
+    HierarchyOrderOutcome, HierarchyOrderOutcomeId, HierarchyOrderPolicyId, HierarchyOrderRequest,
+    HierarchyOrderStatus, HierarchyOrderedOwner, HierarchyProvenanceView,
+    HierarchyProviderAuthority, HierarchyProviderKey, HierarchyProviderObservation,
+    HierarchyProviderOperand, HierarchyProviderVisit, HierarchySelectionProvenance,
+    HierarchySequenceId, HierarchySequenceRole, HierarchyTailMembership, ProviderObservationStore,
+    RootClosure,
 };
 #[doc(hidden)]
 pub use fact_resolution::{LinearizationFailure, SupertypeSource};

@@ -122,6 +122,7 @@ pub struct MacroDefinitionInventory {
     exports: HashMap<String, Vec<(usize, usize)>>,
     textual: HashMap<usize, HashMap<String, Vec<(usize, usize)>>>,
     imports: Vec<crate::imports::RustProjectedImport>,
+    root_may_replace_derives: std::sync::OnceLock<bool>,
 }
 
 impl MacroDefinitionInventory {
@@ -167,6 +168,7 @@ impl MacroDefinitionInventory {
                 "",
                 keep_going,
             )?,
+            root_may_replace_derives: std::sync::OnceLock::new(),
         };
         brokk_bifrost_core::profile_count!("rust.macro_identity.prepared_import_builds", 1);
         try_walk_named_tree_preorder(tree.root_node(), true, |node| {
@@ -204,6 +206,13 @@ impl MacroDefinitionInventory {
     /// Canonical import syntax prepared and accounted with this source tree.
     pub fn projected_imports(&self) -> &[crate::imports::RustProjectedImport] {
         &self.imports
+    }
+
+    /// Computed once per source: every derived type in a crate asks about its root.
+    pub fn crate_root_may_replace_derives(&self, source: &str) -> bool {
+        *self.root_may_replace_derives.get_or_init(|| {
+            crate::imports::rust_crate_root_may_replace_derives(self.tree.root_node(), source)
+        })
     }
 
     /// Whether any textual macro_rules definition in this file, in any
@@ -474,21 +483,19 @@ impl<'tree> ExportedMacroDefinitions<'tree> {
         source: &str,
         check: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Self, E> {
-        use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, try_walk_named_tree_preorder};
-        let mut candidates = Vec::new();
-        try_walk_named_tree_preorder(root, true, |node| {
+        use brokk_bifrost_core::analyzer::tree_walk::{
+            WalkControl, try_walk_named_tree_preorder_with_parent,
+        };
+        let mut textual: HashMap<usize, Vec<Node<'tree>>> = HashMap::default();
+        try_walk_named_tree_preorder_with_parent(root, true, |node, parent| {
             check()?;
-            if node.kind() == "macro_definition" {
-                candidates.push(node);
+            if node.kind() == "macro_definition"
+                && let Some(parent) = parent.get()
+            {
+                textual.entry(parent.id()).or_default().push(node);
             }
             Ok(WalkControl::Continue)
         })?;
-        let mut textual: HashMap<usize, Vec<Node<'tree>>> = HashMap::default();
-        for node in candidates {
-            if let Some(parent) = node.parent() {
-                textual.entry(parent.id()).or_default().push(node);
-            }
-        }
         let mut result = Self {
             retained: None,
             definitions: Vec::new(),
@@ -496,9 +503,9 @@ impl<'tree> ExportedMacroDefinitions<'tree> {
             textual,
             roots: vec![root.id()],
         };
-        try_walk_named_tree_preorder(root, true, |node| {
+        try_walk_named_tree_preorder_with_parent(root, true, |node, parent| {
             check()?;
-            let parent = (node.id() != root.id()).then(|| node.parent()).flatten();
+            let parent = (node.id() != root.id()).then(|| parent.get()).flatten();
             if matches!(node.kind(), "macro_invocation" | "token_tree")
                 || crate::lexical_scope::rust_cfg_condition_with_parent(node, parent, source)
                     != crate::lexical_scope::RustCfgCondition::Always
@@ -4292,28 +4299,18 @@ fn emit_transcriber_for_ident_role_reparse(
 }
 
 fn repetition_body_for_ident_role_reparse(node: Node<'_>) -> Vec<Node<'_>> {
-    let (mut interior, _) = interior_tokens(node);
-    let opening = interior
-        .first()
-        .expect("macro repetition has a delimited body");
-    let closing = match opening.kind() {
-        "(" => ")",
-        "[" => "]",
-        "{" => "}",
-        kind => panic!("unexpected macro repetition delimiter {kind:?}"),
-    };
-    assert_eq!(
-        interior
-            .last()
-            .expect("macro repetition has a closing delimiter")
-            .kind(),
-        closing
-    );
+    let (interior, _) = interior_tokens(node);
     // The repetition delimiters group the transcriber body; they do not
     // belong to the expanded syntax used for identifier-role classification.
-    interior.remove(0);
-    interior.pop();
-    interior
+    // A comment, or a token that error recovery skipped, can stand between
+    // either delimiter and the `$` or the operator.
+    let open = interior.iter().position(|token| token.kind() == "(");
+    let close = interior.iter().rposition(|token| token.kind() == ")");
+    match (open, close) {
+        (Some(open), Some(close)) if open < close => interior[open + 1..close].to_vec(),
+        // Keep every token: the rewritten text then does not parse cleanly.
+        _ => interior,
+    }
 }
 
 fn emit_transcriber_with_repetition<'tree>(

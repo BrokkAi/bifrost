@@ -954,15 +954,13 @@ mod tests {
     }
 
     #[test]
-    #[hardwon(
-        "#8108: a retained Java import inventory survived clone_with_project's external-index rebuild"
-    )]
-    fn import_inventory_refills_after_project_clone() {
+    #[hardwon("#8108: a retained Java import inventory survived an external-index rebuild")]
+    fn import_inventory_refills_after_generation_update() {
         let project = fixture();
         let java = JavaAnalyzer::new(project.project_arc());
         let (answer, _) = capture_query_reads(&java, || java.import_inventory_answer());
         let scans = java.inner.full_declaration_scan_count_for_test();
-        let clone = java.clone_with_project(project.project_arc());
+        let clone = java.update(&std::collections::BTreeSet::new());
         let (cloned_answer, reads) =
             capture_query_reads(&clone, || clone.import_inventory_answer());
         assert_eq!(answer, cloned_answer);
@@ -971,10 +969,6 @@ mod tests {
             clone.inner.full_declaration_scan_count_for_test() > scans,
             "a fresh external index requires a fresh inventory fill"
         );
-        let warm = java.clone_for_index_warm(project.project_arc());
-        let scans = java.inner.full_declaration_scan_count_for_test();
-        capture_query_reads(&warm, || warm.import_inventory_answer());
-        assert_eq!(warm.inner.full_declaration_scan_count_for_test(), scans);
     }
 
     fn captured_inventory(java: &JavaAnalyzer) -> StableDigest {

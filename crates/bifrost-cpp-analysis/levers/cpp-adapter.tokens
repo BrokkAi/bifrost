@@ -25,3 +25,4 @@
 21734-cpp-compound-operand
 22007-cpp-declarator-allocation-identity
 22018-cpp-reference-alias-gap
+22699-cpp-static-memory-gap

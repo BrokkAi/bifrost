@@ -136,6 +136,12 @@ impl<'a> NativeUsagePending<'a> {
             hit.proof = edge.proof;
             hit.kind = edge.usage_kind;
             hit.reference_kind = edge.reference_kind;
+            if edge.proof == UsageProof::Unproven
+                && edge.dispatch_extensibility
+                    == Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Open)
+            {
+                hit.reason_kind = Some("dynamic_dispatch".to_owned());
+            }
             // The single site-kind derivation: a convention site can never
             // produce a spelled hit.
             let spelling = edge

@@ -10,6 +10,21 @@
 # ordinary tests finish in a couple of minutes even on a loaded box. Scoped
 # nightly stress exceptions below keep their own measured hang thresholds.
 
+experimental = ["setup-scripts"]
+
+# macOS hands out temporary directories below /var, a symlink to /private/var.
+# Projects canonicalize their root, so a fixture that keeps the uncanonical
+# tempdir path as its expected root compares two spellings of one directory and
+# fails only on macOS (#20712). Resolve TMPDIR once for the whole run. Tests
+# about symlinked roots create their own links and are unaffected.
+[scripts.setup.canonical-tmpdir]
+command = ["sh", "-c", 'echo "TMPDIR=$(cd "${TMPDIR:-/tmp}" && pwd -P)" >> "$NEXTEST_ENV"']
+
+[[profile.default.scripts]]
+platform = 'cfg(target_os = "macos")'
+filter = 'all()'
+setup = "canonical-tmpdir"
+
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 10 }
 

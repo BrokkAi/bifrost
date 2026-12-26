@@ -420,13 +420,132 @@ fn selected_selectors(
         rustup_home(root),
     )
 }
+/// How selector bytes are read. `max_bytes` is `None` unless Rust opts in to
+/// unavailable configuration capture and names a cap, so an opted-out
+/// language keeps its unbounded reads exactly.
+#[derive(Clone, Copy, Default)]
+struct SelectorReadPolicy {
+    max_bytes: Option<usize>,
+}
+impl SelectorReadPolicy {
+    /// One cap serves every selector: `rust-toolchain(.toml)` files and the
+    /// rustup `settings.toml`, which the capture hook does not name.
+    fn live() -> Self {
+        let max_bytes = brokk_bifrost_analysis::analyzer::store::store_language_support(
+            brokk_bifrost_core::analyzer::Language::Rust,
+        )
+        .filter(|support| support.captures_unavailable_configuration_inputs())
+        .and_then(|support| {
+            support.configuration_input_max_bytes(Path::new("rust-toolchain.toml"))
+        });
+        Self { max_bytes }
+    }
+}
+/// Whether a selected read failed for a reason other than absence.
+fn selected_failed(selected: &std::io::Result<Vec<u8>>) -> bool {
+    selected
+        .as_ref()
+        .is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+}
+fn too_large_selector() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "selector exceeds size limit",
+    )
+}
+/// The selected view's bytes of one selector, refusing one over the cap
+/// without reading the rest of it.
+fn read_selected_selector(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    file: &brokk_bifrost_core::analyzer::ProjectFile,
+    max_bytes: Option<usize>,
+) -> std::io::Result<Vec<u8>> {
+    let Some(limit) = max_bytes else {
+        return project
+            .read_file_snapshot(file)
+            .map(|snapshot| snapshot.bytes().to_vec());
+    };
+    match project.read_file_snapshot_limited(file, limit)? {
+        Some(snapshot) if snapshot.bytes().len() <= limit => Ok(snapshot.bytes().to_vec()),
+        _ => Err(too_large_selector()),
+    }
+}
+/// The process-visible disk bytes of one workspace selector. Under a cap the
+/// project answers through one bounded read of its own disk view: a physical
+/// handle is read at most `limit + 1` bytes, and a project that serves its
+/// disk view from memory bounds the read before it copies the body. A refusal
+/// is returned as is, with no second open.
+fn read_disk_selector(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    file: &brokk_bifrost_core::analyzer::ProjectFile,
+    max_bytes: Option<usize>,
+) -> std::io::Result<Vec<u8>> {
+    let Some(limit) = max_bytes else {
+        return project.read_disk_bytes(file);
+    };
+    project
+        .read_disk_bytes_limited(file, limit)?
+        .ok_or_else(too_large_selector)
+}
+/// A host selector outside the project. `None` reads it whole; a cap admits
+/// only a regular file of at most `limit` bytes. On Unix the open is
+/// nonblocking, so a FIFO or device cannot hang it, and the type and size are
+/// checked on the opened descriptor itself, leaving no window for a swap.
+fn read_host_selector_bytes(path: &Path, max_bytes: Option<usize>) -> std::io::Result<Vec<u8>> {
+    match max_bytes {
+        None => std::fs::read(path),
+        Some(limit) => {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NONBLOCK);
+            }
+            read_open_bounded(options.open(path)?, limit)
+        }
+    }
+}
+/// Bounded read of an opened selector handle (a host selector or a handle
+/// from `Project::open_disk_file`). A directory, FIFO or other non-regular
+/// entry and a file over `limit` bytes fail without reading past the cap.
+fn read_open_bounded(file: std::fs::File, limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let max = u64::try_from(limit).unwrap_or(u64::MAX);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > max {
+        return Err(too_large_selector());
+    }
+    let mut bytes = Vec::new();
+    file.take(max.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(too_large_selector());
+    }
+    Ok(bytes)
+}
 fn selected_selectors_in_context(
     project: &dyn brokk_bifrost_core::analyzer::project::Project,
     cancellation: &CancellationToken,
     paths: Option<std::ffi::OsString>,
     home: Option<PathBuf>,
 ) -> Result<SelectorInputs, SelectionRefused> {
+    selected_selectors_in_context_with_policy(
+        project,
+        cancellation,
+        paths,
+        home,
+        SelectorReadPolicy::live(),
+    )
+}
+fn selected_selectors_in_context_with_policy(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    cancellation: &CancellationToken,
+    paths: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    policy: SelectorReadPolicy,
+) -> Result<SelectorInputs, SelectionRefused> {
     use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    let max_bytes = policy.max_bytes;
     if let Some(host) = project.host_external_context() {
         let root = host.host_root.as_deref().ok_or(SelectionRefused::Stale)?;
         let consistent = std::cell::Cell::new(true);
@@ -435,15 +554,23 @@ fn selected_selectors_in_context(
                 let (file, kind) = project.lookup_literal(relative);
                 let selected = match kind {
                     WorkspacePathKind::Absent => Err(std::io::ErrorKind::NotFound.into()),
-                    WorkspacePathKind::File => project
-                        .read_file_snapshot(&file.expect("file observation names the file"))
-                        .map(|snapshot| snapshot.bytes().to_vec()),
+                    WorkspacePathKind::File => read_selected_selector(
+                        project,
+                        &file.expect("file observation names the file"),
+                        max_bytes,
+                    ),
                     _ => Err(std::io::Error::other("selector authority unavailable")),
                 };
                 // The selected tree supplies the answer, but the external
                 // process runs in this host checkout. It can prove the same
                 // toolchain only when the process will see the same selector.
-                let host_value = std::fs::read(path);
+                // A capped selected read that already failed for a reason other
+                // than absence cannot agree, so the host is not read at all.
+                let host_value = if max_bytes.is_some() && selected_failed(&selected) {
+                    Err(std::io::Error::other("host read skipped"))
+                } else {
+                    read_host_selector_bytes(path, max_bytes)
+                };
                 let agrees = match (&selected, &host_value) {
                     (Ok(selected), Ok(host)) => selected == host,
                     (Err(selected), Err(host)) => {
@@ -457,7 +584,7 @@ fn selected_selectors_in_context(
                 }
                 selected
             } else {
-                std::fs::read(path)
+                read_host_selector_bytes(path, max_bytes)
             }
         };
         let (digest, refusal) = selectors_from(
@@ -508,8 +635,12 @@ fn selected_selectors_in_context(
                     project.root(),
                     observation.workspace_rel,
                 );
-                let selected = project.read_file_snapshot(&file);
-                let disk = project.read_disk_bytes(&file);
+                let selected = read_selected_selector(project, &file, max_bytes);
+                let disk = if max_bytes.is_some() && selected_failed(&selected) {
+                    Err(std::io::Error::other("disk read skipped"))
+                } else {
+                    read_disk_selector(project, &file, max_bytes)
+                };
                 if !matches!((&selected, &disk), (Err(a), Err(b)) if a.kind() == std::io::ErrorKind::NotFound && b.kind() == std::io::ErrorKind::NotFound)
                 {
                     consistent.set(false);
@@ -521,10 +652,12 @@ fn selected_selectors_in_context(
                     consistent.set(false);
                     return Err(std::io::Error::other("selector admission unavailable"));
                 };
-                let selected = project
-                    .read_file_snapshot(&file)
-                    .map(|snapshot| snapshot.bytes().to_vec());
-                let disk = project.read_disk_bytes(&file);
+                let selected = read_selected_selector(project, &file, max_bytes);
+                let disk = if max_bytes.is_some() && selected_failed(&selected) {
+                    Err(std::io::Error::other("disk read skipped"))
+                } else {
+                    read_disk_selector(project, &file, max_bytes)
+                };
                 let agrees = match (&selected, &disk) {
                     (Ok(selected), Ok(disk)) => selected == disk,
                     (Err(selected), Err(disk)) => {
@@ -553,7 +686,7 @@ fn selected_selectors_in_context(
             if path.parent().is_some_and(|parent| {
                 parent != project.root() && project.root().starts_with(parent)
             }) {
-                std::fs::read(path)
+                read_host_selector_bytes(path, max_bytes)
             } else {
                 selected_read(path)
             }
@@ -593,9 +726,9 @@ fn selected_selectors_in_context(
                         Err(error)
                             if brokk_bifrost_core::contained_read::refusal(&error).is_some() =>
                         {
-                            std::fs::read(path)
+                            read_host_selector_bytes(path, max_bytes)
                         }
-                        Ok(_) => std::fs::read(path),
+                        Ok(_) => read_host_selector_bytes(path, max_bytes),
                         Err(error) => {
                             consistent.set(false);
                             Err(error)
@@ -1950,5 +2083,477 @@ mod tests {
             compiler_output(&request, &CancellationToken::default()),
             Err(Unavailable::CompilerRejected)
         );
+    }
+
+    use brokk_bifrost_core::analyzer::ProjectFile;
+    use brokk_bifrost_core::analyzer::project::{Project, ProjectFileSnapshot};
+    use brokk_bifrost_core::analyzer::project_reads::{PathObservation, WorkspacePathKind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A live-disk project that counts how selector bytes are read and can
+    /// make the selected view report a gap.
+    struct Counting {
+        inner: brokk_bifrost_core::analyzer::project::FilesystemProject,
+        host: Option<brokk_bifrost_core::analyzer::tree_identity::HostExternalContext>,
+        unbounded: AtomicUsize,
+        limited: AtomicUsize,
+        disk: AtomicUsize,
+        selected_error: Option<fn() -> std::io::Error>,
+        kind: Option<WorkspacePathKind>,
+        refuse_open: bool,
+        disk_override: Option<Vec<u8>>,
+    }
+    impl Counting {
+        fn new(root: &Path) -> Self {
+            Self {
+                inner: brokk_bifrost_core::analyzer::project::FilesystemProject::new(
+                    root.to_owned(),
+                )
+                .unwrap(),
+                host: None,
+                unbounded: AtomicUsize::new(0),
+                limited: AtomicUsize::new(0),
+                disk: AtomicUsize::new(0),
+                selected_error: None,
+                kind: None,
+                refuse_open: false,
+                disk_override: None,
+            }
+        }
+        fn host_external(mut self) -> Self {
+            self.host = Some(
+                brokk_bifrost_core::analyzer::tree_identity::HostExternalContext {
+                    host_root: Some(self.inner.root().to_owned()),
+                    ..Default::default()
+                },
+            );
+            self
+        }
+        fn counts(&self) -> (usize, usize, usize) {
+            (
+                self.unbounded.load(Ordering::Relaxed),
+                self.limited.load(Ordering::Relaxed),
+                self.disk.load(Ordering::Relaxed),
+            )
+        }
+    }
+    impl Project for Counting {
+        fn all_files_with_ignore_observation_for(
+            &self,
+            additional_files: &std::collections::BTreeSet<ProjectFile>,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ObservedWorkspaceFileListing>
+        {
+            self.inner
+                .all_files_with_ignore_observation_for(additional_files)
+        }
+        fn listing_ignore_inputs_verified(
+            &self,
+            listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+        ) -> bool {
+            self.inner.listing_ignore_inputs_verified(listing)
+        }
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn host_external_context(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext> {
+            self.host.as_ref()
+        }
+        fn analyzer_languages(
+            &self,
+        ) -> std::collections::BTreeSet<brokk_bifrost_core::analyzer::Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: brokk_bifrost_core::analyzer::Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(rel_path)
+        }
+        fn observe_rel_path(&self, rel_path: &Path) -> PathObservation {
+            let mut observed = self.inner.observe_rel_path(rel_path);
+            if let Some(kind) = self.kind {
+                observed.kind = kind;
+            }
+            observed
+        }
+        fn lookup_literal(&self, rel_path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+            match self.kind {
+                Some(kind) => (None, kind),
+                None => self.inner.lookup_literal(rel_path),
+            }
+        }
+        fn read_file_snapshot(&self, file: &ProjectFile) -> std::io::Result<ProjectFileSnapshot> {
+            self.unbounded.fetch_add(1, Ordering::Relaxed);
+            self.inner.read_file_snapshot(file)
+        }
+        fn read_file_snapshot_limited(
+            &self,
+            file: &ProjectFile,
+            max_bytes: usize,
+        ) -> std::io::Result<Option<ProjectFileSnapshot>> {
+            self.limited.fetch_add(1, Ordering::Relaxed);
+            match self.selected_error {
+                Some(error) => Err(error()),
+                None => self.inner.read_file_snapshot_limited(file, max_bytes),
+            }
+        }
+        fn open_disk_file(&self, file: &ProjectFile) -> std::io::Result<std::fs::File> {
+            self.disk.fetch_add(1, Ordering::Relaxed);
+            if self.refuse_open {
+                return Err(contained_refusal());
+            }
+            self.inner.open_disk_file(file)
+        }
+        fn read_disk_bytes(&self, file: &ProjectFile) -> std::io::Result<Vec<u8>> {
+            self.disk.fetch_add(1, Ordering::Relaxed);
+            match &self.disk_override {
+                Some(bytes) => Ok(bytes.clone()),
+                None => self.inner.read_disk_bytes(file),
+            }
+        }
+        fn read_disk_bytes_limited(
+            &self,
+            file: &ProjectFile,
+            max_bytes: usize,
+        ) -> std::io::Result<Option<Vec<u8>>> {
+            self.disk.fetch_add(1, Ordering::Relaxed);
+            if self.refuse_open {
+                return Err(contained_refusal());
+            }
+            match &self.disk_override {
+                Some(bytes) if file.rel_path() == Path::new("rust-toolchain.toml") => {
+                    Ok((bytes.len() <= max_bytes).then(|| bytes.clone()))
+                }
+                _ => self.inner.read_disk_bytes_limited(file, max_bytes),
+            }
+        }
+    }
+
+    fn contained_refusal() -> std::io::Error {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            brokk_bifrost_core::contained_read::ContainedReadRefusal {
+                rel_path: PathBuf::from("rust-toolchain.toml"),
+                cause: brokk_bifrost_core::contained_read::ContainedReadRefusalCause::Containment,
+            },
+        )
+    }
+
+    const CAP: SelectorReadPolicy = SelectorReadPolicy {
+        max_bytes: Some(16),
+    };
+    const SELECTOR: &str = "[toolchain]\nchannel = \"stable\"\ncomponents = [\"clippy\"]\n";
+
+    fn select(
+        project: &Counting,
+        policy: SelectorReadPolicy,
+    ) -> Result<SelectorInputs, SelectionRefused> {
+        selected_selectors_in_context_with_policy(
+            project,
+            &CancellationToken::default(),
+            None,
+            None,
+            policy,
+        )
+    }
+
+    #[test]
+    fn live_policy_refuses_an_oversized_selector_without_reading_it_whole() {
+        let policy = SelectorReadPolicy::live();
+        assert_eq!(policy.max_bytes, Some(256 * 1024));
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rust-toolchain.toml");
+        std::fs::write(path, vec![b' '; 256 * 1024 + 1]).unwrap();
+        let project = Counting::new(root.path());
+        assert!(matches!(
+            select(&project, policy),
+            Err(SelectionRefused::Stale)
+        ));
+        let (unbounded, limited, _) = project.counts();
+        assert_eq!(unbounded, 0);
+        assert!(limited > 0);
+    }
+
+    #[test]
+    fn opted_out_policy_reads_the_selector_whole() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("rust-toolchain.toml"), SELECTOR).unwrap();
+        let project = Counting::new(root.path());
+        let inputs = select(&project, SelectorReadPolicy::default());
+        assert!(inputs.is_ok(), "{:?}", inputs.err());
+        let (unbounded, limited, _) = project.counts();
+        assert!(
+            unbounded >= 1,
+            "the opted-out path reads the selected view whole"
+        );
+        assert_eq!(limited, 0);
+    }
+
+    #[test]
+    fn a_selector_within_the_cap_agrees_through_bounded_reads_only() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("rust-toolchain.toml"), SELECTOR).unwrap();
+        let project = Counting::new(root.path());
+        let policy = SelectorReadPolicy {
+            max_bytes: Some(1024),
+        };
+        let inputs = select(&project, policy);
+        assert!(inputs.is_ok(), "{:?}", inputs.err());
+        let (unbounded, limited, disk) = project.counts();
+        assert_eq!((unbounded, limited > 0, disk > 0), (0, true, true));
+    }
+
+    #[test]
+    fn an_oversized_workspace_selector_is_stale_and_read_no_further() {
+        // Stale is returned before the RUSTUP_TOOLCHAIN override is consulted,
+        // so the outcome does not depend on the test process environment.
+        for host_external in [false, true] {
+            for names in [
+                &["rust-toolchain.toml"][..],
+                &["rust-toolchain", "rust-toolchain.toml"][..],
+            ] {
+                let root = tempfile::tempdir().unwrap();
+                for name in names {
+                    // The oversized name loses precedence only after both are read.
+                    let bytes = if *name == "rust-toolchain" {
+                        "stable\n"
+                    } else {
+                        SELECTOR
+                    };
+                    std::fs::write(root.path().join(name), bytes).unwrap();
+                }
+                let mut project = Counting::new(root.path());
+                if host_external {
+                    project = project.host_external();
+                }
+                let selected = select(&project, CAP);
+                assert!(
+                    matches!(selected, Err(SelectionRefused::Stale)),
+                    "host_external={host_external} names={names:?}: {:?}",
+                    selected.err()
+                );
+                let (unbounded, limited, disk) = project.counts();
+                assert_eq!(
+                    unbounded, 0,
+                    "host_external={host_external} names={names:?}"
+                );
+                assert!(limited > 0);
+                // The workspace probes one in-limit name (an absent or small
+                // `rust-toolchain`); the oversized file's failed selected read
+                // skips its own disk read.
+                let compared = usize::from(!host_external);
+                assert_eq!(
+                    disk, compared,
+                    "host_external={host_external} names={names:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_unavailable_selected_coordinate_is_stale_even_when_the_host_is_readable() {
+        let errors: [fn() -> std::io::Error; 3] = [
+            || contained_refusal(),
+            || std::io::Error::other("selected read indeterminate"),
+            || std::io::ErrorKind::PermissionDenied.into(),
+        ];
+        for host_external in [false, true] {
+            for present in [false, true] {
+                for error in errors {
+                    let root = tempfile::tempdir().unwrap();
+                    if present {
+                        std::fs::write(
+                            root.path().join("rust-toolchain.toml"),
+                            "[toolchain]\nchannel = \"1\"\n",
+                        )
+                        .unwrap();
+                    }
+                    let mut project = Counting::new(root.path());
+                    project.selected_error = Some(error);
+                    if host_external {
+                        project = project.host_external();
+                    }
+                    let selected = select(&project, CAP);
+                    // Absent on the host and in the view's kind, yet the
+                    // selected read reports a gap: never accepted as absence.
+                    if present || !host_external {
+                        assert!(
+                            matches!(selected, Err(SelectionRefused::Stale)),
+                            "host_external={host_external} present={present}: {:?}",
+                            selected.err()
+                        );
+                    }
+                }
+            }
+        }
+        for kind in [
+            WorkspacePathKind::Refused,
+            WorkspacePathKind::Indeterminate,
+            WorkspacePathKind::Other,
+        ] {
+            for host_external in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let mut project = Counting::new(root.path());
+                project.kind = Some(kind);
+                if host_external {
+                    project = project.host_external();
+                }
+                assert!(
+                    matches!(select(&project, CAP), Err(SelectionRefused::Stale)),
+                    "{kind:?} host_external={host_external}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_project_that_serves_disk_bytes_from_memory_is_bounded_before_the_copy() {
+        const BODY: &str = "[toolchain]\nchannel = \"1\"\n";
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("rust-toolchain.toml"), BODY).unwrap();
+        let mut project = Counting::new(root.path());
+        let policy = SelectorReadPolicy {
+            max_bytes: Some(1024),
+        };
+        // An in-memory answer that equals the selected bytes agrees.
+        project.disk_override = Some(BODY.as_bytes().to_vec());
+        let inputs = select(&project, policy);
+        assert!(inputs.is_ok(), "{:?}", inputs.err());
+        assert!(project.counts().2 >= 1);
+        // An in-memory answer over the cap is refused like a physical one.
+        project.disk_override = Some(vec![b'a'; 2048]);
+        assert!(matches!(
+            select(&project, policy),
+            Err(SelectionRefused::Stale)
+        ));
+    }
+
+    #[test]
+    fn a_refused_disk_read_propagates_with_exactly_one_disk_call() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"1\"\n",
+        )
+        .unwrap();
+        let mut project = Counting::new(root.path());
+        project.refuse_open = true;
+        let file = ProjectFile::new(root.path(), "rust-toolchain.toml");
+        let error = read_disk_selector(&project, &file, Some(1024)).unwrap_err();
+        assert!(brokk_bifrost_core::contained_read::refusal(&error).is_some());
+        // No second, unbounded open after the refusal.
+        assert_eq!(project.counts().2, 1);
+        assert!(matches!(
+            select(
+                &project,
+                SelectorReadPolicy {
+                    max_bytes: Some(1024)
+                }
+            ),
+            Err(SelectionRefused::Stale)
+        ));
+    }
+
+    #[test]
+    fn host_selector_reads_are_capped_and_refuse_non_regular_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.toml");
+        std::fs::write(&file, [b'a'; 16]).unwrap();
+        assert_eq!(read_host_selector_bytes(&file, Some(16)).unwrap().len(), 16);
+        std::fs::write(&file, [b'a'; 17]).unwrap();
+        for max in [Some(16), Some(0)] {
+            let error = read_host_selector_bytes(&file, max).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+        assert_eq!(read_host_selector_bytes(&file, None).unwrap().len(), 17);
+        let error = read_host_selector_bytes(dir.path(), Some(16)).unwrap_err();
+        assert!(
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::InvalidData
+                    | std::io::ErrorKind::PermissionDenied
+                    | std::io::ErrorKind::IsADirectory
+            ),
+            "directory selector must fail closed: {error:?}"
+        );
+        let error = read_host_selector_bytes(&dir.path().join("absent"), Some(16)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_fifo_selector_is_refused_without_blocking_the_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("rust-toolchain");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|status| status.success()) {
+            eprintln!("skip: mkfifo unavailable");
+            return;
+        }
+        // No writer exists, so opening the FIFO for reading would block forever.
+        let error = read_host_selector_bytes(&fifo, Some(16)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn oversized_host_selectors_outside_the_workspace_refuse_unless_overridden() {
+        let outer = tempfile::tempdir().unwrap();
+        let workspace = outer.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let home = outer.path().join("rustup");
+        std::fs::create_dir(&home).unwrap();
+        let read = |path: &Path| read_host_selector_bytes(path, CAP.max_bytes);
+        // With no selector files, the override leaves only what the compiler
+        // lookup decides: `None` with rustc on PATH, `NoRustc` without it.
+        let (_, baseline_overridden) = selectors_from(
+            &workspace,
+            Some("stable".into()),
+            Some(home.clone()),
+            read,
+            read,
+        );
+        for (name, location) in [
+            ("rust-toolchain", outer.path().to_owned()),
+            ("rust-toolchain.toml", outer.path().to_owned()),
+            ("settings.toml", home.clone()),
+        ] {
+            let file = location.join(name);
+            std::fs::write(&file, SELECTOR).unwrap();
+            let (_, refusal) = selectors_from(&workspace, None, Some(home.clone()), read, read);
+            assert_eq!(refusal, Some(Unavailable::SelectorRead), "{name}");
+            let (_, overridden) = selectors_from(
+                &workspace,
+                Some("stable".into()),
+                Some(home.clone()),
+                read,
+                read,
+            );
+            assert_eq!(
+                overridden, baseline_overridden,
+                "{name}: the override clears the refusal"
+            );
+            assert_ne!(overridden, Some(Unavailable::SelectorRead), "{name}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        // The same files, read through the live selection, never read whole.
+        std::fs::write(outer.path().join("rust-toolchain.toml"), SELECTOR).unwrap();
+        let project = Counting::new(&workspace);
+        let selected = selected_selectors_in_context_with_policy(
+            &project,
+            &CancellationToken::default(),
+            None,
+            Some(home),
+            CAP,
+        );
+        assert!(selected.is_ok(), "{:?}", selected.err());
+        assert_eq!(project.counts().0, 0);
     }
 }

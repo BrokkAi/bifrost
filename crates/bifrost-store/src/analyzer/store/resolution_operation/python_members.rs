@@ -1,11 +1,11 @@
 //! Python supplies collection and C3 rules; shared cursors own every walk.
 #![allow(dead_code)] // Dormant until the member source rules opt into these policies.
-pub(super) mod operations;
+pub(in crate::analyzer::store) mod operations;
 use crate::CancellationToken;
 use crate::analyzer::Language;
 use crate::analyzer::resolution::*;
 use crate::analyzer::store::Result;
-use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
+use brokk_bifrost_core::analyzer::resolution_facts::{PythonNativeMemberRole, ResolutionNamespace};
 
 #[derive(Debug)]
 pub(super) struct OrdinaryClassCreation {
@@ -24,12 +24,11 @@ pub(super) enum OrdinaryAllocator {
 
 pub(super) enum ClassCreation {
     Ordinary(OrdinaryClassCreation),
-    /// Not proven ordinary, and only because the C3 order is open: every class
-    /// in it has ordinary, undecorated creation inputs, and the order's own
-    /// incompleteness comes only from unresolved bases (see
-    /// `UnresolvedBases::discharge`), so its metaclass is unknown only through
-    /// them. Anything else open in the order is `Unproven`.
-    OpenOrder(UnresolvedBases),
+    /// Every listed class has ordinary creation inputs, but the C3 order does
+    /// not prove the rest. An unknown base can bring its own metaclass or
+    /// `__new__`, so this creation is a candidate, never a proof. Its
+    /// completion covers the listed classes only.
+    OpenBases(OrdinaryClassCreation, UnresolvedBases),
     Unproven,
 }
 
@@ -109,21 +108,6 @@ pub(super) fn ordinary_class_creation(
     let Some(order) = order else {
         return Ok(std::ops::ControlFlow::Continue(ClassCreation::Unproven));
     };
-    let only_decorators = |completion: &ResolutionCompletion| match completion {
-        ResolutionCompletion::Complete => true,
-        ResolutionCompletion::Incomplete(reasons) => reasons.iter().all(|reason| {
-            let (ResolutionIncompleteReason::UnsupportedSemantic(reason)
-            | ResolutionIncompleteReason::ReceiverSubclassObligation(reason)) = reason
-            else {
-                return false;
-            };
-            rules
-                .ready
-                .context_identities
-                .named_reason(*reason)
-                .is_some_and(|(name, _)| name == "python_class_decorator_unproven")
-        }),
-    };
     let status = provenance.order_status(order);
     // Only the shared C3 order and class headers establish this authority;
     // applicability of the lookup used to request that order is independent.
@@ -186,44 +170,35 @@ pub(super) fn ordinary_class_creation(
         });
         if header.creation != ClassCreationKind::Ordinary
             || !header.written_inventory_complete
-            || !only_decorators(&header.completion)
+            || header.completion != ResolutionCompletion::Complete
         {
             // Expanded bases and any
             // unproved metaclass remain explicit open construction.
             return Ok(std::ops::ControlFlow::Continue(ClassCreation::Unproven));
         }
-        decorated_creation |= header.completion != ResolutionCompletion::Complete;
-        construction_completion = construction_completion.combine(&header.completion);
+        decorated_creation |= header.decorators != ResolutionCompletion::Complete;
+        construction_completion = construction_completion.combine(&header.decorators);
     }
     // A decorated ordinary source class still supplies a candidate.
     // C3 records that its implicit inventory is open; preserve that
     // evidence and the class header's named decorator reason.
-    // An unresolved base contributes no owner, so its order can be marked
-    // complete and still lack `object`.
-    let non_class_base = !non_class_owners.is_empty();
-    if !decorated_creation && (non_class_base || !status.complete || !owners.contains(&object)) {
-        let bases = UnresolvedBases {
-            owners,
-            non_class_owners,
-        };
-        return Ok(std::ops::ControlFlow::Continue(
-            if bases.discharge(provenance, status.completion) {
-                ClassCreation::OpenOrder(bases)
-            } else {
-                ClassCreation::Unproven
-            },
-        ));
-    }
-    if non_class_base || !owners.contains(&object) {
-        return Ok(std::ops::ControlFlow::Continue(ClassCreation::Unproven));
-    }
-
-    Ok(std::ops::ControlFlow::Continue(ClassCreation::Ordinary(
-        OrdinaryClassCreation {
-            allocator: OrdinaryAllocator::InheritedObject { owners, object },
-            completion: construction_completion,
-        },
-    )))
+    let ordinary = non_class_owners.is_empty()
+        && owners.contains(&object)
+        && (status.is_closed() || decorated_creation);
+    let open_bases = (!ordinary).then(|| UnresolvedBases {
+        owners: owners.clone(),
+        non_class_owners,
+    });
+    let creation = OrdinaryClassCreation {
+        allocator: OrdinaryAllocator::InheritedObject { owners, object },
+        completion: construction_completion,
+    };
+    Ok(std::ops::ControlFlow::Continue(match open_bases {
+        None => ClassCreation::Ordinary(creation),
+        // A stopped order says nothing about its bases.
+        Some(_) if *status.completion != ResolutionCompletion::Complete => ClassCreation::Unproven,
+        Some(bases) => ClassCreation::OpenBases(creation, bases),
+    }))
 }
 
 pub(super) use crate::analyzer::resolution::python_hierarchy_policy::{
@@ -312,6 +287,49 @@ impl PythonMemberContext<'_, '_, '_> {
         })
     }
 
+    /// Whether a class-body value is the only entry this read can find in the
+    /// receiver's own class. The value itself may still be anything.
+    fn class_entry_is_proven(
+        &self,
+        context: &MemberAccessContext<'_>,
+        row: &PythonDeclaredMemberRow,
+    ) -> Result<std::ops::ControlFlow<ResolutionCompletion, bool>> {
+        let owner = row.property.owner_definition();
+        let name = row.property.member_name();
+        // `type` defines data descriptors such as `__name__` that win for `A.X`.
+        // An inherited entry can be shadowed by a subclass write that the
+        // declaring class does not see (#21564).
+        if (name.starts_with("__") && name.ends_with("__"))
+            || row.rebound_in_body
+            || row.receiver.ty().identity() != owner
+        {
+            return Ok(std::ops::ControlFlow::Continue(false));
+        }
+        let ordinary = match ordinary_class_creation(
+            self.rules,
+            self.rules.typed,
+            owner,
+            context.provenance,
+            context.selection.order,
+        )? {
+            std::ops::ControlFlow::Break(completion) => {
+                return Ok(std::ops::ControlFlow::Break(completion));
+            }
+            std::ops::ControlFlow::Continue(ClassCreation::Ordinary(creation)) => {
+                creation.completion == ResolutionCompletion::Complete
+            }
+            std::ops::ControlFlow::Continue(_) => false,
+        };
+        Ok(std::ops::ControlFlow::Continue(
+            ordinary
+                && !self.rules.mutations.class_entry_may_be_replaced(
+                    &context.selection.owners,
+                    name,
+                    matches!(row.receiver, ResolutionSlotValue::Runtime { .. }),
+                )?,
+        ))
+    }
+
     pub(super) fn apply_super_class_replacements(
         &self,
         context: &MemberAccessContext<'_>,
@@ -367,6 +385,9 @@ pub(super) struct PythonDeclaredMemberRow {
     keyword_parameter: bool,
     annotation_only_field: bool,
     shared_class_slot: bool,
+    /// The class body binds this name more than once. The reported declaration
+    /// is then not necessarily the binding that reaches the end of the body.
+    rebound_in_body: bool,
     provider: HierarchyProviderKey,
     kind: u32,
     receiver: ResolutionSlotValue,
@@ -374,6 +395,12 @@ pub(super) struct PythonDeclaredMemberRow {
     role_inputs: Option<std::rc::Rc<PythonMemberRoleInputs>>,
     operations: std::rc::Rc<[operations::OperationRow]>,
     pub(super) completion: ResolutionCompletion,
+}
+
+fn is_instance_field(property: &LoweredMemberOwnerProperty) -> bool {
+    property.kind() == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field
+        && property.access()
+            == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberAccess::Instance
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -434,8 +461,36 @@ pub(super) fn class_attribute_candidates<P: DemandRootProvider + ?Sized>(
     label: &str,
     cancellation: &CancellationToken,
 ) -> Result<Option<Vec<SemanticId>>> {
+    let lookup = class_attribute_lookup(
+        ready,
+        operation,
+        provider,
+        reference,
+        classes,
+        label,
+        cancellation,
+    )?;
+    Ok(lookup.complete.then_some(lookup.targets))
+}
+
+#[derive(Default)]
+pub(super) struct ClassAttributeLookup {
+    pub(super) targets: Vec<SemanticId>,
+    pub(super) complete: bool,
+}
+
+// An open hierarchy can still supply positive evidence for reverse reflection.
+pub(super) fn class_attribute_lookup<P: DemandRootProvider + ?Sized>(
+    ready: &ReadySelectedResolution<'_, '_>,
+    operation: &mut FactResolutionOperation<'_>,
+    provider: &mut P,
+    reference: SemanticId,
+    classes: &[SemanticId],
+    label: &str,
+    cancellation: &CancellationToken,
+) -> Result<ClassAttributeLookup> {
     let Some(ordinal) = reference.ordinal() else {
-        return Ok(None);
+        return Ok(ClassAttributeLookup::default());
     };
     let mount = ready
         .inventory
@@ -467,9 +522,9 @@ pub(super) fn class_attribute_candidates<P: DemandRootProvider + ?Sized>(
             provider,
         )?
         else {
-            return Ok(None);
+            return Ok(ClassAttributeLookup::default());
         };
-        if super::native_units::ordered_member_binding_completion(
+        let complete = super::native_units::ordered_member_binding_completion(
             ready,
             operation,
             &selected.access,
@@ -477,10 +532,7 @@ pub(super) fn class_attribute_candidates<P: DemandRootProvider + ?Sized>(
             class,
             lookup,
             cancellation,
-        )? != ResolutionCompletion::Complete
-        {
-            return Ok(None);
-        }
+        )? == ResolutionCompletion::Complete;
         candidates.extend(
             selected
                 .access
@@ -488,10 +540,19 @@ pub(super) fn class_attribute_candidates<P: DemandRootProvider + ?Sized>(
                 .iter()
                 .map(|target| target.target.token),
         );
+        if !complete {
+            return Ok(ClassAttributeLookup {
+                targets: candidates,
+                complete,
+            });
+        }
     }
     candidates.sort_unstable();
     candidates.dedup();
-    Ok(Some(candidates))
+    Ok(ClassAttributeLookup {
+        targets: candidates,
+        complete: true,
+    })
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -538,34 +599,110 @@ fn dynamic_attribute_hook(
     property.member_name() == "__getattribute__" && Some(property.owner_definition()) != object
 }
 
+/// A keyword label navigates to a declaration, independently of the attribute
+/// value that normal reads would load. PythonNamedArguments proves ordinary
+/// dataclass construction before requesting this lookup.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn is_keyword_label(half: &PythonMemberContext<'_, '_, '_>, name: &str) -> Result<bool> {
+    let (Some(ordinal), Some(key)) = (half.reference.ordinal(), half.reference.local_key()) else {
+        return Ok(false);
+    };
+    let mount = half
+        .rules
+        .ready
+        .inventory
+        .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+    Ok(half.rules.ready.inventory.connection().prepare_cached("SELECT EXISTS(SELECT 1 FROM resolution_named_argument_labels label
+         JOIN resolution_semantic_sites reference ON reference.blob_id=label.blob_id AND reference.source_site=label.reference_site AND reference.semantic_role='reference'
+         WHERE label.blob_id=?1 AND reference.semantic_key=?2 AND label.label=?3)")?.query_row(
+        rusqlite::params![mount.blob_id(), key, name], |row| row.get(0),
+    )?)
+}
+
+/// A class object that misses a name in its own MRO still reads the non-data
+/// attributes of its implicit metaclass `type`, so the miss proves nothing.
+/// Callers establish a class-object read outside `super()`.
+fn type_attribute_miss(
+    half: &PythonMemberContext<'_, '_, '_>,
+    context: &MemberAccessContext<'_>,
+) -> Result<ResolutionCompletion> {
+    let open = ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+        context.reference,
+    )]);
+    let spelling = if context
+        .lookup
+        .shared_name_id()
+        .and_then(|id| half.rules.ready.shared_names().to_persisted(id))
+        .is_some()
+    {
+        operations::lookup_spelling(half.rules, context.lookup)?
+    } else if let Some(spelling) = half
+        .rules
+        .probe_spellings
+        .borrow()
+        .iter()
+        .find_map(|(lookup, spelling)| (*lookup == context.lookup).then(|| spelling.clone()))
+    {
+        spelling
+    } else {
+        return Ok(open);
+    };
+    Ok(
+        if brokk_bifrost_python::intrinsics::TYPE_NON_DATA_ATTRIBUTES.contains(&spelling.as_str())
+            && !is_keyword_label(half, &spelling)?
+        {
+            open
+        } else {
+            ResolutionCompletion::Complete
+        },
+    )
+}
+
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(super) fn member_rows(
     half: &PythonMemberContext<'_, '_, '_>,
     route: &PythonMemberRoute<'_>,
     owner: SemanticId,
 ) -> Result<Read<Vec<PythonMemberRow>>> {
-    if let Some(rows) = super::python_models::member_rows(half, route, owner)? {
-        return Ok(rows);
-    }
-    // A keyword label navigates to a declaration, independently of the
-    // attribute value that normal reads would load. PythonNamedArguments
-    // proves ordinary dataclass construction before requesting this lookup.
-    let keyword_label = if let (Some(ordinal), Some(key)) =
-        (half.reference.ordinal(), half.reference.local_key())
+    let class_object = half
+        .member_values
+        .iter()
+        .any(|value| matches!(value, ResolutionSlotValue::TypeObject(_, _)));
+    // Reading an attribute of a class consults its metaclass first, and every
+    // metaclass inherits these data descriptors from `type`. Neither a class
+    // entry nor its absence is then a proven answer. A `super()` proxy searches
+    // the class dictionaries only.
+    let metaclass_descriptor = if class_object
+        && half.super_cursor.is_none()
+        && brokk_bifrost_python::intrinsics::TYPE_DATA_DESCRIPTORS
+            .contains(&route.lookup.spelling())
+        && !is_keyword_label(half, route.lookup.spelling())?
     {
-        let mount = half
-            .rules
-            .ready
-            .inventory
-            .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-        half.rules.ready.inventory.connection().prepare_cached("SELECT EXISTS(SELECT 1 FROM resolution_named_argument_labels label
-             JOIN resolution_semantic_sites reference ON reference.blob_id=label.blob_id AND reference.source_site=label.reference_site AND reference.semantic_role='reference'
-             WHERE label.blob_id=?1 AND reference.semantic_key=?2 AND label.label=?3)")?.query_row(
-            rusqlite::params![mount.blob_id(),key,route.lookup.spelling()], |row| row.get::<_,bool>(0),
-        )?
+        ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(owner)])
+    } else if class_object
+        && half.super_cursor.is_none()
+        && half.member_values.len() > 1
+        && brokk_bifrost_python::intrinsics::TYPE_NON_DATA_ATTRIBUTES
+            .contains(&route.lookup.spelling())
+        && !is_keyword_label(half, route.lookup.spelling())?
+    {
+        // `type` supplies these names only after the class's own MRO misses.
+        // With several receivers, one receiver's entry can hide another's
+        // miss, and `late_inventory` runs only when every receiver misses.
+        ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(owner)])
     } else {
-        false
+        ResolutionCompletion::Complete
     };
+    if let Some(rows) = super::python_models::member_rows(half, route, owner)? {
+        return Ok(match rows {
+            Read::Ready { value, completion } => Read::Ready {
+                value,
+                completion: completion.combine(&metaclass_descriptor),
+            },
+            rows => rows,
+        });
+    }
+    let keyword_label = is_keyword_label(half, route.lookup.spelling())?;
     let mut rows = Vec::new();
     let cached_hooks = half.rules.attribute_hooks.borrow().get(&owner).cloned();
     let mut hooks = cached_hooks
@@ -600,7 +737,7 @@ pub(super) fn member_rows(
             .borrow_mut()
             .insert(owner, hooks.clone());
     }
-    let mut dictionary_completion = read.evidence().clone();
+    let mut dictionary_completion = read.evidence().combine(&metaclass_descriptor);
     // Interception affects both hits and misses. Fallback hooks contribute
     // only after the shared lookup has exhausted the ordinary member route.
     if half
@@ -653,15 +790,15 @@ pub(super) fn member_rows(
     }
     let mut reaching = None;
     let mut inventory_complete = read.is_exhausted();
-    let mut annotation_only = Vec::new();
     if let (Some(ordinal), Some(key)) = (owner.ordinal(), owner.local_key()) {
         let mount = half
             .rules
             .ready
             .inventory
             .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-        let scope:Option<u32>=half.rules.ready.inventory.connection().prepare_cached("SELECT node.source_scope FROM resolution_member_scope_properties scope JOIN resolution_node_catalog node ON node.blob_id=scope.blob_id AND node.local_key=scope.scope_head_node_key WHERE scope.blob_id=?1 AND scope.definition_semantic_key=?2 AND scope.scope_kind='type_body'")?.query_row(rusqlite::params![mount.blob_id(),key],|row|row.get(0)).optional()?.flatten();
-        if let Some(scope) = scope {
+        // covers=5, lookup=0: code in the class body can bind any of its names.
+        let scope:Option<(Option<u32>,bool)>=half.rules.ready.inventory.connection().prepare_cached("SELECT node.source_scope,EXISTS(SELECT 1 FROM resolution_gaps gap WHERE gap.blob_id=scope.blob_id AND gap.covers=5 AND gap.subject=scope.scope_head_node_key AND gap.lookup=0) FROM resolution_member_scope_properties scope JOIN resolution_node_catalog node ON node.blob_id=scope.blob_id AND node.local_key=scope.scope_head_node_key WHERE scope.blob_id=?1 AND scope.definition_semantic_key=?2 AND scope.scope_kind='type_body'")?.query_row(rusqlite::params![mount.blob_id(),key],|row|Ok((row.get(0)?,row.get(1)?))).optional()?;
+        if let Some((Some(scope), unknown_binder)) = scope {
             let owned;
             let bindings = if mount.blob_id() == half.blob {
                 half.rows
@@ -672,11 +809,6 @@ pub(super) fn member_rows(
                 owned = loaded;
                 &owned
             };
-            annotation_only.extend(bindings.events.iter().filter(|event| {
-                event.execution_scope == scope
-                    && event.kind == brokk_bifrost_core::analyzer::resolution_facts::ResolutionBindingEventKind::Annotation
-                    && event.value_slot.is_none()
-            }).filter_map(|event| event.authored));
             let mut state = super::python_lexical::class_selection(
                 bindings,
                 scope,
@@ -712,8 +844,9 @@ pub(super) fn member_rows(
             dictionary_completion = dictionary_completion.combine(&state.selection.completion);
             let conditional_binding = !state.selection.selected.is_empty()
                 && (!state.selection.residual.is_empty() || !state.selection.unbound.is_empty());
-            inventory_complete &= !state.selection.open && !conditional_binding;
-            if state.selection.open || conditional_binding {
+            let body_open = state.selection.open || conditional_binding || unknown_binder;
+            inventory_complete &= !body_open;
+            if body_open {
                 dictionary_completion =
                     dictionary_completion.combine(&ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::UnsupportedSemantic(owner),
@@ -767,7 +900,7 @@ pub(super) fn member_rows(
         )?;
         half.rules.observations.borrow_mut().push(format!(
             "c3 written-order={written:?} complete={} builtin-authority-gap={} exclusion=false",
-            route.provenance.order_status(order).complete,
+            route.provenance.order_status(order).is_closed(),
             builtin(half.rules.ready, "object").is_none()
         ));
     }
@@ -829,10 +962,6 @@ pub(super) fn member_rows(
             }
         }
     };
-    let class_object = half
-        .member_values
-        .iter()
-        .any(|value| matches!(value, ResolutionSlotValue::TypeObject(_, _)));
     let cached_metaclass = half
         .rules
         .attribute_metaclasses
@@ -914,15 +1043,17 @@ pub(super) fn member_rows(
             }
         };
     dictionary_completion = dictionary_completion.combine(&effects_completion);
+    let rebound_in_body = rows
+        .iter()
+        .filter(|(property, _)| !is_instance_field(property))
+        .count()
+        > 1;
     let mut selected = Vec::with_capacity(rows.len());
     for (property, _) in rows {
         if !half.rules.session.scope_step() || half.rules.cancellation.is_cancelled() {
             return Ok(Read::Cancelled(read.evidence().clone()));
         }
-        let instance_field = property.kind()
-            == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field
-            && property.access()
-                == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberAccess::Instance;
+        let instance_field = is_instance_field(&property);
         let definition = property.definition();
         let Some(ordinal) = definition.ordinal() else {
             // The intrinsic inventory may be complete while its callable/body
@@ -939,6 +1070,7 @@ pub(super) fn member_rows(
                     keyword_parameter: false,
                     annotation_only_field: false,
                     shared_class_slot: false,
+                    rebound_in_body,
                     provider: provider.clone(),
                     kind: 6,
                     receiver: *receiver,
@@ -958,26 +1090,27 @@ pub(super) fn member_rows(
             .as_ref()
             .map(|input| (input.kind, input.parameter, input.site))
             .unwrap_or((6, None, 0));
+        let annotation_only =
+            i64::from(kind) == member_role_code(PythonNativeMemberRole::AnnotationOnly);
         // Value properties identify authored writes, not every write to the
         // same dictionary slot. An older initializer must not survive rebinding.
-        let missing_runtime_binding = !instance_field
+        if !annotation_only
+            && !instance_field
             && reaching
                 .as_ref()
-                .is_some_and(|events| !events.contains(&Some(site)));
-        if missing_runtime_binding && !annotation_only.contains(&site) {
+                .is_some_and(|events| !events.contains(&Some(site)))
+        {
             continue;
         }
         let keyword_parameter = keyword_label
             && property.kind()
                 == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field;
-        if (instance_field || missing_runtime_binding)
-            && !keyword_parameter
-            && half.super_cursor.is_some()
+        if (instance_field || annotation_only) && !keyword_parameter && half.super_cursor.is_some()
         {
             continue;
         }
         let mut row_completion = dictionary_completion.clone();
-        if missing_runtime_binding && !keyword_parameter {
+        if annotation_only && !keyword_parameter {
             let mut digest = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
                 b"bifrost-python-missing-runtime-binding:v1",
             );
@@ -1003,7 +1136,7 @@ pub(super) fn member_rows(
         }
         let parameter = parameter.map(|key| SemanticId::local(ordinal.get(), key));
         for receiver in &receivers {
-            if (instance_field || missing_runtime_binding)
+            if (instance_field || annotation_only)
                 && !keyword_parameter
                 && !matches!(receiver, ResolutionSlotValue::Runtime { .. })
             {
@@ -1012,8 +1145,9 @@ pub(super) fn member_rows(
             selected.push(PythonDeclaredMemberRow {
                 property: property.clone(),
                 keyword_parameter,
-                annotation_only_field: missing_runtime_binding && !keyword_parameter,
+                annotation_only_field: annotation_only && !keyword_parameter,
                 shared_class_slot: false,
+                rebound_in_body,
                 provider: provider.clone(),
                 kind,
                 receiver: *receiver,
@@ -1024,12 +1158,6 @@ pub(super) fn member_rows(
             });
         }
     }
-    let is_instance_field = |property: &LoweredMemberOwnerProperty| {
-        property.kind()
-            == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field
-            && property.access()
-                == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberAccess::Instance
-    };
     let mut class_dict_definitions = crate::hash::HashSet::default();
     for row in &selected {
         if !is_instance_field(&row.property) && !row.annotation_only_field {
@@ -1069,7 +1197,8 @@ impl std::fmt::Debug for PythonMemberContext<'_, '_, '_> {
     }
 }
 use crate::analyzer::store::python_member_rows::{
-    DecoratorEvidence, DecoratorPoll, ProvenDefinitions, decorator_role, member_role_inputs,
+    DecoratorEvidence, DecoratorPoll, ProvenDefinitions, decorator_role, member_role_code,
+    member_role_inputs,
 };
 pub(super) use crate::analyzer::store::python_member_rows::{
     PythonAccessRole, PythonMemberRoleInputs,
@@ -1302,7 +1431,7 @@ impl PythonMemberContext<'_, '_, '_> {
                 operations::OperationProof::Reference(key) => {
                     return Ok(std::ops::ControlFlow::Break(key));
                 }
-                operations::OperationProof::NoEffect | operations::OperationProof::Instance(_) => {}
+                operations::OperationProof::Instance(_) => {}
                 operations::OperationProof::Possible {
                     completion: evidence,
                     ..
@@ -1496,6 +1625,14 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
         else {
             return Ok(inventory);
         };
+        if self.super_cursor.is_none()
+            && self
+                .member_values
+                .iter()
+                .any(|value| matches!(value, ResolutionSlotValue::TypeObject(_, _)))
+        {
+            completion = completion.combine(&type_attribute_miss(self, context)?);
+        }
         // A class-object miss can invoke its metaclass's fallback hook. The
         // access continuation records that evidence separately from interception.
         for owner in owners {
@@ -1567,9 +1704,9 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
             AccessRowInput::Replies(replies) => replies,
         };
         let mut completion = self.super_receiver_completion(&row.completion);
-        // Only the nested class's own creation can open this row: the owner's
-        // lookup and the row itself have no gap, and nothing may write the member.
-        let creation_is_only_gap = completion == ResolutionCompletion::Complete
+        // Only the member's own value can open this row: the owner's lookup and
+        // the row itself have no gap, and nothing may write the member.
+        let value_is_only_gap = completion == ResolutionCompletion::Complete
             && *context.input_completion == ResolutionCompletion::Complete
             && context.selection.completion == ResolutionCompletion::Complete
             && row.operations.is_empty();
@@ -1628,9 +1765,10 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                             creation.completion == ResolutionCompletion::Complete;
                         completion = completion.combine(&creation.completion);
                     }
-                    std::ops::ControlFlow::Continue(ClassCreation::OpenOrder(bases)) => {
+                    std::ops::ControlFlow::Continue(ClassCreation::OpenBases(creation, bases)) => {
                         open_order_reasons = Some(selection.completion.clone()).filter(|reasons| {
-                            *reasons != ResolutionCompletion::Complete
+                            creation.completion == ResolutionCompletion::Complete
+                                && *reasons != ResolutionCompletion::Complete
                                 && bases.discharge(context.provenance, reasons)
                         });
                     }
@@ -1660,10 +1798,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                 }
             }
         }
-        let instance_field = row.property.kind()
-            == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::Field
-            && row.property.access()
-                == brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberAccess::Instance;
+        let instance_field = !row.annotation_only_field && is_instance_field(&row.property);
         let mut binding = match (role, row.receiver, row.parameter) {
             (_, _, _) if row.keyword_parameter => MemberBinding::Unchanged,
             (PythonAccessRole::Value, _, _) if ordinary_nested_class => MemberBinding::Unchanged,
@@ -1702,9 +1837,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
         let mut class_object_mutated = false;
         for operation in row.operations.iter() {
             for (key, answer) in &answers {
-                if Some(key.reference) == operation.receiver
-                    || Some(key.reference) == operation.callee
-                {
+                if Some(key.reference) == operation.receiver {
                     completion = completion.combine(answer.completion());
                 }
             }
@@ -1741,7 +1874,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                     binding = MemberBinding::Unknown;
                     completion = completion.combine(&effect);
                 }
-                operations::OperationProof::NoEffect | operations::OperationProof::Instance(_) => {}
+                operations::OperationProof::Instance(_) => {}
                 operations::OperationProof::Possible {
                     class_object,
                     completion: effect,
@@ -1788,18 +1921,34 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
         if matches!(binding, MemberBinding::Unknown) {
             completion = completion.combine(&unknown_binding_reason);
         }
-        // A definition-only reply may report this class when these reasons are
-        // the whole answer. The value keeps its Unknown binding and reasons.
-        let unproven_creation = open_order_reasons
-            .filter(|_| creation_is_only_gap && matches!(binding, MemberBinding::Unknown))
-            .map(|reasons| reasons.combine(&unknown_binding_reason));
+        // A definition-only reply may report this declaration when these reasons
+        // are the whole answer. The value keeps its Unknown binding and reasons.
+        let value_only_reasons = if !value_is_only_gap || !matches!(binding, MemberBinding::Unknown)
+        {
+            None
+        } else if nested_class {
+            open_order_reasons.map(|reasons| reasons.combine(&unknown_binding_reason))
+        } else if matches!(role, PythonAccessRole::Value)
+            && !instance_field
+            && !row.annotation_only_field
+            && !row.shared_class_slot
+        {
+            // Python finds the class-dictionary entry before it asks whether the
+            // value is a descriptor, so an unknown value still names one entry.
+            match self.class_entry_is_proven(context, row)? {
+                std::ops::ControlFlow::Break(completion) => {
+                    return Ok(AccessRowPoll::Ready(Read::Cancelled(completion)));
+                }
+                std::ops::ControlFlow::Continue(proven) => {
+                    proven.then(|| unknown_binding_reason.clone())
+                }
+            }
+        } else {
+            None
+        };
         let root = row.receiver.ty().identity();
         let member_owner = if let (Some(target), Some(order)) = (target, context.selection.order) {
-            let status = context.provenance.order_status(order);
-            if status.complete
-                && status.required_base.is_none()
-                && *status.completion == ResolutionCompletion::Complete
-            {
+            if context.provenance.order_status(order).is_merged() {
                 let mut path = Vec::new();
                 let owner = row.property.owner_definition();
                 let visited = context.provenance.visit_order(
@@ -1819,7 +1968,7 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
                             row.property.kind(),
                             path.into_boxed_slice(),
                         );
-                    match unproven_creation {
+                    match value_only_reasons {
                         Some(reasons) => route.with_unproven_class_creation(reasons),
                         None => route,
                     }
@@ -1901,13 +2050,13 @@ impl MemberAccessRules<PythonMemberRow> for PythonMemberContext<'_, '_, '_> {
             member_owner,
             ordered_range: self.super_ordered_range(context, row.receiver),
             alternative: receiver_world_alternative(row.receiver),
-            group: AccessGroupId(if row.annotation_only_field {
-                2
+            group: if row.annotation_only_field {
+                AccessGroup::Annotation
             } else if instance_field {
-                1
+                AccessGroup::InstanceDictionary
             } else {
-                0
-            }),
+                AccessGroup::ClassDictionary
+            },
             within_group: Box::new([key]),
             between_groups,
             provider: row.provider.clone(),
@@ -1932,7 +2081,17 @@ impl MemberAccessRules<PythonMemberRow> for PythonHalf<'_, '_, '_> {
         owners: &[SemanticId],
         name: SemanticId,
     ) -> Result<Read<Vec<PythonMemberRow>>> {
-        self.member_context().late_inventory(context, owners, name)
+        // Every source member route starts at a class owner, outside `super()`.
+        let member_context = self.member_context();
+        Ok(
+            match member_context.late_inventory(context, owners, name)? {
+                Read::Ready { value, completion } => Read::Ready {
+                    value,
+                    completion: completion.combine(&type_attribute_miss(&member_context, context)?),
+                },
+                read => read,
+            },
+        )
     }
     fn classify_row(
         &self,

@@ -203,6 +203,7 @@ pub trait AnalyzerStoreDeclarationIndexApi: Send + Sync {
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
         inventory: Option<&WorkspaceFileDefinitionInventory>,
+        withheld_identity: bool,
         refusal: Option<(&str, &WorkspaceSourceRefusalRow)>,
         rust_listing: Option<&RustListingInput>,
     ) -> Result<WorkspaceSnapshots>;
@@ -432,6 +433,7 @@ const _: fn(&dyn crate::store_api::AnalyzerStoreApi) = |store| {
             package_edges,
             anchors,
             inventory,
+            false,
             refusal,
             rust_listing,
         )

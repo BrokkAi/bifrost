@@ -2535,7 +2535,7 @@ mod tests {
 
     #[test]
     #[hardwon(
-        "#15452: stale-syntax SemanticEvidenceUnavailable during ownership selection must classify as Operational(Provider) at both pointer boundaries"
+        "#15452: operational SemanticEvidenceUnavailable during ownership selection must classify as Operational(Provider) at both pointer boundaries"
     )]
     fn stale_syntax_semantic_evidence_unavailable_classifies_as_operational_provider() {
         use crate::analyzer::{AnalyzerConfig, AnalyzerQueryScope};
@@ -2599,15 +2599,15 @@ pub fn f(x: i64) -> *const i64 {
             .and_then(|proc| artifact.procedure_handle(proc.id()))
             .expect("procedure f exists");
 
-        // Overwrite the file on disk while keeping the same workspace generation
-        // so prepared ownership syntax reads a different SHA-256 than `stale_base`,
+        // Advance the workspace generation after the base handle was minted so
+        // prepared ownership syntax reads a different SHA-256 than `stale_base`,
         // triggering `QueryReadIncomplete::SemanticEvidenceUnavailable("ownership syntax differs from base artifact")`.
-        std::fs::write(project.root().join("src/lib.rs"), STALE_MODIFIED_SOURCE)
+        file.write(STALE_MODIFIED_SOURCE)
             .expect("overwrite src/lib.rs");
+        let updated = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
 
         // Boundary 1: SemanticQueryContext::select_ownership_procedure.
-        let mut ctx =
-            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let mut ctx = SemanticQueryContext::new(&updated, None, CodeQuerySemanticLimits::default());
         let selected = ctx.select_ownership_procedure(&file, stale_base.clone());
         assert!(selected.is_some(), "fallback base handle is returned");
         let diagnostics = ctx.take_diagnostics();
@@ -2682,18 +2682,20 @@ pub fn f(x: i64) -> *const i64 {
             );
         }
 
-        // End-to-end Boundary 2: rust_pointer_safety::analyze on a non-stale
-        // caller whose callee file became stale on disk records the operational
-        // Provider failure and returns incomplete findings.
+        // End-to-end Boundary 2: with immutable generations, analyze resolves
+        // callees from the current workspace, so an in-place disk edit can no
+        // longer make callee ownership syntax stale. Exercise the same
+        // classification boundary with an unavailable semantic-model
+        // activation: ownership macro route proof records
+        // SemanticEvidenceUnavailable(PackActivationFailed), which analyze
+        // must fold as Operational(Provider) and mark incomplete.
+        const LIB_SOURCE: &str = "mod helper;\npub fn caller() { let _ = helper::f(1); }\n";
         let project2 = InlineTestProject::with_language(Language::Rust)
             .file(
                 "Cargo.toml",
-                "[package]\nname = \"stale-callee\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                "[package]\nname = \"stale-ownership\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
             )
-            .file(
-                "src/lib.rs",
-                "mod helper;\npub fn caller() { let _ = helper::f(1); }\n",
-            )
+            .file("src/lib.rs", LIB_SOURCE)
             .file("src/helper.rs", ORIGINAL_SOURCE)
             .build();
         let ws2 = project2.workspace_analyzer(AnalyzerConfig {
@@ -2728,13 +2730,21 @@ pub fn f(x: i64) -> *const i64 {
             .find(|proc| proc.locator().declaration().last_segment_name() == Some("caller"))
             .and_then(|proc| lib_art.procedure_handle(proc.id()))
             .expect("caller exists");
-        std::fs::write(project2.root().join("src/helper.rs"), STALE_MODIFIED_SOURCE)
-            .expect("overwrite src/helper.rs");
+        let semantic_model_input = SemanticModelInput::Activation(
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRead::for_test(
+                None,
+                brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus::Unavailable {
+                    reason: "ownership selection semantic-model activation unavailable"
+                        .to_owned(),
+                    budget: None,
+                },
+            ),
+        );
         let _scope = AnalyzerQueryScope::new(ws2.analyzer());
         let findings = analyze(
             &ws2,
             &caller,
-            SemanticModelInput::ModelFree,
+            semantic_model_input,
             None,
             &mut SemanticBudget::default(),
             SolverBudget::default().limits(),
@@ -2742,16 +2752,24 @@ pub fn f(x: i64) -> *const i64 {
             false,
             &cancellation,
         )
-        .expect("pointer analysis returns partial findings when callee syntax is stale");
+        .expect("pointer analysis returns partial findings when semantic evidence is unavailable");
         assert!(
             !findings.complete,
-            "stale callee must mark pointer findings incomplete: reasons={:?}",
+            "unavailable semantic evidence must mark pointer findings incomplete: reasons={:?}",
             findings.reasons
         );
         assert_eq!(
             findings.incompleteness,
             Incompleteness::Operational(DerivationExecutionCause::Provider),
-            "rust_pointer_safety::analyze must classify stale callee as Operational(Provider): reasons={:?}",
+            "rust_pointer_safety::analyze must classify SemanticEvidenceUnavailable as Operational(Provider): reasons={:?}",
+            findings.reasons
+        );
+        assert!(
+            findings.reasons.iter().any(|reason| {
+                reason.contains("SemanticEvidenceUnavailable(PackActivationFailed(")
+                    && reason.contains("ownership selection semantic-model activation unavailable")
+            }),
+            "ownership selection must report the unavailable semantic-model activation: reasons={:?}",
             findings.reasons
         );
     }

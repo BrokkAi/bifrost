@@ -234,6 +234,24 @@ impl RustRoutePathFacts for SelectedRustRoutePathFacts<'_> {
     }
 }
 
+/// Whether a `#[path]` or `include!` literal can be joined by dropping `..`
+/// with the component before it. rustc opens the literal through the file
+/// system, so `link/../a.rs` follows a directory link, and `..` out of an
+/// inline module's directory (`base_is_real` false) needs a directory that no
+/// source file proves is a real one. A leading `..` out of a source file's own
+/// directory is lexical: that file was listed without crossing a link.
+pub fn rust_source_literal_is_lexical(path: &Path, base_is_real: bool) -> bool {
+    let mut unproven = !base_is_real;
+    for component in path.components() {
+        match component {
+            Component::ParentDir if unproven => return false,
+            Component::Normal(_) => unproven = true,
+            _ => {}
+        }
+    }
+    true
+}
+
 use brokk_bifrost_core::analyzer::rust_facts::{
     RustCfgCondition, RustMacroUseForm, RustModuleRouteFact, RustModuleRouteFacts, RustVisibility,
 };
@@ -2791,6 +2809,9 @@ fn module_child_edges_with(
                 let enclosing = &scopes[index];
                 let directory = match &scope.path_attribute {
                     Some(attribute) => enclosing.path_directory.as_ref().and_then(|base| {
+                        if !rust_source_literal_is_lexical(Path::new(attribute), index == 0) {
+                            return None;
+                        }
                         paths.workspace_relative(root, base, Path::new(attribute))
                     }),
                     None => enclosing
@@ -2862,6 +2883,9 @@ fn module_child_edges_with(
                 let Some(base) = scope.path_directory.as_ref() else {
                     continue;
                 };
+                if !rust_source_literal_is_lexical(Path::new(attribute), route.scope == 0) {
+                    continue;
+                }
                 let Some(relative) = paths.workspace_relative(root, base, Path::new(attribute))
                 else {
                     continue;

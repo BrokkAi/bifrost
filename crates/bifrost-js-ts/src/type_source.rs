@@ -70,7 +70,12 @@ impl JsTsTypeCollector {
                     ) {
                         path.push(crate::syntax::slice(current, source).trim().to_string());
                         path.reverse();
-                        JsTsTypeShape::Named(path)
+                        // Recovery can insert a zero-width path component.
+                        if path.iter().any(String::is_empty) {
+                            JsTsTypeShape::Unknown
+                        } else {
+                            JsTsTypeShape::Named(path)
+                        }
                     } else {
                         JsTsTypeShape::Unknown
                     }
@@ -135,23 +140,32 @@ impl JsTsTypeCollector {
                 }
                 "object_type" | "interface_body" => {
                     let mut cursor = node.walk();
+                    let mut unnamed = false;
                     let members = node
                         .named_children(&mut cursor)
                         .filter_map(|member| {
                             let name = member.child_by_field_name("name")?;
+                            let name = crate::syntax::slice(name, source).trim();
+                            // Recovery can insert a zero-width name. The type is
+                            // then unknown rather than an object that lacks it.
+                            if name.is_empty() {
+                                unnamed = true;
+                                return None;
+                            }
                             let value =
                                 if matches!(member.kind(), "method_signature" | "call_signature") {
                                     member
                                 } else {
                                     member.child_by_field_name("type")?
                                 };
-                            Some((
-                                crate::syntax::slice(name, source).trim().to_string(),
-                                id(value),
-                            ))
+                            Some((name.to_string(), id(value)))
                         })
                         .collect();
-                    JsTsTypeShape::Object(members)
+                    if unnamed {
+                        JsTsTypeShape::Unknown
+                    } else {
+                        JsTsTypeShape::Object(members)
+                    }
                 }
                 "predefined_type" | "literal_type"
                     if matches!(

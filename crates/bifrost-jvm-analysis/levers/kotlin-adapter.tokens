@@ -29,3 +29,5 @@
 21827-kotlin-condition-guard-point
 22028-kotlin-index-operands-and-gaps
 22029-kotlin-anonymous-object-initializer-gap
+22165-kotlin-captured-parenthesized-update-gap
+22136-kotlin-unified-assignment-targets

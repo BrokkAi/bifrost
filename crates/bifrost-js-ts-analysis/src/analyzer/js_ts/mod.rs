@@ -18,7 +18,125 @@ pub(crate) mod diagnostics;
 pub(crate) mod external;
 pub(crate) mod providers;
 mod workspace_facts;
+use brokk_bifrost_core::analyzer::project::Project;
+// Workspace capture uses compiled-in 32 MiB lockfile and 4 MiB config bounds,
+// independent of the runtime dependency discovery max_lockfile_bytes setting.
+fn js_ts_configuration_input_max_bytes(path: &Path) -> Option<usize> {
+    let name = path.file_name()?.to_str()?;
+    if matches!(
+        name,
+        "package-lock.json" | "npm-shrinkwrap.json" | "pnpm-lock.yaml" | "yarn.lock"
+    ) {
+        Some(
+            usize::try_from(
+                brokk_bifrost_core::analyzer::config::JsTsDependencyDiscoveryConfig::default()
+                    .max_lockfile_bytes,
+            )
+            .unwrap_or(usize::MAX),
+        )
+    } else if name == "package.json" || brokk_bifrost_js_ts::tsconfig::is_workspace_config(path) {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency_evidence as evidence;
+        Some(evidence::DependencyFileEvidenceLimits::default().max_file_bytes)
+    } else {
+        None
+    }
+}
+fn js_ts_metadata_directories<'a>(
+    files: impl IntoIterator<Item = &'a ProjectFile>,
+) -> std::collections::BTreeSet<std::path::PathBuf> {
+    brokk_bifrost_analysis::analyzer::store::metadata_ancestor_directories(
+        files.into_iter().filter(|file| {
+            file.rel_path()
+                .file_name()
+                .is_some_and(|n| n == "package.json")
+        }),
+    )
+}
+
+const JS_TS_METADATA_NAMES: [&str; 5] = [
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+];
+
+fn include_js_ts_metadata_paths(
+    project: &dyn Project,
+    inputs: &mut std::collections::BTreeSet<ProjectFile>,
+) -> std::io::Result<()> {
+    for dir in js_ts_metadata_directories(inputs.iter()) {
+        for name in JS_TS_METADATA_NAMES {
+            let file = ProjectFile::new(project.root(), dir.join(name));
+            brokk_bifrost_analysis::analyzer::store::admit_optional_metadata_rel(
+                project,
+                file.rel_path(),
+                inputs,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn include_js_ts_metadata_paths_capturing_unavailable(
+    project: &dyn Project,
+    inputs: &mut std::collections::BTreeSet<ProjectFile>,
+    unavailable: &mut std::collections::BTreeMap<
+        ProjectFile,
+        brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+    >,
+) -> std::io::Result<()> {
+    use brokk_bifrost_analysis::analyzer::store::{
+        OptionalMetadata, classify_optional_metadata_rel,
+    };
+    for dir in js_ts_metadata_directories(inputs.iter().chain(unavailable.keys())) {
+        for name in JS_TS_METADATA_NAMES {
+            let file = ProjectFile::new(project.root(), dir.join(name));
+            if unavailable.contains_key(&file) {
+                inputs.remove(&file);
+                continue;
+            }
+            match classify_optional_metadata_rel(project, file.rel_path()) {
+                OptionalMetadata::Present(found) => {
+                    inputs.insert(found);
+                }
+                OptionalMetadata::Absent => {}
+                OptionalMetadata::Unavailable(cause) => {
+                    inputs.remove(&file);
+                    unavailable.insert(file, cause);
+                }
+            }
+        }
+    }
+    Ok(())
+}
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for JavascriptSupport {
+    fn include_native_metadata_paths(
+        &self,
+        project: &dyn Project,
+        _files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+    ) -> std::io::Result<()> {
+        include_js_ts_metadata_paths(project, inputs)
+    }
+    fn include_native_metadata_paths_capturing_unavailable(
+        &self,
+        project: &dyn Project,
+        _files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+        unavailable: &mut std::collections::BTreeMap<
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+        >,
+    ) -> std::io::Result<()> {
+        include_js_ts_metadata_paths_capturing_unavailable(project, inputs, unavailable)
+    }
+    fn captures_unavailable_configuration_inputs(&self) -> bool {
+        true
+    }
+    fn configuration_input_max_bytes(&self, rel_path: &Path) -> Option<usize> {
+        js_ts_configuration_input_max_bytes(rel_path)
+    }
     fn selected_dependency_file_evidence(
         &self,
         _root: &std::path::Path,
@@ -42,6 +160,32 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for Javascrip
 }
 
 impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for TypescriptSupport {
+    fn include_native_metadata_paths(
+        &self,
+        project: &dyn Project,
+        _files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+    ) -> std::io::Result<()> {
+        include_js_ts_metadata_paths(project, inputs)
+    }
+    fn include_native_metadata_paths_capturing_unavailable(
+        &self,
+        project: &dyn Project,
+        _files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+        unavailable: &mut std::collections::BTreeMap<
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+        >,
+    ) -> std::io::Result<()> {
+        include_js_ts_metadata_paths_capturing_unavailable(project, inputs, unavailable)
+    }
+    fn captures_unavailable_configuration_inputs(&self) -> bool {
+        true
+    }
+    fn configuration_input_max_bytes(&self, rel_path: &Path) -> Option<usize> {
+        js_ts_configuration_input_max_bytes(rel_path)
+    }
     fn selected_dependency_file_evidence(
         &self,
         _root: &std::path::Path,

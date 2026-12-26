@@ -24,7 +24,10 @@ use brokk_bifrost_core::content_digest::{
     FILE_TIMESTAMP_GRANULARITY, FileIdentity, metadata_change_identity, open_regular_file,
 };
 use brokk_bifrost_core::path_normalization::NormalizePath;
-use brokk_bifrost_go::build_files::{BuildFileLimits, GoDirective, parse_go_mod, parse_go_work};
+use brokk_bifrost_go::build_files::{
+    BuildFileLimits, GoDirective, is_canonical_go_module_version, parse_go_mod, parse_go_work,
+};
+use brokk_bifrost_go::packages::valid_go_downloaded_module_path;
 use brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest;
 
 use brokk_bifrost_analysis::analyzer::semantic_model::DependencyArtifactRole;
@@ -65,7 +68,7 @@ use brokk_bifrost_core::process::BoundedProcessRequest;
 use brokk_bifrost_core::process::run_bounded_process;
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -95,7 +98,26 @@ pub(crate) struct DiscoveredGoPackage {
     pub cgo_files: Vec<String>,
 }
 
-fn go_list_stderr_is_benign(stderr: &[u8], patterns: &[String]) -> bool {
+// Go prints `go: downloading <module> <version>` progress for an uncached module
+// zip before attempting its fetch. Discovery pins GOPROXY=off and GOTOOLCHAIN=local,
+// so a non-vendored line is progress only; package errors and cache receipts
+// still certify whether the discovery result is usable.
+fn go_downloading_line_is_benign(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("go: downloading ") else {
+        return false;
+    };
+    let Some((module, version)) = rest.split_once(' ') else {
+        return false;
+    };
+    // GOTOOLCHAIN=local forbids toolchain downloads (which use a different
+    // friendly format), and golang.org/fips140 is bundled rather than downloaded.
+    module != "golang.org/toolchain"
+        && module != "golang.org/fips140"
+        && valid_go_downloaded_module_path(module)
+        && is_canonical_go_module_version(version)
+}
+
+fn go_list_stderr_is_benign(stderr: &[u8], patterns: &[String], vendor: bool) -> bool {
     if stderr.is_empty() {
         return true;
     }
@@ -109,6 +131,7 @@ fn go_list_stderr_is_benign(stderr: &[u8], patterns: &[String]) -> bool {
             patterns
                 .iter()
                 .any(|pattern| line == format!("go: warning: \"{pattern}\" matched no packages"))
+                || (!vendor && go_downloading_line_is_benign(line))
         })
 }
 
@@ -116,6 +139,9 @@ fn go_list_stderr_is_benign(stderr: &[u8], patterns: &[String]) -> bool {
 struct GoInvocation {
     args: Vec<OsString>,
     env: Vec<(OsString, OsString)>,
+    /// The build cache Bifrost selected, where the process starts. A wrapper
+    /// may report another cache for `GOCACHE`; that never moves the start.
+    selected_cache: PathBuf,
     stdout_limit: usize,
     description: &'static str,
 }
@@ -129,7 +155,7 @@ struct GoCommandOutput {
 #[derive(Debug, Clone)]
 enum GoCommandError {
     /// The Go process ran to completion and exited with a normal non-zero exit code.
-    ExitedNonZero { message: String },
+    ExitedNonZero { message: String, stderr: Vec<u8> },
     /// Spawn failure, timeout, output limit, cancellation, or signal termination:
     /// never certifiable from file receipts.
     ProcessFailure { message: String },
@@ -138,7 +164,7 @@ enum GoCommandError {
 impl GoCommandError {
     fn message(self) -> String {
         match self {
-            Self::ExitedNonZero { message } | Self::ProcessFailure { message } => message,
+            Self::ExitedNonZero { message, .. } | Self::ProcessFailure { message } => message,
         }
     }
 
@@ -189,6 +215,74 @@ trait GoCommandRunner {
     }
 }
 
+/// The first PATH entry that names a directory only relative to some working
+/// directory. Empty entries are not reported: Windows program search skips them.
+fn relative_path_entry(path_var: &OsStr) -> Option<PathBuf> {
+    std::env::split_paths(path_var)
+        .find(|entry| !entry.as_os_str().is_empty() && !entry.is_absolute())
+}
+
+/// The one way discovery starts the host's `go`: in the selected build cache,
+/// with `-C` naming the directory to analyze.
+///
+/// `go` on PATH may be a version-manager shim, which picks, and may download,
+/// the binary it runs from files in its working directory. On Unix, a relative
+/// PATH entry also resolves there. Started in the analyzed repository, either
+/// one lets the repository choose what runs (#14588). The build cache is known
+/// to be neither inside nor above the workspace.
+///
+/// An executable that is neither absolute nor a bare name is refused: no
+/// directory it could be relative to is known to be outside the repository.
+/// So is a bare name on Windows when PATH has a relative entry. The search
+/// there runs in this process, whose directory may be the repository, and it
+/// tries the child's PATH and then this process's own.
+fn go_process_request(
+    executable: &Path,
+    root: &Path,
+    timeout: Duration,
+    invocation: &GoInvocation,
+) -> Result<BoundedProcessRequest, String> {
+    if !executable.is_absolute() && executable.file_name() != Some(executable.as_os_str()) {
+        return Err(format!(
+            "the Go executable must be an absolute path or a bare name: {executable:?}"
+        ));
+    }
+    if cfg!(windows) && !executable.is_absolute() {
+        let child_paths = invocation
+            .env
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.clone());
+        if let Some(entry) = child_paths
+            .chain(std::env::var_os("PATH"))
+            .find_map(|path_var| relative_path_entry(&path_var))
+        {
+            return Err(format!(
+                "cannot look up {executable:?} because PATH has a relative entry: {entry:?}"
+            ));
+        }
+    }
+    if !root.is_absolute() {
+        return Err(format!("the Go workspace root must be absolute: {root:?}"));
+    }
+    // Go accepts `-C` only as the first flag, so it is added after every
+    // other change to the arguments.
+    let mut args = invocation.args.clone();
+    args.splice(1..1, [OsString::from("-C"), root.as_os_str().to_owned()]);
+    Ok(BoundedProcessRequest {
+        program: executable.as_os_str().to_os_string(),
+        args,
+        env: invocation.env.clone(),
+        clear_env: true,
+        cwd: invocation.selected_cache.clone(),
+        stdin: None,
+        timeout,
+        stdout_limit: invocation.stdout_limit,
+        stderr_limit: MAX_GO_STDERR_BYTES,
+        description: invocation.description.to_owned(),
+    })
+}
+
 struct SystemGoCommandRunner;
 
 impl GoCommandRunner for SystemGoCommandRunner {
@@ -227,22 +321,13 @@ impl GoCommandRunner for SystemGoCommandRunner {
         invocation: &GoInvocation,
         cancellation: Option<&CancellationToken>,
     ) -> Result<GoCommandOutput, GoCommandError> {
-        let output = run_bounded_process(
-            &BoundedProcessRequest {
-                program: executable.as_os_str().to_os_string(),
-                args: invocation.args.clone(),
-                env: invocation.env.clone(),
-                clear_env: true,
-                cwd: root.to_path_buf(),
-                stdin: None,
-                timeout: config.timeout,
-                stdout_limit: invocation.stdout_limit,
-                stderr_limit: MAX_GO_STDERR_BYTES,
-                description: invocation.description.to_owned(),
-            },
-            || cancellation.is_some_and(CancellationToken::is_cancelled),
-        )
-        .map_err(|message| GoCommandError::ProcessFailure { message })?;
+        let output = go_process_request(executable, root, config.timeout, invocation)
+            .and_then(|request| {
+                run_bounded_process(&request, || {
+                    cancellation.is_some_and(CancellationToken::is_cancelled)
+                })
+            })
+            .map_err(|message| GoCommandError::ProcessFailure { message })?;
         if output.status.success() {
             return Ok(GoCommandOutput {
                 stdout: output.stdout,
@@ -257,7 +342,10 @@ impl GoCommandRunner for SystemGoCommandRunner {
             stderr.trim()
         );
         if output.status.code().is_some() {
-            Err(GoCommandError::ExitedNonZero { message })
+            Err(GoCommandError::ExitedNonZero {
+                message,
+                stderr: output.stderr,
+            })
         } else {
             Err(GoCommandError::ProcessFailure { message })
         }
@@ -459,6 +547,12 @@ fn discover_domain_with_runner(
             return failed_outcome("go.workspace_stage_failed", error, cancellation, limits);
         }
     };
+    if let Some(staging) = &staging
+        && let Err((code, error)) = check_staged_local_paths(staging.root(), domain)
+    {
+        refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+        return failed_outcome(code, error, cancellation, limits);
+    }
     // The tool runs in the private copy when the host checkout cannot stand in
     // for the pinned tree; every project-side read, receipt and product path
     // stays on the project or its host root, never the copy.
@@ -489,7 +583,7 @@ fn discover_domain_with_runner(
     let mut base_env = hardened_environment(discovery);
     set_env(&mut base_env, "GOCACHE", selected_cache.as_os_str());
     set_env(&mut base_env, "GOWORK", &command_gowork);
-    let env_invocation = go_env_invocation(base_env, "Go environment discovery");
+    let env_invocation = go_env_invocation(base_env, &selected_cache, "Go environment discovery");
     // Recapture an omitted cache field against the selection used below.
     let recapture = environment.as_ref().is_some_and(|(environment, _)| {
         environment
@@ -640,6 +734,8 @@ fn discover_domain_with_runner(
             .map(|(_, module)| format!("{module}/..."))
             .collect()
     };
+    // A workspace pattern starts with a module path the repository declares.
+    list_args.push(OsString::from("--"));
     list_args.extend(list_patterns.iter().map(OsString::from));
     let mut list_env = target_environment(
         discovery,
@@ -651,20 +747,44 @@ fn discover_domain_with_runner(
     // The environment's GOWORK names the project's own tree; the tool reads
     // the private copy that this invocation runs in.
     set_env(&mut list_env, "GOWORK", &command_gowork);
+    // A live checkout is read in place, but `go list` must not update its
+    // go.work.sum. Vendor mode never does.
+    let sum_overlay = if staging.is_none() && !domain.gowork_path.is_empty() && !vendor {
+        match GoWorkSumOverlay::new(
+            project,
+            Path::new(&command_gowork),
+            &domain.gowork_path,
+            &selected_cache,
+        ) {
+            Ok(overlay) => Some(overlay),
+            Err(error) => {
+                refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+                return failed_outcome("go.workspace_stage_failed", error, cancellation, limits);
+            }
+        }
+    } else {
+        None
+    };
     let list_invocation = GoInvocation {
         args: list_args,
         env: list_env,
+        selected_cache: selected_cache.clone(),
         stdout_limit: MAX_GO_LIST_STDOUT_BYTES,
         description: "Go package discovery",
     };
-    let package_bytes = match runner.run_with_stderr(
-        executable,
-        &root,
-        discovery,
-        &list_invocation,
-        cancellation,
-    ) {
-        Ok(output) if go_list_stderr_is_benign(&output.stderr, &list_patterns) => output.stdout,
+    let run_list = |invocation: &GoInvocation| {
+        let run = |invocation: &GoInvocation| {
+            runner.run_with_stderr(executable, &root, discovery, invocation, cancellation)
+        };
+        match &sum_overlay {
+            Some(overlay) => overlay.run_list(invocation, cancellation, run),
+            None => run(invocation),
+        }
+    };
+    let package_bytes = match run_list(&list_invocation) {
+        Ok(output) if go_list_stderr_is_benign(&output.stderr, &list_patterns, vendor) => {
+            output.stdout
+        }
         Ok(output) => {
             refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
             // No canonical matches other acquisition failures and lets reconciliation clear stale profiles.
@@ -779,6 +899,17 @@ fn discover_domain_with_runner(
     if let Some(cache) = environment.settings.get("GOCACHE") {
         packages.retain(|package| !synthetic_testmain(package, &tested, Path::new(cache)));
     }
+    if staging.is_some()
+        && let Some(package) = package_outside_stage(&packages, effective_root, &environment)
+    {
+        refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+        return failed_outcome(
+            "go.outside_checkout",
+            format!("Go package {package:?} comes from a directory outside the checkout"),
+            cancellation,
+            limits,
+        );
+    }
     if project.host_external_context().is_some()
         && !rebase_and_verify_hosted_go_packages(
             project,
@@ -883,14 +1014,10 @@ fn discover_domain_with_runner(
         let mut cgo_invocation = list_invocation;
         set_env(&mut cgo_invocation.env, "CGO_ENABLED", OsStr::new("1"));
         cgo_invocation.description = "Go cgo surface discovery";
-        let cgo_bytes = match runner.run_with_stderr(
-            executable,
-            &root,
-            discovery,
-            &cgo_invocation,
-            cancellation,
-        ) {
-            Ok(output) if go_list_stderr_is_benign(&output.stderr, &list_patterns) => output.stdout,
+        let cgo_bytes = match run_list(&cgo_invocation) {
+            Ok(output) if go_list_stderr_is_benign(&output.stderr, &list_patterns, vendor) => {
+                output.stdout
+            }
             Ok(output) => {
                 refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
                 let message = String::from_utf8_lossy(&output.stderr);
@@ -945,6 +1072,18 @@ fn discover_domain_with_runner(
         if let Some(cache) = environment.settings.get("GOCACHE") {
             cgo_packages
                 .retain(|package| !synthetic_testmain(package, &cgo_tested, Path::new(cache)));
+        }
+        if staging.is_some()
+            && let Some(package) =
+                package_outside_stage(&cgo_packages, effective_root, &environment)
+        {
+            refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
+            return finish(failed_outcome(
+                "go.outside_checkout",
+                format!("Go package {package:?} comes from a directory outside the checkout"),
+                cancellation,
+                limits,
+            ));
         }
         if project.host_external_context().is_some()
             && !rebase_and_verify_hosted_go_packages(
@@ -1073,10 +1212,7 @@ fn build_curated_pack_evidence_outcome(
                 language: "go".to_owned(),
                 ecosystem: "go-module".to_owned(),
                 package: None,
-                module: Some(CatalogCoordinate {
-                    name: module.path.clone(),
-                    version: module_version(&module.version),
-                }),
+                module: Some(module_coordinate(&module)),
                 toolchain: Some(toolchain.clone()),
                 target: Some(target.clone()),
                 configuration: Some(configuration.clone()),
@@ -1208,10 +1344,15 @@ fn hardened_environment(config: &GoDependencyDiscoveryConfig) -> Vec<(OsString, 
 /// command's complete effective configuration under `env`, the hardened
 /// environment discovery runs `go list` in. [`GoEnvironment`] keeps all of it, and
 /// the build profile folds it (#11607).
-fn go_env_invocation(env: Vec<(OsString, OsString)>, description: &'static str) -> GoInvocation {
+fn go_env_invocation(
+    env: Vec<(OsString, OsString)>,
+    selected_cache: &Path,
+    description: &'static str,
+) -> GoInvocation {
     GoInvocation {
         args: ["env", "-json"].into_iter().map(OsString::from).collect(),
         env,
+        selected_cache: selected_cache.to_path_buf(),
         stdout_limit: MAX_GO_ENV_STDOUT_BYTES,
         description,
     }
@@ -1269,6 +1410,285 @@ impl GoWorkspaceStaging {
     fn root(&self) -> &Path {
         &self.root
     }
+}
+
+/// Keeps `go list` from writing `go.work.sum` in a live checkout (#22625).
+///
+/// In workspace mode the Go command records missing checksums in the
+/// `go.work.sum` beside `GOWORK`, even under `-mod=readonly`. This hides that
+/// one file behind Go's `-overlay`, so Go reads a private copy and, when
+/// checksums are missing, stops before writing. Everything else is still read
+/// from the checkout, so Go's answer is the one a plain run gives.
+///
+/// The private files are in the selected Go build cache, which is known to be
+/// writable and outside the workspace; TMPDIR may name a directory inside it.
+struct GoWorkSumOverlay<'a> {
+    project: &'a dyn Project,
+    gowork_path: &'a str,
+    live_workfile: PathBuf,
+    // Holds the overlay description and the private go.work and go.work.sum.
+    directory: tempfile::TempDir,
+    has_sums: std::cell::Cell<bool>,
+}
+
+impl<'a> GoWorkSumOverlay<'a> {
+    /// The line with which Go refuses to update an overlaid `go.work.sum`.
+    const SUMS_NEEDED: &'static str =
+        "go: updates to go.sum needed, but go.sum is part of the overlay specified with -overlay";
+
+    fn new(
+        project: &'a dyn Project,
+        live_workfile: &Path,
+        gowork_path: &'a str,
+        selected_cache: &Path,
+    ) -> Result<Self, String> {
+        let sums = read_go_work_input(
+            project,
+            &Path::new(gowork_path).with_file_name("go.work.sum"),
+        )?;
+        let directory = tempfile::Builder::new()
+            .prefix("bifrost-go-work-")
+            .tempdir_in(selected_cache)
+            .map_err(|error| format!("cannot create a private Go workfile directory: {error}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| {
+                    format!("cannot restrict the private Go workfile directory: {error}")
+                })?;
+        }
+        let overlay = Self {
+            project,
+            gowork_path,
+            live_workfile: live_workfile.to_path_buf(),
+            directory,
+            has_sums: std::cell::Cell::new(false),
+        };
+        if let Some(sums) = sums {
+            overlay.write("go.work.sum", &sums)?;
+            overlay.has_sums.set(true);
+        }
+        overlay.describe()?;
+        Ok(overlay)
+    }
+
+    fn write(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        std::fs::write(self.directory.path().join(name), bytes)
+            .map_err(|error| format!("cannot write the private {name}: {error}"))
+    }
+
+    /// Write the overlay description. An empty replacement tells Go that the
+    /// file does not exist.
+    fn describe(&self) -> Result<(), String> {
+        let utf8 = |path: PathBuf| {
+            path.into_os_string()
+                .into_string()
+                .map_err(|path| format!("a Go overlay cannot name the non-UTF-8 path {path:?}"))
+        };
+        // Go names the checksum file by appending to GOWORK.
+        let mut live_sums = self.live_workfile.clone().into_os_string();
+        live_sums.push(".sum");
+        let private_sums = if self.has_sums.get() {
+            utf8(self.directory.path().join("go.work.sum"))?
+        } else {
+            String::new()
+        };
+        let description = serde_json::json!({
+            "Replace": { utf8(PathBuf::from(live_sums))?: private_sums }
+        });
+        self.write("overlay.json", description.to_string().as_bytes())
+    }
+
+    /// Run one `go list` against the checkout without letting it write there.
+    /// Checksums Go had to compute stay available to later invocations.
+    fn run_list(
+        &self,
+        invocation: &GoInvocation,
+        cancellation: Option<&CancellationToken>,
+        run: impl Fn(&GoInvocation) -> Result<GoCommandOutput, GoCommandError>,
+    ) -> Result<GoCommandOutput, GoCommandError> {
+        // What else a refused run printed, or None if Go did not refuse.
+        let refused = |result: &Result<GoCommandOutput, GoCommandError>| {
+            let Err(GoCommandError::ExitedNonZero { stderr, .. }) = result else {
+                return None;
+            };
+            let is_refusal = |line: &&[u8]| line.trim_ascii_end() == Self::SUMS_NEEDED.as_bytes();
+            let (refusal, rest): (Vec<_>, Vec<_>) = stderr
+                .split_inclusive(|byte| *byte == b'\n')
+                .partition(is_refusal);
+            (!refusal.is_empty()).then(|| rest.concat())
+        };
+        let failure = |message: String| GoCommandError::ProcessFailure { message };
+        let check_cancelled = || {
+            if cancellation.is_some_and(CancellationToken::is_cancelled) {
+                return Err(failure("Go checksum preparation was cancelled".to_owned()));
+            }
+            Ok(())
+        };
+        assert_eq!(
+            invocation.args.first().map(OsString::as_os_str),
+            Some(OsStr::new("list"))
+        );
+        let mut protected = invocation.clone();
+        // A command-line flag also takes precedence over GOFLAGS.
+        let mut flag = OsString::from("-overlay=");
+        flag.push(self.directory.path().join("overlay.json"));
+        protected.args.insert(1, flag);
+        let result = run(&protected);
+        let Some(mut stderr) = refused(&result) else {
+            return result;
+        };
+
+        // Let Go write the missing checksums beside a private workfile. That
+        // run prints private paths, so its own answer is never used.
+        check_cancelled()?;
+        self.stage_workfile(cancellation).map_err(failure)?;
+        let mut compute = invocation.clone();
+        set_env(
+            &mut compute.env,
+            "GOWORK",
+            self.directory.path().join("go.work").as_os_str(),
+        );
+        if let Err(GoCommandError::ProcessFailure { .. }) = run(&compute) {
+            check_cancelled()?;
+            return Err(failure(
+                "Go could not compute the checksums missing from go.work.sum".to_owned(),
+            ));
+        }
+        check_cancelled()?;
+        let result = run(&protected);
+        if refused(&result).is_some() {
+            // Repeating cannot help, and no recorded file explains the failure.
+            return Err(failure(Self::SUMS_NEEDED.to_owned()));
+        }
+        // Go warns about a checksum of an unknown type only while it is adding
+        // one it knows. The caller must see that warning to refuse the answer.
+        result.map(|output| {
+            stderr.extend(output.stderr);
+            GoCommandOutput { stderr, ..output }
+        })
+    }
+
+    /// Write the private workfile, and a checksum file for Go to complete.
+    fn stage_workfile(&self, cancellation: Option<&CancellationToken>) -> Result<(), String> {
+        let bytes = read_go_work_input(self.project, Path::new(self.gowork_path))?
+            .ok_or("go.work is no longer available")?;
+        let source = std::str::from_utf8(&bytes).map_err(|_| "go.work is not valid UTF-8")?;
+        let work_dir = self
+            .live_workfile
+            .parent()
+            .expect("a workfile path has a parent");
+        let source = rewrite_go_work_paths(source, work_dir, cancellation)?;
+        self.write("go.work", source.as_bytes())?;
+        if !self.has_sums.get() {
+            self.write("go.work.sum", b"")?;
+            self.has_sums.set(true);
+            self.describe()?;
+        }
+        Ok(())
+    }
+}
+
+/// Read `go.work` or `go.work.sum` through the project. `None` means the file
+/// does not exist; anything else that is not a readable file, or is larger than
+/// Go metadata may be, is an error.
+fn read_go_work_input(project: &dyn Project, rel: &Path) -> Result<Option<Vec<u8>>, String> {
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    match project.lookup_literal(rel) {
+        (_, WorkspacePathKind::Absent) => Ok(None),
+        (Some(file), WorkspacePathKind::File) => project
+            .read_file_snapshot_limited(&file, MAX_GO_METADATA_BYTES as usize)
+            .map_err(|error| format!("cannot read {}: {error}", rel.display()))?
+            .map(|snapshot| Some(snapshot.into_bytes()))
+            .ok_or_else(|| format!("{} exceeds {MAX_GO_METADATA_BYTES} bytes", rel.display())),
+        (_, kind) => Err(format!(
+            "{} is not a readable file: {kind:?}",
+            rel.display()
+        )),
+    }
+}
+
+/// Make the relative `use` and local `replace` paths of a `go.work` absolute,
+/// leaving every other byte as written.
+///
+/// `use` paths are normalized. A local `replace` path keeps its relative
+/// spelling after the workfile's directory: Go resolves the directory after
+/// cleaning it, but compares replacement paths as written when checking for
+/// one directory used by two module paths. Normalizing `./local` to the same
+/// text as a `go.mod` replacement would reject a workspace the live run
+/// accepts (#22640).
+fn rewrite_go_work_paths(
+    source: &str,
+    work_dir: &Path,
+    cancellation: Option<&CancellationToken>,
+) -> Result<String, String> {
+    use brokk_bifrost_go::build_files::BuildFileIssueKind;
+    let document = parse_go_work(source, &BuildFileLimits::default(), || {
+        cancellation.is_some_and(CancellationToken::is_cancelled)
+    });
+    // Go judges a line this parser does not accept; it stays as written.
+    if let Some(issue) = document.issues.iter().find(|issue| {
+        matches!(
+            issue.kind,
+            BuildFileIssueKind::Cancelled
+                | BuildFileIssueKind::ByteLimit
+                | BuildFileIssueKind::TokenLimit
+                | BuildFileIssueKind::EntryLimit
+        )
+    }) {
+        return Err(format!("go.work was not read completely: {:?}", issue.kind));
+    }
+    let work_dir = work_dir.to_path_buf().normalize().into_os_string();
+    let mut rewritten = String::with_capacity(source.len());
+    let mut copied = 0;
+    for entry in &document.entries {
+        let (atom, replacement) = match &entry.directive {
+            GoDirective::Use(atom) => (atom, false),
+            GoDirective::Replace {
+                source: atom,
+                local: true,
+                ..
+            } => (atom, true),
+            _ => continue,
+        };
+        if Path::new(&atom.value).is_absolute() {
+            continue;
+        }
+        debug_assert!(copied <= atom.range.start, "directives are in source order");
+        rewritten.push_str(&source[copied..atom.range.start]);
+        // Go cleans a relative path when it joins it to the workfile's
+        // directory, but uses an absolute path as written. The join is textual:
+        // on Windows `/local` and `C:dir` stay below the directory, where
+        // `Path::join` would leave it.
+        let mut path = work_dir.to_string_lossy().into_owned();
+        path.push_str(std::path::MAIN_SEPARATOR_STR);
+        path.push_str(&atom.value);
+        if replacement {
+            push_go_quoted_path(&mut rewritten, Path::new(&path));
+        } else {
+            push_go_quoted_path(&mut rewritten, &PathBuf::from(path).normalize());
+        }
+        copied = atom.range.end;
+    }
+    rewritten.push_str(&source[copied..]);
+    Ok(rewritten)
+}
+
+/// Append `path` as an interpreted Go string literal, the only quoting
+/// `go.work` accepts.
+fn push_go_quoted_path(output: &mut String, path: &Path) {
+    output.push('"');
+    for character in path.to_string_lossy().chars() {
+        match character {
+            '"' | '\\' => output.extend(['\\', character]),
+            character if character.is_ascii_control() => {
+                output.push_str(&format!("\\x{:02x}", u32::from(character)));
+            }
+            character => output.push(character),
+        }
+    }
+    output.push('"');
 }
 
 #[cfg(test)]
@@ -1456,7 +1876,7 @@ fn stage_tree_go_inputs(
 /// Whether one project file is an input the Go command reads from the
 /// workspace: module and workspace manifests, Go sources, cgo and assembly
 /// companions, and the whole `vendor` tree (its packages can embed files).
-fn is_staged_go_workspace_input(rel: &Path) -> bool {
+pub(super) fn is_staged_go_workspace_input(rel: &Path) -> bool {
     if is_go_workspace_input(rel)
         || matches!(
             rel.file_name().and_then(OsStr::to_str),
@@ -2790,10 +3210,7 @@ fn build_outcome(
         }
         let packages_json = serde_json::to_string(&group.packages)
             .expect("discovered Go package metadata is serializable");
-        let module_coordinate = group.module.as_ref().map(|module| CatalogCoordinate {
-            name: module.path.clone(),
-            version: module_version(&module.version),
-        });
+        let module_coordinate = group.module.as_ref().map(module_coordinate);
         let mut provenance = vec![
             DependencyProvenance {
                 key: "go.packages".to_owned(),
@@ -3046,6 +3463,24 @@ fn module_provenance(module: &GoModule) -> Vec<DependencyProvenance> {
     provenance
 }
 
+/// The activation coordinate of a module that `go list` selected. Imports name
+/// the original path, but the build compiles the replacement: another version
+/// of the same module is that version, and a fork or a local directory is no
+/// known version of it (#21446).
+fn module_coordinate(module: &GoModule) -> CatalogCoordinate {
+    let version = match &module.replace {
+        None => module_version(&module.version),
+        Some(replacement) if replacement.path == module.path => {
+            module_version(&replacement.version)
+        }
+        Some(_) => None,
+    };
+    CatalogCoordinate {
+        name: module.path.clone(),
+        version,
+    }
+}
+
 fn module_version(raw: &str) -> Option<Version> {
     Version::parse(raw.strip_prefix('v').unwrap_or(raw)).ok()
 }
@@ -3263,6 +3698,34 @@ fn error_diagnostic_with_basis(
     }
 }
 
+/// Report that `dependency` activates no version-gated model because a
+/// `replace` builds source that is not a known version of its module.
+///
+/// The basis is recorded: the message depends only on the `go list` answer and
+/// on workspace files read through the project, and a failed or unverifiable
+/// read of either refuses carry where it happens.
+fn push_module_replaced(
+    outcome: &mut DependencyDiscoveryOutcome,
+    limits: &DependencyPackLimits,
+    dependency_id: String,
+    module: &str,
+    replacement: &str,
+) {
+    push_bounded_diagnostic(
+        outcome,
+        limits,
+        DependencyPackDiagnostic::recorded_reads(DependencyPackDiagnosticFields {
+            severity: DependencyPackDiagnosticSeverity::Warning,
+            code: "go.module_replaced".to_owned(),
+            dependency_id: Some(dependency_id),
+            location: None,
+            message: format!(
+                "Go module {module} is replaced by {replacement}; it has no single known version, so version-gated models do not activate for it"
+            ),
+        }),
+    );
+}
+
 fn failed_outcome(
     code: &str,
     message: String,
@@ -3326,10 +3789,14 @@ pub(crate) fn push_bounded_diagnostic(
 /// files-only acquisition publishes such a module as a complete `locked` row
 /// only when the listing is consistent with its `go.mod` (#9047). That is
 /// exact activation evidence without a Go toolchain or module cache. Bare
-/// `go.mod` requirements, checksums, unvalidated listings and replaced modules
-/// name no selected version, so they activate nothing: their activation stays
-/// with `go list`, which reports the selected graph. A limit that may have
-/// omitted rows is reported, not dropped.
+/// `go.mod` requirements, checksums and unvalidated listings name no selected
+/// version, so they activate nothing: their activation stays with `go list`,
+/// which reports the selected graph. An unvalidated listing (#21886) and a
+/// limit that may have omitted rows are reported, not dropped.
+///
+/// Activation is workspace-wide, so a `replace` in any module can contradict
+/// the version another module selects. [`withhold_replaced_versions`] settles
+/// that from the declarations themselves, which need no validated listing.
 pub(crate) fn append_vendor_activation_rows(
     outcome: &mut DependencyDiscoveryOutcome,
     config: &GoAnalyzerConfig,
@@ -3344,6 +3811,10 @@ pub(crate) fn append_vendor_activation_rows(
     {
         return;
     }
+    // A `go list` that answered checked the root's vendor listing and applied
+    // the root's replacements, so it stands for the root's build files. One
+    // that failed selects nothing.
+    let root_listed = !outcome.dependencies.is_empty();
     let evidence_limits = DependencyFileEvidenceLimits::default();
     let listing = match project.all_files_with_omissions() {
         Ok(listing) => listing,
@@ -3363,7 +3834,9 @@ pub(crate) fn append_vendor_activation_rows(
         |_| true,
         |path| {
             brokk_bifrost_go::packages::go_vendor_root(path).is_some()
-                || path.file_name().is_some_and(|name| name == "go.mod")
+                || path
+                    .file_name()
+                    .is_some_and(|name| name == "go.mod" || name == "go.work")
         },
     );
     for omission in &omissions {
@@ -3393,7 +3866,7 @@ pub(crate) fn append_vendor_activation_rows(
             || file
                 .rel_path()
                 .file_name()
-                .is_some_and(|name| name == "go.mod")
+                .is_some_and(|name| name == "go.mod" || name == "go.work")
     }) {
         match project.read_source_snapshot_limited(file, evidence_limits.max_file_bytes) {
             Ok(Some(snapshot)) => snapshots.push((file.rel_path().to_path_buf(), snapshot)),
@@ -3466,6 +3939,37 @@ pub(crate) fn append_vendor_activation_rows(
             );
         }
     }
+    let mut unvalidated_listings = HashSet::new();
+    for gap in &evidence.gaps {
+        let Some(vendor) = brokk_bifrost_go::packages::go_vendor_root(&gap.build_file) else {
+            continue;
+        };
+        let module_directory = vendor.parent().expect("a vendor tree has a parent");
+        if gap.kind != DependencyEvidenceGapKind::Unresolved
+            || root_listed && module_directory.as_os_str().is_empty()
+            || brokk_bifrost_go::package_discovery::go_tool_ignores_directory(module_directory)
+        {
+            continue;
+        }
+        unvalidated_listings.insert(module_directory.to_path_buf());
+        outcome.complete = false;
+        // The listing and its declarations are recorded project reads.
+        push_bounded_diagnostic(
+            outcome,
+            limits,
+            error_diagnostic_with_basis(
+                "go.vendor_unvalidated",
+                None,
+                format!(
+                    "{}: {}; vendored module activation may omit modules",
+                    gap.build_file.to_string_lossy().replace('\\', "/"),
+                    gap.message
+                ),
+                limits,
+                true,
+            ),
+        );
+    }
     if !unread_build_file
         && let Some(floor) = declared_toolchain_floor(outcome, &snapshots, &evidence)
     {
@@ -3481,40 +3985,49 @@ pub(crate) fn append_vendor_activation_rows(
         .dependencies
         .iter()
         .filter_map(|dependency| Some(dependency.evidence.module.as_ref()?.name.clone()))
-        .collect::<std::collections::HashSet<_>>();
-    for row in evidence.rows {
+        .collect::<HashSet<_>>();
+    for row in &evidence.rows {
         if row.ecosystem != super::build_evidence::GO_MODULE_ECOSYSTEM
             || row.kind != DependencyEvidenceKind::Locked
             || !row.complete
-            || row.source.as_deref() != Some(format!("module:{}", row.package).as_str())
-            || named.contains(&row.package)
         {
             continue;
         }
-        let version = row
-            .exact_version
-            .as_deref()
-            .expect("locked rows name a version");
+        // Imports name the original module of a replacement.
+        let replacement = super::build_evidence::row_replacement(row);
+        let (module, version) = match &replacement {
+            Some(replacement) => (replacement.module, replacement.version),
+            None => (row.package.as_str(), row.exact_version.as_deref()),
+        };
+        if named.contains(module) {
+            continue;
+        }
         let mut provenance = vec![
             DependencyProvenance {
                 key: "module.path".to_owned(),
-                value: row.package.clone(),
+                value: module.to_owned(),
             },
             DependencyProvenance {
                 key: "module.version".to_owned(),
-                value: version.to_owned(),
+                value: version.unwrap_or_default().to_owned(),
             },
             DependencyProvenance {
                 key: "go.vendor_listing".to_owned(),
                 value: row.build_file.to_string_lossy().replace('\\', "/"),
             },
         ];
+        if let Some(replacement) = &replacement {
+            provenance.push(DependencyProvenance {
+                key: "module.replacement".to_owned(),
+                value: replacement.source.to_owned(),
+            });
+        }
         provenance.sort_by(|left, right| left.key.cmp(&right.key));
         outcome.dependencies.push(ResolvedDependency {
             id: format!(
-                "go:vendored:{}:{}@{version}",
+                "go:vendored:{}:{module}@{}",
                 row.build_file.to_string_lossy().replace('\\', "/"),
-                row.package
+                version.unwrap_or("replaced"),
             ),
             evidence: SemanticModelActivationEvidence {
                 authored_block: None,
@@ -3522,8 +4035,8 @@ pub(crate) fn append_vendor_activation_rows(
                 ecosystem: super::build_evidence::GO_MODULE_ECOSYSTEM.to_owned(),
                 package: None,
                 module: Some(CatalogCoordinate {
-                    name: row.package.clone(),
-                    version: module_version(version),
+                    name: module.to_owned(),
+                    version: version.and_then(module_version),
                 }),
                 toolchain: None,
                 target: None,
@@ -3537,6 +4050,116 @@ pub(crate) fn append_vendor_activation_rows(
             declared_by: row.declared_by.clone(),
         });
         outcome.profile.dependencies_resolved += 1;
+    }
+    withhold_replaced_versions(
+        outcome,
+        &evidence.rows,
+        root_listed,
+        &unvalidated_listings,
+        limits,
+    );
+}
+
+/// Withdraw the version of every activated module that some build in the
+/// workspace replaces with different source, and report every module whose
+/// replacement leaves it without a version (#21446).
+///
+/// Models activate for the whole workspace, so a version claimed by one module
+/// would also select the model for a sibling that builds a fork, a directory or
+/// another version. A `replace` directive is enough to withdraw the claim: it
+/// needs no validated listing, so a stale `vendor/modules.txt` cannot hide it
+/// (#21886). Two sources outrank the directives, because they show which
+/// replacements the build applied: `go list` for the root's build files, and a
+/// validated listing for its own `go.mod`.
+fn withhold_replaced_versions(
+    outcome: &mut DependencyDiscoveryOutcome,
+    rows: &[brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidence],
+    root_listed: bool,
+    unvalidated_listings: &HashSet<PathBuf>,
+    limits: &DependencyPackLimits,
+) {
+    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidenceKind;
+    let vendored_directory =
+        |row: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyEvidence| {
+            brokk_bifrost_go::packages::go_vendor_root(&row.build_file).map(|vendor| {
+                vendor
+                    .parent()
+                    .expect("a vendor tree has a parent")
+                    .to_path_buf()
+            })
+        };
+    let validated = rows
+        .iter()
+        .filter_map(vendored_directory)
+        .filter(|directory| !unvalidated_listings.contains(directory))
+        .collect::<HashSet<_>>();
+    let mut replacements = HashMap::<_, Vec<_>>::new();
+    for row in rows {
+        let Some(replacement) = super::build_evidence::row_replacement(row) else {
+            continue;
+        };
+        let listing = vendored_directory(row);
+        let directory = listing.as_deref().unwrap_or_else(|| {
+            row.build_file
+                .parent()
+                .expect("a build file path has a parent")
+        });
+        let superseded_by_go_list = root_listed && directory.as_os_str().is_empty();
+        // A module's listing does not answer for a go.work beside it.
+        let superseded_by_listing = validated.contains(directory)
+            && row.kind != DependencyEvidenceKind::Locked
+            && row.build_file.file_name() != Some(OsStr::new("go.work"));
+        if superseded_by_go_list
+            || superseded_by_listing
+            || brokk_bifrost_go::package_discovery::go_tool_ignores_directory(directory)
+        {
+            continue;
+        }
+        replacements
+            .entry(replacement.module)
+            .or_default()
+            .push((replacement, row.build_file.as_path()));
+    }
+    let mut replaced = Vec::new();
+    for dependency in &mut outcome.dependencies {
+        let Some(module) = &mut dependency.evidence.module else {
+            continue;
+        };
+        let conflict = replacements
+            .get(module.name.as_str())
+            .into_iter()
+            .flatten()
+            .find(|(replacement, _)| {
+                replacement.version.and_then(module_version) != module.version
+            });
+        let source = if module.version.is_some()
+            && let Some((replacement, build_file)) = conflict
+        {
+            module.version = None;
+            let mut source = replacement.source.to_owned();
+            if let Some(version) = replacement.version {
+                source.push('@');
+                source.push_str(version);
+            }
+            Some(format!(
+                "{source} in {}",
+                build_file.to_string_lossy().replace('\\', "/")
+            ))
+        } else if module.version.is_none() {
+            dependency
+                .provenance
+                .iter()
+                .find(|fact| fact.key == "module.replacement")
+                .map(|fact| fact.value.clone())
+        } else {
+            None
+        };
+        if let Some(source) = source {
+            replaced.push((dependency.id.clone(), module.name.clone(), source));
+        }
+    }
+    for (id, module, source) in replaced {
+        push_module_replaced(outcome, limits, id, &module, &source);
     }
 }
 
@@ -3604,6 +4227,159 @@ fn cancelled_outcome() -> DependencyDiscoveryOutcome {
     DependencyDiscoveryOutcome::cancelled_with_message("Go dependency discovery was cancelled")
 }
 
+/// Refuse a domain of a staged project whose build files name an existing
+/// directory outside the private copy: `go list` may read that part of the
+/// host and report it as repository content (#14588).
+///
+/// Naming the directory is enough. Which targets the tool reads depends on its
+/// module selection, and it can read the `go.mod` of a target, or look for a
+/// missing import there, without reporting any package from it.
+///
+/// Targets resolve beneath `stage`, where the tool runs. An absent one is left
+/// to the tool, which reports it. Its absence is recorded, so an answer is not
+/// reused once the directory exists.
+fn check_staged_local_paths(
+    stage: &Path,
+    domain: &brokk_bifrost_go::package_discovery::GoDiscoveryDomain,
+) -> Result<(), (&'static str, String)> {
+    let unverified = |message: String| ("go.build_file_unverified", message);
+    // Targets are normalized, and on Windows the canonical stage is not.
+    let stage = &stage.to_path_buf().normalize();
+    let named_by = |rel: &Path| {
+        // One byte past the parser's limit is enough for it to refuse the file.
+        let limit = brokk_bifrost_go::build_files::BuildFileLimits::default().max_bytes as u64 + 1;
+        let mut bytes = Vec::new();
+        std::fs::File::open(stage.join(rel))
+            .and_then(|file| file.take(limit).read_to_end(&mut bytes))
+            .map_err(|error| unverified(format!("cannot read Go build file {rel:?}: {error}")))?;
+        // A replacement character in a path is refused below.
+        brokk_bifrost_go::package_discovery::go_file_local_path_directives(
+            stage,
+            rel,
+            &String::from_utf8_lossy(&bytes),
+        )
+        .map_err(unverified)
+    };
+    // Only this domain's own files are read, however many the repository has.
+    let directives = if domain.gowork_path.is_empty() {
+        let manifest = Path::new(&domain.directory).join("go.mod");
+        // Only the root domain can lack a go.mod, and then no build file of
+        // the repository applies.
+        if !stage.join(&manifest).is_file() {
+            return Ok(());
+        }
+        named_by(&manifest)?
+    } else {
+        let mut directives = named_by(Path::new(&domain.gowork_path))?;
+        let mut manifests = domain
+            .modules
+            .iter()
+            .map(|(directory, _)| Path::new(directory).join("go.mod"))
+            .collect::<BTreeSet<_>>();
+        // A `use` member with a go.work of its own is in another domain, but
+        // the tool reads its go.mod for this one too.
+        manifests.extend(
+            directives
+                .iter()
+                .filter(|named| named.directive == "use")
+                .filter_map(|member| member.target.strip_prefix(stage).ok())
+                .map(|directory| directory.join("go.mod"))
+                .filter(|manifest| stage.join(manifest).is_file()),
+        );
+        for manifest in manifests {
+            directives.extend(named_by(&manifest)?);
+        }
+        directives
+    };
+    for directive in directives {
+        if directive.written.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(unverified(format!(
+                "{} in {:?} names a path that is not UTF-8",
+                directive.directive, directive.file
+            )));
+        }
+        if directive.target.starts_with(stage) {
+            continue;
+        }
+        // Go cleans `..` out of the path of a go.mod that it opens, but looks for
+        // an absolute replacement directory exactly as written. After a link,
+        // the two can be different directories.
+        let written = PathBuf::from(&directive.written);
+        let as_written = (written.is_absolute() && written != directive.target).then_some(written);
+        for path in std::iter::once(directive.target).chain(as_written) {
+            match std::fs::metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
+                        absolute_path: path,
+                    });
+                }
+                _ => {
+                    return Err((
+                        "go.outside_checkout",
+                        format!(
+                            "{} {:?} in {:?} names a directory outside the checkout",
+                            directive.directive, directive.written, directive.file
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The first package of a staged run that comes from outside the private copy
+/// and outside the Go installation and its caches. A module directory may be
+/// absent, because the tool also names a missing replacement.
+///
+/// This backs up [`check_staged_local_paths`], which runs before the tool. It
+/// sees only what the tool reports, not everything that the tool read.
+fn package_outside_stage<'a>(
+    packages: &'a [GoPackage],
+    stage: &Path,
+    environment: &GoEnvironment,
+) -> Option<&'a str> {
+    // A distribution may install GOROOT/src as a link to another directory.
+    let host_roots = [
+        environment.goroot.clone(),
+        environment.goroot.join("src"),
+        environment.gomodcache.clone(),
+        environment
+            .settings
+            .get("GOCACHE")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+    ]
+    .iter()
+    .filter_map(|root| root.canonicalize().ok())
+    .collect::<Vec<_>>();
+    let mut checked = HashSet::new();
+    let mut is_outside = |path: &'a Path, may_be_absent: bool| {
+        if path.as_os_str().is_empty()
+            || strip_source_root(path, stage).is_some()
+            || !checked.insert((path, may_be_absent))
+        {
+            return false;
+        }
+        match path.canonicalize() {
+            Ok(path) => !host_roots.iter().any(|root| path.starts_with(root)),
+            Err(error) => !(may_be_absent && error.kind() == std::io::ErrorKind::NotFound),
+        }
+    };
+    packages
+        .iter()
+        .find(|package| {
+            let module = package.module.as_ref();
+            let replacement = module.and_then(|module| module.replace.as_deref());
+            is_outside(&package.dir, false)
+                || module
+                    .into_iter()
+                    .chain(replacement)
+                    .any(|module| is_outside(&module.dir, true) || is_outside(&module.go_mod, true))
+        })
+        .map(|package| package.import_path.as_str())
+}
+
 /// Environment observation precedes the reconciliation-only rerun decision.
 pub(crate) fn domain_environment(
     config: &GoAnalyzerConfig,
@@ -3664,7 +4440,7 @@ pub(crate) fn domain_environment(
         }
     };
     let root = effective_root.join(&domain.directory);
-    let env_invocation = go_env_invocation(env, "Go domain environment discovery");
+    let env_invocation = go_env_invocation(env, &selected_cache, "Go domain environment discovery");
     let bytes = match SystemGoCommandRunner.run(
         executable,
         &root,
@@ -3819,8 +4595,8 @@ enum GoToolchainVerificationMode {
     /// shim file itself (`shim_identity` or a `File` receipt when <= 4 MiB),
     /// the underlying `GOROOT/bin/go` binary, and live `go env -json` output.
     Shim {
-        cwd: PathBuf,
-        env: Vec<(OsString, OsString)>,
+        root: PathBuf,
+        env_invocation: GoInvocation,
         timeout: Duration,
         environment_digest: StableDigest,
         shim_identity: Option<FileIdentity>,
@@ -3851,8 +4627,8 @@ impl ExternalObservation for GoToolchainObservation {
                     == Some(exe_identity)
             }
             GoToolchainVerificationMode::Shim {
-                cwd,
-                env,
+                root,
+                env_invocation,
                 timeout,
                 environment_digest,
                 shim_identity,
@@ -3876,21 +4652,10 @@ impl ExternalObservation for GoToolchainObservation {
                 {
                     return false;
                 }
-                let Ok(output) = run_bounded_process(
-                    &BoundedProcessRequest {
-                        program: self.resolved_exe.as_os_str().to_os_string(),
-                        args: vec![OsString::from("env"), OsString::from("-json")],
-                        cwd: cwd.clone(),
-                        clear_env: true,
-                        env: env.clone(),
-                        stdin: None,
-                        timeout: *timeout,
-                        stdout_limit: MAX_GO_ENV_STDOUT_BYTES,
-                        stderr_limit: MAX_GO_STDERR_BYTES,
-                        description: "Go toolchain observation verification".to_owned(),
-                    },
-                    || false,
-                ) else {
+                let Ok(output) =
+                    go_process_request(&self.resolved_exe, root, *timeout, env_invocation)
+                        .and_then(|request| run_bounded_process(&request, || false))
+                else {
                     return false;
                 };
                 if !output.status.success() {
@@ -4069,7 +4834,7 @@ fn record_workspace_file_or_absent(project: &dyn Project, abs_path: &Path) -> bo
 
 fn record_go_toolchain_observation(
     found: &FoundHostTool,
-    cwd: &Path,
+    root: &Path,
     gowork: &OsStr,
     env_invocation: &GoInvocation,
     config: &GoDependencyDiscoveryConfig,
@@ -4160,8 +4925,8 @@ fn record_go_toolchain_observation(
         (
             b"shim".as_slice(),
             GoToolchainVerificationMode::Shim {
-                cwd: cwd.to_path_buf(),
-                env: env_invocation.env.clone(),
+                root: root.to_path_buf(),
+                env_invocation: env_invocation.clone(),
                 timeout: config.timeout.min(Duration::from_secs(5)),
                 environment_digest,
                 shim_identity,
@@ -4176,7 +4941,7 @@ fn record_go_toolchain_observation(
         "canonical_exe",
         canonical_exe.as_os_str().as_encoded_bytes(),
     );
-    hash.field("cwd", cwd.as_os_str().as_encoded_bytes());
+    hash.field("cwd", root.as_os_str().as_encoded_bytes());
     hash.field("gowork", gowork.as_encoded_bytes());
     hash.field("environment_digest", environment_digest.as_bytes());
     hash.field("mode", mode_tag);
@@ -4763,8 +5528,8 @@ fn record_failed_or_incomplete_list_receipts(
             if doc.issues.iter().all(|issue| {
                 issue.kind == brokk_bifrost_go::build_files::BuildFileIssueKind::Malformed
             }) {
-                if let Some(message) = list_failure_message
-                    && !message.contains("errors parsing go.work")
+                if list_failure_message
+                    .is_none_or(|message| !message.contains("errors parsing go.work"))
                 {
                     refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
                     return false;
@@ -4844,10 +5609,10 @@ fn record_failed_or_incomplete_list_receipts(
             if doc.issues.iter().all(|issue| {
                 issue.kind == brokk_bifrost_go::build_files::BuildFileIssueKind::Malformed
             }) {
-                if let Some(message) = list_failure_message
-                    && !message.contains("errors parsing go.mod")
-                    && !message.contains("missing module declaration")
-                {
+                if list_failure_message.is_none_or(|message| {
+                    !message.contains("errors parsing go.mod")
+                        && !message.contains("missing module declaration")
+                }) {
                     refuse_with(UnverifiableDiscoveryRead::ProcessOutput);
                     return false;
                 }
@@ -5226,7 +5991,8 @@ mod tests {
             assert_eq!(!omissions.is_empty(), expected, "{reason:?}: {path}");
         }
     }
-    #[cfg(unix)]
+    // APFS refuses a file name that is not valid UTF-8, so macOS cannot build this fixture.
+    #[cfg(target_os = "linux")]
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#20912: admitted non-UTF-8 Go files were mistaken for omitted inputs"
@@ -5464,6 +6230,280 @@ mod tests {
     #[hardwon("#19895: vendor evidence diagnostic remains visible with budget")]
     fn vendor_large_diagnostic_limit() {
         vendor_limit_case(10, false);
+    }
+
+    /// Each activated Go module as `name@version`, or `name@-` without one.
+    fn activated_modules(outcome: &DependencyDiscoveryOutcome) -> Vec<String> {
+        outcome
+            .dependencies
+            .iter()
+            .filter_map(|dependency| dependency.evidence.module.as_ref())
+            .map(|module| {
+                let version = module.version.as_ref().map(ToString::to_string);
+                format!("{}@{}", module.name, version.as_deref().unwrap_or("-"))
+            })
+            .collect()
+    }
+
+    fn diagnostic_codes(outcome: &DependencyDiscoveryOutcome) -> Vec<&str> {
+        outcome
+            .diagnostics
+            .iter()
+            .map(|diagnostic| diagnostic.code.as_str())
+            .collect()
+    }
+
+    #[test]
+    #[hardwon(
+        "#21446: go list activation matched the require version and ignored an effective replace"
+    )]
+    fn go_list_replacement_selects_the_compiled_version() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("jwt.go"), "package jwt").unwrap();
+        for (version, replacement, expected) in [
+            ("v1.1.0", Some(("example.com/jwt", "v1.0.1")), "1.0.1"),
+            ("v1.0.1", Some(("example.com/jwt", "v1.1.0")), "1.1.0"),
+            ("v1.1.0", Some(("example.com/fork", "v1.1.0")), "-"),
+            ("v1.1.0", Some(("../jwt", "")), "-"),
+            ("v1.1.0", None, "1.1.0"),
+        ] {
+            for mode in [
+                GoDependencyDiscoveryMode::CuratedPackEvidence,
+                GoDependencyDiscoveryMode::FullProduction,
+            ] {
+                let mut module = serde_json::json!({
+                    "Path": "example.com/jwt", "Version": version, "Dir": source
+                });
+                if let Some((path, version)) = replacement {
+                    module["Replace"] = serde_json::json!({
+                        "Path": path, "Version": version, "Dir": source
+                    });
+                }
+                let package = serde_json::json!({
+                    "ImportPath": "example.com/jwt", "Dir": source,
+                    "GoFiles": ["jwt.go"], "Module": module
+                });
+                let runner = FakeRunner::with_outputs([
+                    environment(temporary.path()),
+                    package.to_string().into_bytes(),
+                ]);
+                let mut config = config();
+                config.dependency_discovery.mode = mode;
+                let project = TestProject::new(temporary.path(), Language::Go);
+                let limits = DependencyPackLimits::default();
+                let mut outcome = resolve_with_runner(&config, &project, &limits, None, &runner);
+                append_vendor_activation_rows(&mut outcome, &config, &project, &limits, None);
+                let case = format!("{version} => {replacement:?} in {mode:?}: {outcome:#?}");
+                assert_eq!(
+                    activated_modules(&outcome),
+                    [format!("example.com/jwt@{expected}")],
+                    "{case}"
+                );
+                assert!(outcome.complete, "{case}");
+                let withheld: &[&str] = if expected == "-" {
+                    &["go.module_replaced"]
+                } else {
+                    &[]
+                };
+                assert_eq!(diagnostic_codes(&outcome), withheld, "{case}");
+            }
+        }
+    }
+
+    /// Run vendor activation over `files`, after a `go list` that selected
+    /// `listed` for the root module.
+    fn vendor_case(files: &[(&str, &str)], listed: Option<&str>) -> DependencyDiscoveryOutcome {
+        let root = tempfile::tempdir().unwrap();
+        for (path, source) in files {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, source).unwrap();
+        }
+        let project = TestProject::new(root.path(), Language::Go);
+        let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
+        if let Some(version) = listed {
+            outcome.dependencies.push(ResolvedDependency {
+                id: "listed".to_owned(),
+                evidence: SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "go".to_owned(),
+                    ecosystem: "go-module".to_owned(),
+                    package: None,
+                    module: Some(CatalogCoordinate {
+                        name: "example.com/jwt".to_owned(),
+                        version: module_version(version),
+                    }),
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                },
+                provenance: Vec::new(),
+                artifacts: Vec::new(),
+                scope: DependencyScope::Unknown,
+                declared_by: None,
+            });
+        }
+        append_vendor_activation_rows(
+            &mut outcome,
+            &GoAnalyzerConfig::default(),
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+        );
+        outcome
+    }
+
+    #[test]
+    #[hardwon(
+        "#21446+#21886: a vendored replace activated the require version, and an unvalidated listing was dropped silently with its replacement"
+    )]
+    fn vendored_replacements_and_unvalidated_listings_never_claim_a_wrong_version() {
+        const REQUIRE: &str = "module example.com/app\ngo 1.22\nrequire example.com/jwt v1.1.0\n";
+        const LISTING: &str = "# example.com/jwt v1.1.0\n## explicit\nexample.com/jwt\n";
+        let require = |suffix: &str| format!("{REQUIRE}{suffix}\n");
+        let replaced = |target: &str| {
+            (
+                require(&format!("replace example.com/jwt => {target}")),
+                format!(
+                    "# example.com/jwt v1.1.0 => {target}\n## explicit\nexample.com/jwt\n# example.com/jwt => {target}\n"
+                ),
+            )
+        };
+        let check = |name: &str,
+                     files: &[(&str, &str)],
+                     listed: Option<&str>,
+                     modules: &[&str],
+                     codes: &[&str]| {
+            let outcome = vendor_case(files, listed);
+            assert_eq!(activated_modules(&outcome), modules, "{name}: {outcome:#?}");
+            assert_eq!(diagnostic_codes(&outcome), codes, "{name}: {outcome:#?}");
+            assert_eq!(
+                outcome.complete,
+                !codes.contains(&"go.vendor_unvalidated"),
+                "{name}: {outcome:#?}"
+            );
+        };
+        const WITHHELD: &[&str] = &["example.com/jwt@-"];
+        const REPLACED: &[&str] = &["go.module_replaced"];
+
+        // A validated root listing, without a Go toolchain.
+        for (target, modules, codes) in [
+            (
+                "example.com/jwt v1.0.1",
+                &["example.com/jwt@1.0.1"][..],
+                &[][..],
+            ),
+            ("example.com/jwt v1.2.0", &["example.com/jwt@1.2.0"], &[]),
+            ("example.com/fork v1.1.0", WITHHELD, REPLACED),
+            ("./jwt", WITHHELD, REPLACED),
+            ("C:/src/jwt", WITHHELD, REPLACED),
+        ] {
+            let (go_mod, listing) = replaced(target);
+            let files = [("go.mod", &*go_mod), ("vendor/modules.txt", &*listing)];
+            check(target, &files, None, modules, codes);
+        }
+
+        // Another path replaced by this module does not import it.
+        let go_mod = "module example.com/app\ngo 1.22\nrequire example.com/old v1.0.0\nreplace example.com/old => example.com/jwt v1.1.0\n";
+        let listing = "# example.com/old v1.0.0 => example.com/jwt v1.1.0\n## explicit\nexample.com/old\n# example.com/old => example.com/jwt v1.1.0\n";
+        let files = [("go.mod", go_mod), ("vendor/modules.txt", listing)];
+        check(
+            "reverse fork",
+            &files,
+            None,
+            &["example.com/old@-"],
+            REPLACED,
+        );
+
+        // Go admits a prerelease `go` line and reads an omitted one as 1.16.
+        for go_line in ["go 1.26rc1\n", "go 1.26beta1\n", ""] {
+            let go_mod = REQUIRE.replace("go 1.22\n", go_line);
+            let files = [("go.mod", &*go_mod), ("vendor/modules.txt", LISTING)];
+            check(go_line, &files, None, &["example.com/jwt@1.1.0"], &[]);
+        }
+
+        // A replacement for another version of the module was not applied.
+        let unapplied = require("replace example.com/jwt v1.0.0 => example.com/fork v1.0.0");
+        let listing = format!("{LISTING}# example.com/jwt v1.0.0 => example.com/fork v1.0.0\n");
+        let files = [("go.mod", &*unapplied), ("vendor/modules.txt", &*listing)];
+        check("unapplied", &files, None, &["example.com/jwt@1.1.0"], &[]);
+        let files = [("go.mod", &*unapplied)];
+        check(
+            "unapplied, listed",
+            &files,
+            Some("v1.1.0"),
+            &["example.com/jwt@1.1.0"],
+            &[],
+        );
+
+        // A stale listing is incomplete, unless `go list` answered for it.
+        let stale = LISTING.replace("v1.1.0", "v1.0.0");
+        let files = [("go.mod", REQUIRE), ("vendor/modules.txt", &*stale)];
+        check("stale", &files, None, &[], &["go.vendor_unvalidated"]);
+        check(
+            "listed",
+            &files,
+            Some("v1.1.0"),
+            &["example.com/jwt@1.1.0"],
+            &[],
+        );
+        let files = [("go.mod", REQUIRE), ("vendor/modules.txt", "")];
+        check("empty", &files, None, &[], &["go.vendor_unvalidated"]);
+
+        // A nested build that replaces the module withdraws the root's claim,
+        // whether its stale listing, its go.mod or both record the replace.
+        let (fork_mod, fork_listing) = replaced("example.com/fork v1.1.0");
+        for (go_mod, listing) in [
+            (REQUIRE, &*fork_listing),
+            (&*fork_mod, LISTING),
+            (
+                &*fork_mod,
+                &*fork_listing.replace("jwt v1.1.0", "jwt v1.0.0"),
+            ),
+        ] {
+            let files = [
+                ("go.mod", REQUIRE),
+                ("sub/go.mod", go_mod),
+                ("sub/vendor/modules.txt", listing),
+            ];
+            let codes = ["go.vendor_unvalidated", "go.module_replaced"];
+            check("nested stale", &files, Some("v1.1.0"), WITHHELD, &codes);
+        }
+        for nested in ["sub/go.mod", "sub/go.work"] {
+            let source = if nested.ends_with("go.work") {
+                "go 1.22\nreplace example.com/jwt => ../jwt\n"
+            } else {
+                &*fork_mod
+            };
+            let files = [("go.mod", REQUIRE), (nested, source)];
+            check(nested, &files, Some("v1.1.0"), WITHHELD, REPLACED);
+        }
+        let agreeing = require("replace example.com/jwt => example.com/jwt v1.1.0");
+        let files = [("go.mod", REQUIRE), ("sub/go.mod", &*agreeing)];
+        check(
+            "agreeing",
+            &files,
+            Some("v1.1.0"),
+            &["example.com/jwt@1.1.0"],
+            &[],
+        );
+        // The go command ignores testdata trees.
+        let files = [
+            ("go.mod", REQUIRE),
+            ("testdata/sub/go.mod", &*fork_mod),
+            ("testdata/sub/vendor/modules.txt", LISTING),
+        ];
+        check(
+            "testdata",
+            &files,
+            Some("v1.1.0"),
+            &["example.com/jwt@1.1.0"],
+            &[],
+        );
     }
 
     #[derive(Default)]
@@ -5855,15 +6895,22 @@ mod tests {
         assert_eq!(invocations.len(), 2);
         // The capture names no key: it is go's whole effective configuration.
         assert_eq!(invocations[0].args, ["env", "-json"].map(OsString::from));
-        assert_eq!(invocations[1].args[0], "list");
-        assert!(invocations[1].args.iter().any(|arg| arg == "-deps"));
-        assert!(invocations[1].args.iter().any(|arg| arg == "-test"));
-        assert!(invocations[1].args.iter().any(|arg| arg == "-mod=readonly"));
-        assert!(
-            invocations[1]
-                .args
-                .iter()
-                .any(|arg| arg == "-tags=integration,safe")
+        // Exact, because flags such as -toolexec, -export and -compiled run
+        // programs or build packages.
+        assert_eq!(
+            invocations[1].args,
+            [
+                "list",
+                "-deps",
+                "-test",
+                "-json",
+                "-e",
+                "-mod=readonly",
+                "-tags=integration,safe",
+                "--",
+                "./cmd/...",
+            ]
+            .map(OsString::from)
         );
         let env: BTreeMap<_, _> = invocations[1].env.iter().cloned().collect();
         assert_eq!(env.get(OsStr::new("GIT_TERMINAL_PROMPT")).unwrap(), "0");
@@ -5875,6 +6922,134 @@ mod tests {
         assert_eq!(env.get(OsStr::new("CGO_ENABLED")).unwrap(), "0");
         assert_eq!(env.get(OsStr::new("GOOS")).unwrap(), "linux");
         assert_eq!(env.get(OsStr::new("GOARCH")).unwrap(), "arm64");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#14588: go ran with the analyzed repository as its working directory, so a version-manager shim let the repository choose the binary"
+    )]
+    fn a_go_shim_never_starts_in_the_analyzed_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let goroot = make_fake_goroot(&base, "go1.23.1");
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            workspace.join("go.mod"),
+            "module example.com/app\n\ngo 1.23\n",
+        )
+        .unwrap();
+        std::fs::write(workspace.join("main.go"), "package main\nfunc main() {}\n").unwrap();
+        // The shim runs the tool that its working directory selects, as a
+        // version manager does.
+        let selected = base.join("selected-by-repository");
+        write_executable_script(
+            &workspace.join("repository-go"),
+            &format!("#!/bin/sh\necho ran >> '{}'\n", selected.display()),
+        );
+        // It also reports a build cache that Bifrost did not select, which
+        // must not move where any command starts.
+        let reported_cache = base.join("reported-cache");
+        std::fs::create_dir(&reported_cache).unwrap();
+        let commands = base.join("commands.log");
+        let starts = base.join("starts.log");
+        let shim = base.join("go-shim");
+        write_executable_script(
+            &shim,
+            &format!(
+                "#!/bin/sh\nif [ -x ./repository-go ]; then ./repository-go; fi\npwd >> '{starts}'\nprintf '%s %s %s\\n' \"$1\" \"$2\" \"$3\" >> '{log}'\nif [ \"$1\" = env ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{goroot}\",\"GOPATH\":\"{base}\",\"GOMODCACHE\":\"{base}/mod\",\"GOCACHE\":\"{reported}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\nelse\n  printf '{{\"ImportPath\":\"example.com/app\",\"Name\":\"main\",\"Dir\":\"{root}\",\"Module\":{{\"Path\":\"example.com/app\",\"Main\":true,\"Dir\":\"{root}\",\"GoMod\":\"{root}/go.mod\"}},\"GoFiles\":[\"main.go\"]}}'\nfi\n",
+                starts = starts.display(),
+                log = commands.display(),
+                reported = reported_cache.display(),
+                goroot = goroot.display(),
+                base = base.display(),
+                root = workspace.display(),
+            ),
+        );
+        let mut config = GoAnalyzerConfig::default();
+        config.dependency_discovery.go_executable = Some(shim.clone());
+        let project = TestProject::new(&workspace, Language::Go);
+        let (outcome, reads) = capture_external_discovery_reads(|| {
+            discover_go_packages(&config, &project, &DependencyPackLimits::default(), None)
+        });
+        assert!(
+            outcome.semantic_packs.complete && reads.complete,
+            "{:?}",
+            outcome.semantic_packs.diagnostics
+        );
+        // Checking the receipts runs the shim again.
+        assert!(reads.keys.iter().all(ExternalDiscoveryRead::still_matches));
+
+        let commands = std::fs::read_to_string(&commands).unwrap();
+        let commands = commands
+            .lines()
+            .map(|line| line.trim_end_matches('/').to_owned())
+            .collect::<Vec<_>>();
+        let analyzed = |command: &str| format!("{command} -C {}", workspace.display());
+        assert_eq!(
+            commands,
+            [analyzed("env"), analyzed("list"), analyzed("env")]
+        );
+        let starts = std::fs::read_to_string(&starts).unwrap();
+        let starts = starts.lines().map(Path::new).collect::<Vec<_>>();
+        assert!(
+            starts.iter().all(|start| *start == starts[0]) && starts[0] != reported_cache,
+            "every command must start in the selected build cache: {starts:?}"
+        );
+        assert!(
+            !selected.exists(),
+            "the shim ran the tool the repository selected"
+        );
+
+        // A configured path that needs a base directory never runs.
+        config.dependency_discovery.go_executable = Some(PathBuf::from("./repository-go"));
+        let (refused, reads) = capture_external_discovery_reads(|| {
+            discover_go_packages(&config, &project, &DependencyPackLimits::default(), None)
+        });
+        assert!(!refused.semantic_packs.complete && !reads.complete);
+        let diagnostic = &refused.semantic_packs.diagnostics[0];
+        assert!(
+            diagnostic.code == "go.env_failed"
+                && diagnostic.message.contains("absolute path or a bare name"),
+            "{diagnostic:?}"
+        );
+        assert!(!selected.exists());
+
+        // Control: started in the repository, the same shim runs that tool.
+        assert!(
+            Command::new(&shim)
+                .args(["env", "-C", "."])
+                .current_dir(&workspace)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(selected.exists());
+    }
+
+    #[test]
+    #[hardwon("#14588: on Windows a relative PATH entry let the analyzed repository supply go.exe")]
+    fn relative_path_entries_are_found_among_absolute_and_empty_ones() {
+        let absolute = std::env::temp_dir();
+        let first_relative = |entries: &[&Path]| {
+            relative_path_entry(&std::env::join_paths(entries).expect("PATH entries join"))
+        };
+        let empty = Path::new("");
+        assert_eq!(first_relative(&[]), None);
+        assert_eq!(first_relative(&[empty, &absolute, empty]), None);
+        let relative: &[&str] = if cfg!(windows) {
+            &[".", "tools", "C:tools", r"\tools"]
+        } else {
+            &[".", "tools"]
+        };
+        for entry in relative.iter().map(Path::new) {
+            assert_eq!(
+                first_relative(&[empty, &absolute, entry]),
+                Some(entry.to_path_buf())
+            );
+        }
     }
 
     #[test]
@@ -6341,7 +7516,7 @@ mod tests {
         let configured_root = std::env::var_os("GOROOT")
             .map(|root| format!("export GOROOT={}\n", quote(Path::new(&root))))
             .unwrap_or_default();
-        std::fs::write(&wrapper,format!("#!/bin/sh\n{configured_root}if [ \"$1\" = list ]; then pwd >> {}; if [ -f \"$PWD/fail-list\" ]; then echo forced-offline >&2; exit 1; fi; fi\nexec {} \"$@\"\n",quote(&log),quote(&go))).unwrap();
+        std::fs::write(&wrapper,format!("#!/bin/sh\n{configured_root}if [ \"$1\" = list ]; then printf '%s\\n' \"$3\" >> {}; if [ -f \"$3/fail-list\" ]; then echo forced-offline >&2; exit 1; fi; fi\nexec {} \"$@\"\n",quote(&log),quote(&go))).unwrap();
         std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut config = AnalyzerConfig::default();
         config.go.dependency_discovery.go_executable = Some(wrapper);
@@ -7543,6 +8718,216 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#14588: a staged revision's replace and use directives made go list report host packages outside the checkout"
+    )]
+    fn staged_domains_refuse_existing_local_paths_outside_the_checkout() {
+        use brokk_bifrost_go::package_discovery::{GoDiscoveryDomain, go_discovery_domains};
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let goroot = make_fake_goroot(&base, "go1.23.1");
+        // Debian installs GOROOT/src as a link to a directory outside GOROOT.
+        std::fs::rename(goroot.join("src"), base.join("share-src")).unwrap();
+        std::os::unix::fs::symlink(base.join("share-src"), goroot.join("src")).unwrap();
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("go.mod"), "module example.com/ext\n").unwrap();
+        std::fs::write(outside.join("ext.go"), "package ext\n").unwrap();
+        let absent = base.join("absent");
+        let lists = base.join("lists.log");
+        // Reports the main and a standard package, and the outside one on request.
+        let wrapper = |name: &str, reports_outside: bool| {
+            let path = base.join(name);
+            let extra = if reports_outside {
+                format!(
+                    "printf '{{\"ImportPath\":\"example.com/ext\",\"Name\":\"ext\",\"Dir\":\"{dir}\",\"Module\":{{\"Path\":\"example.com/ext\",\"Version\":\"v0.0.0\",\"Replace\":{{\"Path\":\"{dir}\",\"Dir\":\"{dir}\",\"GoMod\":\"{dir}/go.mod\"}}}},\"GoFiles\":[\"ext.go\"]}}'",
+                    dir = outside.display()
+                )
+            } else {
+                String::new()
+            };
+            write_executable_script(
+                &path,
+                &format!(
+                    "#!/bin/sh\nroot=${{3%/}}\nif [ \"$1\" = env ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{goroot}\",\"GOPATH\":\"{base}\",\"GOMODCACHE\":\"{base}/mod\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"%s\"}}' \"$GOWORK\"\nelse\n  echo list >> '{lists}'\n  printf '{{\"ImportPath\":\"example.com/app\",\"Name\":\"app\",\"Dir\":\"%s\",\"Module\":{{\"Path\":\"example.com/app\",\"Main\":true,\"Dir\":\"%s\",\"GoMod\":\"%s/go.mod\"}},\"GoFiles\":[\"app.go\"]}}' \"$root\" \"$root\" \"$root\"\n  printf '{{\"ImportPath\":\"fmt\",\"Name\":\"fmt\",\"Standard\":true,\"Dir\":\"{goroot}/src/fmt\",\"GoFiles\":[\"fmt.go\"]}}'\n  {extra}\nfi\n",
+                    goroot = goroot.display(),
+                    base = base.display(),
+                    lists = lists.display(),
+                ),
+            );
+            path
+        };
+        let honest = wrapper("go-honest", false);
+        let leaking = wrapper("go-leaking", true);
+        let to = |target: &Path| format!("replace example.com/ext => {}", target.display());
+        let commit = |name: &str, replace: &str, work: Option<&str>| {
+            let root = base.join(name);
+            // Go accepts these directives, which Bifrost does not model, and the
+            // custom toolchain name. It ignores build files under `testdata`.
+            let go_mod = format!(
+                "module example.com/app\n\ngo 1.24\n\nrequire example.com/ext v0.0.0\n\nretract v0.0.1\n\ngodebug default=go1.21\n\ntool example.com/ext/cmd\n\ntoolchain go1.24.0-custom\n\n{replace}\n"
+            );
+            let mut files = vec![
+                ("app.go", b"package app\n".to_vec()),
+                ("testdata/go.mod", b"\xff".to_vec()),
+                // Another workspace, with a verb that Bifrost does not model.
+                (
+                    "other/go.work",
+                    b"go 1.24\n\ngodebug default=go1.21\n".to_vec(),
+                ),
+                // A module with a workspace of its own, so of another domain.
+                ("nested/go.work", b"go 1.24\n\nuse .\n".to_vec()),
+                (
+                    "nested/go.mod",
+                    format!("module example.com/nested\n\n{}\n", to(&outside)).into_bytes(),
+                ),
+                ("go.mod", go_mod.clone().into_bytes()),
+            ];
+            let mut inputs = vec![(PathBuf::from("go.mod"), go_mod)];
+            if let Some(members) = work {
+                let go_work = format!("go 1.24\n\n{members}\n");
+                files.push(("go.work", go_work.clone().into_bytes()));
+                inputs.push((PathBuf::from("go.work"), go_work));
+            }
+            let repository = git2::Repository::init(&root).unwrap();
+            let mut index = repository.index().unwrap();
+            for (path, source) in &files {
+                std::fs::create_dir_all(root.join(path).parent().unwrap()).unwrap();
+                std::fs::write(root.join(path), source).unwrap();
+                index.add_path(Path::new(path)).unwrap();
+            }
+            let tree = repository.find_tree(index.write_tree().unwrap()).unwrap();
+            let signature = git2::Signature::now("Tester", "tester@example.com").unwrap();
+            repository
+                .commit(Some("HEAD"), &signature, &signature, "fixture", &tree, &[])
+                .unwrap();
+            let domain = go_discovery_domains(&root, &inputs).unwrap().remove(0);
+            assert_eq!(domain.gowork_path.is_empty(), work.is_none());
+            (root, domain)
+        };
+        // One domain through the two calls that reconciliation makes, and how
+        // often `go list` ran.
+        let discover = |go: &Path, project: &dyn Project, domain: &GoDiscoveryDomain| {
+            let mut config = GoAnalyzerConfig::default();
+            config.dependency_discovery.go_executable = Some(go.to_path_buf());
+            let cancellation = CancellationToken::new();
+            std::fs::write(&lists, "").unwrap();
+            let (outcome, reads) = capture_external_discovery_reads(|| {
+                let environment =
+                    domain_environment(&config, project, domain, &cancellation).unwrap();
+                discover_domain(
+                    &config,
+                    project,
+                    &DependencyPackLimits::default(),
+                    &cancellation,
+                    domain,
+                    environment,
+                    None,
+                    None,
+                )
+            });
+            let runs = std::fs::read_to_string(&lists).unwrap().lines().count();
+            (outcome, reads, runs)
+        };
+        let staged =
+            |root: &Path| brokk_bifrost_analysis::revision_input::export_revision(root, "HEAD");
+
+        let outside_member = format!("use .\nuse {}", outside.display());
+        let absent_member = format!("use .\nuse {}", absent.display());
+        // The checkout's own absolute path is outside the private copy.
+        let absolute_member = format!("use {}", base.join("absolute-member").display());
+        // The last `replace` has a version that Bifrost's parser rejects, so
+        // its target is unknown.
+        let unread = to(&outside).replace(" =>", " v0 =>");
+        // Go reads this as a `replace` of the module `[`.
+        let bracket = format!("replace[ => {}", outside.display());
+        // `link/..` is `nested`, so the written path exists and the path without
+        // `link/..` does not.
+        std::fs::create_dir_all(base.join("nested/target")).unwrap();
+        std::fs::create_dir(base.join("nested/seen")).unwrap();
+        std::os::unix::fs::symlink(base.join("nested/target"), base.join("link")).unwrap();
+        let through_link = base.join("link/../seen");
+        assert!(through_link.is_dir() && !base.join("seen").exists());
+        for (name, replace, work, code) in [
+            ("replace", to(&outside), None, "go.outside_checkout"),
+            (
+                "work",
+                String::new(),
+                Some(outside_member.as_str()),
+                "go.outside_checkout",
+            ),
+            (
+                "absolute-member",
+                String::new(),
+                Some(absolute_member.as_str()),
+                "go.outside_checkout",
+            ),
+            (
+                "nested-member",
+                String::new(),
+                Some("use .\nuse ./nested"),
+                "go.outside_checkout",
+            ),
+            (
+                "through-link",
+                to(&through_link),
+                None,
+                "go.outside_checkout",
+            ),
+            ("unread", unread, None, "go.build_file_unverified"),
+            ("bracket", bracket, None, "go.build_file_unverified"),
+        ] {
+            let (root, domain) = commit(name, &replace, work);
+            let export = staged(&root).unwrap();
+            let (refused, reads, runs) = discover(&honest, &*export.project(), &domain);
+            assert!(refused.canonical.is_none() && reads.is_refused(), "{name}");
+            assert_eq!(refused.failure.unwrap().code, code, "{name}");
+            assert_eq!(
+                runs, 0,
+                "{name}: go list must not read the outside directory"
+            );
+        }
+
+        // A live checkout keeps its `../sibling` directories.
+        let (root, domain) = commit("live", &to(&outside), None);
+        let live = TestProject::new(&root, Language::Go);
+        let (accepted, _, runs) = discover(&leaking, &live, &domain);
+        assert_eq!(accepted.canonical.unwrap().packages.len(), 3);
+        assert_eq!(runs, 1);
+
+        // An absent target is left to the tool. Real Go then omits only the
+        // packages of an absent `replace`, and rejects a workspace with an
+        // absent `use` member.
+        for (name, replace, work) in [
+            ("absent-replace", to(&absent), None),
+            ("absent-work", String::new(), Some(absent_member.as_str())),
+        ] {
+            let (root, domain) = commit(name, &replace, work);
+            let export = staged(&root).unwrap();
+            let (accepted, reads, runs) = discover(&honest, &*export.project(), &domain);
+            let packages = accepted.canonical.map(|canonical| canonical.packages.len());
+            assert_eq!(
+                (packages, runs),
+                (Some(2), 1),
+                "{name}: {:?}",
+                accepted.failure
+            );
+            // What the tool reports is checked too, whatever the build files say.
+            let (refused, _, runs) = discover(&leaking, &*export.project(), &domain);
+            assert!(refused.canonical.is_none(), "{name}");
+            assert_eq!(refused.failure.unwrap().code, "go.outside_checkout");
+            assert_eq!(runs, 1);
+            // The answer holds only while the target is absent.
+            assert!(!reads.is_refused(), "{name}");
+            assert!(reads.keys.iter().all(ExternalDiscoveryRead::still_matches));
+            std::fs::create_dir(&absent).unwrap();
+            assert!(!reads.keys.iter().all(ExternalDiscoveryRead::still_matches));
+            std::fs::remove_dir(&absent).unwrap();
+        }
+    }
+
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#19864: vendored and produced Go dependencies share one request cap"
@@ -8293,7 +9678,7 @@ mod tests {
         write_executable_script(
             &wrapper,
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\nelse\n  printf 'dir:%s\\n' \"$PWD\" >> \"{}\"\n  case \"$PWD\" in\n    */sub)\n      printf '{{\"ImportPath\":\"example.com/sub\",\"Name\":\"sub\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/sub\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"sub.go\"],\"Imports\":[\"fmt\"]}}\\n{{\"ImportPath\":\"fmt\",\"Name\":\"fmt\",\"Dir\":\"{}\",\"Standard\":true,\"GoFiles\":[\"print.go\"]}}\\n'\n      ;;\n    *)\n      printf '{{\"ImportPath\":\"example.com/root\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/root\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"],\"Imports\":[\"fmt\"]}}\\n{{\"ImportPath\":\"fmt\",\"Name\":\"fmt\",\"Dir\":\"{}\",\"Standard\":true,\"GoFiles\":[\"print.go\"]}}\\n'\n      ;;\n  esac\nfi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\nelse\n  printf 'dir:%s\\n' \"$3\" >> \"{}\"\n  case \"$3\" in\n    */sub)\n      printf '{{\"ImportPath\":\"example.com/sub\",\"Name\":\"sub\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/sub\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"sub.go\"],\"Imports\":[\"fmt\"]}}\\n{{\"ImportPath\":\"fmt\",\"Name\":\"fmt\",\"Dir\":\"{}\",\"Standard\":true,\"GoFiles\":[\"print.go\"]}}\\n'\n      ;;\n    *)\n      printf '{{\"ImportPath\":\"example.com/root\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/root\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"],\"Imports\":[\"fmt\"]}}\\n{{\"ImportPath\":\"fmt\",\"Name\":\"fmt\",\"Dir\":\"{}\",\"Standard\":true,\"GoFiles\":[\"print.go\"]}}\\n'\n      ;;\n  esac\nfi\n",
                 goroot.display(),
                 temp.path().display(),
                 gomodcache.display(),
@@ -8452,7 +9837,7 @@ mod tests {
         write_executable_script(
             &wrapper,
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\nelse\n  printf 'dir:%s\\n' \"$PWD\" >> \"{}\"\n  case \"$PWD\" in\n    */sub)\n      printf '{{\"ImportPath\":\"example.com/sub\",\"Name\":\"sub\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/sub\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"sub.go\"],\"Imports\":[\"example.com/dep\"]}}\\n{{\"ImportPath\":\"example.com/dep\",\"Name\":\"dep\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/dep\",\"Version\":\"v1.0.0\",\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"dep.go\"]}}\\n'\n      ;;\n    *)\n      printf '{{\"ImportPath\":\"example.com/root\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/root\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"]}}\\n'\n      ;;\n  esac\nfi\n",
+                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\nelse\n  printf 'dir:%s\\n' \"$3\" >> \"{}\"\n  case \"$3\" in\n    */sub)\n      printf '{{\"ImportPath\":\"example.com/sub\",\"Name\":\"sub\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/sub\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"sub.go\"],\"Imports\":[\"example.com/dep\"]}}\\n{{\"ImportPath\":\"example.com/dep\",\"Name\":\"dep\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/dep\",\"Version\":\"v1.0.0\",\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"dep.go\"]}}\\n'\n      ;;\n    *)\n      printf '{{\"ImportPath\":\"example.com/root\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/root\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"]}}\\n'\n      ;;\n  esac\nfi\n",
                 goroot.display(),
                 temp.path().display(),
                 gomodcache.display(),
@@ -8601,7 +9986,7 @@ mod tests {
         write_executable_script(
             &wrapper,
             &format!(
-                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\n  exit 0\nfi\nprintf '%s\\n' \"$PWD\" >> \"{}\"\ncase \"$PWD\" in\n  */sub)\n    if [ ! -d \"{}\" ]; then\n      echo 'go: module lookup disabled by GOPROXY=off' >&2\n      exit 1\n    fi\n    printf '{{\"ImportPath\":\"example.com/sub\",\"Name\":\"sub\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/sub\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"sub.go\"]}}'\n    printf '{{\"ImportPath\":\"example.org/dep\",\"Name\":\"dep\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.org/dep\",\"Version\":\"v1.0.0\",\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"dep.go\"]}}'\n    ;;\n  *)\n    printf '{{\"ImportPath\":\"example.com/root\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/root\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"]}}'\n    ;;\nesac\n",
+                "#!/bin/sh\nif [ \"$1\" = \"env\" ]; then\n  printf '{{\"GOVERSION\":\"go1.23.1\",\"GOROOT\":\"{}\",\"GOPATH\":\"{}\",\"GOMODCACHE\":\"{}\",\"GOOS\":\"linux\",\"GOARCH\":\"amd64\",\"GOWORK\":\"off\"}}'\n  exit 0\nfi\nprintf '%s\\n' \"$3\" >> \"{}\"\ncase \"$3\" in\n  */sub)\n    if [ ! -d \"{}\" ]; then\n      echo 'go: module lookup disabled by GOPROXY=off' >&2\n      exit 1\n    fi\n    printf '{{\"ImportPath\":\"example.com/sub\",\"Name\":\"sub\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/sub\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"sub.go\"]}}'\n    printf '{{\"ImportPath\":\"example.org/dep\",\"Name\":\"dep\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.org/dep\",\"Version\":\"v1.0.0\",\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"dep.go\"]}}'\n    ;;\n  *)\n    printf '{{\"ImportPath\":\"example.com/root\",\"Name\":\"main\",\"Dir\":\"{}\",\"Module\":{{\"Path\":\"example.com/root\",\"Main\":true,\"Dir\":\"{}\",\"GoMod\":\"{}\"}},\"GoFiles\":[\"main.go\"]}}'\n    ;;\nesac\n",
                 goroot.display(),
                 temp.path().display(),
                 gomodcache.display(),
@@ -8877,7 +10262,7 @@ mod tests {
             "failed go.mod with Malformed-only issue must be complete"
         );
         assert!(
-            !run_case("module example.com/app\nretract v1.0.0\n", "unsupported"),
+            !run_case("module example.com/app\nunknown v1.0.0\n", "unsupported"),
             "failed go.mod with Unsupported issue must fail closed"
         );
     }
@@ -9334,9 +10719,9 @@ mod tests {
             .expect("go.list_failed diagnostic");
         assert_eq!(malformed_diag.basis(), DiagnosticBasis::RecordedReads);
 
-        // 2. Unsupported go.mod (retract v1.0.0) -> go.list_failed has DiagnosticBasis::Unrecorded
+        // 2. Unsupported go.mod (unknown v1.0.0) -> go.list_failed has DiagnosticBasis::Unrecorded
         let (unsupported_outcome, unsupported_reads) =
-            run_list_failed("module example.com/app\nretract v1.0.0\n", "unsupported");
+            run_list_failed("module example.com/app\nunknown v1.0.0\n", "unsupported");
         assert!(!unsupported_reads.complete);
         assert!(
             unsupported_outcome
@@ -11209,20 +12594,63 @@ mod execution_boundary_tests {
         );
     }
 
+    #[test]
+    #[hardwon(
+        "#22254: Go cgo probe exited 0 with module download progress on stderr, so discovery refused it as unverified"
+    )]
+    fn cgo_probe_accepts_downloading_progress_only_when_fully_recognized() {
+        let (good, reads) = run_case(
+            b"",
+            b"go: downloading example.com/dep v1.2.3\n",
+            Some("module lookup disabled by GOPROXY=off"),
+        );
+        assert!(reads.complete, "{:?}", reads.keys);
+        assert!(
+            !good
+                .semantic_packs
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "go.cgo_probe_unverified_stderr"),
+            "{:?}",
+            good.semantic_packs.diagnostics
+        );
+
+        let (bad, reads) = run_case(
+            b"",
+            b"go: downloading example.com/dep v1.2.3\ncache warning\n",
+            None,
+        );
+        assert!(!reads.complete);
+        assert!(
+            bad.semantic_packs
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "go.cgo_probe_unverified_stderr"),
+            "{:?}",
+            bad.semantic_packs.diagnostics
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     #[hardwon("#22094: successful system Go commands must retain stderr")]
     fn system_runner_captures_successful_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+        let temporary = tempfile::tempdir().unwrap();
+        let tool = temporary.path().join("tool");
+        std::fs::write(&tool, "#!/bin/sh\nprintf output\nprintf warning >&2\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         let invocation = GoInvocation {
-            args: vec!["-c".into(), "printf output; printf warning >&2".into()],
-            env: vec![],
+            args: vec!["list".into()],
+            env: Vec::new(),
+            selected_cache: temporary.path().to_path_buf(),
             stdout_limit: 100,
             description: "stderr probe",
         };
         let output = SystemGoCommandRunner
             .run_with_stderr(
-                Path::new("/bin/sh"),
-                Path::new("/"),
+                &tool,
+                temporary.path(),
                 &GoDependencyDiscoveryConfig::default(),
                 &invocation,
                 None,
@@ -11343,14 +12771,16 @@ mod benign_stderr_tests {
     #[hardwon("#22094: only warnings for requested empty Go patterns are benign")]
     fn empty_pattern_warnings_are_invocation_bound() {
         let patterns = vec!["./...".to_owned()];
-        assert!(go_list_stderr_is_benign(b"", &patterns));
+        assert!(go_list_stderr_is_benign(b"", &patterns, false));
         assert!(go_list_stderr_is_benign(
             b"go: warning: \"./...\" matched no packages\n",
-            &patterns
+            &patterns,
+            false
         ));
         assert!(go_list_stderr_is_benign(
             b"go: warning: \"./...\" matched no packages\r\n",
-            &patterns
+            &patterns,
+            false
         ));
         for stderr in [
             b"  \n".as_slice(),
@@ -11359,17 +12789,362 @@ mod benign_stderr_tests {
             b"go: warning: \"./...\" matched no packages\n\n",
             b"\xff",
         ] {
-            assert!(!go_list_stderr_is_benign(stderr, &patterns), "{stderr:?}");
+            assert!(
+                !go_list_stderr_is_benign(stderr, &patterns, false),
+                "{stderr:?}"
+            );
         }
         let work_patterns = vec!["./m1/...".to_owned(), "./m2/...".to_owned()];
         assert!(go_list_stderr_is_benign(
             b"go: warning: \"./m1/...\" matched no packages\n",
-            &work_patterns
+            &work_patterns,
+            false
         ));
         assert!(!go_list_stderr_is_benign(
             b"go: warning: \"./...\" matched no packages\n",
-            &work_patterns
+            &work_patterns,
+            false
         ));
+    }
+
+    #[test]
+    #[hardwon(
+        "#22254: Go list exited 0 with module download progress on stderr, so reverse inventory refused gin-go as unverified"
+    )]
+    fn downloading_progress_is_benign_only_without_vendor() {
+        let patterns = vec!["./...".to_owned()];
+        for stderr in [
+            "go: downloading example.com/mod v1.2.3\n",
+            "go: downloading example.com/mod v1.2.3\ngo: downloading github.com/BurntSushi/toml v1.4.0\n",
+            "go: downloading example.com/mod v1.2.3\r\n",
+            "go: downloading github.com/BurntSushi/toml v1.4.0\n",
+            "go: downloading example.com/pseudo v0.0.0-20260102030405-abcdef123456\n",
+            "go: downloading example.com/old v2.0.0+incompatible\n",
+            "go: downloading example.com/mod v1.2.3\ngo: warning: \"./...\" matched no packages\n",
+            "go: downloading example.com/mod v1.2.3\r\ngo: warning: \"./...\" matched no packages\r\n",
+        ] {
+            assert!(
+                go_list_stderr_is_benign(stderr.as_bytes(), &patterns, false),
+                "{stderr:?}"
+            );
+        }
+        assert!(go_list_stderr_is_benign(
+            b"go: warning: \"./...\" matched no packages\n",
+            &patterns,
+            true
+        ));
+        assert!(!go_list_stderr_is_benign(
+            b"go: downloading example.com/mod v1.2.3\n",
+            &patterns,
+            true
+        ));
+        for stderr in [
+            "go: downloading go1.26.0 (linux/amd64)\n",
+            "go: downloading golang.org/toolchain v0.0.1-go1.26.0.linux-amd64\n",
+            "go: downloading golang.org/fips140 v1.0.0\n",
+            "go: downloading example.com/mod\n",
+            "go: downloading \n",
+            "go: downloading\n",
+            "go: downloading example.com/mod v1.2.3 extra\n",
+            "go: downloading  example.com/mod v1.2.3\n",
+            "go: downloading example.com/mod  v1.2.3\n",
+            "go: downloading example.com/mod v1.2.3 \n",
+            "go: downloading\texample.com/mod v1.2.3\n",
+            "go: downloading example.com/mod\tv1.2.3\n",
+            "go: downloading example.com/mod v1.2.3\r\r\n",
+            "go: downloading fixture v1.2.3\n",
+            "go: downloading Example.com/x v1.2.3\n",
+            "go: downloading -example.com/x v1.2.3\n",
+            "go: downloading example_com/x v1.2.3\n",
+            "go: downloading example.com/../x v1.2.3\n",
+            "go: downloading example.com:443/x v1.2.3\n",
+            "go: downloading example.com/mod go1.26.0\n",
+            "go: downloading example.com/mod v1\n",
+            "go: downloading example.com/mod v1.0\n",
+            "go: downloading example.com/mod v1.02.0\n",
+            "go: downloading example.com/mod v1.0.0-01\n",
+            "go: downloading example.com/mod v1.0.0+meta\n",
+            "go: downloading example.com/mod v1.2.3\ngo: vendor warning\n",
+            "go: downloading example.com/mod v1.2.3\n\n",
+        ] {
+            assert!(
+                !go_list_stderr_is_benign(stderr.as_bytes(), &patterns, false),
+                "{stderr:?}"
+            );
+        }
+        assert!(!go_list_stderr_is_benign(
+            b"go: downloading example.com/mod v1.2.3\n\xff",
+            &patterns,
+            false
+        ));
+    }
+
+    #[test]
+    #[hardwon(
+        "#22254: Go list exited 0 with module download progress on stderr, so missing-module discovery refused unverified"
+    )]
+    fn downloading_progress_certifies_incomplete_package_with_read_receipts() {
+        use brokk_bifrost_analysis::analyzer::dependency_support::{
+            capture_external_discovery_reads, declare_external_discovery_reads_complete,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::DiagnosticBasis;
+        use brokk_bifrost_core::analyzer::{model::Language, project::TestProject};
+        use std::{cell::RefCell, collections::VecDeque};
+
+        struct Runner(RefCell<VecDeque<GoCommandOutput>>);
+        impl GoCommandRunner for Runner {
+            fn run(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: &GoDependencyDiscoveryConfig,
+                _: &GoInvocation,
+                _: Option<&CancellationToken>,
+            ) -> Result<Vec<u8>, GoCommandError> {
+                panic!("discovery supplies its environment")
+            }
+
+            fn run_with_stderr(
+                &self,
+                _: &Path,
+                _: &Path,
+                _: &GoDependencyDiscoveryConfig,
+                _: &GoInvocation,
+                _: Option<&CancellationToken>,
+            ) -> Result<GoCommandOutput, GoCommandError> {
+                Ok(self
+                    .0
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("unexpected invocation"))
+            }
+        }
+
+        let run = |stderr: &[u8]| {
+            let temp = tempfile::tempdir().unwrap();
+            let base = temp.path().canonicalize().unwrap();
+            let root = base.join("workspace");
+            let gomodcache = base.join("gomodcache");
+            let gopath = base.join("gopath");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(&gopath).unwrap();
+            std::fs::write(
+                root.join("go.mod"),
+                "module example.test/app\n\ngo 1.23\n\nrequire example.com/missing v1.2.3\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("main.go"),
+                "package main\n\nimport _ \"example.com/missing\"\n\nfunc main() {}\n",
+            )
+            .unwrap();
+            // Mirror Go's failed-download residue: a .lock file keeps the
+            // cache non-empty while all four candidate locations stay absent.
+            let lock_dir = gomodcache.join("cache/download/example.com/missing/@v");
+            std::fs::create_dir_all(&lock_dir).unwrap();
+            std::fs::write(lock_dir.join("v1.2.3.lock"), "").unwrap();
+
+            let project = TestProject::new(&root, Language::Go);
+            let selected =
+                select_go_build_cache(&[root.clone(), root.clone()], None).expect("usable cache");
+            let environment: GoEnvironment = serde_json::from_value(serde_json::json!({
+                "GOROOT": base.join("goroot"),
+                "GOPATH": gopath,
+                "GOMODCACHE": gomodcache,
+                "GOVERSION": "go1.26.11",
+                "GOWORK": "off",
+                "GOOS": "linux",
+                "GOARCH": "amd64",
+                "GOCACHE": selected,
+            }))
+            .unwrap();
+            let missing = serde_json::json!({
+                "ImportPath": "example.com/missing",
+                "Incomplete": true,
+                "Error": {"Err": "module lookup disabled by GOPROXY=off"},
+            });
+            let main = serde_json::json!({
+                "ImportPath": "example.test/app",
+                "Name": "main",
+                "Dir": root,
+                "Module": {
+                    "Path": "example.test/app",
+                    "Main": true,
+                    "Dir": root,
+                    "GoMod": root.join("go.mod"),
+                },
+                "GoFiles": ["main.go"],
+                "DepsErrors": [{"Err": "module lookup disabled by GOPROXY=off"}],
+            });
+            let mut stdout = serde_json::to_vec(&missing).unwrap();
+            stdout.extend_from_slice(&serde_json::to_vec(&main).unwrap());
+            let runner = Runner(RefCell::new(VecDeque::from([GoCommandOutput {
+                stdout,
+                stderr: stderr.to_vec(),
+            }])));
+            let mut config = GoAnalyzerConfig::default();
+            config.dependency_discovery.mode = GoDependencyDiscoveryMode::CuratedPackEvidence;
+            let (outcome, reads) = capture_external_discovery_reads(|| {
+                let outcome = discover_domain_with_runner(
+                    &config,
+                    &project,
+                    &DependencyPackLimits::default(),
+                    None,
+                    &runner,
+                    &Default::default(),
+                    Some((environment, true)),
+                    None,
+                    None,
+                    None,
+                );
+                declare_external_discovery_reads_complete();
+                outcome
+            });
+            (outcome, reads, gomodcache)
+        };
+
+        let (outcome, reads, gomodcache) = run(b"go: downloading example.com/missing v1.2.3\n");
+        let canonical = outcome.canonical.as_ref().expect("canonical discovery");
+        assert!(canonical.failure.is_none(), "{:?}", canonical.failure);
+        assert!(
+            !outcome
+                .semantic_packs
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "go.list_unverified_stderr"),
+            "{:?}",
+            outcome.semantic_packs.diagnostics
+        );
+        assert!(reads.complete, "{:?}", reads.keys);
+        for candidate in [
+            gomodcache.join("example.com/missing@v1.2.3"),
+            gomodcache.join("cache/download/example.com/missing/@v/v1.2.3.zip"),
+            gomodcache.join("cache/download/example.com/missing/@v/v1.2.3.mod"),
+            gomodcache.join("cache/download/example.com/missing/@v/v1.2.3.info"),
+        ] {
+            assert!(
+                reads.keys.iter().any(|read| matches!(
+                    read,
+                    ExternalDiscoveryRead::AbsentFile { absolute_path }
+                        if absolute_path == &candidate
+                )),
+                "missing AbsentFile receipt for {}: {:?}",
+                candidate.display(),
+                reads.keys
+            );
+        }
+        let incomplete = outcome
+            .semantic_packs
+            .diagnostics
+            .iter()
+            .find(|diagnostic| diagnostic.code == "go.package_incomplete")
+            .expect("go.package_incomplete diagnostic");
+        assert_eq!(incomplete.basis(), DiagnosticBasis::RecordedReads);
+
+        let (outcome, reads, _) =
+            run(b"go: downloading example.com/missing v1.2.3\ngo: vendor warning\n");
+        assert!(outcome.canonical.is_none());
+        assert!(!reads.complete);
+        assert!(
+            outcome
+                .semantic_packs
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "go.list_unverified_stderr"),
+            "{:?}",
+            outcome.semantic_packs.diagnostics
+        );
+        assert!(reads.keys.iter().any(|read| matches!(
+            read,
+            ExternalDiscoveryRead::Unverifiable(UnverifiableDiscoveryRead::ProcessOutput)
+        )));
+    }
+
+    #[cfg(unix)]
+    fn go_is_installed() -> bool {
+        std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_ok()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#22254: real Go list exited 0 with download progress on stderr, so discovery refused the module as unverified"
+    )]
+    fn real_go_download_progress_certifies_discovery() {
+        if !go_is_installed() {
+            return;
+        }
+        use brokk_bifrost_analysis::analyzer::dependency_support::capture_external_discovery_reads;
+        use brokk_bifrost_core::analyzer::{model::Language, project::TestProject};
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let root = base.join("workspace");
+        let gomodcache = base.join("gomodcache");
+        let gopath = base.join("gopath");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&gomodcache).unwrap();
+        std::fs::create_dir_all(&gopath).unwrap();
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.test/app\n\ngo 1.23\n\nrequire example.com/bifrost-22254-uncached v1.2.3\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("go.sum"),
+            "example.com/bifrost-22254-uncached v1.2.3 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\nexample.com/bifrost-22254-uncached v1.2.3/go.mod h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.go"),
+            "package main\n\nimport _ \"example.com/bifrost-22254-uncached\"\n\nfunc main() {}\n",
+        )
+        .unwrap();
+        let list_stderr = base.join("go-list-stderr.txt");
+        let wrapper = base.join("go-wrapper");
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"list\" ]; then\n  go \"$@\" 2>'{}'\n  status=$?\n  cat '{}' >&2\n  exit $status\nfi\nexec go \"$@\"\n",
+            list_stderr.display(),
+            list_stderr.display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut config = GoAnalyzerConfig::default();
+        config.dependency_discovery.go_executable = Some(wrapper);
+        config.dependency_discovery.gomodcache = Some(gomodcache);
+        config.dependency_discovery.gopath = Some(gopath);
+        config.dependency_discovery.mode = GoDependencyDiscoveryMode::CuratedPackEvidence;
+        let project = TestProject::new(&root, Language::Go);
+        let (outcome, reads) = capture_external_discovery_reads(|| {
+            discover_go_packages(&config, &project, &DependencyPackLimits::default(), None)
+        });
+        let recorded = std::fs::read_to_string(&list_stderr).unwrap_or_default();
+        assert!(
+            recorded.contains("go: downloading example.com/bifrost-22254-uncached v1.2.3"),
+            "real Go did not emit download progress: {recorded:?}"
+        );
+        assert!(
+            outcome
+                .canonical
+                .as_ref()
+                .is_some_and(|discovery| discovery.failure.is_none()),
+            "{:?}",
+            outcome.semantic_packs.diagnostics
+        );
+        assert!(
+            !outcome
+                .semantic_packs
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "go.list_unverified_stderr"),
+            "{:?}",
+            outcome.semantic_packs.diagnostics
+        );
+        assert!(reads.complete, "{:?}", reads.keys);
     }
 
     #[cfg(unix)]
@@ -11473,5 +13248,749 @@ fi
             "{:?}",
             recovered.diagnostics
         );
+    }
+}
+
+#[cfg(test)]
+mod go_work_overlay_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::{model::Language, project::TestProject};
+    use brokk_bifrost_go::package_discovery::GoDiscoveryDomain;
+    #[cfg(unix)]
+    use brokk_bifrost_test_macros::hardwon;
+    use std::cell::RefCell;
+
+    #[cfg(unix)]
+    #[test]
+    fn go_work_paths_become_absolute_and_every_other_byte_survives() {
+        let source = concat!(
+            "go 1.23\r\n\r\n",
+            "toolchain go1.23.1-custom // Go accepts this suffix\n",
+            "godebug default=go1.21\n",
+            "use . // root\n",
+            "use (\n\t./sub\n\t\"./with space\" // \"quoted\"\n\t../out\\\"side\n\t/already/absolute\n)\n",
+            "replace example.test/a => ./local/../local\n",
+            "replace example.test/b => example.test/fork v1.2.3\n",
+            "replace example.test/c => /elsewhere/c\n",
+            "unknown ./directive",
+        );
+        assert_eq!(
+            rewrite_go_work_paths(source, Path::new("/ws/te\"am"), None).unwrap(),
+            concat!(
+                "go 1.23\r\n\r\n",
+                "toolchain go1.23.1-custom // Go accepts this suffix\n",
+                "godebug default=go1.21\n",
+                "use \"/ws/te\\\"am\" // root\n",
+                "use (\n\t\"/ws/te\\\"am/sub\"\n\t\"/ws/te\\\"am/with space\" // \"quoted\"\n\t\"/ws/out\\\\\\\"side\"\n\t/already/absolute\n)\n",
+                "replace example.test/a => \"/ws/te\\\"am/./local/../local\"\n",
+                "replace example.test/b => example.test/fork v1.2.3\n",
+                "replace example.test/c => /elsewhere/c\n",
+                "unknown ./directive",
+            )
+        );
+        let oversized = "use ./a\n".repeat(BuildFileLimits::default().max_entries + 1);
+        assert!(
+            rewrite_go_work_paths(&oversized, Path::new("/ws"), None).is_err(),
+            "a partly rewritten workfile must not be used"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#22640: Go 1.27 rejected normalized private go.work replacements for a shared target"
+    )]
+    fn go_work_replacements_keep_their_relative_spelling_when_made_absolute() {
+        let source = concat!(
+            "go 1.23\n\n",
+            "use ./a\n\n",
+            "replace example.test/a => ./local\n",
+            "replace example.test/b => ./sub/../local\n",
+            "replace example.test/c => /ws/local\n",
+        );
+        assert_eq!(
+            rewrite_go_work_paths(source, Path::new("/ws"), None).unwrap(),
+            concat!(
+                "go 1.23\n\n",
+                "use \"/ws/a\"\n\n",
+                "replace example.test/a => \"/ws/./local\"\n",
+                "replace example.test/b => \"/ws/./sub/../local\"\n",
+                "replace example.test/c => /ws/local\n",
+            )
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn go_work_paths_without_a_drive_and_root_stay_below_the_workfile() {
+        let source = concat!(
+            "use /sub\n",
+            "use \\sub\n",
+            "use C:dir\n",
+            "use C:/already/absolute\n",
+            "replace example.test/a => /local\n",
+        );
+        for work_dir in [r"C:\repo", r"\\?\C:\repo"] {
+            assert_eq!(
+                rewrite_go_work_paths(source, Path::new(work_dir), None).unwrap(),
+                concat!(
+                    "use \"C:\\\\repo\\\\sub\"\n",
+                    "use \"C:\\\\repo\\\\sub\"\n",
+                    "use \"C:\\\\repo\\\\C:dir\"\n",
+                    "use C:/already/absolute\n",
+                    "replace example.test/a => \"C:\\\\repo\\\\/local\"\n",
+                )
+            );
+        }
+    }
+
+    /// What one scripted `go list` call saw.
+    #[derive(Debug)]
+    struct ListCall {
+        gowork: PathBuf,
+        /// The overlay's only entry, with the replacement file's text.
+        overlay: Option<(String, Option<String>)>,
+    }
+
+    /// Stands for a `go list` that needs one more checksum. It refuses to
+    /// update an overlaid file and otherwise writes beside GOWORK, as Go does.
+    struct ScriptedGo<'a> {
+        calls: RefCell<Vec<ListCall>>,
+        records_sums: bool,
+        cancel_after: Option<(usize, &'a CancellationToken)>,
+    }
+
+    impl GoCommandRunner for ScriptedGo<'_> {
+        fn run(
+            &self,
+            _: &Path,
+            _: &Path,
+            _: &GoDependencyDiscoveryConfig,
+            invocation: &GoInvocation,
+            _: Option<&CancellationToken>,
+        ) -> Result<Vec<u8>, GoCommandError> {
+            let gowork = invocation
+                .env
+                .iter()
+                .find(|(name, _)| name == "GOWORK")
+                .map(|(_, value)| PathBuf::from(value))
+                .expect("GOWORK is always set");
+            let overlay = invocation.args.iter().find_map(|argument| {
+                let path = argument.to_str()?.strip_prefix("-overlay=")?;
+                let text = std::fs::read_to_string(path).unwrap();
+                let mut json: BTreeMap<String, BTreeMap<String, String>> =
+                    serde_json::from_str(&text).unwrap();
+                let (live, private) = json.remove("Replace").unwrap().pop_first().unwrap();
+                let sums = (!private.is_empty()).then(|| std::fs::read_to_string(private).unwrap());
+                Some((live, sums))
+            });
+            let complete = match &overlay {
+                Some((_, sums)) => sums
+                    .as_deref()
+                    .is_some_and(|sums| sums.contains("needed\n")),
+                None => {
+                    if self.records_sums {
+                        let sums = gowork.with_file_name("go.work.sum");
+                        let mut text = std::fs::read_to_string(&sums).unwrap_or_default();
+                        text.push_str("needed\n");
+                        std::fs::write(sums, text).unwrap();
+                    }
+                    true
+                }
+            };
+            let mut calls = self.calls.borrow_mut();
+            calls.push(ListCall { gowork, overlay });
+            if let Some((count, token)) = self.cancel_after
+                && calls.len() == count
+            {
+                token.cancel();
+            }
+            if complete {
+                Ok(Vec::new())
+            } else {
+                Err(GoCommandError::ExitedNonZero {
+                    message: "Go package discovery exited with exit status: 1".to_owned(),
+                    stderr: format!(
+                        "go: downloading example.test/cached v1.2.3\n{}\n",
+                        GoWorkSumOverlay::SUMS_NEEDED
+                    )
+                    .into_bytes(),
+                })
+            }
+        }
+    }
+
+    fn discover(
+        root: &Path,
+        config: &GoAnalyzerConfig,
+        domain: &GoDiscoveryDomain,
+        environment: Option<(GoEnvironment, bool)>,
+        cancellation: Option<&CancellationToken>,
+        runner: &dyn GoCommandRunner,
+    ) -> GoDiscoveryOutcome {
+        discover_domain_with_runner(
+            config,
+            &TestProject::new(root, Language::Go),
+            &DependencyPackLimits::default(),
+            cancellation,
+            runner,
+            domain,
+            environment,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn workspace_domain(directory: &str, modules: &[&str]) -> GoDiscoveryDomain {
+        GoDiscoveryDomain {
+            directory: directory.to_owned(),
+            gowork_path: Path::new(directory)
+                .join("go.work")
+                .to_string_lossy()
+                .into_owned(),
+            modules: modules
+                .iter()
+                .map(|name| {
+                    (
+                        format!("{directory}/{name}")
+                            .trim_start_matches('/')
+                            .to_owned(),
+                        format!("example.test/{name}"),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// The assertions run in a child process whose temporary directory is inside
+    /// the checkout, where a private file must never be made.
+    #[test]
+    fn go_list_never_updates_the_live_go_work_sum() {
+        const CHECKOUT: &str = "BIFROST_22625_CHECKOUT";
+        let Some(root) = std::env::var_os(CHECKOUT).map(PathBuf::from) else {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap().normalize();
+            let inside = root.join("tmp");
+            std::fs::create_dir(&inside).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "analyzer::go::dependency_discovery::go_work_overlay_tests::go_list_never_updates_the_live_go_work_sum"])
+                .env(CHECKOUT, &root)
+                .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &inside)))
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+            return;
+        };
+        assert!(std::env::temp_dir().starts_with(&root));
+        let team = root.join("team");
+        let live_workfile = team.join("go.work");
+        let live_sums = team.join("go.work.sum");
+        std::fs::create_dir_all(team.join("a")).unwrap();
+        std::fs::write(team.join("a/go.mod"), "module example.test/a\n").unwrap();
+        std::fs::write(&live_workfile, "go 1.23\nuse ./a\n").unwrap();
+        let selected =
+            select_go_build_cache(&[root.clone(), root.clone()], None).expect("usable cache");
+        let environment: GoEnvironment = serde_json::from_value(serde_json::json!({
+            "GOROOT": root, "GOPATH": root, "GOMODCACHE": root, "GOVERSION": "go1.26.0",
+            "GOWORK": live_workfile, "GOOS": "linux", "GOARCH": "amd64", "GOCACHE": selected
+        }))
+        .unwrap();
+        let mut config = GoAnalyzerConfig::default();
+        config.dependency_discovery.mode = GoDependencyDiscoveryMode::CuratedPackEvidence;
+        let domain = workspace_domain("team", &["a"]);
+        let run = |records_sums: bool, cancel_after: Option<usize>| {
+            let token = CancellationToken::new();
+            let go = ScriptedGo {
+                calls: RefCell::new(Vec::new()),
+                records_sums,
+                cancel_after: cancel_after.map(|count| (count, &token)),
+            };
+            let outcome = discover(
+                &root,
+                &config,
+                &domain,
+                Some((environment.clone(), true)),
+                Some(&token),
+                &go,
+            );
+            (go.calls.into_inner(), outcome)
+        };
+        let sums_seen = |calls: &[ListCall]| {
+            calls
+                .iter()
+                .map(|call| {
+                    call.overlay.as_ref().map(|(live, sums)| {
+                        assert_eq!(Path::new(live), live_sums);
+                        assert_eq!(call.gowork, live_workfile);
+                        sums.clone()
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // No go.work.sum: refused, computed privately, then answered.
+        let (calls, outcome) = run(true, None);
+        assert_eq!(
+            sums_seen(&calls),
+            [Some(None), None, Some(Some("needed\n".to_owned()))]
+        );
+        assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+        let private = &calls[1].gowork;
+        assert!(private.starts_with(&selected) && !private.starts_with(&root));
+        assert!(!private.exists(), "the private files outlived discovery");
+        assert!(!live_sums.exists());
+
+        // Go refuses again after one computation: fail closed, do not repeat.
+        let (calls, outcome) = run(false, None);
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert_eq!(
+            outcome.failure_message(),
+            Some(GoWorkSumOverlay::SUMS_NEEDED)
+        );
+
+        // Cancellation stops before the next process starts.
+        for count in [1, 2] {
+            let (calls, _) = run(true, Some(count));
+            assert_eq!(calls.len(), count, "{calls:?}");
+        }
+
+        // Recorded checksums are kept, and a complete file needs one call.
+        std::fs::write(&live_sums, "kept\n").unwrap();
+        let (calls, _) = run(true, None);
+        assert_eq!(
+            sums_seen(&calls),
+            [
+                Some(Some("kept\n".to_owned())),
+                None,
+                Some(Some("kept\nneeded\n".to_owned()))
+            ]
+        );
+        assert_eq!(std::fs::read_to_string(&live_sums).unwrap(), "kept\n");
+        std::fs::write(&live_sums, "needed\n").unwrap();
+        assert_eq!(run(true, None).0.len(), 1);
+
+        // A checksum file that is too large, or is not a file, must not start
+        // Go at all.
+        let limit = MAX_GO_METADATA_BYTES as usize;
+        std::fs::write(&live_sums, "needed\n".repeat(limit / 7 + 1)).unwrap();
+        let (calls, outcome) = run(true, None);
+        assert!(calls.is_empty(), "{calls:?}");
+        let failure = outcome.failure.expect("a refused checksum file");
+        assert_eq!(failure.code, "go.workspace_stage_failed");
+        assert!(
+            failure
+                .message
+                .contains("go.work.sum exceeds 4194304 bytes"),
+            "{failure:?}"
+        );
+        std::fs::remove_file(&live_sums).unwrap();
+        std::fs::create_dir(&live_sums).unwrap();
+        assert!(run(true, None).0.is_empty());
+        std::fs::remove_dir(&live_sums).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = tempfile::tempdir_in(root.parent().unwrap()).unwrap();
+            for (directory, expected_calls) in [(outside.path(), 0), (root.as_path(), 3)] {
+                let target = directory.join("linked-sums");
+                std::fs::write(&target, "kept\n").unwrap();
+                symlink(&target, &live_sums).unwrap();
+                assert_eq!(run(true, None).0.len(), expected_calls, "{target:?}");
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept\n");
+                std::fs::remove_file(&live_sums).unwrap();
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let project = TestProject::new(&root, Language::Go);
+            let workfile = Path::new(OsStr::from_bytes(b"/ws-\xff/go.work"));
+            assert!(
+                GoWorkSumOverlay::new(&project, workfile, "team/go.work", &selected).is_err(),
+                "an overlay that cannot name the file would leave it unprotected"
+            );
+        }
+
+        // Vendor mode never updates checksums.
+        std::fs::create_dir_all(team.join("vendor")).unwrap();
+        std::fs::write(team.join("vendor/modules.txt"), "## workspace\n").unwrap();
+        let (calls, _) = run(false, None);
+        assert!(
+            matches!(&calls[..], [call] if call.overlay.is_none() && call.gowork == live_workfile),
+            "{calls:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn go_runs() -> bool {
+        std::process::Command::new("go")
+            .arg("version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// A two-member workspace whose dependency has no recorded checksum, with
+    /// one replacement in `go.work` and one in a member's `go.mod`. The
+    /// constrained file makes full discovery run the cgo probe too.
+    #[cfg(unix)]
+    fn write_workspace(base: &Path, directory: &str) -> (PathBuf, GoAnalyzerConfig) {
+        let root = base.join("workspace");
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let work = root.join(directory);
+        write(
+            work.join("go.work"),
+            "go 1.23\n\nuse (\n\t./a // first\n\t\"./b\"\n)\n\nreplace example.test/local => ./local\n",
+        );
+        write(
+            work.join("a/go.mod"),
+            "module example.test/a\n\ngo 1.23\n\nrequire (\n\texample.test/cached v1.2.3\n\texample.test/local v1.0.0\n\texample.test/rel v1.0.0\n)\n\nreplace example.test/rel => ../rel\n",
+        );
+        write(
+            work.join("a/a.go"),
+            "package a\n\nimport (\n\t\"example.test/cached\"\n\t_ \"example.test/local\"\n\t_ \"example.test/rel\"\n)\n\nfunc Call() { cached.Work() }\n",
+        );
+        write(work.join("a/ignored.go"), "//go:build never\n\npackage a\n");
+        for module in ["b", "local", "rel"] {
+            write(
+                work.join(module).join("go.mod"),
+                &format!("module example.test/{module}\n\ngo 1.23\n"),
+            );
+            write(
+                work.join(module).join("x.go"),
+                &format!("package {module}\n"),
+            );
+        }
+        let gomodcache = base.join("gomodcache");
+        let download = gomodcache.join("cache/download/example.test/cached/@v");
+        let module = "module example.test/cached\n\ngo 1.23\n";
+        write(download.join("v1.2.3.info"), "{\"Version\":\"v1.2.3\"}");
+        write(download.join("v1.2.3.mod"), module);
+        write(
+            download.join("v1.2.3.ziphash"),
+            "h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=",
+        );
+        let extracted = gomodcache.join("example.test/cached@v1.2.3");
+        write(extracted.join("go.mod"), module);
+        write(extracted.join("c.go"), "package cached\n\nfunc Work() {}\n");
+        let mut config = GoAnalyzerConfig::default();
+        config.dependency_discovery.gomodcache = Some(gomodcache);
+        config.dependency_discovery.gopath = Some(base.join("gopath"));
+        config.dependency_discovery.mode = GoDependencyDiscoveryMode::FullProduction;
+        (root, config)
+    }
+
+    /// The real tool, keeping every invocation so a test can repeat it.
+    #[cfg(unix)]
+    struct RecordingGo(RefCell<Vec<(PathBuf, GoInvocation)>>);
+
+    #[cfg(unix)]
+    impl GoCommandRunner for RecordingGo {
+        fn run(
+            &self,
+            executable: &Path,
+            root: &Path,
+            config: &GoDependencyDiscoveryConfig,
+            invocation: &GoInvocation,
+            cancellation: Option<&CancellationToken>,
+        ) -> Result<Vec<u8>, GoCommandError> {
+            self.run_with_stderr(executable, root, config, invocation, cancellation)
+                .map(|output| output.stdout)
+        }
+
+        fn run_with_stderr(
+            &self,
+            executable: &Path,
+            root: &Path,
+            config: &GoDependencyDiscoveryConfig,
+            invocation: &GoInvocation,
+            cancellation: Option<&CancellationToken>,
+        ) -> Result<GoCommandOutput, GoCommandError> {
+            self.0
+                .borrow_mut()
+                .push((root.to_path_buf(), invocation.clone()));
+            SystemGoCommandRunner.run_with_stderr(
+                executable,
+                root,
+                config,
+                invocation,
+                cancellation,
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#22625: go list wrote go.work.sum into the checkout, so the first session lost its native Go context"
+    )]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "#12820: inspect publication state in a diagnostic test"
+    )]
+    fn real_go_workspace_activates_without_writing_go_work_sum() {
+        if !go_runs() {
+            return;
+        }
+        use crate::analyzer::go::dependency_packs::{
+            GoReconciliationTrigger, reconcile_selected_go_domains,
+        };
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (root, go) = write_workspace(&base, "");
+        let config = AnalyzerConfig {
+            go,
+            ..Default::default()
+        };
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(TestProject::new(&root, Language::Go)),
+            config.clone(),
+        )
+        .unwrap();
+        let outcome = reconcile_selected_go_domains(
+            &workspace,
+            &config,
+            &DependencyPackLimits::default(),
+            &CancellationToken::new(),
+            GoReconciliationTrigger::ExplicitRefresh,
+        )
+        .unwrap();
+        assert!(!root.join("go.work.sum").exists());
+        assert!(
+            outcome.complete
+                && !outcome
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == "go.native_context_inputs_changed"),
+            "{:?}",
+            outcome.diagnostics
+        );
+        let published: i64 = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .read_conn()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM go_context_publications JOIN go_package_instances USING(context_id) WHERE valid_until IS NULL AND provider_provenance='go_tool' AND tool_import_path IN ('example.test/a','example.test/cached')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+        assert_eq!(published, 2, "the native Go context was not published");
+    }
+
+    /// Discover without writing to the checkout, then run the same `go list`
+    /// with no protection, which must give the same answer.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#22625: keeping go.work.sum unwritten must not change what the published Go context records"
+    )]
+    fn real_go_answers_match_a_run_on_the_live_workfile() {
+        if !go_runs() {
+            return;
+        }
+        type Edit = (&'static str, fn(&Path));
+        let edits: [Edit; 13] = [
+            ("healthy", |_| {}),
+            (
+                "absolute go.mod replacement shares a go.work target",
+                |work| {
+                    let go_mod = std::fs::read_to_string(work.join("a/go.mod")).unwrap();
+                    let shared = work.join("local").to_string_lossy().into_owned();
+                    std::fs::write(work.join("a/go.mod"), go_mod.replace("../rel", &shared))
+                        .unwrap();
+                },
+            ),
+            ("missing go.work replacement", |work| {
+                std::fs::remove_dir_all(work.join("local")).unwrap();
+            }),
+            ("missing go.mod replacement", |work| {
+                std::fs::remove_dir_all(work.join("rel")).unwrap();
+            }),
+            ("go.work replacement needs newer Go", |work| {
+                std::fs::write(
+                    work.join("local/go.mod"),
+                    "module example.test/local\n\ngo 1.999\n",
+                )
+                .unwrap();
+            }),
+            ("go.mod replacement needs newer Go", |work| {
+                std::fs::write(
+                    work.join("rel/go.mod"),
+                    "module example.test/rel\n\ngo 1.999\n",
+                )
+                .unwrap();
+            }),
+            ("missing directory of an unrequired replacement", |work| {
+                std::fs::write(
+                    work.join("a/go.mod"),
+                    "module example.test/a\n\ngo 1.23\n\nreplace example.test/rel => ../nope\n",
+                )
+                .unwrap();
+            }),
+            ("partial go.work.sum", |work| {
+                std::fs::write(
+                    work.join("go.work.sum"),
+                    "example.test/cached v1.2.3 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n",
+                )
+                .unwrap();
+            }),
+            ("malformed go.work.sum", |work| {
+                std::fs::write(work.join("go.work.sum"), "junk line\n").unwrap();
+            }),
+            ("unknown checksum type", |work| {
+                std::fs::write(
+                    work.join("go.work.sum"),
+                    "example.test/cached v1.2.3 h2:unknown\n",
+                )
+                .unwrap();
+            }),
+            ("missing member", |work| {
+                std::fs::remove_dir_all(work.join("b")).unwrap();
+            }),
+            ("duplicate member", |work| {
+                std::fs::write(work.join("go.work"), "go 1.23\nuse ./a\nuse ./b\nuse b\n").unwrap();
+            }),
+            ("malformed go.work", |work| {
+                std::fs::write(work.join("go.work"), "go 1.23\nuse ./a\nuse ./b\nbogus x\n")
+                    .unwrap();
+            }),
+        ];
+        for directory in ["", "team"] {
+            for (name, edit) in edits {
+                let temp = tempfile::tempdir().unwrap();
+                let base = temp.path().canonicalize().unwrap();
+                let (root, config) = write_workspace(&base, directory);
+                let work = root.join(directory);
+                edit(&work);
+                let sums = || std::fs::read(work.join("go.work.sum")).ok();
+                let sums_before = sums();
+                let go = RecordingGo(RefCell::new(Vec::new()));
+                let discovered = discover(
+                    &root,
+                    &config,
+                    &workspace_domain(directory, &["a", "b"]),
+                    None,
+                    None,
+                    &go,
+                );
+                let case = format!("{name} in {directory:?}");
+                assert_eq!(sums(), sums_before, "{case}");
+
+                let calls = go.0.into_inner();
+                let [_, (cwd, list), later @ ..] = &calls[..] else {
+                    panic!("{case}: no go list call: {:?}", discovered.semantic_packs);
+                };
+                let mut list = list.clone();
+                let overlay = list.args.remove(1);
+                assert!(overlay.to_string_lossy().starts_with("-overlay="), "{case}");
+                let live = SystemGoCommandRunner.run_with_stderr(
+                    Path::new("go"),
+                    cwd,
+                    &config.dependency_discovery,
+                    &list,
+                    None,
+                );
+                match live {
+                    Ok(output) if name == "unknown checksum type" => {
+                        assert!(
+                            String::from_utf8_lossy(&output.stderr).contains("SECURITY WARNING"),
+                            "{case}: {output:?}"
+                        );
+                        let failure = discovered.failure.expect("a refused answer");
+                        assert_eq!(failure.code, "go.list_unverified_stderr", "{case}");
+                        assert!(failure.message.contains("SECURITY WARNING"), "{case}");
+                    }
+                    Ok(output) => {
+                        let published = discovered.canonical.expect("published packages").packages;
+                        let live = parse_package_stream(&output.stdout).unwrap();
+                        assert_eq!(summary(&published), summary(&live), "{case}");
+                    }
+                    Err(error) => {
+                        assert_eq!(
+                            discovered.failure_message(),
+                            Some(error.message().as_str()),
+                            "{case}"
+                        );
+                    }
+                }
+                if name == "healthy" {
+                    assert!(
+                        work.join("go.work.sum").exists(),
+                        "the live run no longer shows the defect this test guards"
+                    );
+                    // One run computes the checksums and one uses them. The root
+                    // domain's cgo probe reuses them in a single run.
+                    assert_eq!(later.len(), 2 + usize::from(directory.is_empty()), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Only the cgo probe needs the module whose checksum type is unknown.
+    #[cfg(unix)]
+    #[test]
+    fn real_go_checksum_warning_from_the_cgo_probe_is_not_hidden() {
+        if !go_runs() {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let (root, config) = write_workspace(&base, "");
+        std::fs::write(root.join("a/a.go"), "package a\n").unwrap();
+        std::fs::write(
+            root.join("a/c.go"),
+            "package a\n\nimport \"C\"\n\nimport _ \"example.test/cached\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("go.work.sum"),
+            "example.test/cached v1.2.3 h2:unknown\n",
+        )
+        .unwrap();
+        let outcome = discover(
+            &root,
+            &config,
+            &workspace_domain("", &["a", "b"]),
+            None,
+            None,
+            &SystemGoCommandRunner,
+        );
+        let failure = outcome.failure.expect("a refused answer");
+        assert_eq!(
+            failure.code, "go.cgo_probe_unverified_stderr",
+            "{failure:?}"
+        );
+        assert!(failure.message.contains("SECURITY WARNING"), "{failure:?}");
+    }
+
+    /// Every published field of each package. Go attaches one dependency error
+    /// to several imports in no fixed order, so the errors are sorted by text.
+    #[cfg(unix)]
+    fn summary(packages: &[GoPackage]) -> Vec<String> {
+        packages
+            .iter()
+            .map(|package| {
+                let mut package = package.clone();
+                let mut errors = package
+                    .deps_errors
+                    .drain(..)
+                    .map(|error| error.err)
+                    .collect::<Vec<_>>();
+                errors.sort();
+                format!("{package:?} {errors:?}")
+            })
+            .collect()
     }
 }

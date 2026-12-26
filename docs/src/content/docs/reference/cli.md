@@ -69,16 +69,35 @@ not.
 | `--fail-on THRESHOLD` | `never`, `finding`, `note`, `warning`, or `error` | `warning` | Lowest severity of an active finding that makes the scan exit 1. |
 | `--evaluation-date YYYY-MM-DD` | UTC calendar date, year 0 to 9999 | Today in UTC | Date used to decide whether suppressions have expired. |
 | `--no-incremental` | None | Off | Evaluate every policy in full without reading or writing policy units in the analyzer cache. |
-| `--output PATH` | File path | Standard output | Write the report atomically to `PATH`. |
+| `--output PATH` | File path | Standard output | Atomically replace `PATH` with the report instead of writing to stdout. If no rules run, only JSON writes a report. |
 | `--verbose` | None | Off | Print complete finding records, provenance, and audit details. Only with `--format human`. |
 | `--color MODE` | `auto`, `always`, or `never` | `auto` | ANSI colors in human output. Only with `--format human`. |
 | `-h`, `--help` | None | - | Print the scan help. |
 
-Before the report, a scan writes one `builtin-policy-pack <id>@<version>
-policies=<count>` line per shipped pack, one `builtin-policy-catalog
-sha256=<digest>` line, and one activation summary line to stderr. The
-`policies=<count>` values and the summary count every policy in the catalog,
-including opt-in policies that the scan does not run.
+Once the catalog loads, the scan writes one `builtin-policy-pack <id>@<version>
+policies=<count>` line per pack and one `builtin-policy-catalog sha256=<digest>`
+line to stderr. It prints an activation summary only when it selects policies.
+Pack counts include opt-in policies.
+
+If no rules can be loaded or selected, JSON reports `status: "not-evaluated"`
+with empty `findings` and one of these `reason` values.
+
+| Reason | Meaning |
+| --- | --- |
+| `offline-cache-miss` | No verified cached selection was available offline. |
+| `no-compatible-release` | Acquisition found no compatible release to select. |
+| `pending` | Acquisition has not finished. |
+| `unsupported` | The selection is incompatible with the engine. |
+| `unavailable` | Acquisition or catalog loading failed, or rejections left no runnable rules. |
+| `no-active-rule-packs` | The catalog has no active policy packs. |
+| `no-default-policies` | No default policies could be selected from the loaded packs. |
+
+The scan exits 2 and includes `detail` unless you disabled acquisition and
+supplied no policy pack roots. That opt-out gives `no-active-rule-packs`,
+no `detail` and exit 0. In both cases, `--format json --output PATH` atomically
+replaces the file and leaves stdout empty. A write failure exits 2. When no
+rules run, human and SARIF output leave stdout empty and any existing file
+unchanged.
 
 A scan reads the default suppression, scope, and baseline files under `PATH`.
 It does not accept `--sources`, `--policy-timings`, `--policy-cost-hints`, `--policy-deadlines-ms`, policy selectors, or
@@ -243,7 +262,7 @@ Bifrost rejects these combinations before it does any work:
 
 | Mode | 0 | 1 | 2 |
 | --- | --- | --- | --- |
-| `bifrost scan` | Every run supplied a verdict (including advisory inconclusive), no active unsuppressed finding met `--fail-on`, and no suppression record is orphaned. Also a build that ships no policy packs. | No run was unreliable, and at least one active unsuppressed finding met `--fail-on` or at least one suppression record is orphaned. | The run was unreliable: for example, a policy was unsupported, failed, or inconclusive under `--on-inconclusive unreliable` or its rule deadline, or there was a suppression, scope, baseline, schema, output, or argument error. |
+| `bifrost scan` | Every run supplied a verdict (including advisory inconclusive), no active unsuppressed finding met `--fail-on`, and no suppression record is orphaned. With no active rule packs, exit 0 requires `BIFROST_OPEN_PACKS_DISABLE=1` and no configured policy pack roots. | No run was unreliable, and at least one active unsuppressed finding met `--fail-on` or at least one suppression record is orphaned. | Rule packs were unavailable and no rules ran, or the run was unreliable. For example, a policy was unsupported, failed, or inconclusive under `--on-inconclusive unreliable` or its rule deadline, or there was a suppression, scope, baseline, schema, output, or argument error. |
 | Policy evaluation (`--policy`, `--policy-file`, selectors) | Same as scan. | Same as scan. | Same as scan. Status 2 takes precedence over status 1. |
 | `--accept-current` | The run was reliable and complete, and the baseline was written. | At least one suppression record is orphaned, so nothing was written. | The run was not reliable and complete, so nothing was written; or the write failed. |
 | `--diff-base` | As policy evaluation, counting only new findings. | As policy evaluation, counting only new findings. | As policy evaluation; also when the root is not in a Git repository or `REV` does not resolve. |
@@ -263,6 +282,11 @@ search_symbols --format json` exits 2.
 On Unix, a `--tool` or `--query-file` run checks every 2 seconds whether its
 parent process has exited. If it has, Bifrost cancels the run, waits 20
 seconds, and exits with status 3.
+
+Status 101 means that Bifrost itself failed: an internal error (a Rust panic)
+stopped the run and no report was written. The last line on stderr starts with
+`bifrost: internal error` and names the file that was being analyzed when it is
+known. A `--tool` run instead reports the error as its JSON result and exits 1.
 
 `--fail-on never` turns off only the finding threshold. An orphaned
 suppression record still gives status 1, and a failed or unsupported policy still gives status 2. An inconclusive

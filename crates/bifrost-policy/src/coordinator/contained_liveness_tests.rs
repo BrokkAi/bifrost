@@ -811,3 +811,97 @@ fn sources_projection_evaluates_its_domain_and_fails_closed_on_real_omissions() 
         "{unsupplied_run:#?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#20816: scoped policies retain non-exact known-path omission evidence")]
+fn non_exact_listing_omissions_follow_native_scope() {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+    struct Case<'a> {
+        omitted: PathBuf,
+        allow_eilseq: bool,
+        checks: &'a [(&'a str, bool)],
+    }
+    let cases = [
+        Case {
+            omitted: PathBuf::from(r"a\b.js"),
+            allow_eilseq: false,
+            checks: &[("vendor", false), ("a", false)],
+        },
+        Case {
+            omitted: PathBuf::from(r"sub/a\b.js"),
+            allow_eilseq: false,
+            checks: &[("vendor", false), ("sub", true)],
+        },
+        Case {
+            omitted: PathBuf::from(std::ffi::OsString::from_vec(b"bad\xff.js".to_vec())),
+            allow_eilseq: true,
+            checks: &[("vendor", false)],
+        },
+    ];
+    for Case {
+        omitted,
+        allow_eilseq,
+        checks,
+    } in cases
+    {
+        let (_temp, root) = fixture(&[
+            ("healthy.js", "export function target() {}\n"),
+            ("vendor/ignored.js", "export function ignored() {}\n"),
+        ]);
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(
+            outside.path().join("external.js"),
+            "export function external() {}\n",
+        )
+        .unwrap();
+        let link = root.join(&omitted);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        match symlink(outside.path().join("external.js"), &link) {
+            Ok(()) => {}
+            // APFS refuses non-UTF-8 directory entries with EILSEQ (#10379).
+            Err(error) if allow_eilseq && error.raw_os_error() == Some(libc::EILSEQ) => continue,
+            Err(error) => panic!("create omitted symlink {}: {error}", link.display()),
+        }
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root.clone()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let input = PolicyEvaluationInput::embedded(
+            PolicySourceIdentity::new("policies/omission.rqlp"),
+            exactly_one_policy("(function :name \"target\")"),
+        );
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+        for (exclude, should_complete) in checks {
+            let mut options = crate::test_support::evaluation_options("2026-11-24");
+            let document = format!(
+                r#"{{"schema_version":1,"scopes":[{{"path":"{exclude}","reason":"test exclusion","exclude_roots":true}}]}}"#
+            );
+            options.set_scope_override(Some(Some(
+                crate::scope::parse_policy_scope_document(&document).unwrap(),
+            )));
+            let outcome = evaluate_policy_inputs_with_analyzer(
+                &root,
+                std::slice::from_ref(&input),
+                &workspace,
+                &flow,
+                &options,
+                None,
+                &budget,
+            )
+            .unwrap();
+            let run = &outcome.report().runs()[0];
+            assert_eq!(
+                run.completion().is_complete(),
+                *should_complete,
+                "omitted={omitted:?} exclude={exclude}: {run:?}"
+            );
+            if !should_complete {
+                assert!(!source_refusal_messages(run).is_empty(), "{run:?}");
+            }
+        }
+    }
+}

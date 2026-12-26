@@ -1,10 +1,7 @@
 //! Query-lived point contexts compiled from persisted crate rows.
-use super::root_bridges::{RootBridgePair, RootBridgeRules, assemble_root_bridges};
-use super::rust_crate_rows::{RustCrateDeclaration, RustCrateExport};
 use super::rust_reason_identity::normalize_reason_detail_for_identity;
 use super::*;
 use crate::analyzer::resolution::SharedNameInterner;
-use crate::analyzer::resolution::mounted_site_semantic;
 pub use brokk_bifrost_resolution::operation::rust::{
     RustCfgAuthority, RustConfigurationTarget, RustFileConfigurationTargets,
 };
@@ -543,7 +540,7 @@ pub(super) use named_import_token_join;
 pub(crate) const BOUNDARY_IMPORT_NAMES: &str = concat!(
     r#"
 SELECT DISTINCT json((SELECT json_group_array(segment ORDER BY ordinal) FROM source_rust_import_module_segments
-  WHERE blob_id=import.blob_id AND import_ordinal=import.ordinal)), import.imported_name, import.local_start IS NOT NULL,
+  WHERE blob_id=import.blob_id AND import_ordinal=import.ordinal)), import.imported_name, import.local_start, import.local_end,
  mount.persisted_relative_path, import.ordinal, import.native_scope, placement.module_path, import.bound_name
 FROM temp.selected_resolution_mounts AS mount
 "#,
@@ -3298,7 +3295,7 @@ pub(super) const CERTIFIED_MACRO_MODULE_PREFIX_ROUTE: &str = concat!(
 /// Enclosing `kind='local'` binding owners for one block-local import
 /// (`?1=summary_id`, `?2=module_path`, `?3=persisted_blob_id`, `?4=native_scope`),
 /// ordered strictly innermost-to-outermost before module scope (#15491).
-pub(super) const LOCAL_OWNER_CHAIN: &str = "WITH RECURSIVE owners(summary_id, owner_handle, parent_owner_handle, kind, native_scope, depth) AS (
+pub(in crate::analyzer::store) const LOCAL_OWNER_CHAIN: &str = "WITH RECURSIVE owners(summary_id, owner_handle, parent_owner_handle, kind, native_scope, depth) AS (
  SELECT owner.summary_id, owner.owner_handle, owner.parent_owner_handle, owner.kind, owner.native_scope, 0
  FROM selected_rust_unit_summaries AS unit
  CROSS JOIN main.resolution_unit_summary_members AS member
@@ -3377,6 +3374,75 @@ SELECT route.summary_id, route.container_path, certificate.complete,
 FROM binding_certificate AS certificate
 LEFT JOIN module_routes AS route ON certificate.complete=1
 ORDER BY 1, 2";
+/// What one block-local binding owner (`?1=summary_id`, `?2=owner_handle`)
+/// publishes for a name (`?3=namespace`, `?4=name`): whether it lists every
+/// binding of the name, whether it has one, and whether one is an item that a
+/// block declares. Such an item has a module path but is no child of that
+/// module, so the path cannot name it. The owner also repeats the imports of
+/// the scopes around it, which are not its own bindings (#22717).
+pub(in crate::analyzer::store) const LOCAL_OWNER_NAME: &str =
+    "SELECT COALESCE(name.complete, owner.closed),
+ EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_binding_alternatives AS bound
+   INDEXED BY rust_summary_alternatives_owner
+  WHERE bound.summary_id=owner.summary_id AND bound.owner_handle=owner.owner_handle
+   AND bound.namespace=?3 AND bound.name=?4
+   AND (bound.origin<>'named_import' OR EXISTS(
+    SELECT 1 FROM main.resolution_unit_summary_members AS member
+    CROSS JOIN source_rust_import_targets AS import
+     ON import.blob_id=member.blob_id AND import.native_scope=owner.native_scope
+     AND import.bound_name=?4
+    WHERE member.summary_id=owner.summary_id AND member.member_ordinal=owner.member_ordinal))),
+ EXISTS(SELECT 1 FROM main.rust_resolution_unit_summary_binding_alternatives AS bound
+   INDEXED BY rust_summary_alternatives_owner
+  WHERE bound.summary_id=owner.summary_id AND bound.owner_handle=owner.owner_handle
+   AND bound.namespace=?3 AND bound.name=?4
+   AND bound.target_form IN ('local_site','local_generated')
+   AND NOT EXISTS(
+    SELECT 1 FROM main.rust_resolution_unit_summary_binding_owners AS module
+     INDEXED BY rust_summary_module_owner
+    CROSS JOIN main.rust_resolution_unit_summary_binding_alternatives AS declared
+     INDEXED BY rust_summary_alternatives_owner
+     ON declared.summary_id=module.summary_id AND declared.owner_handle=module.owner_handle
+    WHERE module.summary_id=bound.summary_id AND module.kind='module'
+     AND module.module_path=bound.target_module_path
+     AND declared.namespace=bound.namespace AND declared.name=bound.target_name
+     AND declared.origin='declaration'
+     AND declared.target_member_ordinal IS bound.target_member_ordinal
+     AND declared.target_site IS bound.target_site
+     AND declared.target_declaration_id IS bound.target_declaration_id))
+FROM main.rust_resolution_unit_summary_binding_owners AS owner
+LEFT JOIN main.rust_resolution_unit_summary_binding_names AS name
+  ON name.summary_id=owner.summary_id AND name.owner_handle=owner.owner_handle
+ AND name.namespace=?3 AND name.name=?4
+WHERE owner.summary_id=?1 AND owner.owner_handle=?2 AND owner.kind='local'";
+/// The import whose target a reference path (`?4=path_key`) names, held by one
+/// block-local binding owner (`?1=summary_id`, `?2=owner_handle`), and the
+/// routes the solver published for that import in a namespace (`?3`). Another
+/// import can write the same path and mean something else, because no import
+/// sees its own name (#22717).
+pub(in crate::analyzer::store) const LOCAL_USE_ROUTES: &str =
+    "SELECT import.bound_name, route.target_unit_key,
+ target.summary_id, route.target_module_path, route.target_name
+FROM main.rust_resolution_unit_summary_binding_owners AS owner
+CROSS JOIN main.resolution_unit_summary_members AS member
+  ON member.summary_id=owner.summary_id AND member.member_ordinal=owner.member_ordinal
+CROSS JOIN resolution_root_route_segments AS terminal
+  ON terminal.blob_id=member.blob_id AND terminal.path_key=?4
+ AND terminal.reference_source_site IS NOT NULL
+CROSS JOIN resolution_rust_reference_contexts AS reference
+  ON reference.blob_id=terminal.blob_id
+ AND reference.semantic_key=terminal.reference_source_site
+CROSS JOIN source_rust_import_targets AS import
+  ON import.blob_id=member.blob_id AND import.native_scope=owner.native_scope
+ AND import.target_occurrence_id=reference.source_occurrence
+LEFT JOIN main.rust_resolution_unit_summary_import_routes AS route
+  INDEXED BY rust_resolution_unit_summary_import_routes_site
+  ON route.summary_id=owner.summary_id AND route.member_ordinal=owner.member_ordinal
+ AND route.import_id=import.source_import_id AND route.route_ordinal=import.ordinal
+ AND route.module_path=owner.module_path AND route.namespace=?3
+ AND route.binder_scope=owner.native_scope
+LEFT JOIN selected_rust_unit_summaries AS target ON target.unit_key=route.target_unit_key
+WHERE owner.summary_id=?1 AND owner.owner_handle=?2 AND owner.kind='local'";
 /// Local-scope lookup for a block-local glob import in one Cargo placement
 /// (`?1=summary_id`, `?2=module_path`, `?3=rel_path`, `?4=declaration_start_byte`,
 /// `?5=segments_json`) (#15491).
@@ -6352,11 +6418,6 @@ pub const MACRO_INCLUDE_STARTS: &str = concat!(
  WHERE host_mount.storage_language='rust'
   AND host_mount.persisted_relative_path=?1"#
 );
-pub(super) const GAPS: &str = "SELECT gap.gap_kind, gap.subject, json(gap.detail)
- FROM selected_rust_unit_summaries AS unit
- CROSS JOIN main.rust_resolution_unit_summary_gaps AS gap
-  ON gap.summary_id=unit.summary_id
- WHERE unit.summary_id=?1";
 /// How many of the requested crate keys are a synthetic `detached` summary.
 ///
 /// A file Cargo never described still gets a crate row, a summary of its own
@@ -6413,32 +6474,6 @@ impl Drop for ForwardCrateScope<'_, '_> {
             .reset_scope_mounts()
             .expect("a forward request restores the whole selection as its scope");
     }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-thread_local! {
-    static CONTEXT_BRIDGE_PEAK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Start counting the bridges the contexts built on this thread carry.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn reset_rust_context_bridge_peak_for_test() {
-    CONTEXT_BRIDGE_PEAK.with(|peak| peak.set(0));
-}
-
-/// The largest root-bridge count any one crate context built on this thread
-/// has carried since the last reset.
-///
-/// A graph build's context retention is this number: the context is what the
-/// build holds while it resolves, and its bridges are what it is made of.
-/// Merging every crate's bridges into one context made this the workspace's
-/// bridge inventory; walking one crate at a time makes it the largest single
-/// crate's.
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
-pub fn rust_context_bridge_peak_for_test() -> usize {
-    CONTEXT_BRIDGE_PEAK.with(std::cell::Cell::get)
 }
 
 #[doc(hidden)]
@@ -6505,192 +6540,6 @@ impl Module {
 }
 
 impl SelectedResolutionOperation<'_, '_> {
-    /// Resolve the lookup recipes for one page of root-half semantics, taking
-    /// a transient overlay's own recipe first. Returns false on cancellation.
-    /// Append the bridges to one crate-declared macro item
-    /// (`rust_crate_macro_items`) and return what the request could not
-    /// bridge, or `None` when cancelled.
-    ///
-    /// The item's only definition is the invoking file's request-scoped
-    /// capsule, staged where declaration replay recorded the item's name
-    /// (`MACRO_ITEM_NAME_RANGE`). The capsule's paths from the module root to
-    /// that definition are its export halves, found the way the point route
-    /// finds a persisted export's: by the reverse candidate paths that end at
-    /// the definition. A request that did not stage the invoking file finds no
-    /// definition and returns `unstaged_macro_item`'s incompleteness, because
-    /// the item's module inventory is closed and an empty answer would read as
-    /// an absence.
-    #[allow(clippy::too_many_arguments)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn append_macro_item_bridges(
-        &self,
-        reader: &SelectedResolutionLexicalSource<'_, '_>,
-        out: &mut Vec<SelectedRootBridgeDescriptor>,
-        mount: SelectedResolutionMountOrdinal,
-        blob: i64,
-        declaration: i64,
-        import_half: &SelectedRootPathHalf,
-        prefix: Option<SemanticId>,
-        route: &[ResolutionLookupSemanticRecipe],
-        demand: &ResolutionLookupSemanticRecipe,
-        continuation: &ResolutionCompletion,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<ResolutionCompletion>> {
-        use crate::analyzer::resolution::{
-            BatchCandidateRequest, BatchResolutionFragmentSource, EndpointSignature, StackPattern,
-            classify_selected_root_path_half,
-        };
-        let (start, end, module) = self
-            .ready
-            .inventory
-            .connection()
-            .prepare_cached(MACRO_ITEM_NAME_RANGE)?
-            .query_row(params![blob, declaration], |row| {
-                Ok((
-                    row.get::<_, usize>(0)?,
-                    row.get::<_, usize>(1)?,
-                    row.get::<_, bool>(2)?,
-                ))
-            })?;
-        let Some(staged) = reader.stage_definitions_at_range(mount, start, end, cancellation)?
-        else {
-            return Ok(None);
-        };
-        if staged.is_empty() {
-            return Ok(Some(unstaged_macro_item(
-                self.ready.inventory.connection(),
-                self.ready.inventory.rust_reason_coordinates(),
-                &self.ready.context_identities,
-                self.mount_table()
-                    .mount_by_ordinal(mount)?
-                    .persisted_relative_path(),
-                declaration,
-                module,
-            )?));
-        }
-        let mut halves = Vec::new();
-        let mut completions = Vec::new();
-        for (_, node) in staged {
-            let endpoint =
-                EndpointSignature::new(node, StackPattern::closed([]), StackPattern::closed([]));
-            reader.visit_reverse_candidate_match_pages(
-                &[BatchCandidateRequest::new(0, endpoint)],
-                cancellation,
-                &mut |page| {
-                    let ids = page.iter().map(|row| row.candidate()).collect::<Vec<_>>();
-                    for (id, path) in reader.hydrate_candidate_paths(&ids, cancellation)? {
-                        let Some(half) =
-                            classify_selected_root_path_half(reader, id, &path, cancellation)?
-                        else {
-                            continue;
-                        };
-                        let SelectedRootPathHalf::Export {
-                            incomplete_reasons, ..
-                        } = &half
-                        else {
-                            continue;
-                        };
-                        completions.push(if incomplete_reasons.is_empty() {
-                            ResolutionCompletion::Complete
-                        } else {
-                            ResolutionCompletion::incomplete(incomplete_reasons.iter().copied())
-                        });
-                        completions.push(path.completion().clone());
-                        halves.push(half);
-                    }
-                    Ok(!cancellation.is_cancelled())
-                },
-            )?;
-        }
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let Some(closed) = reader.close_completions(&completions, cancellation)? else {
-            return Ok(None);
-        };
-        let mut closed = closed.into_iter();
-        let mut requests = Vec::with_capacity(halves.len());
-        for half in &mut halves {
-            let SelectedRootPathHalf::Export {
-                identity,
-                demand,
-                incomplete_reasons,
-                ..
-            } = half
-            else {
-                unreachable!("the macro item read collects export halves");
-            };
-            let export = closed.next().expect("export completion");
-            let path = closed.next().expect("path completion");
-            *incomplete_reasons = match export.combine(&path) {
-                ResolutionCompletion::Complete => Box::new([]),
-                ResolutionCompletion::Incomplete(reasons) => reasons.iter().copied().collect(),
-            };
-            requests.push(SelectedLookupRecipeRequest {
-                fragment: identity.fragment(),
-                semantic: *demand,
-            });
-        }
-        assert!(closed.next().is_none());
-        let mut recipes = HashMap::default();
-        if !self.fill_root_lookup_recipes(reader, requests, &mut recipes, cancellation)? {
-            return Ok(None);
-        }
-        let names = self.ready.shared_names();
-        let assembly = assemble_root_bridges(
-            &self.ready,
-            halves.iter().map(|export_half| RootBridgePair {
-                import_half,
-                export_half,
-                extra: (),
-            }),
-            &RustRootBridgeRules {
-                names: &names,
-                recipes: &recipes,
-                prefix,
-                route,
-                demand,
-                continuation,
-            },
-            cancellation,
-        )?;
-        let Some(assembly) = assembly else {
-            return Ok(None);
-        };
-        out.extend(assembly);
-        Ok(Some(ResolutionCompletion::Complete))
-    }
-
-    fn fill_root_lookup_recipes(
-        &self,
-        source: &SelectedResolutionLexicalSource<'_, '_>,
-        mut requests: Vec<SelectedLookupRecipeRequest>,
-        recipes: &mut HashMap<(BindingFragmentId, SemanticId), ResolutionLookupSemanticRecipe>,
-        cancellation: &CancellationToken,
-    ) -> Result<bool> {
-        let mut seen = HashSet::default();
-        requests.retain(|request| seen.insert((request.fragment, request.semantic)));
-        requests.retain(|request| {
-            let key = (request.fragment, request.semantic);
-            if recipes.contains_key(&key) {
-                return false;
-            }
-            true
-        });
-        let Some(rows) = self.read_context_recipes(source, &requests, cancellation, |_| {})? else {
-            return Ok(false);
-        };
-        for (request, recipe) in requests.iter().zip(rows) {
-            let Some(recipe) = recipe else {
-                return Err(StoreError::corrupt(format!(
-                    "required Rust root lookup recipe is missing: {request:?}"
-                )));
-            };
-            recipes.insert((request.fragment, request.semantic), recipe);
-        }
-        Ok(true)
-    }
-
     /// Selected membership uses exactly the same FILE_CRATES filter as resolution.
     pub fn rust_file_configuration_targets(
         &self,
@@ -6929,17 +6778,12 @@ impl SelectedResolutionOperation<'_, '_> {
         )
     }
 
-    /// One context over every selected crate, sized by the whole workspace's
-    /// bridge inventory.
+    /// One context over every selected crate.
     ///
-    /// No production route builds this. A root-less `usage_graph` used to,
-    /// and that is the retention RV-2 recorded: the set it produced was the
-    /// workspace's, and the graph build held it from the first unit to the
-    /// last. The graph route now walks one crate at a time through
-    /// [`Self::rust_crate_keys_for_files`] and
-    /// [`Self::rust_context_for_crate_files`], so the only callers left are
-    /// fixtures with a handful of files that want the whole selection in one
-    /// context.
+    /// No production route builds this. The graph route walks one crate at a
+    /// time through [`Self::rust_crate_keys_for_files`] and
+    /// [`Self::rust_context_for_crate_files`]. The callers are fixtures with
+    /// a handful of files that want the whole selection in one context.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn rust_context_for_all_crates(
@@ -7009,9 +6853,8 @@ impl SelectedResolutionOperation<'_, '_> {
     ///
     /// `keys` is the crate a graph build is currently walking, or empty for
     /// the requested files no selected crate compiles: those own no crate
-    /// module, so no crate context can compile a bridge out of them, and an
-    /// empty crate set reads their access exactly as the whole-workspace set
-    /// did.
+    /// module, and an empty crate set reads their access exactly as the
+    /// whole-workspace set did.
     #[doc(hidden)]
     pub fn rust_context_for_crate_files(
         &self,
@@ -7031,9 +6874,12 @@ impl SelectedResolutionOperation<'_, '_> {
         self.rust_context_for_crate_keys(keys, &sources, cancellation)
     }
 
-    /// `sources` names the files this context answers references for. Their
-    /// root halves are the only ones that can compile a bridge out, so they
-    /// are the only import and reference halves read.
+    /// The access policy of `keys` and the evidence that their root inventory
+    /// is incomplete. The context holds no bridge: the demand route derives a
+    /// Rust root bridge when a reference asks for it, and is their one owner.
+    ///
+    /// `sources` names the files this context answers references for. They are
+    /// the only files whose import and reference halves are read.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn rust_context_for_crate_keys(
         &self,
@@ -7045,15 +6891,8 @@ impl SelectedResolutionOperation<'_, '_> {
             &self.ready.crate_rows,
             &self.ready.inventory,
         );
-        let mut bridges = Vec::new();
         let mut completion = ResolutionCompletion::Complete;
-        // One table for every crate's context and for the merged one. A
-        // bridge's path and tail are numbers this table minted, and
-        // `compile_bridge` mints them again from the same digests, so a
-        // per-crate table would renumber the bridges this loop merges. The
-        // request owns it, which is also what makes a reason minted while a
-        // crate's rows are read agree with the context built from them.
-        let identities = self.ready.context_identities.clone();
+        let identities = &self.ready.context_identities;
         if let Some(snapshot) = self
             .ready
             .inventory
@@ -7101,1391 +6940,72 @@ impl SelectedResolutionOperation<'_, '_> {
             }
         }
 
-        for key in &keys {
-            let SelectedRustContextOutcome::Ready(context) =
-                self.rust_crate_context(identities.clone(), *key, sources, cancellation)?
-            else {
+        // A crate set with no key owns no module, so it has no root inventory.
+        if !keys.is_empty() {
+            let Some(targets) = self.rust_crate_module_mounts(&keys, cancellation)? else {
                 return Ok(SelectedRustContextOutcome::Cancelled);
             };
-            let SelectedResolutionContextValidationOutcome::Ready(context) = context
-                .validate_exact_mounts(
-                    self.mount_table().mount_count(),
-                    &selected_mount_lookup(self.mount_table()),
-                    cancellation,
-                )?
-            else {
+            let scope = super::RustRootHalfScope::new(sources.iter(), targets.iter());
+            let Some((_, evidence)) = self.rust_root_halves(&scope, cancellation, None)? else {
                 return Ok(SelectedRustContextOutcome::Cancelled);
             };
-            let (additional, evidence, access, _owned, _identities, packages, imports, boundaries) =
-                context.into_parts();
-            assert!(
-                packages.is_empty() && imports.is_empty() && boundaries.is_empty(),
-                "Rust crate context does not produce package bridges"
-            );
-            drop(access);
-            bridges.extend(additional);
-            // Every `UnsupportedSemantic` this crate context carries is already
-            // attached to the bridge or dead-end descriptor that owns it: the
-            // route that could not answer pushed the same reason into that
-            // descriptor's evidence (`rust_crate_rows::crate_route`, the
-            // dead-end arms below), and `bridges` above carries those
-            // descriptors out of this loop unchanged. Combining the reason a
-            // second time across every selected crate broadcast one crate's
-            // demand failure into unrelated routes, which is what commit
-            // `ae3d6ac3c` removed. The filter is that discharge and not a
-            // deletion of route-level doubt; a reason kind with no descriptor
-            // to carry it -- an `OpenBoundary`, or the unmounted-file reason --
-            // is kept, because nothing else records it.
-            let evidence = match evidence {
-                ResolutionCompletion::Complete => ResolutionCompletion::Complete,
-                ResolutionCompletion::Incomplete(reasons) => reasons
-                    .without_reasons(
-                        reasons
-                            .iter()
-                            .filter(|reason| {
-                                matches!(reason, ResolutionIncompleteReason::UnsupportedSemantic(_))
-                            })
-                            .copied(),
-                    )
-                    .map_or(
-                        ResolutionCompletion::Complete,
-                        ResolutionCompletion::Incomplete,
-                    ),
-            };
-            completion = completion.combine(&evidence);
+            // The demand route attaches an `UnsupportedSemantic` to the route
+            // it leaves open. Repeating it here would open every unrelated
+            // reference of the request. Nothing else records the other kinds.
+            if let ResolutionCompletion::Incomplete(reasons) = evidence
+                && let Some(kept) =
+                    reasons.without_reasons(reasons.iter().copied().filter(|reason| {
+                        matches!(reason, ResolutionIncompleteReason::UnsupportedSemantic(_))
+                    }))
+            {
+                completion = completion.combine(&ResolutionCompletion::Incomplete(kept));
+            }
         }
-        #[cfg(any(test, feature = "test-support"))]
-        CONTEXT_BRIDGE_PEAK.with(|peak| peak.set(peak.get().max(bridges.len())));
-        let context = self.crate_context_from_bridges(identities, bridges, &completion)?;
         Ok(SelectedRustContextOutcome::Ready(
-            context.with_declaration_access_source(self.crate_set_access_policy(keys)?),
+            self.empty_contexts(&completion)?
+                .with_declaration_access_source(self.crate_set_access_policy(keys)?),
         ))
     }
 
+    /// The selected mounts of every module `keys` and their dependencies place,
+    /// or `None` when cancelled.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub(crate) fn rust_crate_context(
+    fn rust_crate_module_mounts(
         &self,
-        identities: SelectedContextIdentities,
-        crate_key: [u8; 32],
-        sources: &[SelectedResolutionOperationMount],
+        keys: &[[u8; 32]],
         cancellation: &CancellationToken,
-    ) -> Result<SelectedRustContextOutcome> {
-        if cancellation.is_cancelled() {
-            return Ok(SelectedRustContextOutcome::Cancelled);
-        }
+    ) -> Result<Option<Vec<SelectedResolutionOperationMount>>> {
         let conn = self.ready.inventory.connection();
         let mounts = self.mount_table();
-        // Every scope-head comparison below asks the blob that owns the node,
-        // because a node id is that blob's catalog position now.
-        let persisted = self.ready.lexical_source();
-        let crate_summary: i64 = conn
-            .prepare_cached(CRATE)?
-            .query_row([crate_key.as_slice()], |row| row.get(0))?;
-        let mut modules = Vec::new();
-        let mut module_mounts = Vec::new();
-        let mut statement = conn.prepare_cached(MODULES)?;
-        // The module rows carry their own mount: the selection indexes the
-        // path they name, so SQLite joins it here instead of Rust asking one
-        // question per module, once per crate.
-        let rows = statement.query_map([crate_summary], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, u32>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<u32>>(6)?,
-                row.get::<_, Option<i64>>(7)?,
-                row.get::<_, bool>(8)?,
-                row.get::<_, Option<String>>(9)?,
-            ))
-        })?;
-        for row in rows {
-            if cancellation.is_cancelled() {
-                return Ok(SelectedRustContextOutcome::Cancelled);
-            }
-            let (
-                crate_summary,
-                path,
-                blob,
-                rel_path,
-                scope,
-                edition,
-                ordinal,
-                selected_blob,
-                unmounted,
-                semantic,
-            ) = row?;
-            if let Some(mount) = mounts.mount_for_joined_path(
-                selected_mount_columns(ordinal, semantic)?,
-                "rust",
-                &rel_path,
-            ) {
-                let fragment = mount.fragment();
-                module_mounts.push(mount);
-                modules.push(Module {
-                    crate_summary,
-                    path,
-                    blob,
-                    rel_path: rel_path.clone(),
-                    selected_blob: selected_blob.expect("selected module has a published blob"),
-                    fragment,
-                    scope: ResolutionScopeId::new(scope),
-                    edition,
-                    unmounted,
-                    requested: true,
-                    overlay_completion: (super::rust_crate_rows::RustCrateRows {
-                        ready: &self.ready,
-                    })
-                    .crate_overlay_import_completion(
-                        blob,
-                        &rel_path,
-                        selected_blob,
-                        cancellation,
-                    )?,
-                });
-            }
-        }
-        drop(statement);
-        // Only a module this crate or one of its dependencies mounts can own
-        // an export a bridge lands on, and only a requested source file can
-        // own an import or reference a bridge leaves from. Nothing else in the
-        // workspace's root inventory is probed.
-        let scope = super::RustRootHalfScope::new(sources.iter(), module_mounts.iter());
-        let Some((halves, source_completion)) =
-            self.rust_root_halves(&scope, cancellation, None)?
-        else {
-            return Ok(SelectedRustContextOutcome::Cancelled);
-        };
-        let source = self.ready.lexical_source();
-        let Some(authorities) =
-            self.rust_declaration_authorities_for_exports(&source, &halves, cancellation, None)?
-        else {
-            return Ok(SelectedRustContextOutcome::Cancelled);
-        };
-        // An export endpoint is addressed by its declaring mount and site. The
-        // linear scan this replaces charged every target the whole half
-        // inventory, which is where `usage_graph` spent 21 minutes.
-        let mut exports_by_site: BTreeMap<(BindingFragmentId, ResolutionSiteId), Vec<usize>> =
-            BTreeMap::new();
-        for (index, half) in halves.iter().enumerate() {
-            if let SelectedRootPathHalf::Export {
-                identity,
-                definition,
-                ..
-            } = half
-                && let Some(authority) = authorities.get(definition)
-            {
-                exports_by_site
-                    .entry((identity.fragment(), authority.source_site))
-                    .or_default()
-                    .push(index);
-            }
-        }
-        let mut requests = Vec::new();
-        for half in &halves {
-            match half {
-                SelectedRootPathHalf::Import {
-                    identity,
-                    route,
-                    demand,
-                    ..
-                }
-                | SelectedRootPathHalf::Reference {
-                    identity,
-                    route,
-                    demand,
-                    ..
-                } => {
-                    for semantic in route.iter().chain(std::iter::once(demand)) {
-                        requests.push(SelectedLookupRecipeRequest {
-                            fragment: identity.fragment(),
-                            semantic: *semantic,
-                        });
-                    }
-                }
-                SelectedRootPathHalf::Export {
-                    identity, demand, ..
-                } => requests.push(SelectedLookupRecipeRequest {
-                    fragment: identity.fragment(),
-                    semantic: *demand,
-                }),
-            }
-        }
-        let mut recipes = HashMap::default();
-        if !self.fill_root_lookup_recipes(&source, requests, &mut recipes, cancellation)? {
-            return Ok(SelectedRustContextOutcome::Cancelled);
-        }
-        let Some(scope_ordinals) = persisted.node_scope_ordinals(
-            halves
-                .iter()
-                .filter_map(|half| match half {
-                    SelectedRootPathHalf::Import {
-                        source_scope_head, ..
-                    }
-                    | SelectedRootPathHalf::Reference {
-                        source_scope_head, ..
-                    } => Some(*source_scope_head),
-                    SelectedRootPathHalf::Export { .. } => None,
-                })
-                .chain(halves.iter().filter_map(|half| match half {
-                    SelectedRootPathHalf::Reference {
-                        lexical_scope_head: Some(scope_head),
-                        ..
-                    } => Some(*scope_head),
-                    _ => None,
-                })),
-            cancellation,
-        )?
-        else {
-            return Ok(SelectedRustContextOutcome::Cancelled);
-        };
-        let mut descriptors = Vec::new();
-        for half in &halves {
-            if cancellation.is_cancelled() {
-                return Ok(SelectedRustContextOutcome::Cancelled);
-            }
-            let (
-                identity,
-                scope,
-                token,
-                demand,
-                route,
-                anchor,
-                anchor_semantic,
-                is_import,
-                is_wildcard_precedence,
-            ) = match half {
-                SelectedRootPathHalf::Import {
-                    identity,
-                    source_scope_head,
-                    token,
-                    demand,
-                    route,
-                    anchor,
-                    anchor_semantic,
-                    precedence,
-                    ..
-                } => (
-                    *identity,
-                    *source_scope_head,
-                    *token,
-                    *demand,
-                    route,
-                    *anchor,
-                    *anchor_semantic,
-                    true,
-                    precedence.first().is_some_and(|step| {
-                        step.tier == brokk_bifrost_core::analyzer::structural::resolution::PrecedenceTier::WildcardImport
-                    }),
-                ),
-                SelectedRootPathHalf::Reference {
-                    identity,
-                    source_scope_head,
-                    token,
-                    demand,
-                    route,
-                    anchor,
-                    anchor_semantic,
-                    prefix_reference: None,
-                    ..
-                } => (
-                    *identity,
-                    *source_scope_head,
-                    *token,
-                    *demand,
-                    route,
-                    *anchor,
-                    *anchor_semantic,
-                    false,
-                    false,
-                ),
-                _ => continue,
-            };
-            let Some(demand) = recipes.get(&(identity.fragment(), demand)).cloned() else {
-                continue;
-            };
-            let route = route
-                .iter()
-                .map(|semantic| {
-                    recipes
-                        .get(&(identity.fragment(), *semantic))
-                        .cloned()
-                        .expect("source route recipe")
-                })
-                .collect::<Vec<_>>();
-            // One source half is one site, and the dead end it answers with
-            // is identified by that site's tokens, route and demand. The
-            // module placement that failed to answer is not part of that
-            // identity, so a file this crate's dependency closure compiles
-            // more than once -- a module of this crate and of a crate it
-            // depends on -- used to publish one dead-end derivation per
-            // placement for a single candidate path. The placements disagree
-            // by construction, because only one of them has the dependency
-            // that binds the route head, so the two derivations carried
-            // different completions and the selected context rejected them.
-            // The half's evidence is combined across its placements and
-            // answered once, which is what the point route already does in
-            // `rust_demand/rows.rs`.
-            let mut half_completion = ResolutionCompletion::Complete;
-            let mut route_reached_a_target = false;
-            let mut unblocked_import_placement = false;
-            let mut enabled_extern_placement = false;
-            let mut answered_placements = 0_usize;
-            let half_before = descriptors.len();
-            for module in modules
-                .iter()
-                .filter(|module| module.fragment == identity.fragment())
-            {
-                let mut unsupported_local_import_target = false;
-                if !is_import
-                    && !persisted.node_is_scope_head_in(
-                        &scope_ordinals,
-                        scope,
-                        module.fragment,
-                        module.scope,
-                    )
-                {
-                    continue;
-                }
-                let mut targets = Vec::new();
-                let mut route_completion = module.overlay_completion.clone();
-                if is_import {
-                    match (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
-                        .resolve_import_half_targets(
-                            module,
-                            token,
-                            is_wildcard_precedence,
-                            &demand,
-                            &route,
-                            anchor,
-                            |raw| {
-                                persisted.node_is_scope_head_in(
-                                    &scope_ordinals,
-                                    scope,
-                                    module.fragment,
-                                    raw,
-                                )
-                            },
-                            &mut targets,
-                            &mut route_completion,
-                            None,
-                            None,
-                            cancellation,
-                        )? {
-                        Some(result) => {
-                            if !result.active {
-                                continue;
-                            }
-                            unsupported_local_import_target = result.unsupported_local_target;
-                        }
-                        None => return Ok(SelectedRustContextOutcome::Cancelled),
-                    }
-                } else if persisted.node_is_scope_head_in(
-                    &scope_ordinals,
-                    scope,
-                    module.fragment,
-                    module.scope,
-                ) {
-                    for (id, path) in (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
-                        .crate_route(
-                            module,
-                            module.crate_summary,
-                            module.path.clone(),
-                            &route,
-                            demand.spelling(),
-                            anchor,
-                            &mut route_completion,
-                            cancellation,
-                        )?
-                    {
-                        targets.push((id, path, demand.spelling().to_owned()));
-                    }
-                }
-                let mut binding_targets = None;
-                // The import's own binding evidence. Every target the import
-                // reaches depends on it, so each bridge carries it, as each
-                // point-route candidate depends on its placement's completion
-                // (`demand_closure.rs`). Reading evidence only at the target
-                // let a canonical terminal behind a sibling glob with an open
-                // macro inventory look complete (#6102).
-                let mut import_completion = ResolutionCompletion::Complete;
-                if is_import
-                    && let Some((fragment, owner_scope)) =
-                        scope_ordinals.get(&scope).copied().flatten()
-                    && fragment == module.fragment
-                {
-                    let rows = super::rust_crate_rows::RustCrateRows { ready: &self.ready };
-                    let inventory = if owner_scope == module.scope {
-                        rows.crate_import_inventory(module, &demand)?
-                    } else {
-                        rows.crate_owner_import_inventory(
-                            module,
-                            &demand,
-                            module.selected_blob,
-                            owner_scope.get(),
-                        )?
-                    };
-                    route_completion = route_completion.combine(&inventory.completion);
-                    import_completion = inventory.completion;
-                    binding_targets = inventory.targets;
-                }
-                // The import's published routes already name its canonical
-                // targets. Walking the spelled route as well reached the same
-                // export a second time, through a different module, with that
-                // module's evidence. The point route walks only an import its
-                // routes did not answer (`rust_demand/rows.rs`, `module_starts`).
-                if is_import
-                    && targets.is_empty()
-                    && !unsupported_local_import_target
-                    && matches!(module.overlay_completion, ResolutionCompletion::Complete)
-                    && persisted.node_is_scope_head_in(
-                        &scope_ordinals,
-                        scope,
-                        module.fragment,
-                        module.scope,
-                    )
-                {
-                    for (id, path) in (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
-                        .crate_route(
-                            module,
-                            module.crate_summary,
-                            module.path.clone(),
-                            &route,
-                            demand.spelling(),
-                            anchor,
-                            &mut route_completion,
-                            cancellation,
-                        )?
-                    {
-                        targets.push((id, path, demand.spelling().to_owned()));
-                    }
-                }
-                if let Some(canonical) = binding_targets {
-                    targets = canonical;
-                }
-                // An anchor names the module its own route step reached, so
-                // its target is that module's declaration rather than an
-                // export inside it.
-                if is_module_anchor(demand.spelling()) {
-                    targets = (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
-                        .anchor_declaration_targets(targets)?;
-                }
-                targets.sort_unstable();
-                let placement_reached_target = !targets.is_empty();
-                route_reached_a_target |= placement_reached_target;
-                if !placement_reached_target
-                    && !unsupported_local_import_target
-                    && anchor != ResolutionRootImportAnchor::Absolute
-                    && let Some(head) = route
-                        .first()
-                        .filter(|head| !is_module_anchor(head.spelling()))
-                {
-                    use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
-                    match super::rust_demand::rows::relative_extern_prelude(
-                        &self.ready,
-                        module,
-                        head.spelling(),
-                    )? {
-                        RustImplicitPrelude::Enabled => enabled_extern_placement = true,
-                        RustImplicitPrelude::Unknown => {
-                            route_completion =
-                                route_completion.combine(&ResolutionCompletion::incomplete([
-                                    ResolutionIncompleteReason::UnsupportedSemantic(token),
-                                ]));
-                        }
-                        RustImplicitPrelude::Disabled => {}
-                    }
-                }
-                let before = descriptors.len();
-                for (target_crate_summary, path, name) in targets {
-                    let rows = super::rust_crate_rows::RustCrateRows { ready: &self.ready };
-                    let binding_inventory = rows.crate_binding_inventory(
-                        module,
-                        target_crate_summary,
-                        &path,
-                        namespace(demand.namespace()),
-                        &name,
-                    )?;
-                    let exports = rows.crate_exports_from_inventory(
-                        module,
-                        target_crate_summary,
-                        &path,
-                        namespace(demand.namespace()),
-                        &name,
-                        &binding_inventory,
-                    )?;
-                    let binding_completion = module
-                        .overlay_completion
-                        .combine(&import_completion)
-                        .combine(&binding_inventory.completion)
-                        .combine(&rows.unplaced_exports_completion(&exports)?);
-                    // The point route's rule (`rust_demand/rows.rs`): behind
-                    // an open inventory, a name the walk finds as an import
-                    // that leaves the workspace is the boundary, and the open
-                    // inventory does not reopen a found name.
-                    let mut inventory = rows.crate_inventory_completion(
-                        module,
-                        target_crate_summary,
-                        &path,
-                        namespace(demand.namespace()),
-                        &name,
-                    )?;
-                    if exports.is_empty() {
-                        let bindings = rows.crate_external_bindings(
-                            module,
-                            target_crate_summary,
-                            &path,
-                            demand.namespace(),
-                            &name,
-                        )?;
-                        if !bindings.is_empty() {
-                            inventory = ResolutionCompletion::incomplete(bindings.into_iter().map(|semantic|
-                                ResolutionIncompleteReason::OpenBoundary {
-                                    semantic,
-                                    status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                                 provenance: None,}
-                            ));
-                        }
-                    }
-                    route_completion = route_completion.combine(&inventory);
-                    if exports.is_empty() {
-                        // No export bridge carries the binding's own evidence.
-                        // An unproven route publishes no export, but its gap
-                        // still says the name cannot read as a decided
-                        // absence; the point route keeps the same inventory
-                        // evidence (`rust_demand/rows.rs`).
-                        route_completion = route_completion
-                            .combine(&binding_completion)
-                            .combine(&rows.unmounted_keyword_root_completion(module, &route)?);
-                    }
-                    for RustCrateExport {
-                        blob,
-                        declaration,
-                        crate_summary: export_crate_summary,
-                        module_path: export_module_path,
-                        mount,
-                        ..
-                    } in exports
-                    {
-                        let site = match declaration {
-                            RustCrateDeclaration::Site(site) => site,
-                            RustCrateDeclaration::MacroItem(declaration) => {
-                                let Some(unstaged) = self.append_macro_item_bridges(
-                                    &source,
-                                    &mut descriptors,
-                                    mount,
-                                    blob,
-                                    declaration,
-                                    half,
-                                    None,
-                                    &route,
-                                    &demand,
-                                    &binding_completion,
-                                    cancellation,
-                                )?
-                                else {
-                                    return Ok(SelectedRustContextOutcome::Cancelled);
-                                };
-                                route_completion = route_completion.combine(&unstaged);
-                                continue;
-                            }
-                        };
-                        let Some(lowered) = append_export_bridges(
-                            &mut descriptors,
-                            &self.ready,
-                            half,
-                            &modules,
-                            &halves,
-                            &exports_by_site,
-                            &recipes,
-                            None,
-                            &route,
-                            &demand,
-                            mounts.mount_by_ordinal(mount)?.fragment(),
-                            site,
-                            export_crate_summary,
-                            &export_module_path,
-                            &binding_completion,
-                            cancellation,
-                        )?
-                        else {
-                            return Ok(SelectedRustContextOutcome::Cancelled);
-                        };
-                        if !lowered {
-                            route_completion =
-                                route_completion.combine(&unlowered_export_declaration(
-                                    &self.ready.context_identities,
-                                    blob,
-                                    mounts.mount_by_ordinal(mount)?.persisted_relative_path(),
-                                    site,
-                                ));
-                        }
-                    }
-                }
-                answered_placements += 1;
-                unblocked_import_placement |= !unsupported_local_import_target;
-                if descriptors.len() == before {
-                    half_completion = half_completion.combine(&route_completion);
-                }
-            }
-            // A half whose file this crate's closure places nowhere was never
-            // asked, and an unasked question has no answer to publish. The
-            // per-placement arm this replaces could not reach that state.
-            if answered_placements > 0 && descriptors.len() == half_before {
-                // A path whose first segment names no module this workspace
-                // compiles has left the workspace, and that is a boundary, not
-                // a decided negative. The reason answers a question about the
-                // route head and the workspace, not about one module
-                // placement: a file compiled into this crate and into a crate
-                // it depends on asks it once per placement, and only the
-                // placement whose summary declares the dependency can bind
-                // the root. Claiming the boundary per placement said a
-                // workspace crate left the workspace. The question is the
-                // half's, so the answer is too. The point route's copy of this
-                // guard says the same thing (`rust_demand/rows.rs`), and the
-                // two must not drift, because this route's completions reach
-                // `forward_completeness` and so the dead-code and scan
-                // surfaces, not only navigation.
-                if (anchor == ResolutionRootImportAnchor::Absolute || enabled_extern_placement)
-                    && !route_reached_a_target
-                    && unblocked_import_placement
-                    && route
-                        .first()
-                        .is_some_and(|segment| !is_module_anchor(segment.spelling()))
-                {
-                    half_completion =
-                        half_completion.combine(&ResolutionCompletion::incomplete([
-                            ResolutionIncompleteReason::OpenBoundary {
-                                semantic: token,
-                                status: crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed,
-                             provenance: None,},
-                        ]));
-                }
-                if !matches!(half_completion, ResolutionCompletion::Complete) {
-                    descriptors.push(deadend(
-                        identity.fragment(),
-                        token,
-                        anchor,
-                        anchor_semantic,
-                        None,
-                        &route,
-                        &demand,
-                        half_completion,
-                    ));
-                }
-            }
-        }
-        let mut completion = source_completion;
-        let mut owned_reasons = Vec::new();
-        for row in conn
-            .prepare_cached(GAPS)?
-            .query_map([crate_summary], |row| {
+        let mut placed = Vec::new();
+        for key in keys {
+            let crate_summary: i64 = conn
+                .prepare_cached(CRATE)?
+                .query_row([key.as_slice()], |row| row.get(0))?;
+            // The module rows carry their own mount: the selection indexes the
+            // path they name, so SQLite joins it here instead of Rust asking
+            // one question per module, once per crate.
+            let mut statement = conn.prepare_cached(MODULES)?;
+            let rows = statement.query_map([crate_summary], |row| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    crate::analyzer::store::stored_json_column::<_, String>(row, 2),
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<u32>>(6)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
-            })?
-        {
-            let (kind, subject, detail) = row?;
-            let detail = detail?;
-            if matches!(
-                kind.as_str(),
-                "inactive_placement"
-                    | "unplaced_module"
-                    | "external_dependency"
-                    | "dev_dependency_cycle_edge_dropped"
-                    | "unresolved_import"
-                    | "unresolved_reexport"
-                    | "unresolved_visibility"
-            ) {
-                continue;
-            }
-            if kind == "open_export_inventory" {
-                let parsed: serde_json::Value = serde_json::from_str(&detail)
-                    .map_err(|error| StoreError::corrupt(error.to_string()))?;
-                if !parsed.is_object() {
-                    return Err(StoreError::corrupt("crate gap evidence must be an object"));
+            })?;
+            for row in rows {
+                if cancellation.is_cancelled() {
+                    return Ok(None);
                 }
-                super::super::rust_crates::derivation::gap_evidence(&parsed)?;
-                if parsed["evidence"].as_array().is_some_and(|items| {
-                    items.iter().all(|item| {
-                        matches!(
-                            item["reason"].as_str(),
-                            Some(
-                                "InconsistentPrecedence"
-                                    | "CyclicExpansion"
-                                    | "OpenBoundary"
-                                    | "UnsupportedImportTarget"
-                                    | "UnsupportedGlobConflictVisibility"
-                            )
-                        )
-                    })
-                }) {
-                    // Binding-relation reasons belong to the requested owner,
-                    // namespace and name; inventory lookup attaches them there.
-                    continue;
-                }
-            }
-            let reason = crate_gap_reason_memoized(
-                conn,
-                self.ready.inventory.rust_reason_coordinates(),
-                &identities,
-                &crate_key,
-                &kind,
-                &subject,
-                &detail,
-            )?;
-            completion = completion.combine(&ResolutionCompletion::incomplete([
-                ResolutionIncompleteReason::UnsupportedSemantic(reason),
-            ]));
-            owned_reasons.push(reason);
-        }
-        let mut context = self.crate_context_from_bridges(identities, descriptors, &completion)?;
-        for reason in owned_reasons {
-            context = context.with_context_owned_inventory_reason(reason);
-        }
-        context =
-            context.with_declaration_access_source(self.crate_access_policy(vec![crate_key])?);
-        let Some(prefixes) =
-            self.resolve_rust_prefixes_preliminary(context.clone(), &halves, cancellation)?
-        else {
-            return Ok(SelectedRustContextOutcome::Cancelled);
-        };
-        let mut prefix_names = HashMap::default();
-        let absent_prefixes = prefixes
-            .iter()
-            .filter_map(|(reference, resolution)| {
-                resolution.targets.is_empty().then_some(*reference)
-            })
-            .collect::<Vec<_>>();
-        for page in absent_prefixes.chunks(MAX_SOURCE_ROWS_PER_BATCH) {
-            prefix_names.extend(
-                self.ready
-                    .rust_prefix_spellings(&source, page, cancellation)?,
-            );
-        }
-        let mut additions = Vec::new();
-        for half in &halves {
-            let SelectedRootPathHalf::Reference {
-                identity,
-                source_scope_head,
-                lexical_scope_head,
-                prefix_reference: Some(prefix),
-                token,
-                demand,
-                route,
-                anchor,
-                anchor_semantic,
-                ..
-            } = half
-            else {
-                continue;
-            };
-            let Some((_, resolved)) = prefixes.iter().find(|(reference, _)| reference == prefix)
-            else {
-                continue;
-            };
-            let Some(demand) = recipes.get(&(identity.fragment(), *demand)).cloned() else {
-                continue;
-            };
-            let route = route
-                .iter()
-                .map(|semantic| {
-                    recipes
-                        .get(&(identity.fragment(), *semantic))
-                        .cloned()
-                        .expect("prefix route recipe")
-                })
-                .collect::<Vec<_>>();
-            let prefix_import_scope = resolve_prefix_source_scope(
-                &scope_ordinals,
-                identity.fragment(),
-                *lexical_scope_head,
-                *source_scope_head,
-            );
-            let before = additions.len();
-            // A crate-declared macro item this request did not stage: the
-            // name exists and binds nothing here, which the dead end names.
-            let mut unstaged_items = ResolutionCompletion::Complete;
-            let mut module_targets = BTreeSet::new();
-            let mut known_targets = BTreeSet::new();
-            let mut known_prefix = false;
-            // The filter asks the blob that owns the node, which is a read,
-            // so it is taken before the loop rather than inside a closure that
-            // cannot carry the error.
-            let mut scoped_modules = Vec::new();
-            for module in modules
-                .iter()
-                .filter(|module| module.fragment == identity.fragment())
-            {
-                if persisted.node_is_scope_head_in(
-                    &scope_ordinals,
-                    *source_scope_head,
-                    module.fragment,
-                    module.scope,
-                ) {
-                    scoped_modules.push(module);
-                }
-            }
-            let prefix_kind = route_prefix_kind(
-                &self.ready,
-                prefix_names.get(prefix).map(String::as_str),
-                &resolved.targets,
-                &resolved.completion,
-            )?;
-            for module in scoped_modules {
-                if resolved.targets.is_empty()
-                    || *anchor == ResolutionRootImportAnchor::Absolute
-                    || !prefix_kind.is_type()
-                {
-                    let mut continuation = resolved.completion.combine(&module.overlay_completion);
-                    let mut starts = Vec::new();
-                    if *anchor == ResolutionRootImportAnchor::Absolute {
-                        starts.push((module.crate_summary, module.path.clone()));
-                    } else if let Some(name) = prefix_names.get(prefix) {
-                        // The native half consumes its positioned prefix before
-                        // exposing the remaining route. A prefix that is not a
-                        // type can name a module through a dependency or a
-                        // named import, so consult its selected route here.
-                        let dependency =
-                            selected_dependency_summaries(conn, module.crate_summary, name)?;
-                        for summary in dependency.targets {
-                            starts.push((summary, "crate".to_owned()));
-                        }
-                        if !dependency.unavailable_local.is_empty() {
-                            continuation = continuation.combine(&unavailable_local_dependency(
-                                &self.ready.context_identities,
-                                name,
-                                &dependency.unavailable_local,
-                            ));
-                        }
-                        starts.extend(published_module_starts(
-                            conn,
-                            module.crate_summary,
-                            &module.path,
-                            name,
-                            module.crate_summary,
-                            &module.path,
-                        )?);
-                        let mut import_scopes = vec![
-                            prefix_import_scope.unwrap_or(module.scope).get(),
-                            module.scope.get(),
-                        ];
-                        import_scopes.sort_unstable();
-                        import_scopes.dedup();
-                        for import_scope in import_scopes {
-                            let bindings = conn
-                                .prepare_cached(IMPORT_MODULE_PREFIX_STARTS)?
-                                .query_map(
-                                    params![
-                                        module.crate_summary,
-                                        module.path,
-                                        module.blob,
-                                        import_scope,
-                                        name,
-                                        "type",
-                                        module.selected_blob
-                                    ],
-                                    |row| {
-                                        Ok((
-                                            row.get::<_, i64>(0)?,
-                                            row.get::<_, String>(1)?,
-                                            row.get::<_, String>(2)?,
-                                        ))
-                                    },
-                                )?
-                                .collect::<rusqlite::Result<Vec<_>>>()?;
-                            for (crate_summary, path, target_name) in bindings {
-                                starts.extend(published_module_starts(
-                                    conn,
-                                    crate_summary,
-                                    &path,
-                                    &target_name,
-                                    module.crate_summary,
-                                    &module.path,
-                                )?);
-                            }
-                        }
-                        // A module an item macro declares in this module has no
-                        // lexical binder; the crate row places it. The point
-                        // route's copy is in `rust_demand/rows.rs`.
-                        for row in conn
-                            .prepare_cached(NAMED_MACRO_MODULE)?
-                            .query_map(params![module.crate_summary, module.path, name], |row| {
-                                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                            })?
-                        {
-                            starts.push(row?);
-                        }
-                        if starts.is_empty() {
-                            let mut details = Vec::new();
-                            if module.unmounted {
-                                details.extend(macro_gated_unmounted_file_details(
-                                    conn,
-                                    &module.rel_path,
-                                )?);
-                            }
-                            if !details.is_empty() {
-                                known_prefix = true;
-                                continuation = continuation.combine(&macro_gated_route_boundary(
-                                    conn,
-                                    self.ready.inventory.rust_reason_coordinates(),
-                                    &self.ready.context_identities,
-                                    &details,
-                                )?);
-                            } else if module.unmounted {
-                                let details =
-                                    inactive_cfg_unmounted_file_details(conn, &module.rel_path)?;
-                                if !details.is_empty() {
-                                    known_prefix = true;
-                                    continuation =
-                                        continuation.combine(&inactive_cfg_route_boundary(
-                                            &self.ready.context_identities,
-                                            &details,
-                                        ));
-                                }
-                            }
-                        }
-                    }
-                    known_prefix |= !starts.is_empty();
-                    let mut targets = Vec::new();
-                    for (id, path) in starts {
-                        targets.extend(
-                            (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
-                                .crate_route(
-                                    module,
-                                    id,
-                                    path,
-                                    &route,
-                                    demand.spelling(),
-                                    *anchor,
-                                    &mut continuation,
-                                    cancellation,
-                                )?,
-                        );
-                    }
-                    for (id, path) in targets {
-                        let rows = super::rust_crate_rows::RustCrateRows { ready: &self.ready };
-                        let exports = rows.crate_exports(
-                            module,
-                            id,
-                            &path,
-                            namespace(demand.namespace()),
-                            demand.spelling(),
-                        )?;
-                        let continuation =
-                            continuation.combine(&rows.unplaced_exports_completion(&exports)?);
-                        for RustCrateExport {
-                            blob,
-                            declaration,
-                            crate_summary: export_crate_summary,
-                            module_path: export_module_path,
-                            mount,
-                            ..
-                        } in exports
-                        {
-                            let site = match declaration {
-                                RustCrateDeclaration::Site(site) => site,
-                                RustCrateDeclaration::MacroItem(declaration) => {
-                                    let Some(unstaged) = self.append_macro_item_bridges(
-                                        &source,
-                                        &mut additions,
-                                        mount,
-                                        blob,
-                                        declaration,
-                                        half,
-                                        Some(*prefix),
-                                        &route,
-                                        &demand,
-                                        &continuation,
-                                        cancellation,
-                                    )?
-                                    else {
-                                        return Ok(SelectedRustContextOutcome::Cancelled);
-                                    };
-                                    unstaged_items = unstaged_items.combine(&unstaged);
-                                    continue;
-                                }
-                            };
-                            let Some(lowered) = append_export_bridges(
-                                &mut additions,
-                                &self.ready,
-                                half,
-                                &modules,
-                                &halves,
-                                &exports_by_site,
-                                &recipes,
-                                Some(*prefix),
-                                &route,
-                                &demand,
-                                mounts.mount_by_ordinal(mount)?.fragment(),
-                                site,
-                                export_crate_summary,
-                                &export_module_path,
-                                &continuation,
-                                cancellation,
-                            )?
-                            else {
-                                return Ok(SelectedRustContextOutcome::Cancelled);
-                            };
-                            if !lowered {
-                                unstaged_items =
-                                    unstaged_items.combine(&unlowered_export_declaration(
-                                        &self.ready.context_identities,
-                                        blob,
-                                        mounts.mount_by_ordinal(mount)?.persisted_relative_path(),
-                                        site,
-                                    ));
-                            }
-                        }
-                    }
-                }
-                if *anchor == ResolutionRootImportAnchor::Absolute {
-                    continue;
-                }
-                // An export site is reached once per exported name: several
-                // names can share one declaration, and each owns its bridge.
-                for (&(target_fragment, source_site), exported) in &exports_by_site {
-                    let definition = mounted_site_semantic(target_fragment, source_site);
-                    if !resolved.targets.contains(&definition) {
-                        continue;
-                    }
-                    known_targets.insert(definition);
-                    // The impl-to-trait join, once per subject declaration.
-                    // It depends on neither the exported name nor the module
-                    // the declaration is placed in, and a file that declares
-                    // inline modules contributes one `Module` per module over
-                    // one blob, so both loops below would ask it the same
-                    // question several times. The point route's copy is in
-                    // `rust_demand/rows.rs`; both ask the same shared read, on
-                    // the same condition, and the two must not drift.
-                    if route.is_empty() {
-                        let mut asked = BTreeSet::new();
-                        for target_module in modules
-                            .iter()
-                            .filter(|module| module.fragment == target_fragment)
-                        {
-                            if !asked.insert(target_module.blob) {
-                                continue;
-                            }
-                            additions.extend(
-                                (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
-                                    .crate_trait_member_bridges(
-                                        &mounts,
-                                        module,
-                                        identity.fragment(),
-                                        *token,
-                                        *anchor,
-                                        *anchor_semantic,
-                                        *prefix,
-                                        &demand,
-                                        target_module.blob,
-                                        source_site.get(),
-                                        &target_module.rel_path,
-                                        &resolved.completion.combine(&module.overlay_completion),
-                                        cancellation,
-                                    )?,
-                            );
-                        }
-                    }
-                    for _ in exported {
-                        for target_module in modules
-                            .iter()
-                            .filter(|module| module.fragment == target_fragment)
-                        {
-                            let key = (
-                                target_module.selected_blob,
-                                source_site.get(),
-                                target_module.crate_summary,
-                                target_module.path.clone(),
-                            );
-                            let cached = super::rust_crate_rows::crate_memo(&self.ready.crate_rows)
-                                .and_then(|memo| memo.definition_modules.get(&key).cloned());
-                            let module_rows = if let Some(rows) = cached {
-                                rows
-                            } else {
-                                let rows = conn
-                                    .prepare_cached(DEFINITION_MODULE)?
-                                    .query_map(params![key.0, key.1, key.2, key.3], |row| {
-                                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-                                    })?
-                                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                                if !cancellation.is_cancelled()
-                                    && let Some(mut memo) = super::rust_crate_rows::crate_memo_mut(
-                                        &self.ready.crate_rows,
-                                    )
-                                {
-                                    let bytes = std::mem::size_of_val(&key)
-                                        + key.3.capacity()
-                                        + rows.capacity() * std::mem::size_of::<(i64, String)>()
-                                        + rows
-                                            .iter()
-                                            .map(|(_, path)| path.capacity())
-                                            .sum::<usize>();
-                                    memo.definition_modules.insert_bounded_weighed(
-                                        key,
-                                        rows.clone(),
-                                        bytes,
-                                    );
-                                }
-                                rows
-                            };
-                            for (id, path) in module_rows {
-                                module_targets.insert(definition);
-                                let mut continuation =
-                                    resolved.completion.combine(&module.overlay_completion);
-                                for (id, path) in
-                                    (super::rust_crate_rows::RustCrateRows { ready: &self.ready })
-                                        .crate_route(
-                                        module,
-                                        id,
-                                        path,
-                                        &route[route.len().min(1)..],
-                                        demand.spelling(),
-                                        ResolutionRootImportAnchor::Lexical,
-                                        &mut continuation,
-                                        cancellation,
-                                    )?
-                                {
-                                    let rows = super::rust_crate_rows::RustCrateRows {
-                                        ready: &self.ready,
-                                    };
-                                    let exports = rows.crate_exports(
-                                        module,
-                                        id,
-                                        &path,
-                                        namespace(demand.namespace()),
-                                        demand.spelling(),
-                                    )?;
-                                    let continuation = continuation
-                                        .combine(&rows.unplaced_exports_completion(&exports)?);
-                                    for RustCrateExport {
-                                        blob,
-                                        declaration,
-                                        crate_summary: export_crate_summary,
-                                        module_path: export_module_path,
-                                        mount,
-                                        ..
-                                    } in exports
-                                    {
-                                        let site = match declaration {
-                                            RustCrateDeclaration::Site(site) => site,
-                                            RustCrateDeclaration::MacroItem(declaration) => {
-                                                let Some(unstaged) = self
-                                                    .append_macro_item_bridges(
-                                                        &source,
-                                                        &mut additions,
-                                                        mount,
-                                                        blob,
-                                                        declaration,
-                                                        half,
-                                                        Some(*prefix),
-                                                        &route,
-                                                        &demand,
-                                                        &continuation,
-                                                        cancellation,
-                                                    )?
-                                                else {
-                                                    return Ok(
-                                                        SelectedRustContextOutcome::Cancelled,
-                                                    );
-                                                };
-                                                unstaged_items = unstaged_items.combine(&unstaged);
-                                                continue;
-                                            }
-                                        };
-                                        let Some(lowered) = append_export_bridges(
-                                            &mut additions,
-                                            &self.ready,
-                                            half,
-                                            &modules,
-                                            &halves,
-                                            &exports_by_site,
-                                            &recipes,
-                                            Some(*prefix),
-                                            &route,
-                                            &demand,
-                                            mounts.mount_by_ordinal(mount)?.fragment(),
-                                            site,
-                                            export_crate_summary,
-                                            &export_module_path,
-                                            &continuation,
-                                            cancellation,
-                                        )?
-                                        else {
-                                            return Ok(SelectedRustContextOutcome::Cancelled);
-                                        };
-                                        if !lowered {
-                                            unstaged_items = unstaged_items.combine(
-                                                &unlowered_export_declaration(
-                                                    &self.ready.context_identities,
-                                                    blob,
-                                                    mounts
-                                                        .mount_by_ordinal(mount)?
-                                                        .persisted_relative_path(),
-                                                    site,
-                                                ),
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let unknown = resolved.targets.is_empty()
-                || resolved
-                    .targets
-                    .iter()
-                    .any(|target| !known_targets.contains(target));
-            let mixed = !module_targets.is_empty()
-                && resolved
-                    .targets
-                    .iter()
-                    .any(|target| !module_targets.contains(target));
-            let unstaged_only =
-                additions.len() == before && unstaged_items != ResolutionCompletion::Complete;
-            // A type prefix is handled by the typed member route, not by a
-            // crate module walk. `Self` and type parameters retain their
-            // existing selected-member behavior. A known nominal type is
-            // likewise a usable route prefix when unrelated lexical gaps keep
-            // its full binding answer open; retain those reasons below.
-            let type_member = additions.len() == before
-                && unknown
-                && !mixed
-                && !unstaged_only
-                && route.is_empty()
-                && prefix_kind == RoutePrefixKind::MemberType;
-            if type_member && resolved.completion != ResolutionCompletion::Complete {
-                additions.push(deadend(
-                    identity.fragment(),
-                    *token,
-                    *anchor,
-                    *anchor_semantic,
-                    Some(*prefix),
-                    &route,
-                    &demand,
-                    resolved.completion.combine(&unstaged_items),
-                ));
-            }
-            // The bare two-segment shape of the same question the route-head
-            // guard above answers: `ext_crate::Widget` carries its root as the
-            // prefix reference, whose lexical lookup and whose Cargo dependency
-            // lookup both came back empty. That is a boundary, and a boundary
-            // is the whole answer, so the coarse reasons below are discharged
-            // where it is claimed rather than left to defeat the all-boundary
-            // predicate in `rust/native_points.rs`.
-            let bound_in_the_crate = additions.len() == before
-                && !known_prefix
-                && unstaged_items == ResolutionCompletion::Complete
-                && prefix_bound_in_the_crate(&self.ready, *prefix, resolved, cancellation)?;
-            let external_prefix = additions.len() == before
-                && !known_prefix
-                && !bound_in_the_crate
-                && !type_member
-                && prefix_kind == RoutePrefixKind::Other
-                && prefix_left_the_indexed_workspace(&self.ready, resolved);
-            // A known block-local type has a selected declaration but no
-            // crate module projection for the remaining path.
-            if ((additions.len() == before && (!module_targets.is_empty() || unknown))
-                || mixed
-                || unstaged_only
-                || prefix_kind == RoutePrefixKind::BlockLocalType)
-                && !type_member
-            {
-                let mut completion = resolved.completion.combine(&unstaged_items);
-                if external_prefix {
-                    let status = if matches!(
-                        &resolved.completion,
-                        ResolutionCompletion::Incomplete(reasons)
-                            if reasons.iter().any(|reason| matches!(
-                                reason,
-                                ResolutionIncompleteReason::OpenBoundary {
-                                    status: crate::analyzer::structural::BoundaryStatus::ExternalUnknown,
-                                    ..
-                                }
-                            ))
-                    ) {
-                        crate::analyzer::structural::BoundaryStatus::ExternalUnknown
-                    } else {
-                        crate::analyzer::structural::BoundaryStatus::ExternalDeclaredUnindexed
-                    };
-                    completion = completion.combine(&ResolutionCompletion::incomplete([
-                        ResolutionIncompleteReason::OpenBoundary {
-                            semantic: *token,
-                            status,
-                            provenance: None,
-                        },
-                    ]));
-                } else {
-                    let dead_end = if unknown {
-                        RouteDeadEnd::UnplacedRoutePrefix
-                    } else if mixed {
-                        RouteDeadEnd::MixedRoutePrefix
-                    } else {
-                        RouteDeadEnd::UnexportedRouteSegment
-                    };
-                    let rel_path = self
-                        .mount_table()
-                        .mount_for_fragment(identity.fragment())?
-                        .map(|mount| mount.persisted_relative_path().to_owned());
-                    let prefix_spelling = self
-                        .ready
-                        .rust_prefix_spellings(
-                            &self.ready.lexical_source(),
-                            &[*prefix],
-                            cancellation,
-                        )?
-                        .remove(prefix);
-                    let prefix_class = if dead_end == RouteDeadEnd::UnplacedRoutePrefix {
-                        Some(classify_route_prefix(
-                            &self.ready,
-                            rel_path.as_deref(),
-                            prefix_spelling.as_deref(),
-                            resolved,
-                            prefix.ordinal(),
-                            route.is_empty(),
-                            cancellation,
-                        )?)
-                    } else {
-                        None
-                    };
-                    if prefix_class != Some(RoutePrefixClass::OpenInventory) {
-                        completion = completion.combine(&route_dead_end(
-                            &self.ready.context_identities,
-                            dead_end,
-                            rel_path.as_deref(),
-                            prefix_spelling.as_deref(),
-                            prefix_class,
-                            &route,
-                            &demand,
-                        ));
-                    }
-                }
-                additions.push(deadend(
-                    identity.fragment(),
-                    *token,
-                    *anchor,
-                    *anchor_semantic,
-                    Some(*prefix),
-                    &route,
-                    &demand,
-                    completion,
+                let (rel_path, ordinal, semantic) = row?;
+                placed.extend(mounts.mount_for_joined_path(
+                    selected_mount_columns(ordinal, semantic)?,
+                    "rust",
+                    &rel_path,
                 ));
             }
         }
-        let selected_mount_of = selected_mount_lookup(self.mount_table());
-        let Some(extended) =
-            context.extend_root_bridges(additions, cancellation, None, &selected_mount_of)?
-        else {
-            return Ok(SelectedRustContextOutcome::Cancelled);
-        };
-        context = extended;
-        Ok(SelectedRustContextOutcome::Ready(context))
+        Ok(Some(placed))
     }
 
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -8549,170 +7069,6 @@ impl SelectedResolutionOperation<'_, '_> {
             },
         ))
     }
-
-    fn crate_context_from_bridges(
-        &self,
-        identities: SelectedContextIdentities,
-        mut bridges: Vec<SelectedRootBridgeDescriptor>,
-        completion: &ResolutionCompletion,
-    ) -> Result<SelectedResolutionContextSet> {
-        use crate::analyzer::resolution::model::RustRouteTopology;
-        let mut topologies = HashMap::default();
-        for bridge in &bridges {
-            if let Some(topology) = bridge.rust_route_topology {
-                topologies
-                    .entry((bridge.source_import_token(), bridge.target_definition()))
-                    .and_modify(|prior: &mut RustRouteTopology| *prior = prior.combine(topology))
-                    .or_insert(topology);
-            }
-        }
-        for bridge in &mut bridges {
-            if bridge.rust_route_topology.is_some() {
-                bridge.rust_route_topology = topologies
-                    .get(&(bridge.source_import_token(), bridge.target_definition()))
-                    .copied();
-            }
-        }
-        let mut by_fragment: HashMap<_, Vec<_>> = HashMap::default();
-        for bridge in bridges {
-            by_fragment
-                .entry(bridge.source_fragment())
-                .or_default()
-                .push(bridge);
-        }
-        // Only a mount that owns a bridge earns an entry here. The completion
-        // is evidence about the read rather than about one mount, and the
-        // context set combines it into one operand, so it rides on a single
-        // entry: the first mount that owns a bridge when there is one and the
-        // first selected mount otherwise, which then exists only to carry it.
-        // A crate with neither a bridge nor anything incomplete contributes no
-        // context set at all, whatever the mount count.
-        // The bridges name their own mounts, so the entries come from draining
-        // them rather than from walking the selection once per crate context.
-        // Sorting by ordinal restores the order the walk produced, which is
-        // what the context set is read in.
-        let mounts = self.mount_table();
-        let mut owners = by_fragment
-            .into_iter()
-            .map(|(fragment, bridges)| -> Result<_> {
-                let mount = mounts
-                    .mount_for_fragment(fragment)?
-                    .expect("a selected root bridge leaves from a selected mount");
-                Ok((mount, bridges))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        owners.sort_unstable_by_key(|(mount, _)| mount.ordinal());
-        let evidence = if matches!(completion, ResolutionCompletion::Complete) {
-            None
-        } else if let Some((mount, _)) = owners.first() {
-            Some(mount.clone())
-        } else if mounts.mount_count() != 0 {
-            Some(mounts.mount_by_ordinal(SelectedResolutionMountOrdinal::new(0))?)
-        } else {
-            None
-        };
-        let mut sparse = Vec::with_capacity(owners.len() + 1);
-        for (mount, bridges) in owners {
-            let carries_evidence = evidence
-                .as_ref()
-                .is_some_and(|carrier| carrier.ordinal() == mount.ordinal());
-            sparse.push(SelectedResolutionMountContext::new(
-                mount.ordinal(),
-                mount.fragment(),
-                mount.semantic_language(),
-                bridges,
-                if carries_evidence {
-                    completion.clone()
-                } else {
-                    ResolutionCompletion::Complete
-                },
-            )?);
-        }
-        if sparse.is_empty()
-            && let Some(mount) = evidence
-        {
-            sparse.push(SelectedResolutionMountContext::new(
-                mount.ordinal(),
-                mount.fragment(),
-                mount.semantic_language(),
-                Vec::new(),
-                completion.clone(),
-            )?);
-        }
-        SelectedResolutionContextSet::new(
-            identities,
-            sparse,
-            mounts.mount_count(),
-            &selected_mount_lookup(mounts),
-        )
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn deadend(
-    fragment: BindingFragmentId,
-    token: SemanticId,
-    anchor: ResolutionRootImportAnchor,
-    anchor_semantic: SemanticId,
-    prefix: Option<SemanticId>,
-    route: &[ResolutionLookupSemanticRecipe],
-    demand: &ResolutionLookupSemanticRecipe,
-    completion: ResolutionCompletion,
-) -> SelectedRootBridgeDescriptor {
-    super::demand_closure::deadend_bridge(
-        fragment,
-        Language::Rust,
-        token,
-        anchor,
-        anchor_semantic,
-        prefix,
-        route,
-        demand,
-        completion,
-    )
-}
-
-/// The reason a crate context invents for one of its own persisted gaps. It
-/// belongs to no file, so the context's own table numbers it and two
-/// compilations of one gap agree.
-#[doc(hidden)]
-pub fn crate_gap_reason(
-    conn: &rusqlite::Connection,
-    identities: &SelectedContextIdentities,
-    crate_key: &[u8; 32],
-    kind: &str,
-    subject: &str,
-    detail: &str,
-) -> Result<SemanticId> {
-    crate_gap_reason_memoized(
-        conn,
-        &Default::default(),
-        identities,
-        crate_key,
-        kind,
-        subject,
-        detail,
-    )
-}
-
-fn crate_gap_reason_memoized(
-    conn: &rusqlite::Connection,
-    coordinates: &std::cell::RefCell<super::rust_reason_identity::BlobCoordinates>,
-    identities: &SelectedContextIdentities,
-    crate_key: &[u8; 32],
-    kind: &str,
-    subject: &str,
-    detail: &str,
-) -> Result<SemanticId> {
-    let mut digest = CanonicalHasher::new(b"bifrost-rust-crate-gap-reason:v1");
-    digest.field("crate", crate_key);
-    digest.field("kind", kind.as_bytes());
-    digest.field("subject", subject.as_bytes());
-    digest.field(
-        "detail",
-        normalize_reason_detail_for_identity(conn, coordinates, detail)?.as_bytes(),
-    );
-    Ok(identities.semantic(digest.finish()))
 }
 
 pub(super) const ROOT_ROUTE_COVERAGE_UNAVAILABLE: &str = "RustPlacementRootCoverageUnavailable";
@@ -8867,6 +7223,28 @@ pub(super) fn placed_outside_request_crates(
             .to_string(),
         )?),
     ]))
+}
+
+/// The incompleteness of a root half whose file no selected crate places: no
+/// crate rows exist to answer its root anchor from.
+pub(super) fn placed_in_no_selected_crate(
+    identities: &SelectedContextIdentities,
+    rel_path: &str,
+) -> ResolutionCompletion {
+    const NAME: &str = "PlacedInNoSelectedCrate";
+    let mut digest = CanonicalHasher::new(b"bifrost-rust-placed-in-no-selected-crate:v1");
+    digest.field("rel_path", rel_path.as_bytes());
+    ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+        identities.named_semantic(
+            digest.finish(),
+            NAME,
+            crate::analyzer::resolution::ReasonDeterminism::RequestPinned {
+                inputs: "selected Rust unit members and placements",
+            },
+            &serde_json::json!({ "evidence": [{ "rel_path": rel_path, "reason": NAME }] })
+                .to_string(),
+        ),
+    )])
 }
 
 /// Why a qualified path's route stopped at its prefix. Each is a named
@@ -9783,187 +8161,6 @@ pub(super) fn namespace(namespace: ResolutionNamespace) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_export_bridges(
-    out: &mut Vec<SelectedRootBridgeDescriptor>,
-    operation: &ReadySelectedResolution<'_, '_>,
-    import_half: &SelectedRootPathHalf,
-    modules: &[Module],
-    halves: &[SelectedRootPathHalf],
-    exports_by_site: &BTreeMap<(BindingFragmentId, ResolutionSiteId), Vec<usize>>,
-    recipes: &HashMap<(BindingFragmentId, SemanticId), ResolutionLookupSemanticRecipe>,
-    prefix: Option<SemanticId>,
-    route: &[ResolutionLookupSemanticRecipe],
-    demand: &ResolutionLookupSemanticRecipe,
-    target_fragment: BindingFragmentId,
-    site: u32,
-    crate_summary: i64,
-    export_module_path: &str,
-    continuation: &ResolutionCompletion,
-    cancellation: &CancellationToken,
-) -> Result<Option<bool>> {
-    // Blobs are content addressed, so two byte-identical files at different
-    // module paths share one blob id. The export row's own container path is
-    // what names the mount that declares it.
-    let declaring = modules.iter().filter(|module| {
-        module.fragment == target_fragment
-            && module.crate_summary == crate_summary
-            && (module.path == export_module_path
-                || demand.namespace() == ResolutionNamespace::Macro)
-    });
-    // Whether the declaring file lowered this declaration at all: a lowered
-    // declaration has export halves at its site, whatever their demand.
-    let lowered = declaring.clone().any(|module| {
-        exports_by_site.contains_key(&(module.fragment, ResolutionSiteId::new(site)))
-    });
-    let names = operation.shared_names();
-    let assembly = assemble_root_bridges(
-        operation,
-        declaring
-            .flat_map(|module| exports_by_site.get(&(module.fragment, ResolutionSiteId::new(site))))
-            .flatten()
-            .map(|index| RootBridgePair {
-                import_half,
-                export_half: &halves[*index],
-                extra: (),
-            }),
-        &RustRootBridgeRules {
-            names: &names,
-            recipes,
-            prefix,
-            route,
-            demand,
-            continuation,
-        },
-        cancellation,
-    )?;
-    let Some(assembly) = assembly else {
-        return Ok(None);
-    };
-    out.extend(assembly.into_iter().map(|mut bridge| {
-        bridge.rust_route_topology =
-            Some(crate::analyzer::resolution::model::RustRouteTopology::exact(crate_summary));
-        bridge
-    }));
-    Ok(Some(lowered))
-}
-
-/// Topology/name selection above admits the canonical declaration. This rule
-/// checks its namespace and keeps binding evidence on that individual bridge.
-struct RustRootBridgeRules<'a> {
-    names: &'a dyn SharedNameInterner,
-    recipes: &'a HashMap<(BindingFragmentId, SemanticId), ResolutionLookupSemanticRecipe>,
-    prefix: Option<SemanticId>,
-    route: &'a [ResolutionLookupSemanticRecipe],
-    demand: &'a ResolutionLookupSemanticRecipe,
-    continuation: &'a ResolutionCompletion,
-}
-
-impl RootBridgeRules for RustRootBridgeRules<'_> {
-    type Extra = ();
-    type Admission = (ResolutionLookupSemanticRecipe, ResolutionCompletion);
-
-    fn admit(
-        &self,
-        _operation: &ReadySelectedResolution<'_, '_>,
-        pair: &RootBridgePair<'_, Self::Extra>,
-        _cancellation: &CancellationToken,
-    ) -> Result<Option<Self::Admission>> {
-        let () = pair.extra;
-        let SelectedRootPathHalf::Export {
-            identity,
-            demand,
-            incomplete_reasons,
-            ..
-        } = pair.export_half
-        else {
-            return Ok(None);
-        };
-        let Some(target_demand) = self.recipes.get(&(identity.fragment(), *demand)) else {
-            return Ok(None);
-        };
-        if target_demand.namespace() != self.demand.namespace() {
-            return Ok(None);
-        }
-        let completion = if incomplete_reasons.is_empty() {
-            ResolutionCompletion::Complete
-        } else {
-            ResolutionCompletion::incomplete(incomplete_reasons.iter().copied())
-        };
-        Ok(Some((
-            target_demand.clone(),
-            completion.combine(self.continuation),
-        )))
-    }
-
-    fn descriptor(
-        &self,
-        pair: &RootBridgePair<'_, Self::Extra>,
-        (target_demand, completion): Self::Admission,
-    ) -> SelectedRootBridgeDescriptor {
-        let (identity, token, anchor, anchor_semantic) = match pair.import_half {
-            SelectedRootPathHalf::Import {
-                identity,
-                token,
-                anchor,
-                anchor_semantic,
-                ..
-            }
-            | SelectedRootPathHalf::Reference {
-                identity,
-                token,
-                anchor,
-                anchor_semantic,
-                ..
-            } => (*identity, *token, *anchor, *anchor_semantic),
-            SelectedRootPathHalf::Export { .. } => {
-                unreachable!("a source route is an import or reference half")
-            }
-        };
-        let SelectedRootPathHalf::Export {
-            identity: target,
-            token: export,
-            ..
-        } = pair.export_half
-        else {
-            unreachable!("admission requires an export half")
-        };
-        let bridge = if let Some(prefix) = self.prefix {
-            SelectedRootBridgeDescriptor::from_selected_path_tokens_with_prefix(
-                identity.fragment(),
-                Language::Rust,
-                token,
-                anchor,
-                anchor_semantic,
-                target.fragment(),
-                Language::Rust,
-                *export,
-                prefix,
-                self.route.to_vec(),
-                self.demand.clone(),
-                target_demand,
-                completion,
-            )
-        } else {
-            SelectedRootBridgeDescriptor::from_selected_path_tokens(
-                identity.fragment(),
-                Language::Rust,
-                token,
-                anchor,
-                anchor_semantic,
-                target.fragment(),
-                Language::Rust,
-                *export,
-                self.route.to_vec(),
-                self.demand.clone(),
-                target_demand,
-                completion,
-            )
-        };
-        bridge.with_selected_export(self.names, pair.export_half)
-    }
-}
-
 #[cfg(any(test, feature = "test-support"))]
 pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
     vec![
@@ -10189,7 +8386,6 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             BLOCK_LOCAL_TYPE_GAP_FOR_TARGET,
             4,
         ),
-        ("rust_point_gaps", GAPS, 1),
         (
             "rust_point_summary_has_unresolved_import_gaps",
             SUMMARY_HAS_UNRESOLVED_IMPORT_GAPS,
@@ -10209,6 +8405,16 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             "rust_point_trait_impls_visible_at",
             super::rust_crate_rows::TRAIT_IMPLS_VISIBLE_AT,
             8,
+        ),
+        (
+            "rust_point_block_local_trait_scope",
+            super::rust_crate_rows::BLOCK_LOCAL_TRAIT_SCOPE,
+            4,
+        ),
+        (
+            "rust_point_other_block_local_trait_method",
+            super::rust_crate_rows::OTHER_BLOCK_LOCAL_TRAIT_METHOD,
+            3,
         ),
         (
             "rust_point_trait_impl_member_at",
@@ -10296,6 +8502,8 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
             6,
         ),
         ("rust_point_open_route", OPEN_ROUTE, 3),
+        ("rust_local_owner_name", LOCAL_OWNER_NAME, 4),
+        ("rust_local_use_routes", LOCAL_USE_ROUTES, 4),
     ]
 }
 

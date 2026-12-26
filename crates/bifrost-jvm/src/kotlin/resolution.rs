@@ -27,6 +27,7 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_core::analyzer::tree_walk::{
     first_named_child_of_kind, named_children, node_range,
 };
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -1224,6 +1225,8 @@ impl<'source, 'collector, 'declarations>
         self.sites_by_node.insert(node.id(), site);
         // A MISSING or empty-backtick identifier has no name.
         let Some(name) = self.intern_name(spelling) else {
+            self.facts
+                .add_unnamed_site(site, role, namespace, qualifier);
             self.facts.gaps.push(ResolutionGapFact::new(
                 site,
                 ResolutionGapKind::MalformedSyntax,
@@ -2050,8 +2053,7 @@ impl<'source, 'collector, 'declarations>
                 input: target,
                 output: identity,
                 kind: ResolutionTypeTransferKind::TypeAlias,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
         } else {
@@ -2179,8 +2181,7 @@ impl<'source, 'collector, 'declarations>
                         input: seed,
                         output: value_type,
                         kind: ResolutionTypeTransferKind::DeclaredType,
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        change: LayerChange::NONE,
                         value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                             addressable: false,
                         },
@@ -2469,8 +2470,7 @@ impl<'source, 'collector, 'declarations>
                         input,
                         output,
                         kind: ResolutionTypeTransferKind::Assignment,
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        change: LayerChange::NONE,
                         value_transform: ResolutionTypeTransferValueTransform::Preserve,
                     });
                 }
@@ -2672,6 +2672,15 @@ impl<'source, 'collector, 'declarations>
         self.type_identity_slots.insert(site, identity);
     }
 
+    /// Whether recovery left a type path with a segment that has no spelling.
+    fn has_malformed_segment(&self, segments: &[Node<'_>]) -> bool {
+        segments.iter().any(|segment| {
+            segment.is_missing()
+                || segment.has_error()
+                || kotlin_identifier_text(*segment, self.source).is_empty()
+        })
+    }
+
     fn record_user_type(
         &mut self,
         node: Node<'source>,
@@ -2684,11 +2693,7 @@ impl<'source, 'collector, 'declarations>
         if segments.is_empty() {
             return None;
         }
-        if segments.iter().any(|segment| {
-            segment.is_missing()
-                || segment.has_error()
-                || kotlin_identifier_text(*segment, self.source).is_empty()
-        }) {
+        if self.has_malformed_segment(&segments) {
             let site = self.add_site(node, ResolutionSiteKind::TypeReference, context.scope);
             let slot = self.add_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
             self.facts.gaps.push(ResolutionGapFact::new(
@@ -4158,10 +4163,11 @@ impl<'source, 'collector, 'declarations>
         let slot = if let Some(site) = self.sites_by_node.get(&expression.id()).copied() {
             self.add_slot(site, role)
         } else if expression.kind() == "simple_identifier" {
+            // Reached only when recovery put the name where no walk claims it.
             let site = self.add_identifier(
                 expression,
                 ResolutionSiteKind::ValueReference,
-                ResolutionNamespace::TypeOrValue,
+                ResolutionNamespace::Value,
                 ResolutionIdentifierRole::Reference,
                 scope,
                 None,
@@ -4236,8 +4242,7 @@ impl<'source, 'collector, 'declarations>
                 application: identity,
                 ordinal: 0,
                 argument,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                layers: TypeLayers::NONE,
             });
             let site = self.add_site(expression, ResolutionSiteKind::Literal, scope);
             let output = self.add_slot(site, ResolutionTypeSlotRole::ExpressionValue);
@@ -4291,8 +4296,7 @@ impl<'source, 'collector, 'declarations>
                 input: value,
                 output,
                 kind: ResolutionTypeTransferKind::Contextual,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
             output
@@ -4404,7 +4408,6 @@ impl<'source, 'collector, 'declarations>
                         left,
                         right,
                         operator: ResolutionBinaryOperator::Add,
-                        right_reference: ResolutionBinaryReference::Unknown,
                     });
             } else {
                 // The language promotion hook admits only the built-in numeric
@@ -4415,8 +4418,7 @@ impl<'source, 'collector, 'declarations>
                         input,
                         output,
                         kind: ResolutionTypeTransferKind::NumericPromotion,
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        change: LayerChange::NONE,
                         value_transform: ResolutionTypeTransferValueTransform::RuntimeOnly,
                     });
                 }
@@ -4917,8 +4919,7 @@ impl<'source, 'collector, 'declarations>
                         input,
                         output,
                         kind: ResolutionTypeTransferKind::Receiver,
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        change: LayerChange::NONE,
                         value_transform: ResolutionTypeTransferValueTransform::Preserve,
                     });
                     output
@@ -5222,8 +5223,7 @@ impl<'source, 'collector, 'declarations>
             input: receiver_input,
             output: receiver,
             kind: ResolutionTypeTransferKind::Receiver,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         });
         let result = self.add_slot(call_site, ResolutionTypeSlotRole::CallResult);
@@ -5748,8 +5748,7 @@ impl<'source, 'collector, 'declarations>
                 input,
                 output,
                 kind: ResolutionTypeTransferKind::Initialization,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
         }
@@ -5760,8 +5759,7 @@ impl<'source, 'collector, 'declarations>
                 input,
                 output,
                 kind: ResolutionTypeTransferKind::Assignment,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             });
         }
@@ -6178,6 +6176,8 @@ impl<'source, 'collector, 'declarations>
                             Some(subtype),
                         );
                         let reference = self.facts.type_slots[slot.index()].site;
+                        let malformed =
+                            self.has_malformed_segment(&kotlin_user_type_segments(user_type));
                         let has_constructor_arguments =
                             named_children(specifier).into_iter().any(|child| {
                                 child.kind() == "constructor_invocation"
@@ -6189,15 +6189,19 @@ impl<'source, 'collector, 'declarations>
                             ResolutionSupertypeKind::Interface
                         };
                         has_superclass |= kind == ResolutionSupertypeKind::Superclass;
-                        self.facts.supertypes.push(ResolutionSupertypeFact {
-                            subtype,
-                            parent_ordinal,
-                            supertype_reference: reference,
-                            supertype_slot: slot,
-                            kind,
-                        });
+                        // A malformed type names no parent, so the subtype
+                        // itself carries the incomplete hierarchy.
+                        if !malformed {
+                            self.facts.supertypes.push(ResolutionSupertypeFact {
+                                subtype,
+                                parent_ordinal,
+                                supertype_reference: reference,
+                                supertype_slot: slot,
+                                kind,
+                            });
+                        }
                         self.facts.gaps.push(ResolutionGapFact::new(
-                            reference,
+                            if malformed { subtype } else { reference },
                             ResolutionGapKind::UnsupportedHierarchyTraversal,
                         ));
                     }

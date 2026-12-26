@@ -1,11 +1,15 @@
 #[cfg(test)]
 mod tests {
-    use brokk_bifrost_resolution_api::resolution::typed_facts::typed_fixture_assertions::{renormalize_hydrated, set_frontier_role, set_first_intrinsic_completion, validate_projection_for_test, assert_initialization_transfer_hydration};
     use crate::resolution::lexical_identity::fixture_names::{
         definition_semantic, gap_reason_semantic, reference_semantic, scope_head_node,
         site_type_frontier_semantic, type_slot_semantic,
     };
     use crate::resolution::test_support::{identifier, name, scope, site, slot};
+    use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
+    use brokk_bifrost_resolution_api::resolution::typed_facts::typed_fixture_assertions::{
+        assert_initialization_transfer_hydration, renormalize_hydrated,
+        set_first_intrinsic_completion, set_frontier_role, validate_projection_for_test,
+    };
 
     use brokk_bifrost_core::analyzer::resolution_facts::{
         BindingProjectionFact, DeclarationTypeSlotFact, IntrinsicTypeSeedFact,
@@ -122,8 +126,7 @@ mod tests {
                 application: ResolutionTypeSlotId::new(0),
                 ordinal: 1,
                 argument: ResolutionTypeSlotId::new(1),
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                layers: TypeLayers::NONE,
             }],
             gaps: vec![ResolutionGapFact::new(
                 ResolutionSiteId::new(2),
@@ -966,8 +969,6 @@ mod tests {
         .with_binary_operations(reversed(lowered.binary_operations().iter().cloned()))
     }
 
-
-
     fn assert_all_row_slots_are_in_the_inventory(
         facts: &FileResolutionFacts,
         lowered: &LoweredTypedFragment,
@@ -1099,10 +1100,6 @@ mod tests {
         )
     }
 
-
-
-
-
     #[test]
     fn callable_signature_polled_clone_matches_canonical_construction_and_cancels_atomically() {
         let parameters = (0_u32..300)
@@ -1187,7 +1184,10 @@ mod tests {
         )
         .typed()
         .clone();
-        set_first_intrinsic_completion(&mut lowered, ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]));
+        set_first_intrinsic_completion(
+            &mut lowered,
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+        );
         let _ = renormalize_hydrated(lowered);
     }
 
@@ -1479,8 +1479,7 @@ mod tests {
                 input: ResolutionTypeSlotId::new(0),
                 output: ResolutionTypeSlotId::new(1),
                 kind: ResolutionTypeTransferKind::Assignment,
-                indirection_delta: 1,
-                reference_indirection_delta: 1,
+                change: LayerChange::push(TypeLayers::SHARED_REFERENCE),
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             }],
             intrinsic_type_seeds: vec![IntrinsicTypeSeedFact {
@@ -1495,7 +1494,7 @@ mod tests {
             .typed()
             .clone();
         let reference_rule = reference.transfers()[0].rule();
-        assert_eq!(reference_rule.reference_indirection_delta(), 1);
+        assert_eq!(reference_rule.change().reference_delta(), 1);
         let input = reference.intrinsic_seeds()[0].frontier().possible_values()[0];
         let TypeTransferApplication::Value(mixed) = reference_rule.apply(input) else {
             panic!("the reference adjustment is representable")
@@ -1504,7 +1503,7 @@ mod tests {
         assert_eq!(mixed.ty().reference_indirection(), 1);
         assert!(!mixed.ty().has_only_reference_indirection());
 
-        facts.type_transfers[0].reference_indirection_delta = 0;
+        facts.type_transfers[0].change = LayerChange::push(TypeLayers::pointers(1));
         let raw = crate::resolution::lower_for_test(fragment(), Language::Rust, &facts)
             .typed()
             .clone();
@@ -1539,8 +1538,7 @@ mod tests {
                 input: ResolutionTypeSlotId::new(0),
                 output: ResolutionTypeSlotId::new(1),
                 kind: ResolutionTypeTransferKind::TypeIdentity,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::Preserve,
             }],
             intrinsic_type_seeds: vec![IntrinsicTypeSeedFact {
@@ -1578,8 +1576,8 @@ mod tests {
             .iter()
             .find(|transfer| transfer.kind() == ResolutionTypeTransferKind::Initialization)
             .expect("lowered initialization transfer");
-        assert_eq!(initialization.rule().indirection_delta(), 0);
-        assert_eq!(initialization.rule().reference_indirection_delta(), 0);
+        assert_eq!(initialization.rule().change().indirection_delta(), 0);
+        assert_eq!(initialization.rule().change().reference_delta(), 0);
         assert_eq!(
             initialization.rule().value_transform(),
             TypeTransferValueTransform::Preserve
@@ -1587,8 +1585,7 @@ mod tests {
 
         let mut nonzero = valid.clone();
         let nonzero_transfer = nonzero.type_transfers.last_mut().unwrap();
-        nonzero_transfer.indirection_delta = 1;
-        nonzero_transfer.reference_indirection_delta = 1;
+        nonzero_transfer.change = LayerChange::push(TypeLayers::SHARED_REFERENCE);
         let mut wrong_category = valid.clone();
         wrong_category
             .type_transfers
@@ -1637,7 +1634,10 @@ mod tests {
             crate::resolution::lower_for_test(fragment(), Language::Rust, &initialization_facts())
                 .typed()
                 .clone();
-        assert_initialization_transfer_hydration(valid, type_slot_semantic(fragment(), ResolutionTypeSlotId::new(0)));
+        assert_initialization_transfer_hydration(
+            valid,
+            type_slot_semantic(fragment(), ResolutionTypeSlotId::new(0)),
+        );
     }
 
     #[test]
@@ -1649,7 +1649,7 @@ mod tests {
             .find(|fact| fact.kind == ResolutionTypeTransferKind::DeclaredType)
             .expect("declared type transfer fixture");
         declared.value_transform = ResolutionTypeTransferValueTransform::ToNoValue;
-        declared.indirection_delta = 0;
+        declared.change = LayerChange::NONE;
         let (input_slot, output_slot) = (declared.input, declared.output);
 
         let lowered = crate::resolution::lower_for_test(fragment(), Language::Java, &facts)

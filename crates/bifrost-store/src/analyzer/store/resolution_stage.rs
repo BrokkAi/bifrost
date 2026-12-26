@@ -666,7 +666,15 @@ impl<'selection, 'store> SelectedResolutionStage<'selection, 'store> {
                 unreachable!("capsule admission has an authenticated capsule witness");
             };
             closure::insert_capsule_closed_reasons(connection, producer, host, key.invocation)?;
-            if !lexical::insert_capsule_source(connection, producer, host.ordinal(), witness.blob_id(), cancellation)?
+            if !lexical::insert_capsule_source(
+                connection,
+                producer,
+                host.ordinal(),
+                host.blob_id(),
+                key.invocation,
+                witness.blob_id(),
+                cancellation,
+            )?
                 || !project(connection, producer, &assigned)? || cancellation.is_cancelled() {
                 return Ok(SelectedResolutionTempTransaction::Rollback(SelectedResolutionStageOutcome::Cancelled));
             }

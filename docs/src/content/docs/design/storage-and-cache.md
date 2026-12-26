@@ -131,6 +131,16 @@ input observation, treats a recorded refusal as an explained exclusion and
 still validates its bytes. Full builds and incremental updates classify a
 source the same way, and editing a refused file advances the revision.
 
+A language whose capture opts in (Python today) likewise records a
+configuration path it could neither read nor prove absent, such as a manifest
+that is a symbolic link leaving the workspace, a directory named like a
+manifest, or a path the selected view could not classify. The revision stores
+it in `workspace_unavailable_configuration_inputs` with a short cause, never an
+operating-system message. Readers treat the path as unavailable rather than
+absent, so only the files that path would govern report unknown placement while
+unrelated files keep their answers. A language that does not opt in captures and
+stores nothing there.
+
 Scoped sessions share the repository's content facts but select their files
 through a unique session projection. They never reconcile their partial file
 listing under the live workspace's identity. The projection remains available

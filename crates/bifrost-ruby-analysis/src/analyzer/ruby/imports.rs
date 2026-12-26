@@ -24,7 +24,25 @@ use brokk_bifrost_ruby::imports::{
 use brokk_bifrost_ruby::mixins::RubyOwnerRelationFact;
 use std::sync::Arc;
 
+#[derive(Default)]
+pub(super) struct RubyActiveScanInputs {
+    zeitwerk_autoload_files:
+        brokk_bifrost_analysis::analyzer::common::ActiveScanSlot<HashSet<ProjectFile>>,
+    zeitwerk_consumer_files:
+        brokk_bifrost_analysis::analyzer::common::ActiveScanSlot<HashSet<ProjectFile>>,
+    zeitwerk_autoload_code_units:
+        brokk_bifrost_analysis::analyzer::common::ActiveScanSlot<HashSet<CodeUnit>>,
+    pub(super) constants_by_identifier:
+        brokk_bifrost_analysis::analyzer::common::ActiveScanSlot<HashMap<String, Vec<CodeUnit>>>,
+}
+
 impl RubyAnalyzer {
+    pub(super) fn active_scan_inputs(&self) -> Option<Arc<RubyActiveScanInputs>> {
+        brokk_bifrost_core::analyzer::carried_context::active_scan_input_bundle(
+            self.inner.analyzer_store().retention_budget().owner_id(),
+        )
+    }
+
     fn load_authority_files(
         &self,
         reads: &brokk_bifrost_analysis::analyzer::ReadLedger,
@@ -121,12 +139,16 @@ impl RubyAnalyzer {
         &self,
     ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>> {
         self.observe_authority_inputs();
+        let active = self.active_scan_inputs();
         self.zeitwerk_autoload_files.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_in_active_scan(
                     self,
                     memo,
+                    active
+                        .as_ref()
+                        .map(|bundle| &bundle.zeitwerk_autoload_files),
                     || {
                         self.zeitwerk_files()
                             .into_iter()
@@ -410,6 +432,61 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
         }
     }
 
+    fn required_file_candidate(
+        &self,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_ruby::graph_support::RequiredFileCandidate {
+        use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
+        use brokk_bifrost_ruby::graph_support::RequiredFileCandidate;
+        if self.inner.indexed_blob_oid(file).is_some() {
+            if self.required_file_exists(file) {
+                return RequiredFileCandidate::Indexed(file.clone());
+            }
+            self.record_unattributed_read();
+            return RequiredFileCandidate::Unavailable(file.clone());
+        }
+        let project = brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_project(
+            self.inner.project(),
+            file.rel_path(),
+        );
+        if project.is_pinned_view() {
+            let (listed, kind) = project.lookup_literal(file.rel_path());
+            if kind == brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File
+                && let Some(listed) = listed
+            {
+                self.record_unattributed_read();
+                return RequiredFileCandidate::UnindexedPresent(listed);
+            }
+        }
+        match project.probe_exact_path_absence(file.rel_path()) {
+            ProjectPathAbsence::ProvenAbsent => {
+                // The negative is a dependency: adding the target changes what
+                // the load resolves to, so a reused result must see it.
+                if brokk_bifrost_analysis::analyzer::read_attribution_records_reads(|| {
+                    self.read_ledger_attached()
+                }) {
+                    self.record_read(ReadKey::path_absent(
+                        Language::Ruby,
+                        brokk_bifrost_core::path_utils::rel_path_string(file),
+                    ));
+                }
+                RequiredFileCandidate::ProvenAbsent
+            }
+            ProjectPathAbsence::PresentOrUnproven => {
+                self.record_unattributed_read();
+                RequiredFileCandidate::Unavailable(file.clone())
+            }
+        }
+    }
+
+    fn report_unavailable_load_target(&self, file: &ProjectFile) {
+        self.record_query_incomplete(
+            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                file.clone(),
+            ),
+        );
+    }
+
     fn reports_unindexed_load_target(&self, file: &ProjectFile) -> bool {
         // Membership in this generation's indexed snapshot, never the disk: a
         // scoped session indexes only its selected sources, and a full one
@@ -541,12 +618,16 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
         &self,
     ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<ProjectFile>>> {
         self.observe_authority_inputs();
+        let active = self.active_scan_inputs();
         self.zeitwerk_consumer_files.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_in_active_scan(
                     self,
                     memo,
+                    active
+                        .as_ref()
+                        .map(|bundle| &bundle.zeitwerk_consumer_files),
                     || self.zeitwerk_files(),
                 )
             },
@@ -558,12 +639,16 @@ impl brokk_bifrost_ruby::graph_support::RubySource for RubyAnalyzer {
         &self,
     ) -> std::sync::Arc<brokk_bifrost_core::retention_budget::Accounted<HashSet<CodeUnit>>> {
         self.observe_authority_inputs();
+        let active = self.active_scan_inputs();
         self.zeitwerk_autoload_code_units.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_in_active_scan(
                     self,
                     memo,
+                    active
+                        .as_ref()
+                        .map(|bundle| &bundle.zeitwerk_autoload_code_units),
                     || build_zeitwerk_autoload_code_units(self),
                 )
             },

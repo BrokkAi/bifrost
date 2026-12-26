@@ -3157,11 +3157,32 @@ pub(crate) fn is_python_dependency_discovery_input(path: &Path) -> bool {
             .and_then(|name| name.to_str())
             .is_some_and(|name| PYTHON_TOOLCHAIN_DECLARATION_NAMES.contains(&name))
 }
+pub(crate) fn is_python_toolchain_declaration_path(path: &Path) -> bool {
+    let mut components = path
+        .components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir));
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(name)), None)
+            if name
+                .to_str()
+                .is_some_and(|name| PYTHON_TOOLCHAIN_DECLARATION_NAMES.contains(&name))
+    )
+}
+pub(super) fn is_python_version_file_path(path: &Path) -> bool {
+    let mut components = path
+        .components()
+        .filter(|component| !matches!(component, std::path::Component::CurDir));
+    matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(name)), None) if name == PYTHON_VERSION_FILE_NAME
+    )
+}
 const CPYTHON_TOOLCHAIN_NAME: &str = "cpython";
 /// The released typeshed standard-library pack a declared `cpython` version
 /// selects (authored in `BrokkAi/bifrost-packs`).
 const PYTHON_STDLIB_PACK_ID: &str = "bifrost.python-stdlib";
-const MAX_PYTHON_TOOLCHAIN_DECLARATION_BYTES: u64 = 256 * 1024;
+pub(super) const MAX_PYTHON_TOOLCHAIN_DECLARATION_BYTES: u64 = 256 * 1024;
 /// The CPython version assumed for a Python workspace that declares none.
 ///
 /// Most Python repositories never state an interpreter version, and every
@@ -6086,5 +6107,38 @@ def run(
         );
         assert!(signature.parameters[2].variadic, "*values is variadic");
         assert!(signature.parameters[4].variadic, "**rest is variadic");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod contained_python_declaration_regression {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::dependency_support::read_project_bounded_declaration_file;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22318: Python declarations stay within the workspace")]
+    fn python_version_link_is_contained() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("inside"), b"3.12\n").unwrap();
+        std::fs::write(outside.path().join("version"), b"private-marker\n").unwrap();
+        let link = dir.path().join(".python-version");
+        std::os::unix::fs::symlink("inside", &link).unwrap();
+        let project = FilesystemProject::new(dir.path()).unwrap();
+        let run = || {
+            resolve_declared_python_stdlib_dependency_with_reader(&mut 0, |name| {
+                read_project_bounded_declaration_file(
+                    &project,
+                    Path::new(name),
+                    MAX_PYTHON_TOOLCHAIN_DECLARATION_BYTES,
+                )
+            })
+        };
+        assert!(run().unwrap().is_some());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("version"), &link).unwrap();
+        let error = run().unwrap_err();
+        assert!(!error.message.contains("private-marker"));
     }
 }

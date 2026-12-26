@@ -299,14 +299,16 @@ impl PythonDefinitionAnswer {
         opening: std::sync::Arc<brokk_bifrost_analysis::analyzer::usages::common::QueryMemoReads>,
         reads: brokk_bifrost_analysis::analyzer::usages::common::QueryMemoReads,
     ) -> Self {
-        use brokk_bifrost_analysis::analyzer::usages::common::allocated_memo_read_bytes;
+        use brokk_bifrost_analysis::analyzer::usages::common::{
+            allocated_memo_read_bytes, allocated_shared_memo_read_bytes,
+        };
         // The shared opening receipt is charged to every answer: that
         // overstates the retention of one operation's answers, never hides it.
         let bytes = std::mem::size_of::<Self>()
             + value.0.retained_heap_bytes()
             + value.1.retained_heap_bytes()
             + allocated_memo_read_bytes(&reads)
-            + allocated_memo_read_bytes(&opening);
+            + allocated_shared_memo_read_bytes(&opening);
         Self {
             value,
             work,
@@ -608,6 +610,21 @@ impl PythonReceiverRequest<'_> {
 }
 
 impl<'a> PythonReceiverRequest<'a> {
+    /// [`PythonAnalyzer::class_creation_proven_in`] on this request. A request
+    /// that cannot open proves nothing.
+    pub(crate) fn class_creation_proven(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        class: &brokk_bifrost_analysis::analyzer::CodeUnit,
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> bool {
+        let python = self.python;
+        let PythonNativeOpen::Ready(request) = self.native(analyzer) else {
+            return false;
+        };
+        python.class_creation_proven_in(request, class, cancellation)
+    }
+
     pub(crate) fn exact_model_type_owner_id(
         &mut self,
         analyzer: &dyn IAnalyzer,
@@ -1205,7 +1222,7 @@ impl<'a> PythonReceiverRequest<'a> {
                         if answer.reference.answer.binding().completion()
                             == &ResolutionCompletion::Complete
                             && answer.reference.answer.binding().targets().is_empty()
-                            && !answer.reference.predeclared_symbol
+                            && answer.reference.predeclared_symbol.is_none()
                             && answer.selected_external_imports.is_empty()
                             && answer.reference.named_argument.is_none()
                             && answer.reference.named_reasons.is_empty()
@@ -1255,6 +1272,20 @@ impl<'a> PythonReceiverRequest<'a> {
                                 }
                                 _ => false,
                             };
+                        // The definition-only reply discharged the doubt about this
+                        // member's value. Keep it for readers of the value. A nested
+                        // class is its own value, so its creation gap stays separate.
+                        evidence.member_value_unproven =
+                            answer.reference.answer.member_owners().iter().any(|owner| {
+                                owner.unproven_class_creation().is_some()
+                                    && owner.kind() != brokk_bifrost_core::analyzer::resolution_facts::ResolutionMemberKind::NestedType
+                                    && answer
+                                        .reference
+                                        .answer
+                                        .binding()
+                                        .targets()
+                                        .contains(&owner.target())
+                            });
                         let models = answer.modeled_definitions;
                         for (target, key, declaration) in &models {
                             assert!(answer.reference.answer.binding().targets().contains(target));
@@ -2288,6 +2319,33 @@ pub(crate) fn definition_at_range_with_request(
         BoundedResolution::Unavailable { .. } => Err(DerivationExecutionCause::Provider),
         BoundedResolution::Cancelled { .. } => Err(DerivationExecutionCause::Cancelled),
     }
+}
+
+/// [`definition_at_range_with_request`] for a reader of the selected member's
+/// value rather than its declaration: an unproven value leaves the answer
+/// incomplete.
+pub(crate) fn value_definition_at_range_with_request(
+    retained: &mut PythonReceiverRequest<'_>,
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::IAnalyzer,
+    file: &brokk_bifrost_core::analyzer::ProjectFile,
+    source: &str,
+    tree: &tree_sitter::Tree,
+    range: std::ops::Range<usize>,
+    cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
+) -> Result<Option<(DefinitionLookupOutcome, CallEvidence)>, DerivationExecutionCause> {
+    let answer = definition_at_range_with_request(
+        retained,
+        analyzer,
+        file,
+        source,
+        tree,
+        range,
+        cancellation,
+    )?;
+    Ok(answer.map(|(mut outcome, evidence)| {
+        evidence.open_unproven_member_value(&mut outcome);
+        (outcome, evidence)
+    }))
 }
 
 #[cfg(test)]

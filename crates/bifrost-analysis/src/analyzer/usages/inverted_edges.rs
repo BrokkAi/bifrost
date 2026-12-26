@@ -130,6 +130,9 @@ impl<'a, K> EdgeNodeDomain<'a, K> {
 /// absorbing in parallel and combining partials cannot change the output.
 #[doc(hidden)]
 pub trait UsageEdgeBuildOutput<K: NodeKey>: Sized {
+    /// Whether this output keeps evidence-only sites; scans skip evidence work when false.
+    const RETAINS_NON_GRAPH_INBOUND: bool;
+
     /// Partial state for a subset of the workspace's files.
     type Partial: Default + Send;
 
@@ -265,6 +268,7 @@ fn weight_usage_edge_contents(key_bytes: usize, edges: &UsageEdges) -> u32 {
         .truncated
         .keys()
         .chain(edges.unproven_inbound.keys())
+        .chain(edges.non_graph_inbound.keys())
         .map(|name| size_of::<String>() + name.len() + size_of::<usize>())
         .sum::<usize>();
     let unresolved_bytes = edges
@@ -375,6 +379,8 @@ fn cache_complete_usage_edges(
 }
 
 impl<K: NodeKey + Send> UsageEdgeBuildOutput<K> for UsageEdges<K> {
+    const RETAINS_NON_GRAPH_INBOUND: bool = true;
+
     type Partial = EdgeSitesPartial<K>;
 
     fn absorb(partial: &mut Self::Partial, per_file: PerFileEdges<K>) {
@@ -396,6 +402,8 @@ impl<K: NodeKey + Send> UsageEdgeBuildOutput<K> for UsageEdges<K> {
 }
 
 impl<K: NodeKey + Send> UsageEdgeBuildOutput<K> for UsageEdgeWeights<K> {
+    const RETAINS_NON_GRAPH_INBOUND: bool = false;
+
     type Partial = EdgeWeightsPartial<K>;
 
     fn absorb(partial: &mut Self::Partial, per_file: PerFileEdges<K>) {
@@ -894,6 +902,7 @@ pub struct EdgeSitesPartial<K: NodeKey> {
     edge_sites: BTreeMap<(K, K), Vec<CallSite>>,
     callsites: BTreeMap<K, usize>,
     unproven_inbound: BTreeMap<K, usize>,
+    non_graph_inbound: BTreeMap<K, usize>,
     unproven_sites: BTreeMap<(Option<K>, String), Vec<UnprovenCallSite>>,
     pending_name_sites: Vec<(Arc<str>, PendingNameSite<K>)>,
     unresolved_relative_imports: BTreeMap<
@@ -908,6 +917,7 @@ impl<K: NodeKey> Default for EdgeSitesPartial<K> {
             edge_sites: BTreeMap::new(),
             callsites: BTreeMap::new(),
             unproven_inbound: BTreeMap::new(),
+            non_graph_inbound: BTreeMap::new(),
             unproven_sites: BTreeMap::new(),
             pending_name_sites: Vec::new(),
             unresolved_relative_imports: BTreeMap::new(),
@@ -960,6 +970,11 @@ impl<K: NodeKey> EdgeSitesPartial<K> {
         accumulate_site_counts(&mut self.unproven_inbound, file.unproven_inbound, |sites| {
             sites.len()
         });
+        accumulate_site_counts(
+            &mut self.non_graph_inbound,
+            file.non_graph_inbound,
+            |sites| sites.len(),
+        );
     }
 
     fn combine(&mut self, other: Self) {
@@ -982,6 +997,9 @@ impl<K: NodeKey> EdgeSitesPartial<K> {
         for (callee, total) in other.unproven_inbound {
             *self.unproven_inbound.entry(callee).or_insert(0) += total;
         }
+        for (callee, total) in other.non_graph_inbound {
+            *self.non_graph_inbound.entry(callee).or_insert(0) += total;
+        }
     }
 
     fn finish(self) -> UsageEdges<K> {
@@ -991,6 +1009,7 @@ impl<K: NodeKey> EdgeSitesPartial<K> {
             self.unproven_inbound,
             self.unproven_sites,
         );
+        result.non_graph_inbound = self.non_graph_inbound;
         result.unresolved_relative_imports = self.unresolved_relative_imports;
         for targets in result.unresolved_relative_imports.values_mut() {
             targets.sort();
@@ -1017,6 +1036,8 @@ pub struct RootedUsageEdges<K: NodeKey = String> {
 }
 
 impl<K: NodeKey + Send> UsageEdgeBuildOutput<K> for RootedUsageEdges<K> {
+    const RETAINS_NON_GRAPH_INBOUND: bool = false;
+
     type Partial = EdgeSitesPartial<K>;
 
     fn absorb(partial: &mut Self::Partial, per_file: PerFileEdges<K>) {
@@ -1240,6 +1261,10 @@ fn match_pending_name_sites<K: NodeKey>(
     let keys: HashSet<K> = declared_kinds.keys().cloned().collect();
     let mut catalogs: HashMap<crate::analyzer::Language, TerminalCatalog<'_, K>> =
         HashMap::default();
+    let mut owner_indexes: HashMap<
+        crate::analyzer::Language,
+        brokk_bifrost_core::analyzer::usages::inverted_edges::OwnerMemberIndex<K>,
+    > = HashMap::default();
     for (index, (path, site)) in pending.into_iter().enumerate() {
         if (site.arity_filter.is_some() || index % CANCELLATION_STRIDE == 0)
             && cancellation.is_cancelled()
@@ -1265,23 +1290,42 @@ fn match_pending_name_sites<K: NodeKey>(
         // stops there; an unknown verdict matters only when none is kept.
         let mut named = false;
         let mut unknown = false;
-        if let Some(candidates) = catalog
-            .get(&site.kind)
-            .and_then(|index| index.get(site.normalized.as_str()))
+        let owner_candidates = site.owner_terminal_filter.as_ref().and_then(|owner| {
+            owner_indexes
+                .entry(language)
+                .or_insert_with(|| {
+                    brokk_bifrost_core::analyzer::usages::inverted_edges::owner_member_index(
+                        knowledge,
+                        admitted.iter(),
+                    )
+                })
+                .get(owner)
+                .and_then(|members| members.get(site.normalized.as_str()))
+        });
+        let catalog_candidates = if site.owner_terminal_filter.is_none() {
+            catalog
+                .get(&site.kind)
+                .and_then(|index| index.get(site.normalized.as_str()))
+        } else {
+            None
+        };
+        for key in owner_candidates
+            .into_iter()
+            .flatten()
+            .chain(catalog_candidates.into_iter().flatten().copied())
+            .filter(|key| !site.own.contains(key))
         {
-            for key in candidates.iter().filter(|key| !site.own.contains(key)) {
-                match site
-                    .arity_filter
-                    .as_ref()
-                    .map_or(Some(true), |evidence| filter(evidence, key))
-                {
-                    Some(true) => {
-                        named = true;
-                        break;
-                    }
-                    Some(false) => {}
-                    None => unknown = true,
+            match site
+                .arity_filter
+                .as_ref()
+                .map_or(Some(true), |evidence| filter(evidence, key))
+            {
+                Some(true) => {
+                    named = true;
+                    break;
                 }
+                Some(false) => {}
+                None => unknown = true,
             }
         }
         if cancellation.is_cancelled() {
@@ -1348,6 +1392,7 @@ fn cap_edge_sites<K: NodeKey>(
         edges,
         truncated,
         unproven_inbound,
+        non_graph_inbound: BTreeMap::new(),
         unproven_sites,
         unproven_sites_complete,
         unresolved_relative_imports: BTreeMap::new(),

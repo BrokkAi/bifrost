@@ -2315,6 +2315,7 @@ mod tests {
 
         let edited = "package q; import static p.B.f; class User { int x = f(); }";
         std::fs::write(user.abs_path(), edited).unwrap();
+        let java = java.update(&std::collections::BTreeSet::from([user.clone()]));
         java.inner
             .prepare_canonical_source_facts(&user, edited.to_owned())
             .expect("refresh live source");
@@ -2364,6 +2365,7 @@ mod tests {
         let user = project.file("q/User.java");
         let edited = "package q; import static ; class User {}";
         std::fs::write(user.abs_path(), edited).unwrap();
+        let java = java.update(&std::collections::BTreeSet::from([user.clone()]));
         java.inner
             .prepare_canonical_source_facts(&user, edited.to_owned())
             .unwrap();
@@ -2432,13 +2434,14 @@ mod tests {
                 .oid_for_path(&user)
                 .unwrap();
             std::fs::write(user.abs_path(), edited).unwrap();
+            let java = java.update(&std::collections::BTreeSet::from([user.clone()]));
             java.inner
                 .prepare_canonical_source_facts(&user, edited.to_owned())
                 .expect("transient parse");
             let live_oid = java.inner.live_snapshot().oid_for_path(&user).unwrap();
             assert_ne!(
                 indexed_oid, live_oid,
-                "the source must differ from the selected generation"
+                "update selects the edited generation"
             );
             assert!(
                 java.inner.state.dirty_snapshot().is_empty(),

@@ -14,7 +14,8 @@ use crate::dataflow::{
 
 use super::plan::CallFlowRuleKind;
 use super::{
-    ValueFlowCarrier, ValueFlowCarrierId, ValueFlowPlan, ValueFlowSourceId, ValueFlowSummaryResult,
+    FilteredOutput, PlanLiveness, ValueFlowCarrier, ValueFlowCarrierId, ValueFlowPlan,
+    ValueFlowSourceId, ValueFlowSummaryResult,
 };
 use crate::hash::HashMap;
 
@@ -57,6 +58,9 @@ pub struct ValueFlowProblem<'plan> {
     plan: &'plan ValueFlowPlan,
     snapshot: Option<SnapshotValueFlow>,
     summary_captures: Option<SummaryCaptureAssociations>,
+    /// Present when the client declared every fact it reads from the result, so
+    /// facts about dead local values can be dropped.
+    liveness: Option<&'plan PlanLiveness<'plan>>,
 }
 
 impl<'plan> ValueFlowProblem<'plan> {
@@ -66,6 +70,30 @@ impl<'plan> ValueFlowProblem<'plan> {
             plan,
             snapshot: None,
             summary_captures: None,
+            liveness: None,
+        }
+    }
+
+    /// The problem over `liveness`'s plan that drops dead local values.
+    const fn pruned(liveness: &'plan PlanLiveness<'plan>) -> Self {
+        let mut problem = Self::new(liveness.plan());
+        problem.liveness = Some(liveness);
+        problem
+    }
+
+    /// Run one transfer over `edge`, dropping what is dead at its target.
+    fn emit_live(
+        &self,
+        edge: DataflowEdge<'_, ValueFlowFact>,
+        out: &mut dyn DataflowOutput<ValueFlowFact>,
+        transfer: impl FnOnce(&mut dyn DataflowOutput<ValueFlowFact>),
+    ) {
+        match self.liveness {
+            None => transfer(out),
+            Some(liveness) => transfer(&mut FilteredOutput {
+                output: out,
+                keeps: |fact: &ValueFlowFact| liveness.keeps(edge.target(), *fact),
+            }),
         }
     }
 
@@ -96,6 +124,7 @@ impl<'plan> ValueFlowProblem<'plan> {
             adjacent_uses: false,
             plan,
             summary_captures: None,
+            liveness: None,
             snapshot: Some(SnapshotValueFlow {
                 capture_edges,
                 seeds,
@@ -1249,7 +1278,7 @@ impl DistributiveDataflowProblem for ValueFlowProblem<'_> {
         fact: Self::Fact,
         out: &mut dyn DataflowOutput<Self::Fact>,
     ) {
-        self.flow(edge, fact, out);
+        self.emit_live(edge, out, |out| self.flow(edge, fact, out));
     }
 
     fn call_flow(
@@ -1258,7 +1287,7 @@ impl DistributiveDataflowProblem for ValueFlowProblem<'_> {
         fact: Self::Fact,
         out: &mut dyn DataflowOutput<Self::Fact>,
     ) {
-        self.call_transfer(edge, fact, out);
+        self.emit_live(edge, out, |out| self.call_transfer(edge, fact, out));
     }
 
     fn return_flow(
@@ -1267,7 +1296,7 @@ impl DistributiveDataflowProblem for ValueFlowProblem<'_> {
         fact: Self::Fact,
         out: &mut dyn DataflowOutput<Self::Fact>,
     ) {
-        self.return_transfer(edge, fact, out);
+        self.emit_live(edge, out, |out| self.return_transfer(edge, fact, out));
     }
 
     fn call_to_return_flow(
@@ -1276,7 +1305,7 @@ impl DistributiveDataflowProblem for ValueFlowProblem<'_> {
         fact: Self::Fact,
         out: &mut dyn DataflowOutput<Self::Fact>,
     ) {
-        self.boundary_transfer(edge, fact, out);
+        self.emit_live(edge, out, |out| self.boundary_transfer(edge, fact, out));
     }
 
     fn exceptional_flow(
@@ -1285,7 +1314,7 @@ impl DistributiveDataflowProblem for ValueFlowProblem<'_> {
         fact: Self::Fact,
         out: &mut dyn DataflowOutput<Self::Fact>,
     ) {
-        self.flow(edge, fact, out);
+        self.emit_live(edge, out, |out| self.flow(edge, fact, out));
     }
 }
 
@@ -1351,6 +1380,52 @@ pub fn solve_value_flow_with_witnesses<Provider>(
 where
     Provider: IcfgProvider + ?Sized,
 {
+    solve_problem_with_witnesses(
+        root,
+        provider,
+        &ValueFlowProblem::new(plan),
+        witness_retention,
+        semantic_budget,
+        request,
+    )
+}
+
+/// Solve `liveness`'s plan, dropping facts about local values that no transfer,
+/// sink or declared observation reads again. The answers a dense solve gives to
+/// those readers are unchanged; other local facts are absent from the result.
+pub(crate) fn solve_live_value_flow<Provider>(
+    root: &ProcedureHandle,
+    provider: &Provider,
+    liveness: &PlanLiveness<'_>,
+    witness_retention: WitnessRetentionLimits,
+    semantic_budget: &mut SemanticBudget,
+    request: &mut DataflowRequest<'_>,
+) -> Result<ValueFlowSummaryResult, ValueFlowSolveError>
+where
+    Provider: IcfgProvider + ?Sized,
+{
+    solve_problem_with_witnesses(
+        root,
+        provider,
+        &ValueFlowProblem::pruned(liveness),
+        witness_retention,
+        semantic_budget,
+        request,
+    )
+}
+
+fn solve_problem_with_witnesses<Provider>(
+    root: &ProcedureHandle,
+    provider: &Provider,
+    problem: &ValueFlowProblem<'_>,
+    witness_retention: WitnessRetentionLimits,
+    semantic_budget: &mut SemanticBudget,
+    request: &mut DataflowRequest<'_>,
+) -> Result<ValueFlowSummaryResult, ValueFlowSolveError>
+where
+    Provider: IcfgProvider + ?Sized,
+{
+    let plan = problem.plan;
     let _selected_operations =
         crate::analyzer::semantic::SelectedOperationScope::new(provider, request.cancellation);
     if root != plan.root() {
@@ -1359,11 +1434,10 @@ where
     if plan.has_contextual_bindings() {
         return Err(ValueFlowSolveError::CallContextRequired);
     }
-    let problem = ValueFlowProblem::new(plan);
     let result = solve_with_summaries(
         SummarySolveInput::new(root, &[]).with_witness_retention(witness_retention),
         provider,
-        &problem,
+        problem,
         semantic_budget,
         request,
     )?;
@@ -1480,7 +1554,7 @@ pub(crate) fn solve_value_flow_with_reusable_summaries<Provider, Reusable>(
     root: &ProcedureHandle,
     provider: &Provider,
     reusable: &mut Reusable,
-    plan: &ValueFlowPlan,
+    liveness: &PlanLiveness<'_>,
     witness_retention: WitnessRetentionLimits,
     semantic_budget: &mut SemanticBudget,
     request: &mut DataflowRequest<'_>,
@@ -1489,13 +1563,14 @@ where
     Provider: IcfgProvider + ?Sized,
     Reusable: ReusableSummaryProvider<ValueFlowFact> + ?Sized,
 {
+    let plan = liveness.plan();
     if root != plan.root() {
         return Err(ValueFlowSolveError::RootMismatch);
     }
     if plan.has_contextual_bindings() {
         return Err(ValueFlowSolveError::CallContextRequired);
     }
-    let problem = ValueFlowProblem::new(plan);
+    let problem = ValueFlowProblem::pruned(liveness);
     let result = solve_with_reusable_root_and_end_summaries(
         SummarySolveInput::new(root, &[]).with_witness_retention(witness_retention),
         provider,
@@ -1522,7 +1597,7 @@ pub(crate) fn solve_value_flow_entry_with_reusable_summaries<Provider, Reusable>
     entry_fact: ValueFlowFact,
     provider: &Provider,
     reusable: &mut Reusable,
-    plan: &ValueFlowPlan,
+    liveness: &PlanLiveness<'_>,
     semantic_budget: &mut SemanticBudget,
     request: &mut DataflowRequest<'_>,
 ) -> Result<ValueFlowSummaryResult, ValueFlowSolveError>
@@ -1530,13 +1605,14 @@ where
     Provider: IcfgProvider + ?Sized,
     Reusable: ReusableSummaryProvider<ValueFlowFact> + ?Sized,
 {
+    let plan = liveness.plan();
     if procedure != plan.root() && !plan.has_snapshot(procedure) {
         return Err(ValueFlowSolveError::RootMismatch);
     }
     if plan.has_contextual_bindings() {
         return Err(ValueFlowSolveError::CallContextRequired);
     }
-    let problem = ValueFlowProblem::new(plan);
+    let problem = ValueFlowProblem::pruned(liveness);
     let explicit_entry = (entry_fact != ValueFlowFact::zero()).then_some(entry_fact);
     let result = solve_with_reusable_end_summaries(
         SummarySolveInput::new(procedure, explicit_entry.as_slice()),
@@ -2302,14 +2378,19 @@ mod closed_call_selected_model_tests {
                 UnmodeledCallBehavior::RequireModel,
             );
             let models =
-                ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+                ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
                     vec![],
-                    vec![(binding, summary)],
+                    vec![summary],
+                    vec![brokk_bifrost_flow_api::dataflow::reusable_summary::CallAuthorizedUnmaterializedSummaryBinding::for_call(&call, brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Declared, binding)],
                     compatibility,
                 )
                 .unwrap();
             assert_eq!(
-                models.summary_for_boundary(&kind).unwrap().1.authority,
+                models
+                    .summary_for_call_boundary(&call, &kind)
+                    .unwrap()
+                    .1
+                    .authority,
                 ExternalSummaryShapeAuthority::ResolverValidated
             );
             let boundary = if case.starts_with("unresolved-") {

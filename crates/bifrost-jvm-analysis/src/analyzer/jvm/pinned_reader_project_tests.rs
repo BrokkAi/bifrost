@@ -132,15 +132,130 @@ fn a_cloned_jvm_analyzer_selects_through_its_own_project() {
             let root = temp.path().canonicalize().unwrap();
             let (config, first) = sources_workspace(&root, $file);
             let second = sources_project(&root, $file);
-            let analyzer = $analyzer::new_with_config(first.clone(), config);
+            let analyzer = $analyzer::new_with_config(first.clone(), config.clone());
             assert_ne!(first.view_stamp(), second.view_stamp());
             assert_eq!(authority_stamp(&analyzer), first.view_stamp());
-            let moved = analyzer.clone_with_project(second.clone());
+            let moved = $analyzer::new_with_config(second.clone(), config);
             assert_eq!(authority_stamp(&moved), second.view_stamp(), "{}", $file);
-            let warmed = analyzer.clone_for_index_warm(second.clone());
-            assert_eq!(authority_stamp(&warmed), second.view_stamp(), "{}", $file);
         }};
     }
     check!(ScalaAnalyzer, "App.scala");
     check!(KotlinAnalyzer, "App.kt");
+}
+
+#[test]
+#[hardwon(
+    "#22118: scoped revision dependency selection must validate the revision tree rather than its synthetic filesystem root"
+)]
+fn scoped_revision_selection_uses_committed_build_inventory() {
+    use brokk_bifrost_analysis::revision_input::export_revision;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    for file in ["App.scala", "App.kt", "App.java"] {
+        std::fs::write(root.join(file), "").unwrap();
+    }
+    std::fs::create_dir(root.join("module")).unwrap();
+    std::fs::write(root.join("module/pom.xml"), r#"<project><modelVersion>4.0.0</modelVersion><groupId>g</groupId><artifactId>app</artifactId><version>1</version><dependencies><dependency><groupId>example</groupId><artifactId>lib</artifactId><version>1</version></dependency></dependencies></project>"#).unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "base"]);
+    std::fs::remove_file(root.join("module/pom.xml")).unwrap();
+    let export = export_revision(&root, "HEAD").unwrap();
+    let home = temp.path().join("jdk");
+    super::external::tests::write_test_jdk_jmods(&home, &[]);
+    let mut config = AnalyzerConfig::default();
+    config.jvm.standard_library_discovery.jdk_homes = vec![home];
+    config.jvm.standard_library_discovery.discover_java_home = false;
+    config.jvm.external_dependencies.repository_roots = vec![temp.path().join("empty-repo")];
+    config.jvm.external_dependencies.gradle_cache_roots = vec![temp.path().join("empty-gradle")];
+    let cancellation = CancellationToken::new();
+    let budget = RetentionBudget::for_tests();
+    for source in ["App.scala", "App.kt", "App.java"] {
+        let revision = export
+            .build_workspace_for_sources(
+                &root,
+                config.clone(),
+                &[PathBuf::from(source)],
+                &cancellation,
+                &budget,
+            )
+            .unwrap();
+        let view = revision
+            .workspace()
+            .pin_current_view(&cancellation)
+            .unwrap();
+        let analyzer = view.analyzer().analyzer();
+        let authority = *analyzer.external_selection_authorities().first().unwrap();
+        let question = authority
+            .questions()
+            .into_iter()
+            .find(|q| q.kind == ExternalSelectionQuestionKind::Dependencies)
+            .unwrap();
+        let retry = SelectionRetry::default();
+        let answer = authority
+            .answer(&OuterRequest::new(), &question, &retry, &cancellation)
+            .unwrap();
+        assert_eq!(
+            answer.view_stamp,
+            view.authority().project().view_stamp(),
+            "{source}"
+        );
+        assert!(retry.retry(), "selection must not need a retry: {source}");
+        let basis =
+            super::external::jvm_dependency_basis(&config.jvm, view.authority().project().as_ref())
+                .unwrap();
+        assert!(
+            basis.entries.iter().any(|entry| entry.version == "1"),
+            "{source}: {basis:?}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("missing", root.join("module/build.gradle")).unwrap();
+        git(&["add", "module/build.gradle"]);
+        git(&["commit", "-qm", "omitted manifest"]);
+        let export = export_revision(&root, "HEAD").unwrap();
+        let revision = export
+            .build_workspace_for_sources(
+                &root,
+                config,
+                &[PathBuf::from("App.scala")],
+                &cancellation,
+                &budget,
+            )
+            .unwrap();
+        let view = revision
+            .workspace()
+            .pin_current_view(&cancellation)
+            .unwrap();
+        let analyzer = view.analyzer().analyzer();
+        let authority = *analyzer.external_selection_authorities().first().unwrap();
+        let question = authority
+            .questions()
+            .into_iter()
+            .find(|q| q.kind == ExternalSelectionQuestionKind::Dependencies)
+            .unwrap();
+        let answer = authority
+            .answer(
+                &OuterRequest::new(),
+                &question,
+                &SelectionRetry::default(),
+                &cancellation,
+            )
+            .unwrap();
+        assert!(!answer.complete && !answer.replayable(), "{answer:?}");
+    }
 }

@@ -765,3 +765,82 @@ fn seed_accepts_complete_source_without_resolution_interior() {
     assert!(store.reference_names_in_files(&files, &names).is_err());
     assert!(membership().is_none());
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: a seeded workspace dropped the refused manifests recorded at its source revision"
+)]
+fn workspace_seed_copies_open_unavailable_configuration_rows() {
+    use super::super::language_support::{StoreLanguageSupport, neutral_fixture};
+    use brokk_bifrost_core::analyzer::Language;
+    use brokk_bifrost_resolution::store_api::AnalyzerStoreApi;
+    use brokk_bifrost_resolution::workspace_inputs::{
+        UnavailableConfigurationCause, UnavailableConfigurationInput,
+    };
+
+    struct OptIn;
+    impl StoreLanguageSupport for OptIn {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+    }
+    let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let source = WorkspaceId("a".repeat(64));
+    let epochs = vec![("python".to_owned(), "python-seed-fixture".to_owned())];
+    let generations = store
+        .initialize_candidate_build_epochs(&epochs, "seed-resolution", None)
+        .unwrap();
+    let file = WorkspaceFileRow {
+        rel_path: "pkg/b.py".into(),
+        blob_oid: Oid::hash_object(ObjectType::Blob, b"def b(): pass\n").unwrap(),
+        decision: None,
+    };
+    let snapshot = store
+        .sync_workspace_inputs_with_unavailable_configuration(
+            &source,
+            "python",
+            generations["python"],
+            &[file],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[UnavailableConfigurationInput {
+                rel_path: "pkg/pyproject.toml".into(),
+                cause: UnavailableConfigurationCause::Refused,
+            }],
+            &[],
+            &[],
+            &[],
+            None,
+        )
+        .unwrap();
+    let snapshots: WorkspaceSnapshots = [("python".to_owned(), snapshot)].into_iter().collect();
+    let epochs = vec![SeedWorkspaceEpochs {
+        lang: "python".into(),
+        analysis: "python-seed-fixture".into(),
+        resolution: "seed-resolution".into(),
+        semantic_ir: None,
+    }];
+    let destination = WorkspaceId("b".repeat(64));
+    let outcome = store.seed_workspace(&snapshots, &destination, &epochs);
+    let SeedWorkspaceOutcome::Seeded {
+        snapshots: seeded, ..
+    } = outcome.unwrap()
+    else {
+        panic!("seed refused")
+    };
+    let copied = store
+        .selected_unavailable_configuration_inputs(&seeded["python"], &CancellationToken::default())
+        .unwrap();
+    assert_eq!(
+        copied,
+        [UnavailableConfigurationInput {
+            rel_path: "pkg/pyproject.toml".into(),
+            cause: UnavailableConfigurationCause::Refused,
+        }]
+    );
+}

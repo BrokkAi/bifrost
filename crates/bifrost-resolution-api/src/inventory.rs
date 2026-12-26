@@ -326,6 +326,11 @@ pub trait RustSelectedReads {
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<Vec<(String, String, Vec<u8>)>>;
 
+    fn rust_unavailable_configuration_inputs(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<Vec<crate::workspace_inputs::UnavailableConfigurationInput>>;
+
     /// The selected file's compilation units and configuration targets.
     fn rust_file_compilation_targets_for_selection(
         &self,
@@ -421,6 +426,13 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for SelectedReadMemoIde
 }
 
 pub trait SelectedMountInventory: RustSelectedReads {
+    /// The selected reader, when it can answer borrowed configuration reads.
+    fn pinned_selection_reads(
+        &self,
+    ) -> Option<&dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads> {
+        None
+    }
+
     /// A request memo may be used only while this reader remains pinned at
     /// this identity. Unsupported inventories refuse reuse.
     fn selected_read_memo_identity(&self) -> Result<Option<SelectedReadMemoIdentity>> {

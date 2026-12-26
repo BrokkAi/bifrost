@@ -2171,6 +2171,197 @@ mod go_extraction_tests_global {
 
         #[test]
         #[hardwon(
+            "#21396: selected-read cancellation at both reverse method-family boundaries remains cancelled"
+        )]
+        fn go_reverse_method_family_selected_read_cancellation_is_cancelled() {
+            use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisWork;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::{
+                GoReverseCandidateOutcome, GoReverseConfirmationMemo, GoReverseMemberConfirmation,
+            };
+            use brokk_bifrost_store::analyzer::store::resolution_operation::{
+                SelectedResolutionContextMetrics, SelectedResolutionOperationOutcome,
+            };
+            let source = "package consumer\ntype I interface { Run() }\ntype Worker struct{}\nfunc (Worker) Run() {}\nfunc Use(w Worker) { w.Run() }\n";
+            for boundary in [1, 2] {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    source,
+                    "package provider",
+                    "package provider",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/consumer");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                anchor_consumer(&fixture);
+                let (state, _) =
+                    parsed_go_state(fixture._project_root.path(), GO_ROOT_CONSUMER_PATH, source);
+                let unit = state
+                    .declarations
+                    .iter()
+                    .find(|unit| unit.short_name() == "I.Run")
+                    .expect("interface method");
+                let target = selected_consumer_unit(unit);
+                let opening = CancellationToken::new();
+                let caller = CancellationToken::new();
+                let mut operation = fixture.open_go_ready(context, &opening);
+                if boundary == 1 {
+                    operation.arm_go_method_family_cancel_for_test(1);
+                    assert!(matches!(
+                        operation
+                            .go_reverse_candidate_sites(&target, context, true, &[0; 32], &caller)
+                            .unwrap(),
+                        GoReverseCandidateOutcome::Cancelled
+                    ));
+                } else {
+                    let GoReverseCandidateOutcome::Ready(candidates) = operation
+                        .go_reverse_candidate_sites(&target, context, true, &[0; 32], &caller)
+                        .unwrap()
+                    else {
+                        panic!("reverse candidates available");
+                    };
+                    assert!(
+                        candidates.family.contains(candidates.target),
+                        "family: {:?}",
+                        candidates.family
+                    );
+                    assert!(
+                        !candidates.candidates.is_empty(),
+                        "the confirmation must have real candidate sites"
+                    );
+                    operation.arm_go_method_family_cancel_for_test(2);
+                    let mut memo = GoReverseConfirmationMemo::default();
+                    let result = operation
+                        .confirm_go_reverse_candidates_with_memo(
+                            context,
+                            candidates,
+                            &caller,
+                            &mut SelectedResolutionContextMetrics,
+                            &mut memo,
+                            |_, _, _| {
+                                Ok(BoundedResolution::Complete {
+                                    value: GoReverseMemberConfirmation::Unknown,
+                                    work: ReceiverAnalysisWork::default(),
+                                })
+                            },
+                        )
+                        .unwrap();
+                    assert!(matches!(
+                        result,
+                        SelectedResolutionOperationOutcome::Cancelled(_)
+                    ));
+                }
+                assert_eq!(
+                    operation.go_method_family_cancel_hits_for_test(),
+                    1,
+                    "the method-family boundary ran"
+                );
+                assert!(!caller.is_cancelled());
+            }
+        }
+
+        #[test]
+        #[hardwon(
+            "#21396: selected cancellation must stop empty reverse confirmation and target-name reads"
+        )]
+        fn go_reverse_confirmation_selected_token_stops_empty_and_target_name() {
+            use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisWork;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_reverse_rows::{
+                GoReverseCandidateOutcome, GoReverseConfirmationMemo, GoReverseMemberConfirmation,
+            };
+            use brokk_bifrost_store::analyzer::store::resolution_operation::{
+                SelectedResolutionContextMetrics, SelectedResolutionOperationOutcome,
+            };
+            let source = "package consumer\ntype I interface { Run() }\ntype Worker struct{}\nfunc (Worker) Run() {}\nfunc Use(w Worker) { w.Run() }\nfunc Plain() {}\n";
+            for empty in [true, false] {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    source,
+                    "package provider",
+                    "package provider",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/consumer");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                anchor_consumer(&fixture);
+                let (state, _) =
+                    parsed_go_state(fixture._project_root.path(), GO_ROOT_CONSUMER_PATH, source);
+                let target = selected_consumer_unit(
+                    state
+                        .declarations
+                        .iter()
+                        .find(|unit| unit.short_name() == if empty { "Plain" } else { "I.Run" })
+                        .unwrap(),
+                );
+                let opening = CancellationToken::new();
+                let caller = CancellationToken::new();
+                let mut operation = fixture.open_go_ready(context, &opening);
+                let GoReverseCandidateOutcome::Ready(mut candidates) = operation
+                    .go_reverse_candidate_sites(&target, context, true, &[0; 32], &caller)
+                    .unwrap()
+                else {
+                    panic!("candidate inventory unavailable")
+                };
+                assert_eq!(candidates.family.contains(candidates.target), !empty);
+                let mut memo = GoReverseConfirmationMemo::default();
+                if empty {
+                    candidates.candidates.clear();
+                    candidates.family.interfaces.clear();
+                    operation.go_selected_read_cancellation_for_test().cancel();
+                } else {
+                    operation.arm_go_target_name_cancel_for_test();
+                }
+                let result = operation
+                    .confirm_go_reverse_candidates_with_memo(
+                        context,
+                        candidates,
+                        &caller,
+                        &mut SelectedResolutionContextMetrics,
+                        &mut memo,
+                        |_, _, _| {
+                            Ok(BoundedResolution::Complete {
+                                value: GoReverseMemberConfirmation::Unknown,
+                                work: ReceiverAnalysisWork::default(),
+                            })
+                        },
+                    )
+                    .unwrap();
+                assert!(matches!(
+                    result,
+                    SelectedResolutionOperationOutcome::Cancelled(_)
+                ));
+                if empty {
+                    assert_eq!(operation.go_reverse_memo_scopes_for_test(&memo), 0);
+                }
+                assert!(!caller.is_cancelled());
+            }
+        }
+
+        #[test]
+        #[hardwon(
             "#9224: an unrelated malformed definition made every target match in its file Unavailable"
         )]
         fn go_target_match_keeps_unrelated_conflicts_out_of_scope() {
@@ -2434,7 +2625,7 @@ mod go_extraction_tests_global {
             use rusqlite::params;
 
             let fixture = GoRootResolutionOperationFixture::with_sources([
-                "package consumer; type Target struct{}; type Wrap struct{ Target }",
+                "package consumer; type Target struct{}; type Wrap struct{ Target }; type Derived Target",
                 "package provider; type Target struct{}; type I interface{ M() }",
                 "package provider; type Other struct{ Target }; type J interface{ M() }",
             ]);
@@ -2450,6 +2641,11 @@ mod go_extraction_tests_global {
             );
             let source = operation.ready.typed_source();
             for (relation, spelling, expected_paths) in [
+                (
+                    TypedFactRelation::UnderlyingTypeNameLookup,
+                    "Target",
+                    vec![GO_ROOT_CONSUMER_PATH],
+                ),
                 (
                     TypedFactRelation::EmbeddedTypeLookup,
                     "Target",
@@ -2478,6 +2674,14 @@ mod go_extraction_tests_global {
                         .visit_go_embedded_type_candidate_pages(
                             &[name],
                             &cancellation,
+                            &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession::unbounded(),
+                            &mut visitor,
+                        ),
+                    TypedFactRelation::UnderlyingTypeNameLookup => source
+                        .visit_go_underlying_type_name_candidate_pages(
+                            &[name],
+                            &cancellation,
+                            &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession::unbounded(),
                             &mut visitor,
                         ),
                     TypedFactRelation::InterfaceMethodLookup => source
@@ -2521,7 +2725,7 @@ mod go_extraction_tests_global {
             let missing_keys = source
                 .go_lookup_read_keys(
                     &[missing],
-                    TypedFactRelation::EmbeddedTypeLookup,
+                    TypedFactRelation::UnderlyingTypeNameLookup,
                     &cancellation,
                 )
                 .unwrap()
@@ -2531,6 +2735,28 @@ mod go_extraction_tests_global {
             assert_eq!(
                 missing_keys[0].selection_fingerprint,
                 operation.ready.inventory.fingerprint()
+            );
+            let changed = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; type Target struct{}; type Wrap struct{ Target }; type Derived Target; type Added Target",
+                "package provider; type Target struct{}; type I interface{ M() }",
+                "package provider; type Other struct{ Target }; type J interface{ M() }",
+            ]);
+            let _changed_context =
+                publish_go_root_fixture_context(&changed, "example.test/root/provider");
+            let changed_operation = changed.open_ready(&cancellation);
+            let changed_missing = changed_operation
+                .ready
+                .typed_source()
+                .go_lookup_read_keys(
+                    &[missing],
+                    TypedFactRelation::UnderlyingTypeNameLookup,
+                    &cancellation,
+                )
+                .unwrap()
+                .unwrap();
+            assert_ne!(
+                missing_keys[0].selection_fingerprint, changed_missing[0].selection_fingerprint,
+                "a changed selected blob must invalidate even a negative underlying-name read"
             );
             // Both relations use this same indexed membership statement; only
             // the relation literal differs.
@@ -2884,6 +3110,3807 @@ mod go_extraction_tests_global {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).unwrap();
             SemanticId::local(ordinal, key)
+        }
+
+        #[test]
+        #[hardwon("#21422: defined copies of embedded wrappers retain promoted method candidates")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_defined_wrapper_is_a_hierarchy_candidate() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type I interface { Run() }; type T struct{}; func (T) Run() {}; type W struct { T }; type D W; type D2 D; type S struct { D }; type N T",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancel = CancellationToken::new();
+            let operation = fixture.open_ready(&cancel);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let derived = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D");
+            let wrapper = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+            let probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe::arm();
+            let (descendants, kind_count) = operation
+                .go_discover_embedding_subtypes_for_test(
+                    context,
+                    "go",
+                    &[wrapper],
+                    &cancel,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            let (coverage, visited) = probe.snapshot();
+            assert_eq!(coverage, 1, "{visited:?}");
+            assert!(probe.batches() >= 1, "{visited:?}");
+            assert_eq!(
+                probe.literal_reads(),
+                0,
+                "named types must not scan literal owners"
+            );
+            assert_eq!(kind_count, descendants.len(), "{descendants:?}");
+            assert_eq!(
+                visited
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                visited.len()
+            );
+            drop(probe);
+            let direct = operation
+                .go_embedding_subtypes_for_test(
+                    context,
+                    "go",
+                    wrapper,
+                    &cancel,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(
+                !direct.edges.contains(&derived),
+                "defined copies are candidates, not embedding edges: {direct:?}"
+            );
+            let subtype = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancel,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            let derived2 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D2");
+            let nonpromoting = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "N");
+            let embedding = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "S");
+            assert!(subtype.edges.contains(&embedding), "{subtype:?}");
+            assert!(subtype.edges.contains(&derived), "{subtype:?}");
+            assert!(subtype.edges.contains(&derived2), "{subtype:?}");
+            assert!(!subtype.edges.contains(&nonpromoting), "{subtype:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: indexed underlying lookup scales with a single-file defined-type chain")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test-only query work measurement"
+        )]
+        fn go_underlying_chain_index_work_is_linear() {
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use rusqlite::{StatementStatus, params};
+            let mut totals = Vec::new();
+            for count in [40usize, 80] {
+                let mut source = String::from("package provider; type T0 struct{};");
+                for i in 1..=count {
+                    source.push_str(&format!(" type T{i} T{};", i - 1));
+                }
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer",
+                    &source,
+                    "package provider; type Other struct{}",
+                ]);
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let mount: u32 = conn.query_row("SELECT mount_ordinal FROM temp.selected_resolution_mounts WHERE persisted_relative_path=?1", [GO_ROOT_PROVIDER_PATH], |row| row.get(0)).unwrap();
+                let references_sql = pinned("go_underlying_reference_keys").sql;
+                let owners_sql = pinned("go_underlying_owners_for_reference").sql;
+                let mut steps = 0i64;
+                for i in 0..count {
+                    let spelling = format!("T{i}");
+                    let identity: i64 = conn.query_row("SELECT DISTINCT r.identity_id FROM temp.selected_resolution_mounts m JOIN resolution_reference_lookup_identities r ON r.blob_id=m.blob_id JOIN resolution_identities id ON id.id=r.identity_id WHERE m.mount_ordinal=?1 AND id.spelling=?2", params![mount,spelling], |row| row.get(0)).unwrap();
+                    let mut references = conn.prepare(&references_sql).unwrap();
+                    let keys = references
+                        .query_map(params![mount, identity, -1, 64], |row| row.get::<_, u32>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    assert_eq!(references.get_status(StatementStatus::Sort), 0);
+                    assert_eq!(references.get_status(StatementStatus::FullscanStep), 0);
+                    steps += i64::from(references.get_status(StatementStatus::VmStep));
+                    let mut owners = 0;
+                    for reference in keys {
+                        let mut statement = conn.prepare(&owners_sql).unwrap();
+                        let rows = statement
+                            .query_map(params![mount, reference, -1, -1, 64], |row| {
+                                row.get::<_, u32>(1)
+                            })
+                            .unwrap()
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                            .unwrap();
+                        owners += rows.len();
+                        assert_eq!(statement.get_status(StatementStatus::Sort), 0);
+                        assert_eq!(statement.get_status(StatementStatus::FullscanStep), 0);
+                        steps += i64::from(statement.get_status(StatementStatus::VmStep));
+                    }
+                    assert_eq!(owners, 1, "{spelling}");
+                }
+                eprintln!("underlying chain count={count} vm_steps={steps}");
+                totals.push(steps);
+            }
+            assert!(totals[1] <= totals[0] * 23 / 10, "{totals:?}");
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: mid-wave budget exhaustion retains positive edges and marks the suffix open"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_later_budget_stop_preserves_early_hierarchy_edges() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoStrictPositiveStopProbe;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type I interface { Run() }; type T struct{}; func (T) Run() {}; type W1 struct { T }; type W2 struct { T }; type W3 struct { T }",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let interface = go_hierarchy_declaration(
+                operation.ready.inventory.connection(),
+                GO_ROOT_PROVIDER_PATH,
+                "I",
+            );
+            let baseline = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(baseline.edges.len() >= 3, "{baseline:?}");
+            let probe = GoStrictPositiveStopProbe::arm_after(2);
+            let stopped = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(probe.fired_limit().is_some());
+            assert!(!stopped.is_complete(), "{stopped:?}");
+            assert!(stopped.edges.len() >= 2, "{stopped:?}");
+            for edge in &baseline.edges {
+                assert!(
+                    stopped.edges.contains(edge) || stopped.open.contains(edge),
+                    "wave suffix lost {edge:?}: {stopped:?}"
+                );
+            }
+            assert!(
+                stopped
+                    .edges
+                    .iter()
+                    .all(|edge| baseline.edges.contains(edge)),
+                "{stopped:?}"
+            );
+        }
+
+        #[test]
+        #[hardwon("#21422: wide embedding frontiers batch declaration reads")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_wide_embedding_frontier_batches_declarations() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let mut source = String::from("package provider; type T struct{};");
+            for index in 0..20 {
+                source.push_str(&format!(" type W{index} struct{{ T }};"));
+            }
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                &source,
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancel = CancellationToken::new();
+            let operation = fixture.open_ready(&cancel);
+            let target = go_hierarchy_declaration(
+                operation.ready.inventory.connection(),
+                GO_ROOT_PROVIDER_PATH,
+                "T",
+            );
+            let probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe::arm();
+            let (descendants, _) = operation
+                .go_discover_embedding_subtypes_for_test(
+                    context,
+                    "go",
+                    &[target],
+                    &cancel,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert_eq!(descendants.len(), 20, "{descendants:?}");
+            assert_eq!(
+                probe.batches(),
+                2,
+                "one batch for seed, one for all siblings"
+            );
+            assert_eq!(probe.snapshot().0, 1);
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: cancelled selected reads retain already confirmed Go underlying candidates"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_underlying_selected_read_cancellation_keeps_confirmed_candidates() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type W struct{}; type D1 W; type D2 W",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancel = CancellationToken::new();
+            let operation = fixture.open_ready(&cancel);
+            let wrapper = go_hierarchy_declaration(
+                operation.ready.inventory.connection(),
+                GO_ROOT_PROVIDER_PATH,
+                "W",
+            );
+            let probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe::arm();
+            probe.cancel_on_reference(2, &cancel);
+            let (copies, reasons) = operation
+                .go_defined_type_copies_for_test(
+                    context,
+                    wrapper,
+                    "W",
+                    &cancel,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(cancel.is_cancelled());
+            assert!(!copies.is_empty(), "{copies:?}, {reasons:?}");
+            assert!(
+                reasons.contains(&"underlying type reference was cancelled"),
+                "{reasons:?}"
+            );
+            drop(probe);
+            drop(operation);
+            let cancel = CancellationToken::new();
+            let operation = fixture.open_ready(&cancel);
+            let probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe::arm();
+            probe.cancel_on_reference(2, &cancel);
+            let (descendants, _) = operation
+                .go_discover_embedding_subtypes_for_test(
+                    context,
+                    "go",
+                    &[wrapper],
+                    &cancel,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(cancel.is_cancelled());
+            assert!(
+                !descendants.is_empty(),
+                "confirmed candidates must survive cancellation"
+            );
+        }
+
+        #[test]
+        #[hardwon("#21422: source-role cancellation preserves confirmed hierarchy edges")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_underlying_source_role_cancellation_preserves_confirmed_edges() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GoEmbeddingDiscoveryProbe, go_hierarchy_reasons_have_terminal_stop,
+            };
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; import p \"example.test/root/provider\"; type D2 p.T",
+                "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type Early struct{ T }; type D1 T",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let early = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Early");
+            let baseline = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(baseline.edges.contains(&early), "{early:?} {baseline:?}");
+            let selected = operation.go_selected_read_cancellation_for_test();
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            probe.cancel_on_source_role(2, &selected);
+            let result = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(selected.is_cancelled());
+            assert!(!result.edges.is_empty(), "{early:?} {result:?}");
+            assert!(
+                result
+                    .edges
+                    .iter()
+                    .all(|edge| baseline.edges.contains(edge)),
+                "{result:?}"
+            );
+            assert!(!result.is_complete(), "{result:?}");
+            assert!(go_hierarchy_reasons_have_terminal_stop(
+                &result.open_reasons
+            ));
+        }
+
+        #[test]
+        #[hardwon("#21422: forward-role cancellation preserves confirmed hierarchy edges")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_forward_source_role_cancellation_preserves_confirmed_edges() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GoEmbeddingDiscoveryProbe, go_hierarchy_reasons_have_terminal_stop,
+            };
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type T struct{}; type Early struct{ T }; type Later struct{ T }",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "T");
+            let early = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Early");
+            let selected = operation.go_selected_read_cancellation_for_test();
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            probe.cancel_on_forward_role(2, &selected);
+            let result = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    target,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(selected.is_cancelled());
+            assert!(result.edges.contains(&early), "{result:?}");
+            assert!(!result.is_complete(), "{result:?}");
+            assert!(go_hierarchy_reasons_have_terminal_stop(
+                &result.open_reasons
+            ));
+        }
+
+        #[test]
+        #[hardwon("#21422: same-file underlying row discovery obeys the session lookahead")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_same_file_underlying_rows_respect_session_limit() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GoEmbeddingDiscoveryProbe, go_hierarchy_reasons_have_terminal_stop,
+            };
+            let mut provider = String::from(
+                "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W struct{ T };",
+            );
+            for index in 1..=32 {
+                provider.push_str(&format!(" type D{index:02} W;"));
+            }
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                &provider,
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+            let expected = (1..=32)
+                .map(|index| {
+                    go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, &format!("D{index:02}"))
+                })
+                .collect::<Vec<_>>();
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            let (descendants, reasons) = operation
+                .go_embedding_discovery_with_reasons_for_test(
+                    context,
+                    "go",
+                    &[target],
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(reasons.is_empty(), "{reasons:?}");
+            for declaration in &expected {
+                assert!(descendants.contains(declaration), "{descendants:?}");
+            }
+            assert_eq!(probe.underlying_rows(), 32);
+            drop(probe);
+
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            let session = ResolutionSession::bounded_with_total_work(
+                brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget {
+                    max_targets: 128,
+                    max_summary_expansions: 128,
+                    ..Default::default()
+                },
+                16,
+                Some(&cancellation),
+            );
+            let (_, reasons) = operation
+                .go_embedding_discovery_with_reasons_for_test(
+                    context,
+                    "go",
+                    &[target],
+                    &cancellation,
+                    &session,
+                )
+                .unwrap();
+            assert!(go_hierarchy_reasons_have_terminal_stop(&reasons));
+            assert!(
+                probe.underlying_limit() < 32,
+                "{}",
+                probe.underlying_limit()
+            );
+            assert!(
+                probe.underlying_max_rows() > 0,
+                "steps={} limit={} stop={:?}",
+                session.scope_step_calls(),
+                probe.underlying_limit(),
+                session.current_stop()
+            );
+            assert!(probe.underlying_max_rows() <= probe.underlying_limit());
+        }
+
+        #[test]
+        #[hardwon("#21422: dense and sparse underlying references are keyset bounded")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test-only query work measurement"
+        )]
+        fn go_underlying_dense_and_sparse_scaling_is_bounded() {
+            use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GoEmbeddingDiscoveryProbe, go_hierarchy_reasons_have_terminal_stop,
+            };
+            use rusqlite::{StatementStatus, params};
+
+            fn observe(
+                source: &str,
+                expected: &[String],
+                sparse_references: usize,
+            ) -> (i64, i64, usize, usize) {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer",
+                    source,
+                    "package provider; type Other struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                if sparse_references > 0 {
+                    fixture.store.conn.execute_fixture(move |conn| {
+                        let (blob, identity): (i64, i64) = conn.query_row("SELECT reference.blob_id,reference.identity_id FROM resolution_reference_lookup_identities reference JOIN resolution_identities identity ON identity.id=reference.identity_id JOIN blobs ON blobs.id=reference.blob_id JOIN workspace_file_versions versions ON versions.blob_oid=blobs.blob_oid AND versions.valid_until IS NULL WHERE versions.rel_path=?1 AND identity.spelling='W' LIMIT 1", [GO_ROOT_PROVIDER_PATH], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+                        let first: i64 = conn.query_row("SELECT COALESCE(max(semantic_key),-1)+1 FROM resolution_reference_lookup_identities WHERE blob_id=?1", [blob], |row| row.get(0)).unwrap();
+                        for index in 0..sparse_references {
+                            conn.execute("INSERT INTO resolution_reference_lookup_identities(blob_id,semantic_key,identity_id) VALUES(?1,?2,?3)", params![blob, first + index as i64, identity]).unwrap();
+                        }
+                    });
+                }
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+                let (descendants, reasons) = operation
+                    .go_embedding_discovery_with_reasons_for_test(
+                        context,
+                        "go",
+                        &[target],
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(
+                    reasons
+                        .iter()
+                        .all(|reason| *reason == "alias inverse closure exceeded its budget"),
+                    "{reasons:?}"
+                );
+                for name in expected {
+                    let declaration = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, name);
+                    assert!(
+                        descendants.contains(&declaration),
+                        "{name}: {descendants:?}"
+                    );
+                }
+                let mount: u32 = conn.query_row("SELECT mount_ordinal FROM temp.selected_resolution_mounts WHERE persisted_relative_path=?1", [GO_ROOT_PROVIDER_PATH], |row| row.get(0)).unwrap();
+                let identity: i64 = conn.query_row("SELECT reference.identity_id FROM temp.selected_resolution_mounts mount JOIN resolution_reference_lookup_identities reference ON reference.blob_id=mount.blob_id JOIN resolution_identities identity ON identity.id=reference.identity_id WHERE mount.mount_ordinal=?1 AND identity.spelling='W' GROUP BY reference.identity_id ORDER BY count(*) DESC LIMIT 1", [mount], |row| row.get(0)).unwrap();
+                let references_sql = pinned("go_underlying_reference_keys").sql;
+                let owners_sql = pinned("go_underlying_owners_for_reference").sql;
+                let mut references = conn.prepare(&references_sql).unwrap();
+                let keys = references
+                    .query_map(params![mount, identity, -1, 8], |row| row.get::<_, u32>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(keys.len(), 8);
+                assert_eq!(references.get_status(StatementStatus::Sort), 0);
+                let reference_vm = i64::from(references.get_status(StatementStatus::VmStep));
+                let mut owners = conn.prepare(&owners_sql).unwrap();
+                let _ = owners
+                    .query_map(params![mount, keys[0], -1, -1, 8], |row| {
+                        row.get::<_, u32>(1)
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(owners.get_status(StatementStatus::Sort), 0);
+                let owner_vm = i64::from(owners.get_status(StatementStatus::VmStep));
+                drop(owners);
+                drop(references);
+
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let session = ResolutionSession::bounded_with_total_work(
+                    ReceiverAnalysisBudget {
+                        max_targets: 128,
+                        max_summary_expansions: 128,
+                        ..Default::default()
+                    },
+                    24,
+                    Some(&cancellation),
+                );
+                let (_, reasons) = operation
+                    .go_embedding_discovery_with_reasons_for_test(
+                        context,
+                        "go",
+                        &[target],
+                        &cancellation,
+                        &session,
+                    )
+                    .unwrap();
+                assert!(go_hierarchy_reasons_have_terminal_stop(&reasons));
+                assert!(session.scope_step_calls() <= 25);
+                assert!(probe.underlying_limit() <= 64);
+                assert!(probe.underlying_max_rows() <= probe.underlying_limit().max(1));
+                (
+                    reference_vm,
+                    owner_vm,
+                    session.scope_step_calls(),
+                    probe.underlying_limit(),
+                )
+            }
+
+            for sparse in [false, true] {
+                let mut measurements = Vec::new();
+                for count in [20usize, 200] {
+                    let mut source = String::from(
+                        "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W struct{ T };",
+                    );
+                    let mut expected = Vec::new();
+                    if sparse {
+                        for index in 0..count {
+                            source.push_str(&format!(" var v{index:03} W;"));
+                        }
+                        source.push_str(" type Late W;");
+                        expected.push("Late".to_owned());
+                    } else {
+                        for index in 0..count {
+                            let name = format!("D{index:03}");
+                            source.push_str(&format!(" type {name} W;"));
+                            expected.push(name);
+                        }
+                    }
+                    let measured = observe(&source, &expected, if sparse { count } else { 0 });
+                    eprintln!(
+                        "underlying scaling sparse={sparse} count={count} reference_vm={} owner_vm={} bounded_steps={} page_limit={}",
+                        measured.0, measured.1, measured.2, measured.3
+                    );
+                    measurements.push(measured);
+                }
+                assert!(
+                    measurements[1].0 <= measurements[0].0 + 8,
+                    "{sparse}: {measurements:?}"
+                );
+                assert!(
+                    measurements[1].1 <= measurements[0].1 + 8,
+                    "{sparse}: {measurements:?}"
+                );
+                assert!(
+                    measurements[1].2 <= measurements[0].2 + 1,
+                    "{sparse}: {measurements:?}"
+                );
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: parenthesized literal-owner work scales with reached edges")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test-only query work measurement"
+        )]
+        fn go_parenthesized_literal_owner_scaling_is_linear() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe;
+            use rusqlite::{StatementStatus, params};
+
+            fn observe(count: usize) -> (usize, i64) {
+                let mut source = String::from(
+                    "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {};",
+                );
+                for index in 0..200 {
+                    source.push_str(&format!(
+                        " type Noise{index:03} struct{{}}; type NoiseAlias{index:03} = Noise{index:03};"
+                    ));
+                }
+                for index in 1..=count {
+                    source.push_str(&format!(" type D{index:02} (struct {{ T }});"));
+                }
+                let decoy = "package provider; type Decoy00 struct{}; type Decoy01 struct{}; type DecoyAlias = Decoy00";
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer",
+                    &source,
+                    decoy,
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(answer.is_complete(), "count={count}: {answer:?}");
+                for index in 1..=count {
+                    let name = format!("D{index:02}");
+                    let derived = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, &name);
+                    assert!(answer.edges.contains(&derived), "{name}: {answer:?}");
+                }
+                let mount: u32 = conn.query_row("SELECT mount_ordinal FROM temp.selected_resolution_mounts WHERE persisted_relative_path=?1", [GO_ROOT_PROVIDER_PATH], |row| row.get(0)).unwrap();
+                let (parent_type, child_type): (i64, i64) = conn.query_row("SELECT declaration.type_id,child.child_id FROM temp.selected_resolution_mounts mount JOIN source_go_type_declarations declaration ON declaration.blob_id=mount.blob_id AND declaration.name='D01' JOIN source_go_type_children child ON child.blob_id=declaration.blob_id AND child.type_id=declaration.type_id AND child.ordinal=0 WHERE mount.mount_ordinal=?1", [mount], |row| Ok((row.get(0)?,row.get(1)?))).unwrap();
+                let parents_sql = pinned("go_parenthesized_parent_types").sql;
+                let owners_sql = pinned("go_type_declaration_owners_for_type_id").sql;
+                let mut parents = conn.prepare(&parents_sql).unwrap();
+                let parent_rows = parents
+                    .query_map(params![mount, child_type, -1, -1, 64], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(parent_rows, vec![parent_type]);
+                assert_eq!(parents.get_status(StatementStatus::Sort), 0);
+                let parent_vm = i64::from(parents.get_status(StatementStatus::VmStep));
+                let mut owners = conn.prepare(&owners_sql).unwrap();
+                let owner_rows = owners
+                    .query_map(params![mount, parent_type, -1, 64], |row| {
+                        row.get::<_, i64>(0)
+                    })
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert!(!owner_rows.is_empty());
+                assert_eq!(owners.get_status(StatementStatus::Sort), 0);
+                let owner_vm = i64::from(owners.get_status(StatementStatus::VmStep));
+                (probe.literal_work(), parent_vm + owner_vm)
+            }
+
+            let small = observe(8);
+            let large = observe(16);
+            eprintln!("literal scaling small={small:?} large={large:?}");
+            assert!(large.0 > small.0, "{small:?} {large:?}");
+            assert!(large.0 <= small.0 * 3, "{small:?} {large:?}");
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: completed mount alias head scans are reused across targets in one hierarchy walk"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_alias_head_cache_reuses_mount_scan_across_chain_targets() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe;
+
+            fn observe(count: usize) -> usize {
+                let mut source = String::from(
+                    "package provider; type I interface { Run() }; type T struct{}; func (T) Run() {}; type W struct { T }",
+                );
+                let mut prev = String::from("W");
+                for i in 0..count {
+                    source.push_str(&format!("; type A{i} = {prev}; type D{i} A{i}"));
+                    prev = format!("D{i}");
+                }
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer",
+                    &source,
+                    "package provider; type Other struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(answer.is_complete(), "{answer:?}");
+                for i in 0..count {
+                    let derived =
+                        go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, &format!("D{i}"));
+                    assert!(answer.edges.contains(&derived), "missing D{i}: {answer:?}");
+                }
+                probe.alias_head_reads()
+            }
+
+            let small = observe(20);
+            let large = observe(40);
+            eprintln!("alias chain head reads small={small} large={large}");
+            assert_eq!(small, 20, "each alias in the mount should be scanned once");
+            assert_eq!(large, 40, "each alias in the mount should be scanned once");
+        }
+
+        #[test]
+        #[hardwon("#21422: deep unrelated aliases reuse one mount scan without opening results")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_deep_unrelated_alias_cache_scales_with_mount_aliases() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe;
+
+            fn observe(chain_len: usize, deep_aliases: usize) -> usize {
+                let mut source = String::from(
+                    "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type Base struct{ T }; type A0 = Base; type D0 A0; type Other struct{};",
+                );
+                let mut previous = String::from("D0");
+                for index in 1..=chain_len {
+                    source.push_str(&format!(" type D{index} {previous};"));
+                    previous = format!("D{index}");
+                }
+                for index in 0..deep_aliases {
+                    source.push_str(&format!(
+                        " type U{index} = {}Other{};",
+                        "(".repeat(36),
+                        ")".repeat(36)
+                    ));
+                }
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer",
+                    &source,
+                    "package provider; type Decoy struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(answer.is_complete(), "{answer:?}");
+                for index in 1..=chain_len {
+                    let derived =
+                        go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, &format!("D{index}"));
+                    assert!(
+                        answer.edges.contains(&derived),
+                        "missing D{index}: {answer:?}"
+                    );
+                }
+                probe.alias_head_reads()
+            }
+
+            let short = observe(3, 20);
+            let long = observe(6, 40);
+            let long_same_aliases = observe(6, 20);
+            eprintln!(
+                "deep alias cache short={short} long={long} long_same_aliases={long_same_aliases}"
+            );
+            assert_eq!(short, 20 * 37 + 1);
+            assert_eq!(long, 40 * 37 + 1);
+            assert_eq!(long_same_aliases, short);
+        }
+
+        #[test]
+        #[hardwon("#21422: alias depth 32 is named and depth 33 is deep and incomplete")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_alias_depth_32_and_33_boundary_is_exact() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe;
+            for depth in [32usize, 33] {
+                let consumer = format!(
+                    "package consumer; import p \"example.test/root/provider\"; type A = {}p.Base{}; type D struct{{ A }}",
+                    "(".repeat(depth),
+                    ")".repeat(depth)
+                );
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    &consumer,
+                    "package provider; type Base struct{}; type Other struct{}",
+                    "package provider; type Decoy struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let base = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Base");
+                let derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        base,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert_eq!(probe.alias_head_reads(), depth + 1);
+                if depth == 32 {
+                    assert!(answer.edges.contains(&derived), "{answer:?}");
+                    assert!(answer.is_complete(), "{answer:?}");
+                } else {
+                    assert!(!answer.edges.contains(&derived), "{answer:?}");
+                    assert!(!answer.is_complete(), "{answer:?}");
+                    assert!(
+                        answer
+                            .open_reasons
+                            .contains(&"alias target head exceeded its depth limit")
+                    );
+                }
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: deep alias stops never cache partial mount heads")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_deep_alias_stops_do_not_cache_partial_mounts() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GoEmbeddingDiscoveryProbe, go_hierarchy_reasons_have_terminal_stop,
+            };
+            let consumer = format!(
+                "package consumer; import p \"example.test/root/provider\"; type A = p.Base; type D struct{{ A }}; type Deep = {}p.Other{}",
+                "(".repeat(36),
+                ")".repeat(36)
+            );
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                &consumer,
+                "package provider; type Base struct{}; type Other struct{}",
+                "package provider; type Decoy struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let store_cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&store_cancellation);
+            let cancellation = CancellationToken::new();
+            let conn = operation.ready.inventory.connection();
+            let base = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Base");
+            let selected = operation.go_selected_read_cancellation_for_test();
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            probe.cancel_on_alias_head(10, &selected);
+            let stopped = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    base,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(selected.is_cancelled());
+            assert!(!cancellation.is_cancelled());
+            assert!(!stopped.is_complete(), "{stopped:?}");
+            assert!(go_hierarchy_reasons_have_terminal_stop(
+                &stopped.open_reasons
+            ));
+            assert_eq!(probe.alias_head_reads(), 10);
+            drop(probe);
+            drop(operation);
+
+            let operation = fixture.open_ready(&CancellationToken::new());
+            let conn = operation.ready.inventory.connection();
+            let base = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Base");
+            let derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            let healthy = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    base,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(healthy.edges.contains(&derived), "{healthy:?}");
+            assert!(healthy.is_complete(), "{healthy:?}");
+            assert_eq!(probe.alias_head_reads(), 38);
+            drop(probe);
+
+            let session = ResolutionSession::bounded_with_total_work(
+                Default::default(),
+                10,
+                Some(&cancellation),
+            );
+            let stopped = operation
+                .go_direct_subtypes(context, "go", base, &cancellation, &session)
+                .unwrap();
+            assert!(session.is_stopped());
+            assert!(!stopped.is_complete(), "{stopped:?}");
+            assert!(go_hierarchy_reasons_have_terminal_stop(
+                &stopped.open_reasons
+            ));
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            let healthy = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    base,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(healthy.edges.contains(&derived), "{healthy:?}");
+            assert!(healthy.is_complete(), "{healthy:?}");
+            assert_eq!(probe.alias_head_reads(), 38);
+        }
+
+        #[test]
+        #[hardwon("#21422: complete function aliases are nonnamed while opaque aliases open")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_function_and_opaque_alias_classification_is_exact() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            for (declaration, expected_complete, expected_edge, expected_reason) in [
+                (
+                    "type Fn = func(int) int; type A = p.Base; type D struct{ A }",
+                    true,
+                    true,
+                    None,
+                ),
+                (
+                    "type A = p.Base; type D struct{ A }",
+                    false,
+                    true,
+                    Some("alias target has opaque or unsupported shape"),
+                ),
+            ] {
+                let consumer = format!(
+                    "package consumer; import p \"example.test/root/provider\"; {declaration}"
+                );
+                let opaque_peer = if expected_complete {
+                    "package provider; type Decoy struct{}"
+                } else {
+                    "package consumer; type B = p.Base; type X struct{ B }; type W = Other; type Y struct{ W }"
+                };
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    &consumer,
+                    "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type Base struct{}; type Other struct{}",
+                    opaque_peer,
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                if !expected_complete {
+                    fixture.store.conn.execute_fixture(|conn| {
+                        conn.execute("UPDATE source_go_types SET kind=14,child1=NULL,child2=NULL WHERE (blob_id,type_id) IN (SELECT alias.blob_id,alias.target_type_id FROM source_go_aliases alias JOIN blobs ON blobs.id=alias.blob_id JOIN workspace_file_versions versions ON versions.blob_oid=blobs.blob_oid AND versions.valid_until IS NULL WHERE versions.rel_path='other/provider/item.go' AND alias.name='W')", []).unwrap();
+                    });
+                }
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let base = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Base");
+                let derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        base,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                if !expected_complete {
+                    let rows = conn
+                        .prepare("SELECT mount.persisted_relative_path,alias.name,alias.target_type_id,ty.kind,semantic.semantic_key FROM temp.selected_resolution_mounts mount JOIN source_go_aliases alias ON alias.blob_id=mount.blob_id LEFT JOIN source_go_types ty ON ty.blob_id=alias.blob_id AND ty.type_id=alias.target_type_id LEFT JOIN source_native_declaration_bridges bridge ON bridge.blob_id=alias.blob_id AND bridge.declaration_id=alias.declaration_id LEFT JOIN resolution_semantic_sites semantic ON semantic.blob_id=bridge.blob_id AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition' ORDER BY 1,2")
+                        .unwrap()
+                        .query_map([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<i64>>(2)?, row.get::<_, Option<i64>>(3)?, row.get::<_, Option<u32>>(4)?))
+                        })
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    eprintln!("opaque mount rows: {rows:?}");
+                }
+                assert_eq!(answer.is_complete(), expected_complete, "{answer:?}");
+                assert_eq!(answer.edges.contains(&derived), expected_edge, "{answer:?}");
+                if let Some(reason) = expected_reason {
+                    assert!(answer.open_reasons.contains(&reason), "{answer:?}");
+                }
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: alias cache caps each terminal independently and deduplicates at 64")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_alias_cache_caps_off_target_bucket_and_preserves_small_terminal() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe;
+
+            fn observe(alias_count: usize) {
+                let small =
+                    "package p1; type W struct{}; type A1 = W; type A2 = A1; type D struct{ A2 }";
+                let mut large = String::from("package p2; type W struct{};");
+                for index in 1..=alias_count {
+                    large.push_str(&format!(" type B{index:02} = W;"));
+                }
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    small,
+                    &large,
+                    "package provider; type Decoy struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                if alias_count == 63 {
+                    fixture.store.conn.execute_fixture(|conn| {
+                        conn.execute("INSERT INTO source_declarations(blob_id,declaration_id,occurrence_id,name_occurrence_id,lexical_kind,lexical_identifier,start_byte,end_byte,start_line,end_line,name_start_byte,name_end_byte,name_start_line,name_end_line,provenance,visibility) SELECT blob_id,declaration_id+1000,occurrence_id,name_occurrence_id,lexical_kind,lexical_identifier,start_byte,end_byte,start_line,end_line,name_start_byte,name_end_byte,name_start_line,name_end_line,provenance,visibility FROM source_declarations WHERE (blob_id,declaration_id) IN (SELECT blob_id,declaration_id FROM source_go_aliases WHERE name='B01')", []).unwrap();
+                        conn.execute("INSERT INTO source_go_aliases(blob_id,declaration_id,name,target_type_id) SELECT blob_id,declaration_id+1000,name,target_type_id FROM source_go_aliases WHERE name='B01'", []).unwrap();
+                    });
+                }
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let declarations = conn
+                    .prepare("SELECT mount.persisted_relative_path,declaration.name FROM temp.selected_resolution_mounts mount JOIN source_go_type_declarations declaration ON declaration.blob_id=mount.blob_id ORDER BY 1,2")
+                    .unwrap()
+                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                eprintln!("alias cap declarations: {declarations:?}");
+                let small_target = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "W");
+                let small_derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+                let small_answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        small_target,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(small_answer.is_complete(), "{small_answer:?}");
+                assert!(small_answer.edges.contains(&small_derived));
+                assert!(small_answer.open_reasons.is_empty(), "{small_answer:?}");
+
+                let large_target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let large_answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        large_target,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert_eq!(probe.alias_names(), 64, "{large_answer:?}");
+                if alias_count == 63 {
+                    assert!(large_answer.is_complete(), "{large_answer:?}");
+                    assert!(
+                        !large_answer
+                            .open_reasons
+                            .contains(&"alias inverse closure exceeded its budget")
+                    );
+                } else {
+                    assert!(!large_answer.is_complete(), "{large_answer:?}");
+                    assert!(
+                        large_answer
+                            .open_reasons
+                            .contains(&"alias inverse closure exceeded its budget")
+                    );
+                }
+            }
+
+            observe(70);
+            observe(63);
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: underlying cache delivers open owners once per answer with bounded replay"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_underlying_cache_delivers_unresolved_owners_once_per_answer_and_bounds_hit_replay() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GoEmbeddingDiscoveryProbe, go_hierarchy_reasons_have_terminal_stop,
+            };
+
+            fn package_path(index: usize) -> String {
+                match index {
+                    0 => "consumer/use.go".into(),
+                    1 => "provider/item.go".into(),
+                    2 => "other/provider/item.go".into(),
+                    _ => format!("p{index}/item.go"),
+                }
+            }
+            fn import_path(index: usize) -> String {
+                match index {
+                    0 => "example.test/root/consumer".into(),
+                    1 => "example.test/root/provider".into(),
+                    2 => "example.test/root/other/provider".into(),
+                    _ => format!("example.test/root/p{index}"),
+                }
+            }
+            let count = 4usize;
+            let unresolved = 4usize;
+            let mut sources = Vec::new();
+            sources.push(
+                "package p0; type I interface{ Run() }; type Marker struct{}; func (Marker) Run() {}; type T struct{ Marker }".to_owned(),
+            );
+            for index in 1..count {
+                sources.push(format!(
+                    "package p{index}; import prev \"{}\"; type T prev.T; type A = prev.T; type D struct{{ T }}",
+                    import_path(index - 1)
+                ));
+            }
+            for index in 0..unresolved {
+                sources[count - 1].push_str(&format!(" type Bad{index} missing.T;"));
+            }
+            let mut fixture = GoRootResolutionOperationFixture::with_sources([
+                &sources[0],
+                &sources[1],
+                &sources[2],
+            ]);
+            fixture.workspace_id =
+                brokk_bifrost_store::analyzer::store::WorkspaceId(format!("{:064x}", 8));
+            let generation = fixture
+                .store
+                .ensure_language_epoch_value("go", "resolution-operation-go-root-test-v1")
+                .unwrap();
+            let adapter = brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter::default();
+            let path = package_path(3);
+            let source = &sources[3];
+            let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+            let (state, _) = parsed_go_state(fixture._project_root.path(), &path, source);
+            use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
+            let (outcomes, _) = fixture
+                .store
+                .persist_prepared_blobs(
+                    vec![
+                        brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::prepare_parsed_blob(
+                            &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
+                            generation,
+                            &adapter,
+                            std::sync::Arc::clone(&state),
+                        )
+                        .unwrap(),
+                    ],
+                    brokk_bifrost_store::analyzer::store::PersistBatchTargets::PRODUCTION,
+                )
+                .unwrap();
+            assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
+            let versions = sources
+                .iter()
+                .enumerate()
+                .map(|(ordinal, source)| {
+                    let oid =
+                        git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+                    (
+                        package_path(ordinal),
+                        oid.to_string(),
+                        format!("{:064x}", 720 + ordinal),
+                    )
+                })
+                .collect::<Vec<_>>();
+            fixture.snapshots = brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::persist_test_workspace_snapshot(
+                &fixture.store,
+                &fixture.workspace_id,
+                "go",
+                generation,
+                versions,
+            );
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            let snapshot = fixture.snapshots["go"].clone();
+            fixture.store.conn.execute(move |conn| {
+                let tx = conn.transaction().unwrap();
+                let path = import_path(3);
+                let unit_key = brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_key(&path, "", "go");
+                tx.execute(
+                    "INSERT INTO go_package_instances(context_id,tool_import_path,package_name,for_test,provider_directory,provider_digest,complete,gaps,unit_key) VALUES(?1,?2,'p3','','',zeroblob(32),0,jsonb('[]'),?3)",
+                    rusqlite::params![context, path, unit_key.as_slice()],
+                ).unwrap();
+                let package = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO go_package_files(package_id,rel_path,source_role) SELECT ?1,rel_path,'go' FROM workspace_file_versions WHERE workspace_id=?2 AND lang='go' AND generation=?3 AND rel_path=?4 AND valid_from<=?5 AND (valid_until IS NULL OR ?5<valid_until)",
+                    rusqlite::params![package,snapshot.workspace_id.as_str(),snapshot.generation.get(),package_path(3),snapshot.revision],
+                ).unwrap();
+                for index in 1..count {
+                    tx.execute(
+                        "INSERT INTO go_package_imports(context_id,importer_package_id,source_spelling,import_role,target_package_id,complete,gaps) SELECT ?1,importer.package_id,?3,'go',target.package_id,0,jsonb('[]') FROM go_package_instances importer JOIN go_package_instances target ON target.context_id=?1 AND target.tool_import_path=?4 WHERE importer.context_id=?1 AND importer.tool_import_path=?2",
+                        rusqlite::params![context, import_path(index), import_path(index - 1), import_path(index - 1)],
+                    ).unwrap();
+                }
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    tx.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+            });
+
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let target = go_hierarchy_declaration(conn, &package_path(0), "T");
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            let answers = operation
+                .go_two_underlying_answers_for_test(
+                    context,
+                    target,
+                    "T",
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            eprintln!("underlying two answers: {answers:?}");
+            assert!(
+                answers[0]
+                    .open_reasons
+                    .contains(&"alias target is unresolved")
+            );
+            assert!(
+                answers[1]
+                    .open_reasons
+                    .contains(&"alias target is unresolved")
+            );
+            assert!(!answers[0].read_keys.names.is_empty());
+            assert!(!answers[1].read_keys.names.is_empty());
+            let first = go_hierarchy_declaration(conn, &package_path(1), "T");
+            assert!(answers[1].edges.contains(&first), "{answers:?}");
+            eprintln!(
+                "underlying_open_emits={} reference_reads={}",
+                probe.underlying_open_emits(),
+                probe.reference_reads()
+            );
+            assert_eq!(probe.underlying_open_emits(), 2 * unresolved, "{answers:?}");
+            assert_eq!(probe.reference_reads(), 7, "{answers:?}");
+            drop(probe);
+
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            let session = ResolutionSession::bounded_with_total_work(
+                Default::default(),
+                4,
+                Some(&cancellation),
+            );
+            let stopped = operation
+                .go_two_underlying_answers_for_test(context, target, "T", &cancellation, &session)
+                .unwrap();
+            assert!(session.is_stopped());
+            assert!(go_hierarchy_reasons_have_terminal_stop(
+                &stopped[0].open_reasons
+            ));
+            assert_eq!(
+                probe.reference_reads(),
+                0,
+                "cached stop performed new confirmations"
+            );
+            assert!(stopped[0].edges.len() <= 3, "{stopped:?}");
+
+            let session = ResolutionSession::bounded_with_total_work(
+                Default::default(),
+                512,
+                Some(&cancellation),
+            );
+            let interface = go_hierarchy_declaration(conn, &package_path(0), "I");
+            let pending = operation
+                .go_direct_subtypes(context, "go", interface, &cancellation, &session)
+                .unwrap();
+            assert!(session.is_stopped());
+            assert!(go_hierarchy_reasons_have_terminal_stop(
+                &pending.open_reasons
+            ));
+            assert!(!pending.open.is_empty(), "{pending:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: many defined types share one alias declaration step lookup")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_many_defined_types_sharing_alias_step_lookup_once() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::planner_statistics::pinned_plans::pinned;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe;
+
+            fn observe(count: usize) {
+                let mut consumer = String::from(
+                    "package consumer; import provider \"example.test/root/provider\";",
+                );
+                for index in 1..=count {
+                    consumer.push_str(&format!(
+                        " type D{index} provider.Alias; type E{index} struct{{ D{index} }};"
+                    ));
+                }
+                let mut aliases = String::from(
+                    "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type Base struct{ T }; type Other struct{}; type Alias = Base;",
+                );
+                for index in 0..100 {
+                    aliases.push_str(&format!(" type Noise{index} struct{{}};"));
+                }
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    &consumer,
+                    &aliases,
+                    "package provider; type Decoy struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        target,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(answer.is_complete(), "{answer:?}");
+                for index in 1..=count {
+                    let derived =
+                        go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, &format!("E{index}"));
+                    assert!(
+                        answer.edges.contains(&derived),
+                        "missing E{index}: {answer:?}"
+                    );
+                }
+                assert_eq!(probe.alias_decl_step_reads(), 1, "{answer:?}");
+                assert_eq!(probe.alias_decl_step_sql_reads(), 1, "{answer:?}");
+                eprintln!(
+                    "shared alias declaration steps K={count}: {}",
+                    probe.alias_decl_step_reads()
+                );
+                drop(probe);
+
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                probe.cancel_on_alias_decl_step(1, &cancellation);
+                let stopped = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        target,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(cancellation.is_cancelled());
+                assert!(!stopped.is_complete(), "{stopped:?}");
+                assert_eq!(probe.alias_decl_step_reads(), 1, "{stopped:?}");
+                assert_eq!(probe.alias_decl_step_sql_reads(), 0, "{stopped:?}");
+                drop(probe);
+                drop(operation);
+
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let healthy = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        target,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(healthy.is_complete(), "{healthy:?}");
+                assert_eq!(probe.alias_decl_step_reads(), 1, "{healthy:?}");
+                assert_eq!(probe.alias_decl_step_sql_reads(), 1, "{healthy:?}");
+                for index in 1..=count {
+                    let derived =
+                        go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, &format!("E{index}"));
+                    assert!(
+                        healthy.edges.contains(&derived),
+                        "healthy follow-up missing E{index}: {healthy:?}"
+                    );
+                }
+            }
+
+            observe(4);
+            observe(24);
+
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type Base struct{}",
+                "package provider; type Decoy struct{}",
+            ]);
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let sql = pinned("go_embedded_reference").sql;
+            let plan = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params![1, 1], |row| row.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                !plan.iter().any(|row| row.contains("json_each")),
+                "{plan:?}"
+            );
+            eprintln!("embedded reference plan: {plan:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: compact alias binding failures replay without target vectors")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_alias_binding_cache_replays_compact_open_reasons() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe;
+
+            fn observe(consumer: &str, name: &str, reason: &'static str) {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    consumer,
+                    "package provider; type Base struct{}; type Other struct{}; type Alias = Base; type Alias = Other",
+                    "package provider; type Decoy struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Base");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let answers = operation
+                    .go_two_underlying_answers_for_test(
+                        context,
+                        target,
+                        name,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                for answer in &answers {
+                    assert!(!answer.is_complete(), "{answer:?}");
+                    assert_eq!(answer.open_reasons, vec![reason; 2], "{answer:?}");
+                    assert_eq!(answer.open.len(), 2, "{answer:?}");
+                    assert!(answer.edges.is_empty(), "{answer:?}");
+                }
+                assert_eq!(probe.reference_reads(), 2, "{answers:?}");
+                assert_eq!(probe.underlying_open_emits(), 4, "{answers:?}");
+                assert_eq!(probe.alias_decl_step_reads(), 0, "{answers:?}");
+                assert_eq!(probe.alias_decl_step_sql_reads(), 0, "{answers:?}");
+            }
+
+            observe(
+                "package consumer; import p \"example.test/root/provider\"; type D1 p.Alias; type D2 p.Alias",
+                "Alias",
+                "alias target binding is ambiguous",
+            );
+            observe(
+                "package consumer; import p \"example.test/root/provider\"; type D1 p.Missing; type D2 p.Missing",
+                "Missing",
+                "alias target is unresolved",
+            );
+        }
+
+        #[test]
+        #[hardwon("#21422: same-spelled chains confirm each reference once per walk")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_same_spelled_defined_type_chain_confirms_each_reference_once() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe;
+
+            fn package_path(index: usize) -> String {
+                match index {
+                    0 => "consumer/use.go".into(),
+                    1 => "provider/item.go".into(),
+                    2 => "other/provider/item.go".into(),
+                    _ => format!("p{index}/item.go"),
+                }
+            }
+            fn import_path(index: usize) -> String {
+                match index {
+                    0 => "example.test/root/consumer".into(),
+                    1 => "example.test/root/provider".into(),
+                    2 => "example.test/root/other/provider".into(),
+                    _ => format!("example.test/root/p{index}"),
+                }
+            }
+            fn chain_fixture(count: usize) -> (GoRootResolutionOperationFixture, i64) {
+                use brokk_bifrost_analysis::analyzer::store_bridge::AnalyzerStoreEngineExt;
+                let mut sources = Vec::new();
+                sources.push(
+                    "package p0; type I interface{ Run() }; type Marker struct{}; func (Marker) Run() {}; type T struct{ Marker }".to_owned(),
+                );
+                for index in 1..count {
+                    sources.push(format!(
+                        "package p{index}; import prev \"{}\"; type T prev.T; type A = prev.T; type D struct{{ T }}",
+                        import_path(index - 1)
+                    ));
+                }
+                let mut fixture = GoRootResolutionOperationFixture::with_sources([
+                    &sources[0],
+                    &sources[1],
+                    &sources[2],
+                ]);
+                if count > 3 {
+                    fixture.workspace_id =
+                        brokk_bifrost_store::analyzer::store::WorkspaceId(format!("{count:064x}"));
+                    let generation = fixture
+                        .store
+                        .ensure_language_epoch_value("go", "resolution-operation-go-root-test-v1")
+                        .unwrap();
+                    let adapter =
+                        brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter::default();
+                    let mut prepared = Vec::new();
+                    for (ordinal, (path, source)) in
+                        paths_and_sources(&sources).into_iter().skip(3).enumerate()
+                    {
+                        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+                            .unwrap();
+                        let (state, _) =
+                            parsed_go_state(fixture._project_root.path(), &path, &source);
+                        prepared.push(
+                            brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore::prepare_parsed_blob(
+                                &brokk_bifrost_core::gitblob::BlobKey::unvaried(oid, "go"),
+                                generation,
+                                &adapter,
+                                std::sync::Arc::clone(&state),
+                            )
+                            .unwrap(),
+                        );
+                        let _ = ordinal;
+                    }
+                    let (outcomes, _) = fixture
+                        .store
+                        .persist_prepared_blobs(
+                            prepared,
+                            brokk_bifrost_store::analyzer::store::PersistBatchTargets::PRODUCTION,
+                        )
+                        .unwrap();
+                    assert!(outcomes.iter().all(|outcome| outcome.error.is_none()));
+                    let versions = paths_and_sources(&sources)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ordinal, (path, source))| {
+                            let oid =
+                                git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+                                    .unwrap();
+                            (path, oid.to_string(), format!("{:064x}", 720 + ordinal))
+                        })
+                        .collect::<Vec<_>>();
+                    fixture.snapshots = brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::persist_test_workspace_snapshot(
+                        &fixture.store,
+                        &fixture.workspace_id,
+                        "go",
+                        generation,
+                        versions,
+                    );
+                }
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                let snapshot = fixture.snapshots["go"].clone();
+                fixture.store.conn.execute(move |conn| {
+                    let tx = conn.transaction().unwrap();
+                    for index in 3..count {
+                        let path = import_path(index);
+                        let unit_key = brokk_bifrost_store::analyzer::store::go_unit_summaries::go_unit_key(&path, "", "go");
+                        tx.execute(
+                            "INSERT INTO go_package_instances(context_id,tool_import_path,package_name,for_test,provider_directory,provider_digest,complete,gaps,unit_key) VALUES(?1,?2,?3,'','',zeroblob(32),0,jsonb('[]'),?4)",
+                            rusqlite::params![context, path, format!("p{index}"), unit_key.as_slice()],
+                        ).unwrap();
+                        let package = tx.last_insert_rowid();
+                        tx.execute(
+                            "INSERT INTO go_package_files(package_id,rel_path,source_role) SELECT ?1,rel_path,'go' FROM workspace_file_versions WHERE workspace_id=?2 AND lang='go' AND generation=?3 AND rel_path=?4 AND valid_from<=?5 AND (valid_until IS NULL OR ?5<valid_until)",
+                            rusqlite::params![package,snapshot.workspace_id.as_str(),snapshot.generation.get(),package_path(index),snapshot.revision],
+                        ).unwrap();
+                    }
+                    for index in 1..count {
+                        tx.execute(
+                            "INSERT INTO go_package_imports(context_id,importer_package_id,source_spelling,import_role,target_package_id,complete,gaps) SELECT ?1,importer.package_id,?3,'go',target.package_id,0,jsonb('[]') FROM go_package_instances importer JOIN go_package_instances target ON target.context_id=?1 AND target.tool_import_path=?4 WHERE importer.context_id=?1 AND importer.tool_import_path=?2",
+                            rusqlite::params![context, import_path(index), import_path(index - 1), import_path(index - 1)],
+                        ).unwrap();
+                    }
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        tx.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                    tx.commit().unwrap();
+                });
+                (fixture, context)
+            }
+            fn paths_and_sources(sources: &[String]) -> Vec<(String, String)> {
+                sources
+                    .iter()
+                    .enumerate()
+                    .map(|(index, source)| (package_path(index), source.clone()))
+                    .collect()
+            }
+            fn observe(count: usize) -> (usize, usize) {
+                let (fixture, context) = chain_fixture(count);
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let interface = go_hierarchy_declaration(conn, &package_path(0), "I");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(answer.is_complete(), "{answer:?}");
+                for index in 1..count {
+                    let derived = go_hierarchy_declaration(conn, &package_path(index), "D");
+                    assert!(
+                        answer.edges.contains(&derived),
+                        "missing D{index}: {answer:?}"
+                    );
+                }
+                assert_eq!(probe.reference_reads(), count - 1, "{answer:?}");
+                assert_eq!(probe.underlying_rows(), count - 1, "{answer:?}");
+                drop(probe);
+                drop(operation);
+
+                let store_cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&store_cancellation);
+                let selected = operation.go_selected_read_cancellation_for_test();
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                probe.cancel_on_reference(2, &selected);
+                let stopped = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(selected.is_cancelled());
+                assert!(!stopped.is_complete(), "{stopped:?}");
+                drop(probe);
+                drop(operation);
+
+                let operation = fixture.open_ready(&CancellationToken::new());
+                let conn = operation.ready.inventory.connection();
+                let interface = go_hierarchy_declaration(conn, &package_path(0), "I");
+                let probe = GoEmbeddingDiscoveryProbe::arm();
+                let healthy = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(healthy.is_complete(), "{healthy:?}");
+                for index in 1..count {
+                    let derived = go_hierarchy_declaration(conn, &package_path(index), "D");
+                    assert!(
+                        healthy.edges.contains(&derived),
+                        "missing D{index}: {healthy:?}"
+                    );
+                }
+                (probe.reference_reads(), probe.underlying_rows())
+            }
+
+            let small = observe(4);
+            let large = observe(8);
+            eprintln!("same-spelled chain small={small:?} large={large:?}");
+            assert_eq!(small, (3, 3));
+            assert_eq!(large, (7, 7));
+        }
+
+        #[test]
+        #[hardwon("#21422: deep parenthesized complete functions are proven nonnamed")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_deep_parenthesized_function_alias_stays_complete() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            for (deep_declaration, expected_complete) in [
+                (
+                    format!(
+                        "type DeepFn = {}func(int) int{}",
+                        "(".repeat(33),
+                        ")".repeat(33)
+                    ),
+                    true,
+                ),
+                (
+                    format!(
+                        "type DeepOpaque = {}Other{}",
+                        "(".repeat(33),
+                        ")".repeat(33)
+                    ),
+                    false,
+                ),
+            ] {
+                let consumer = format!(
+                    "package consumer; import p \"example.test/root/provider\"; type A = p.Base; type Early struct{{ A }}; {deep_declaration}"
+                );
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    &consumer,
+                    "package provider; type Base struct{}; type Other struct{}",
+                    "package provider; type Decoy struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                if !expected_complete {
+                    fixture.store.conn.execute_fixture(|conn| {
+                        conn.execute("UPDATE source_go_types SET kind=14,child1=NULL,child2=NULL WHERE kind=0 AND blob_id=(SELECT alias.blob_id FROM source_go_aliases alias JOIN blobs ON blobs.id=alias.blob_id JOIN workspace_file_versions versions ON versions.blob_oid=blobs.blob_oid AND versions.valid_until IS NULL WHERE versions.rel_path='consumer/use.go' AND alias.name='DeepOpaque') AND type_id IN (SELECT type_id FROM source_go_type_names WHERE blob_id=(SELECT alias.blob_id FROM source_go_aliases alias JOIN blobs ON blobs.id=alias.blob_id JOIN workspace_file_versions versions ON versions.blob_oid=blobs.blob_oid AND versions.valid_until IS NULL WHERE versions.rel_path='consumer/use.go' AND alias.name='DeepOpaque') AND name='Other')", []).unwrap();
+                    });
+                }
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let base = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Base");
+                let early = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "Early");
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        base,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(answer.edges.contains(&early), "{answer:?}");
+                eprintln!("deep function expected_complete={expected_complete}: {answer:?}");
+                assert_eq!(answer.is_complete(), expected_complete, "{answer:?}");
+                if expected_complete {
+                    assert!(answer.open_reasons.is_empty(), "{answer:?}");
+                } else {
+                    assert!(
+                        answer
+                            .open_reasons
+                            .contains(&"alias target head exceeded its depth limit")
+                    );
+                }
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: opaque alias shapes remain open instead of proving nonmatch")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_opaque_alias_targets_stay_open() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let deep = format!(
+                "package consumer; type W = {}[]{}; type D W",
+                "(".repeat(33),
+                ")".repeat(33)
+            );
+            for consumer in ["package consumer; type W = []; type D W".to_owned(), deep] {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    &consumer,
+                    "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W struct{ T }",
+                    "package provider; type Other struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let opaque: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM source_go_types ty JOIN temp.selected_resolution_mounts mount ON mount.blob_id=ty.blob_id WHERE mount.persisted_relative_path=?1 AND ty.kind=14)",
+                        [GO_ROOT_CONSUMER_PATH],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert!(opaque, "opaque fixture must lower to kind 14");
+                let derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+                let result = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I"),
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(result.open.contains(&derived), "{consumer}: {result:?}");
+                assert!(!result.is_complete(), "{consumer}: {result:?}");
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: queued descendants survive a later parent alias stop")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_queued_descendants_survive_later_parent_alias_stop() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GO_HIERARCHY_TERMINAL_STOP_REASON, GoEmbeddingDiscoveryProbe,
+                go_hierarchy_reasons_have_terminal_stop,
+            };
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W1 struct{ T }; type W2 struct{ T }; type D1 W1; type A2 = W2; type D2 A2",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let w1 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W1");
+            let w2 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W2");
+            let d1 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D1");
+            let selected = operation.go_selected_read_cancellation_for_test();
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            probe.cancel_on_reference(2, &selected);
+            let (descendants, reasons) = operation
+                .go_embedding_discovery_with_reasons_for_test(
+                    context,
+                    "go",
+                    &[w1, w2],
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(selected.is_cancelled());
+            assert!(descendants.contains(&d1), "{descendants:?}");
+            assert!(go_hierarchy_reasons_have_terminal_stop(&reasons));
+            assert_eq!(
+                reasons
+                    .iter()
+                    .filter(|reason| **reason == GO_HIERARCHY_TERMINAL_STOP_REASON)
+                    .count(),
+                1
+            );
+            drop(probe);
+
+            drop(operation);
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W1 struct{ T }; type W2 struct{ T }; type D1 W1; type A2 = W2; type D2 A2",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let w1 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W1");
+            let w2 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W2");
+            let d1 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D1");
+            let session = ResolutionSession::bounded_with_total_work(
+                Default::default(),
+                512,
+                Some(&cancellation),
+            );
+            let (descendants, reasons) = operation
+                .go_embedding_discovery_with_reasons_for_test(
+                    context,
+                    "go",
+                    &[w1, w2],
+                    &cancellation,
+                    &session,
+                )
+                .unwrap();
+            assert!(
+                descendants.contains(&d1),
+                "{descendants:?} {reasons:?} steps={}",
+                session.scope_step_calls()
+            );
+            assert!(session.is_stopped());
+            assert!(go_hierarchy_reasons_have_terminal_stop(&reasons));
+            assert_eq!(
+                reasons
+                    .iter()
+                    .filter(|reason| **reason == GO_HIERARCHY_TERMINAL_STOP_REASON)
+                    .count(),
+                1
+            );
+            let selected = operation.go_selected_read_cancellation_for_test();
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            probe.cancel_on_reference(2, &selected);
+            let result = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(
+                result.edges.contains(&d1) || result.open.contains(&d1),
+                "{result:?}"
+            );
+            assert_eq!(
+                result
+                    .open_reasons
+                    .iter()
+                    .filter(|reason| **reason == GO_HIERARCHY_TERMINAL_STOP_REASON)
+                    .count(),
+                1
+            );
+            assert!(!result.open.contains(&interface));
+        }
+
+        #[test]
+        #[hardwon("#21422: alias insertion caps and mid-page stops preserve confirmed prefixes")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_alias_cap_and_mid_page_stops_preserve_prefix() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GO_HIERARCHY_TERMINAL_STOP_REASON, GoEmbeddingDiscoveryProbe,
+                go_hierarchy_reasons_have_terminal_stop,
+            };
+
+            let mut consumer = String::from(
+                "package consumer; import p \"example.test/root/provider\"; type A01 = p.Base;",
+            );
+            for index in 2..=70 {
+                consumer.push_str(&format!(" type A{index:02} = p.Base;"));
+            }
+            consumer.push_str(" type Early struct{ A01 }; type Late struct{ A70 };");
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                &consumer,
+                "package provider; type Base struct{}; type Other struct{}",
+                "package provider; type Decoy struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let base = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Base");
+            let early = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "Early");
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    base,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            eprintln!("alias cap names={} answer={answer:?}", probe.alias_names());
+            assert!(answer.edges.contains(&early), "{answer:?}");
+            assert!(!answer.is_complete(), "{answer:?}");
+            assert!(
+                answer
+                    .open_reasons
+                    .contains(&"alias inverse closure exceeded its budget")
+            );
+            assert!(
+                !answer
+                    .open_reasons
+                    .contains(&"alias target head exceeded its depth limit")
+            );
+            assert_eq!(probe.alias_names(), 64, "{answer:?}");
+            drop(probe);
+            drop(operation);
+
+            let unrelated = format!(
+                "package consumer; import p \"example.test/root/provider\"; type Unrelated = {}p.Other{}; type Early struct{{ Unrelated }};",
+                "(".repeat(33),
+                ")".repeat(33)
+            );
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                &unrelated,
+                "package provider; type Base struct{}; type Other struct{}",
+                "package provider; type Decoy struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let base = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Base");
+            let early = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "Early");
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    base,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(answer.is_complete(), "{answer:?}");
+            assert!(!answer.edges.contains(&early), "{answer:?}");
+            assert!(
+                !answer
+                    .open_reasons
+                    .contains(&"alias target head exceeded its depth limit")
+            );
+            drop(operation);
+
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W1 struct{ T }; type W2 struct{ T }; type D1 W1; type A2 = W2; type B2 = W2; type C2 = W2; type E2 = W2; type F2 = W2; type G2 = W2; type H2 = W2; type J2 = W2; type D2 A2",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let store_cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&store_cancellation);
+            let cancellation = CancellationToken::new();
+            let conn = operation.ready.inventory.connection();
+            let w1 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W1");
+            let w2 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W2");
+            let d1 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D1");
+            let selected = operation.go_selected_read_cancellation_for_test();
+            let probe = GoEmbeddingDiscoveryProbe::arm();
+            probe.cancel_on_alias_head(1, &selected);
+            let (descendants, reasons) = operation
+                .go_embedding_discovery_with_reasons_for_test(
+                    context,
+                    "go",
+                    &[w1, w2],
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(selected.is_cancelled());
+            assert!(!cancellation.is_cancelled());
+            assert!(descendants.contains(&d1), "{descendants:?} {reasons:?}");
+            assert!(go_hierarchy_reasons_have_terminal_stop(&reasons));
+            assert_eq!(probe.alias_head_reads(), 1);
+            let _ = operation
+                .go_embedding_discovery_with_reasons_for_test(
+                    context,
+                    "go",
+                    &[w1, w2],
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert_eq!(
+                probe.alias_head_reads(),
+                1,
+                "post-stop alias reads occurred"
+            );
+            drop(probe);
+            drop(operation);
+
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W1 struct{ T }; type W2 struct{ T }; type D1 W1; type A2 = W2; type B2 = W2; type C2 = W2; type E2 = W2; type F2 = W2; type G2 = W2; type H2 = W2; type J2 = W2; type D2 A2",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let w1 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W1");
+            let w2 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W2");
+            let d1 = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D1");
+            let session = ResolutionSession::bounded_with_total_work(
+                Default::default(),
+                512,
+                Some(&cancellation),
+            );
+            let (descendants, reasons) = operation
+                .go_embedding_discovery_with_reasons_for_test(
+                    context,
+                    "go",
+                    &[w1, w2],
+                    &cancellation,
+                    &session,
+                )
+                .unwrap();
+            assert!(session.is_stopped());
+            assert!(descendants.contains(&d1), "{descendants:?} {reasons:?}");
+            assert!(go_hierarchy_reasons_have_terminal_stop(&reasons));
+            assert_eq!(
+                reasons
+                    .iter()
+                    .filter(|reason| **reason == GO_HIERARCHY_TERMINAL_STOP_REASON)
+                    .count(),
+                1
+            );
+        }
+
+        #[test]
+        #[hardwon("#21422: pre-stopped lookup sessions perform no SQL or scope work")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_lookup_pages_refuse_pre_stopped_session_without_work() {
+            use brokk_bifrost_analysis::analyzer::resolution::fact_source::TypedFactPageVisitor;
+            use brokk_bifrost_analysis::analyzer::resolution::model::{SemanticId, SharedNameId};
+            use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type W struct{}; type D W",
+                "package provider; type Other struct{}",
+            ]);
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let identity: i64 = operation
+                .ready
+                .inventory
+                .connection()
+                .query_row(
+                    "SELECT lookup.identity_id FROM resolution_typed_fact_lookups lookup JOIN resolution_identities name ON name.id=lookup.identity_id WHERE lookup.relation=46 AND name.spelling='W' LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let source = operation.ready.typed_source();
+            for lookup in [
+                SemanticId::shared_name(SharedNameId::interned(identity)),
+                SemanticId::shared_name(SharedNameId::per_request(999)),
+            ] {
+                let session = ResolutionSession::bounded_with_total_work(
+                    Default::default(),
+                    8,
+                    Some(&cancellation),
+                );
+                session.mark_exceeded(ReceiverBudgetLimit::TotalWork);
+                let mut rows = 0;
+                let mut collect = |page: &[brokk_bifrost_store::analyzer::store::resolution_typed::GoLookupCandidate]| {
+                    rows += page.len();
+                    Ok(true)
+                };
+                let outcome = source
+                    .visit_go_underlying_type_name_candidate_pages(
+                        &[lookup],
+                        &cancellation,
+                        &session,
+                        &mut TypedFactPageVisitor::new(&mut collect),
+                    )
+                    .unwrap();
+                assert!(!outcome.is_exhausted());
+                assert_eq!(rows, 0);
+                assert_eq!(session.scope_step_calls(), 0);
+            }
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: a later underlying lookup page budget stop preserves earlier candidates"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_underlying_page_budget_stop_preserves_early_candidates() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; import p \"example.test/root/provider\"; type D1 p.W",
+                "package provider; type W struct{}; type D0 W",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancel = CancellationToken::new();
+            let operation = fixture.open_ready(&cancel);
+            let wrapper = go_hierarchy_declaration(
+                operation.ready.inventory.connection(),
+                GO_ROOT_PROVIDER_PATH,
+                "W",
+            );
+            let probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoEmbeddingDiscoveryProbe::arm();
+            probe.stop_on_underlying_page(2);
+            let session = ResolutionSession::unbounded();
+            let (copies, reasons) = operation
+                .go_defined_type_copies_for_test(context, wrapper, "W", &cancel, &session)
+                .unwrap();
+            assert_eq!(probe.underlying_pages(), 2);
+            assert!(session.is_stopped());
+            assert!(
+                !copies.is_empty(),
+                "first page must survive: {copies:?}, {reasons:?}"
+            );
+            assert!(
+                reasons.contains(&"underlying type seek cancelled or exhausted its budget"),
+                "{reasons:?}"
+            );
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: Go universe aliases require exact identity and source declarations shadow them"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_language_builtin_aliases_use_exact_universe_identity() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; type E = error; type DE E; type A = any; type DA A; type C = comparable; type DC C; type S = string; type DS S",
+                "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type string struct{ T }; type DString string; type error struct{ T }; type DError error",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let result = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I"),
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            for name in ["string", "DString", "error", "DError"] {
+                let selected = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, name);
+                assert!(result.edges.contains(&selected), "{name}: {result:?}");
+            }
+            for name in ["DE", "DA", "DC", "DS"] {
+                let unrelated = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, name);
+                assert!(!result.edges.contains(&unrelated), "{name}: {result:?}");
+                assert!(!result.open.contains(&unrelated), "{name}: {result:?}");
+            }
+            assert!(result.is_complete(), "{result:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: predeclared error retains its interface method set")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_predeclared_error_keeps_interface_satisfaction() {
+            use brokk_bifrost_analysis::analyzer::resolution::ResolutionTypeRef;
+            use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type E = error; type I interface{ Run() E }; type Good struct{}; func (Good) Run() error { return nil }; type Bad struct{}; func (Bad) Run() int { return 0 }; type EmbedErr struct{ E }",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let error =
+                brokk_bifrost_analysis::analyzer::resolution::ResolutionLookupSemanticRecipe::new(
+                    brokk_bifrost_core::analyzer::Language::Go,
+                    brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace::Type,
+                    "error",
+                )
+                .semantic(&operation.ready.shared_names());
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            for (name, expected) in [
+                ("Good", GoMethodSatisfaction::Satisfies),
+                ("Bad", GoMethodSatisfaction::DoesNotSatisfy),
+            ] {
+                let receiver = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, name);
+                let proof = operation
+                    .go_selected_type_satisfaction_for_test(
+                        context,
+                        "go",
+                        ResolutionTypeRef::new(receiver, 0),
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert_eq!(proof, Some(expected), "{name}: {proof:?}");
+            }
+            let direct = operation
+                .go_selected_type_satisfaction_for_test(
+                    context,
+                    "go",
+                    ResolutionTypeRef::new(
+                        go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Good"),
+                        0,
+                    ),
+                    error,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(
+                matches!(direct, Some(GoMethodSatisfaction::Inconclusive(_))),
+                "{direct:?}"
+            );
+            let embedding = operation
+                .go_direct_supertypes(
+                    context,
+                    "go",
+                    go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "EmbedErr"),
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(!embedding.embeddings_complete(), "{embedding:?}");
+            assert!(
+                embedding.parents.iter().any(|parent| {
+                    parent.open_reason == Some("alias target is outside the mounted workspace")
+                }),
+                "{embedding:?}"
+            );
+        }
+
+        #[test]
+        #[hardwon("#21422: unknown external and ambiguous alias terminals remain open")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_unknown_external_and_ambiguous_alias_targets_stay_open() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            for (consumer, target_name) in [
+                (
+                    "package consumer; import q \"example.test/root/other/provider\"; type D struct{ q.Missing }",
+                    "Missing",
+                ),
+                (
+                    "package consumer; import p \"example.test/root/provider\"; import p \"example.test/root/other/provider\"; type D struct{ p.W }",
+                    "W",
+                ),
+            ] {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    consumer,
+                    "package provider; type T struct{}; type W struct{ T }; type Missing struct{ T }",
+                    "package provider; type W struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+                let result = operation
+                    .go_embedding_subtypes_for_test(
+                        context,
+                        "go",
+                        go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, target_name),
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(result.open.contains(&derived), "{consumer}: {result:?}");
+                assert!(!result.is_complete(), "{consumer}: {result:?}");
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: underlying membership lookahead obeys the resolution session")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_underlying_membership_lookahead_is_session_bounded() {
+            use brokk_bifrost_analysis::analyzer::resolution::fact_source::{
+                MAX_TYPED_FACT_ROWS_PER_PAGE, TypedFactPageVisitor,
+            };
+            use brokk_bifrost_analysis::analyzer::resolution::model::{SemanticId, SharedNameId};
+            use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use rusqlite::params;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type W struct{}; type D W",
+                "package provider; type Other struct{}",
+            ]);
+            let version_columns = fixture.store.conn.execute(|conn| {
+                conn.prepare("PRAGMA table_info(workspace_file_versions)")
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap()
+            });
+            let version_values = version_columns
+                .iter()
+                .map(|column| match column.as_str() {
+                    "file_version_id" => {
+                        "(SELECT max(file_version_id) FROM workspace_file_versions)+?1".to_owned()
+                    }
+                    "rel_path" => "rel_path||?2".to_owned(),
+                    _ => column.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let version_column_list = version_columns.join(",");
+            let duplicate_version = format!(
+                "INSERT INTO workspace_file_versions({version_column_list}) SELECT {version_values} FROM workspace_file_versions WHERE rel_path=?3"
+            );
+            fixture.store.conn.execute(move |conn| {
+                for index in 1..=MAX_TYPED_FACT_ROWS_PER_PAGE {
+                    let suffix = format!(".copy{index}");
+                    conn.execute(
+                        &duplicate_version,
+                        params![index, suffix, GO_ROOT_PROVIDER_PATH],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let identity: i64 = conn
+                .query_row(
+                    "SELECT lookup.identity_id FROM resolution_typed_fact_lookups lookup JOIN resolution_identities name ON name.id=lookup.identity_id WHERE lookup.relation=46 AND name.spelling='W' LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let lookup = SemanticId::shared_name(SharedNameId::interned(identity));
+            let source = operation.ready.typed_source();
+            let mut unbounded_rows = 0;
+            let mut collect = |page: &[brokk_bifrost_store::analyzer::store::resolution_typed::GoLookupCandidate]| {
+                unbounded_rows += page.len();
+                Ok(true)
+            };
+            let unbounded_outcome = source
+                .visit_go_underlying_type_name_candidate_pages(
+                    &[lookup],
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                    &mut TypedFactPageVisitor::new(&mut collect),
+                )
+                .unwrap();
+            assert!(unbounded_outcome.is_exhausted());
+            assert_eq!(unbounded_rows, MAX_TYPED_FACT_ROWS_PER_PAGE + 1);
+
+            let bounded = ResolutionSession::bounded_with_total_work(
+                ReceiverAnalysisBudget::default(),
+                8,
+                Some(&cancellation),
+            );
+            let mut bounded_rows = 0;
+            let mut collect_bounded = |page: &[brokk_bifrost_store::analyzer::store::resolution_typed::GoLookupCandidate]| {
+                bounded_rows += page.len();
+                Ok(true)
+            };
+            let bounded_outcome = source
+                .visit_go_underlying_type_name_candidate_pages(
+                    &[lookup],
+                    &cancellation,
+                    &bounded,
+                    &mut TypedFactPageVisitor::new(&mut collect_bounded),
+                )
+                .unwrap();
+            assert!(!bounded_outcome.is_exhausted());
+            assert!(bounded.is_stopped());
+            assert!(bounded_rows < unbounded_rows);
+            let steps_at_stop = bounded.scope_step_calls();
+            assert!(steps_at_stop <= 9, "{steps_at_stop}");
+            let mut post_stop_rows = 0;
+            let mut collect_post_stop = |page: &[brokk_bifrost_store::analyzer::store::resolution_typed::GoLookupCandidate]| {
+                post_stop_rows += page.len();
+                Ok(true)
+            };
+            let post_stop = source
+                .visit_go_underlying_type_name_candidate_pages(
+                    &[lookup],
+                    &cancellation,
+                    &bounded,
+                    &mut TypedFactPageVisitor::new(&mut collect_post_stop),
+                )
+                .unwrap();
+            assert!(!post_stop.is_exhausted());
+            assert_eq!(post_stop_rows, 0);
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: stopped alias membership preserves its confirmed prefix and opens the suffix"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_alias_membership_cancellation_preserves_confirmed_prefix_and_open_suffix() {
+            use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GoHierarchyWalkStopProbe, go_hierarchy_reasons_have_terminal_stop,
+            };
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type T struct{}; type Early struct{ T }; type A = T; type B = A; type D struct{ B }",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "T");
+            let early = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Early");
+            let derived = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D");
+            let baseline = operation
+                .go_embedding_subtypes_for_test(
+                    context,
+                    "go",
+                    target,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(baseline.edges.contains(&early), "{baseline:?}");
+            assert!(baseline.edges.contains(&derived), "{baseline:?}");
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let probe = GoHierarchyWalkStopProbe::arm_after_reference(5);
+            let stopped = operation
+                .go_embedding_subtypes_for_test(context, "go", target, &cancellation, &session)
+                .unwrap();
+            let (steps, _, _, _, _, _) = probe.evidence();
+            assert_eq!(steps, Some(session.scope_step_calls()));
+            assert_eq!(probe.support_sql_after_stop(), 0);
+            assert!(!cancellation.is_cancelled());
+            assert!(go_hierarchy_reasons_have_terminal_stop(
+                &stopped.open_reasons
+            ));
+            assert!(stopped.edges.contains(&early), "{stopped:?}");
+            assert!(stopped.open.contains(&derived), "{stopped:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: unrelated generic underlying types do not make hierarchy incomplete")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_unrelated_generic_underlying_type_does_not_open_hierarchy() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; import other \"example.test/root/other/provider\"; type D other.W[int]",
+                "package provider; type I interface { Run() }; type T struct{}; func (T) Run() {}; type W struct { T }",
+                "package provider; type W[X any] struct{}",
+            ]);
+            let context =
+                publish_go_root_fixture_context(&fixture, "example.test/root/other/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in ["go_context_publications", "go_package_instances", "go_package_imports"] {
+                    conn.execute(&format!("UPDATE {table} SET complete=1 WHERE context_id=?1"), [context]).unwrap();
+                }
+                conn.execute("UPDATE go_package_imports SET target_package_id=(SELECT package_id FROM go_package_instances WHERE context_id=?1 AND tool_import_path='example.test/root/other/provider') WHERE context_id=?1 AND source_spelling='example.test/root/other/provider'", [context]).unwrap();
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let wrapper = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(answer.edges.contains(&wrapper), "{answer:?}");
+            assert!(answer.is_complete(), "{answer:?}");
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: anonymous struct owners and generic wrappers must not certify false absence"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_defined_literal_and_generic_wrapper_are_complete_or_open() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            for declaration in [
+                "type D (struct { T })",
+                "type A = struct { T }; type D A",
+                "type W[X any] struct { T }; type D[X any] W[X]",
+            ] {
+                let source = format!(
+                    "package provider; type I interface {{ Run() }}; type T struct{{}}; func (T) Run() {{}}; {declaration}"
+                );
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer",
+                    &source,
+                    "package provider; type Other struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let root_kind: i64 = conn.query_row("SELECT ty.kind FROM temp.selected_resolution_mounts mount JOIN source_go_type_declarations declaration ON declaration.blob_id=mount.blob_id AND declaration.name='D' JOIN source_go_types ty ON ty.blob_id=declaration.blob_id AND ty.type_id=declaration.type_id WHERE mount.persisted_relative_path=?1", [GO_ROOT_PROVIDER_PATH], |row| row.get(0)).unwrap();
+                let expected_kind = if declaration.starts_with("type D (") {
+                    8
+                } else if declaration.starts_with("type A") {
+                    0
+                } else {
+                    7
+                };
+                assert_eq!(root_kind, expected_kind, "{declaration}");
+                let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let derived = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D");
+                let answer = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                if declaration == "type D (struct { T })" {
+                    assert!(answer.edges.contains(&derived), "{declaration}: {answer:?}");
+                    assert!(answer.is_complete(), "{declaration}: {answer:?}");
+                } else {
+                    assert!(
+                        answer.edges.contains(&derived) || !answer.is_complete(),
+                        "{declaration}: {answer:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: deeply parenthesized underlying types must remain in complete hierarchies"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_deep_defined_wrapper_is_complete_and_positive() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let deep = format!("{}W{}", "(".repeat(33), ")".repeat(33));
+            let source = format!(
+                "package provider; type I interface {{ Run() }}; type T struct{{}}; func (T) Run() {{}}; type W struct {{ T }}; type D W; type Deep {deep}"
+            );
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                &source,
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let derived = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D");
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(answer.edges.contains(&derived), "{answer:?}");
+            let deep = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Deep");
+            assert!(answer.edges.contains(&deep), "{answer:?}");
+            assert!(answer.is_complete(), "{answer:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: unrelated composite aliases must not poison hierarchy completeness")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_unrelated_composite_alias_is_a_complete_nonmatch() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            for rhs in [
+                "[]int",
+                "map[int]int",
+                "struct{}",
+                "func()",
+                "(func())",
+                "chan int",
+                "interface{}",
+            ] {
+                let consumer = format!("package consumer; type W = {rhs}; type D W");
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    &consumer,
+                    "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W struct{ T }",
+                    "package provider; type Other struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let wrapper = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+                let unrelated = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+                let result = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(result.edges.contains(&wrapper), "{rhs}: {result:?}");
+                assert!(!result.open.contains(&unrelated), "{rhs}: {result:?}");
+                assert!(result.is_complete(), "{rhs}: {result:?}");
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: deep unrelated aliases do not poison shallow target aliases")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_deep_unrelated_alias_keeps_hierarchy_complete() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let deep = format!("{}int{}", "(".repeat(33), ")".repeat(33));
+            let source = format!(
+                "package provider; type I interface{{ Run() }}; type T struct{{}}; func (T) Run() {{}}; type W struct{{ T }}; type A = W; type D A; type Deep = {deep}"
+            );
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                &source,
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let derived = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D");
+            let result = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(result.edges.contains(&derived), "{result:?}");
+            assert!(result.is_complete(), "{result:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: primitive aliases are not unresolved shadowed named types")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_hierarchy_primitive_aliases_do_not_open_shadowed_name() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; type Label string; type LabelAlias = string",
+                "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type string struct{ T }",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let wrapper = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "string");
+            let result = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(result.edges.contains(&wrapper), "{result:?}");
+            assert!(result.is_complete(), "{result:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: test-role aliases resolve through ordinary source files")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_hierarchy_test_role_alias_reaches_ordinary_wrapper() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            for role in ["test", "xtest"] {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer; import p \"example.test/root/provider\"; type A = p.W; type D A; type S struct{ D }",
+                    "package provider; type I interface{ Run() }; type T struct{}; func (T) Run() {}; type W struct{ T }",
+                    "package provider; type Other struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                for table in ["go_context_publications", "go_package_instances", "go_package_imports"] {
+                    conn.execute(&format!("UPDATE {table} SET complete=1 WHERE context_id=?1"), [context]).unwrap();
+                }
+                conn.execute("UPDATE go_package_files SET source_role=?2 WHERE package_id=(SELECT package_id FROM go_package_instances WHERE context_id=?1 AND tool_import_path='example.test/root/consumer')", rusqlite::params![context, role]).unwrap();
+                conn.execute("UPDATE go_package_instances SET for_test='example.test/root/provider' WHERE context_id=?1 AND tool_import_path='example.test/root/consumer'", [context]).unwrap();
+                conn.execute("UPDATE go_package_imports SET import_role=?2 WHERE context_id=?1 AND importer_package_id=(SELECT package_id FROM go_package_instances WHERE context_id=?1 AND tool_import_path='example.test/root/consumer')", rusqlite::params![context, role]).unwrap();
+            });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+                let derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+                let embedded = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "S");
+                let result = operation
+                    .go_direct_subtypes(
+                        context,
+                        role,
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(
+                    result.edges.contains(&derived) && result.edges.contains(&embedded),
+                    "{result:?}"
+                );
+                assert!(result.is_complete(), "{result:?}");
+                let production = operation
+                    .go_direct_subtypes(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert!(
+                    !production.edges.contains(&derived) && !production.edges.contains(&embedded),
+                    "{production:?}"
+                );
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: a generic alias hop must not certify a complete hierarchy")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_generic_alias_hop_remains_open() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type I interface { Run() }; type T struct{}; func (T) Run() {}; type G[X any] struct { T }; type A = G[int]; type D A; type W struct { T }",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let wrapper = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(answer.edges.contains(&wrapper), "{answer:?}");
+            assert!(
+                !answer.is_complete(),
+                "generic alias must remain open: {answer:?}"
+            );
+            let generic = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "G");
+            let derived = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D");
+            let (copies, reasons) = operation
+                .go_defined_type_copies_for_test(
+                    context,
+                    generic,
+                    "A",
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(!copies.contains(&derived), "{copies:?}");
+            assert!(
+                reasons.contains(&"underlying generic type application is unsupported"),
+                "{reasons:?}"
+            );
+        }
+
+        #[test]
+        #[hardwon(
+            "#21422: qualified aliases and pointer aliases keep their actual underlying type"
+        )]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_qualified_same_spelling_and_pointer_alias_discovery() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; import W \"example.test/root/provider\"; type D W.W; type A = W.W; type AliasD A; type S struct { W.W }; type P = *W.W; type N P",
+                "package provider; type T struct{}; func (T) Run() {}; type W struct { T }",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let wrapper = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "W");
+            let defined = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+            let pointed = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "N");
+            let alias_copy = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "AliasD");
+            let embedded = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "S");
+            let (candidates, _) = operation
+                .go_discover_embedding_subtypes_for_test(
+                    context,
+                    "go",
+                    &[wrapper],
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(
+                candidates.contains(&defined),
+                "qualified defined type: {candidates:?}"
+            );
+            assert!(
+                candidates.contains(&alias_copy),
+                "qualified alias: {candidates:?}"
+            );
+            assert!(
+                candidates.contains(&embedded),
+                "qualified embedding: {candidates:?}"
+            );
+            assert!(
+                !candidates.contains(&pointed),
+                "pointer alias must not be a copy: {candidates:?}"
+            );
+        }
+
+        #[test]
+        #[hardwon("#21422: deep alias truncation preserves shallow wrapper witnesses")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_deep_alias_keeps_positive_and_marks_incomplete() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let deep = format!("{}W{}", "(".repeat(33), ")".repeat(33));
+            let source = format!(
+                "package provider; type I interface {{ Run() }}; type T struct{{}}; func (T) Run() {{}}; type W struct {{ T }}; type A = {deep}; type B = W; type Positive B; type D A"
+            );
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                &source,
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let positive = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Positive");
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(answer.edges.contains(&positive), "{answer:?}");
+            assert!(!answer.is_complete(), "{answer:?}");
+            assert!(
+                answer
+                    .open_reasons
+                    .iter()
+                    .any(|reason| reason.contains("depth")),
+                "{answer:?}"
+            );
+        }
+
+        #[test]
+        #[hardwon("#21422: a defined wrapper drops its own methods but keeps promoted methods")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_defined_wrapper_reveals_shadowed_promoted_method() {
+            use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            use rusqlite::params;
+            for shadow in [false, true] {
+                let source = format!(
+                    "package provider; type I interface {{ Run(); Seal() }}; type T struct{{}}; func (T) Run() {{}}; type W struct {{ T }}; func (W) Run() {{}}; type D W; func (D) Seal() {{}} {}",
+                    if shadow { "func (D) Run() {}" } else { "" }
+                );
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer",
+                    &source,
+                    "package provider; type Other struct{}",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    for table in [
+                        "go_context_publications",
+                        "go_package_instances",
+                        "go_package_imports",
+                    ] {
+                        conn.execute(
+                            &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                            [context],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let conn = operation.ready.inventory.connection();
+                let method = |owner: &str, name: &str| {
+                    let (ordinal, key): (u32, u32) = conn.query_row(
+                    "SELECT mount.mount_ordinal, semantic.semantic_key FROM temp.selected_resolution_mounts mount JOIN source_go_callables callable ON callable.blob_id=mount.blob_id LEFT JOIN source_go_type_declarations owner ON owner.blob_id=callable.blob_id AND owner.type_id=callable.owner_type_id LEFT JOIN source_go_types receiver ON receiver.blob_id=callable.blob_id AND receiver.type_id=callable.receiver_type_id LEFT JOIN source_go_types base ON base.blob_id=receiver.blob_id AND base.type_id=CASE WHEN receiver.kind=1 THEN receiver.child1 ELSE receiver.type_id END LEFT JOIN source_go_type_names receiver_name ON receiver_name.blob_id=base.blob_id AND receiver_name.type_id=base.type_id AND receiver_name.ordinal=0 JOIN source_native_declaration_bridges bridge ON bridge.blob_id=callable.blob_id AND bridge.declaration_id=callable.declaration_id JOIN resolution_semantic_sites semantic ON semantic.blob_id=bridge.blob_id AND semantic.source_site=bridge.source_site AND semantic.semantic_role='definition' WHERE mount.persisted_relative_path=?1 AND (owner.name=?2 OR receiver_name.name=?2) AND callable.name=?3",
+                    params![GO_ROOT_PROVIDER_PATH, owner, name],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                ).unwrap_or_else(|error| panic!("method {owner}.{name}: {error}"));
+                    SemanticId::local(ordinal, key)
+                };
+                let interface = method("I", "Run");
+                let target = method("T", "Run");
+                let family = operation
+                    .go_native_method_family(
+                        context,
+                        "go",
+                        interface,
+                        &cancellation,
+                        &ResolutionSession::unbounded(),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    family.implemented_by.methods.contains(&target),
+                    !shadow,
+                    "shadow={shadow}: {family:?}"
+                );
+            }
+        }
+
+        #[test]
+        #[hardwon("#21422: a defined wrapper across packages must preserve promoted methods")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_defined_wrapper_cross_package_alias() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; import renamed \"example.test/root/provider\"; type A = renamed.W; type D A; func (D) Seal() {}",
+                "package provider; type I interface { Run(); Seal() }; type T struct{}; func (T) Run() {}; type W struct { T }",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancel = CancellationToken::new();
+            let operation = fixture.open_ready(&cancel);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancel,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(answer.edges.contains(&derived), "{answer:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: equal underlying spellings in distinct packages are not the same type")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_defined_wrapper_same_name_in_another_package_is_not_selected() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer; import other \"example.test/root/other/provider\"; type D other.W; func (D) Seal() {}",
+                "package provider; type I interface { Run(); Seal() }; type T struct{}; func (T) Run() {}; type W struct { T }",
+                "package provider; type W struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancel = CancellationToken::new();
+            let operation = fixture.open_ready(&cancel);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let derived = go_hierarchy_declaration(conn, GO_ROOT_CONSUMER_PATH, "D");
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancel,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(!answer.edges.contains(&derived), "{answer:?}");
+        }
+
+        #[test]
+        #[hardwon("#21422: defined wrappers preserve pointer embedding method sets")]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "#12820: test fixture identity inspection"
+        )]
+        fn go_defined_wrapper_pointer_method_sets() {
+            use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer",
+                "package provider; type I interface { Run() }; type T struct{}; func (*T) Run() {}; type W struct { T }; type D W; type P struct { *T }; type Q P",
+                "package provider; type Other struct{}",
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                for table in [
+                    "go_context_publications",
+                    "go_package_instances",
+                    "go_package_imports",
+                ] {
+                    conn.execute(
+                        &format!("UPDATE {table} SET complete=1 WHERE context_id=?1"),
+                        [context],
+                    )
+                    .unwrap();
+                }
+            });
+            let cancellation = CancellationToken::new();
+            let operation = fixture.open_ready(&cancellation);
+            let conn = operation.ready.inventory.connection();
+            let interface = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let value_copy = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "D");
+            let pointer_copy = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "Q");
+            let answer = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(answer.edges.contains(&pointer_copy), "{answer:?}");
+            assert!(answer.edges.contains(&value_copy), "{answer:?}");
         }
 
         #[test]
@@ -3552,7 +7579,7 @@ mod go_extraction_tests_global {
             );
             let p = parents("P");
             assert!(
-                !p.parents
+                p.parents
                     .iter()
                     .any(|parent| parent.targets == vec![declaration("IP")]),
                 "{p:?}"
@@ -3594,7 +7621,7 @@ mod go_extraction_tests_global {
                 )
                 .unwrap();
             assert!(inverse.is_complete(), "{inverse:?}");
-            assert!(!inverse.edges.contains(&p_id), "{inverse:?}");
+            assert!(inverse.edges.contains(&p_id), "{inverse:?}");
             let embedded_pointer = declaration("EmbeddedPointer");
             let im = declaration("IM");
             assert_eq!(
@@ -4586,8 +8613,91 @@ mod go_extraction_tests_global {
         }
 
         #[test]
+        #[hardwon("#21396: a live soft-deadline stop must be reported as truncated hierarchy")]
+        fn go_hierarchy_soft_deadline_is_truncated() {
+            use crate::inline_project::InlineTestProject;
+            use brokk_bifrost_analysis::CodeUnitIndex;
+            use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+            use brokk_bifrost_core::analyzer::capabilities::{
+                HierarchyOpenReason, TypeHierarchyProvider,
+            };
+            use brokk_bifrost_core::analyzer::model::Language;
+            use brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason;
+            use brokk_bifrost_go_analysis::analyzer::go::{
+                GoAnalyzer, persist_live_go_sources_for_test,
+            };
+
+            unsafe { std::env::set_var("BIFROST_TRIAL_NATIVE_GO_HIERARCHY", "1") };
+            let project = InlineTestProject::with_language(Language::Go)
+                .file("go.mod", "module example.test/deadline\n\ngo 1.22\n")
+                .file(
+                    "types.go",
+                    "package p\ntype I interface { M() }\ntype J interface { I }\ntype Alias = J\n",
+                )
+                .build();
+            let go = GoAnalyzer::new(project.project_dyn());
+            persist_live_go_sources_for_test(&go);
+            let root = go
+                .declarations(&project.file("types.go"))
+                .into_iter()
+                .find(|unit| unit.identifier() == "J")
+                .unwrap();
+            let deadline = CancellationToken::new()
+                .with_soft_deadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+            assert!(!deadline.is_cancelled() && deadline.soft_deadline_passed());
+            let _scope =
+                AnalyzerQueryScope::capturing_read_incompleteness_with_cancellation(&go, &deadline);
+            let mut result = None;
+            go.with_hierarchy_query(&mut |query| result = Some(query.direct_ancestors(&root)));
+            let answer = result.unwrap();
+            assert!(
+                answer.open.contains(&HierarchyOpenReason::MemberFamily(
+                    MemberFamilyReason::HierarchyTruncated
+                )),
+                "{answer:?}"
+            );
+            assert!(
+                !answer.open.iter().any(|reason| matches!(
+                    reason,
+                    HierarchyOpenReason::ForwardSatisfactionIncomplete
+                        | HierarchyOpenReason::DescendantIndexUnavailable
+                )),
+                "{answer:?}"
+            );
+            drop(_scope);
+            let live = CancellationToken::new();
+            let _scope =
+                AnalyzerQueryScope::capturing_read_incompleteness_with_cancellation(&go, &live);
+            let probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoHierarchyInventoryStopProbe::arm();
+            go.with_hierarchy_query(&mut |query| {
+                let first = query.direct_ancestors(&root);
+                assert!(
+                    first.open.contains(&HierarchyOpenReason::MemberFamily(
+                        MemberFamilyReason::HierarchyTruncated
+                    )),
+                    "{first:?}"
+                );
+                assert!(
+                    !first.open.iter().any(|reason| matches!(
+                        reason,
+                        HierarchyOpenReason::ForwardSatisfactionIncomplete
+                            | HierarchyOpenReason::DescendantIndexUnavailable
+                    )),
+                    "{first:?}"
+                );
+                let second = query.direct_ancestors(&root);
+                assert!(
+                    second.edges.iter().any(|unit| unit.identifier() == "I"),
+                    "{second:?}"
+                );
+            });
+            assert!(probe.scope_steps_at_stop().is_some());
+            assert!(!live.is_cancelled());
+        }
+
+        #[test]
         #[hardwon(
-            "#7509: native Go Implements missed promoted receivers and returned a complete negative"
+            "#7509+#21396: promoted receiver method families must stop both directions when the proof budget expires"
         )]
         #[expect(
             clippy::disallowed_methods,
@@ -4674,6 +8784,243 @@ type aliasPointerMixed struct { *MixedAlias }
                 SemanticId::local(ordinal, key)
             };
             let interface = method("I", "A");
+            // A terminal result can arrive before either cancellation token is set.
+            // No alias scan or method nomination may run after that result.
+            let inventory_session =
+                ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let inventory_probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoHierarchyInventoryStopProbe::arm();
+            let stopped_scan = operation
+                .go_forward_empty_interface_scan(context, "go", &cancellation, &inventory_session)
+                .unwrap();
+            assert!(!stopped_scan.complete, "{stopped_scan:?}");
+            assert!(
+                stopped_scan
+                    .open_reasons
+                    .contains(&"forward empty interface scan was stopped")
+            );
+            assert_eq!(
+                inventory_probe.scope_steps_at_stop(),
+                Some(inventory_session.scope_step_calls())
+            );
+            assert!(inventory_probe.scope_steps_at_stop().unwrap() > 0);
+            assert!(!cancellation.is_cancelled());
+            assert!(!inventory_session.is_stopped());
+            drop(inventory_probe);
+
+            let stopped_scan_session =
+                ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let stopped_scan_answer = operation
+                .go_direct_supertypes_with_scan(
+                    context,
+                    "go",
+                    go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "J"),
+                    &stopped_scan,
+                    &cancellation,
+                    &stopped_scan_session,
+                )
+                .unwrap();
+            assert!(!stopped_scan_answer.forward_satisfaction_enumerated);
+            assert!(!stopped_scan_answer.embeddings_complete());
+            assert!(brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::go_hierarchy_reasons_have_terminal_stop(&stopped_scan_answer.open_reasons));
+            assert_eq!(stopped_scan_session.scope_step_calls(), 0);
+
+            let scan = operation
+                .go_forward_empty_interface_scan(
+                    context,
+                    "go",
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            let owner_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let owner_probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoHierarchyInventoryStopProbe::arm();
+            let stopped_owner = operation
+                .go_direct_supertypes_with_scan(
+                    context,
+                    "go",
+                    go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "J"),
+                    &scan,
+                    &cancellation,
+                    &owner_session,
+                )
+                .unwrap();
+            assert!(
+                !stopped_owner.forward_satisfaction_enumerated,
+                "{stopped_owner:?}"
+            );
+            assert_eq!(
+                owner_probe.scope_steps_at_stop(),
+                Some(owner_session.scope_step_calls())
+            );
+            assert!(owner_probe.scope_steps_at_stop().unwrap() > 0);
+            assert!(!cancellation.is_cancelled());
+            assert!(!owner_session.is_stopped());
+            drop(owner_probe);
+
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::{
+                GoHierarchyWalkProbePoint, GoHierarchyWalkStopProbe,
+                go_hierarchy_reasons_have_terminal_stop,
+            };
+            for (name, stop_after) in [("c", 2), ("aliasEmbed", 2)] {
+                let target = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, name);
+                let baseline_session =
+                    ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+                let baseline = operation
+                    .go_direct_supertypes_with_scan(
+                        context,
+                        "go",
+                        target,
+                        &scan,
+                        &cancellation,
+                        &baseline_session,
+                    )
+                    .unwrap();
+                assert!(baseline.embeddings_complete(), "{name}: {baseline:?}");
+                if name == "c" {
+                    for embedded in ["m", "s"] {
+                        let expected =
+                            go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, embedded);
+                        assert!(
+                            baseline
+                                .parents
+                                .iter()
+                                .any(|parent| parent.targets.contains(&expected)),
+                            "missing {embedded}: {baseline:?}"
+                        );
+                    }
+                }
+                let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+                let probe = GoHierarchyWalkStopProbe::arm_after_reference(stop_after);
+                let answer = operation
+                    .go_direct_supertypes_with_scan(
+                        context,
+                        "go",
+                        target,
+                        &scan,
+                        &cancellation,
+                        &session,
+                    )
+                    .unwrap();
+                assert_eq!(probe.support_sql_after_stop(), 0);
+                assert!(matches!(session.finish(()), brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution::Exceeded { limit: ReceiverBudgetLimit::TotalWork, .. }));
+                assert!(
+                    go_hierarchy_reasons_have_terminal_stop(&answer.open_reasons)
+                        || go_hierarchy_reasons_have_terminal_stop(&answer.forward_open_reasons),
+                    "{answer:?}"
+                );
+                assert!(!answer.embeddings_complete() || !answer.forward_satisfaction_enumerated);
+                assert!(!cancellation.is_cancelled());
+                assert!(
+                    !operation
+                        .go_selected_read_cancellation_for_test()
+                        .is_cancelled()
+                );
+                drop(probe);
+                let retry = operation
+                    .go_direct_supertypes_with_scan(
+                        context,
+                        "go",
+                        target,
+                        &scan,
+                        &cancellation,
+                        &ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None),
+                    )
+                    .unwrap();
+                assert!(retry.embeddings_complete(), "{retry:?}");
+            }
+            let value_type = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "v");
+            for point in [
+                GoHierarchyWalkProbePoint::Spelling,
+                GoHierarchyWalkProbePoint::Buffered,
+            ] {
+                let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+                let probe = GoHierarchyWalkStopProbe::arm(point);
+                let stopped = operation
+                    .go_direct_supertypes_with_scan(
+                        context,
+                        "go",
+                        value_type,
+                        &scan,
+                        &cancellation,
+                        &session,
+                    )
+                    .unwrap();
+                let (steps, pages, nominations, _, buffered, _) = probe.evidence();
+                assert!(steps.is_some_and(|n| n > 0));
+                assert_eq!(steps, Some(session.scope_step_calls()));
+                assert_eq!(nominations, 0);
+                assert!(
+                    go_hierarchy_reasons_have_terminal_stop(&stopped.forward_open_reasons),
+                    "{stopped:?}"
+                );
+                match point {
+                    GoHierarchyWalkProbePoint::Spelling => assert_eq!(pages, 0),
+                    GoHierarchyWalkProbePoint::Buffered => {
+                        assert_eq!(pages, 1);
+                        assert!(buffered > 0);
+                    }
+                    GoHierarchyWalkProbePoint::Discovery | GoHierarchyWalkProbePoint::Reference => {
+                        unreachable!()
+                    }
+                }
+                assert!(!cancellation.is_cancelled());
+                drop(probe);
+            }
+            let interface_type = go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "I");
+            let clean = operation
+                .go_direct_subtypes(
+                    context,
+                    "go",
+                    interface_type,
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            assert!(clean.edges.contains(&value_type), "{clean:?}");
+            let session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let probe = GoHierarchyWalkStopProbe::arm(GoHierarchyWalkProbePoint::Discovery);
+            let stopped = operation
+                .go_direct_subtypes(context, "go", interface_type, &cancellation, &session)
+                .unwrap();
+            let (steps, _, _, closures, buffered, clean_discovery) = probe.evidence();
+            assert!(clean_discovery && buffered > 0);
+            assert!(steps.is_some_and(|n| n > 0));
+            assert_eq!(steps, Some(session.scope_step_calls()));
+            assert_eq!(closures, 0);
+            assert!(!stopped.is_complete());
+            assert!(
+                go_hierarchy_reasons_have_terminal_stop(&stopped.open_reasons),
+                "{stopped:?}"
+            );
+            for values in [&stopped.edges, &stopped.ambiguous, &stopped.open] {
+                assert!(!values.contains(&interface_type));
+                assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
+            }
+            assert!(!cancellation.is_cancelled());
+            drop(probe);
+
+            let deadline = CancellationToken::new()
+                .with_soft_deadline(std::time::Instant::now() - std::time::Duration::from_secs(1));
+            assert!(!deadline.is_cancelled() && deadline.soft_deadline_passed());
+            let deadline_session = ResolutionSession::unbounded();
+            let deadline_scan = operation
+                .go_forward_empty_interface_scan(context, "go", &deadline, &deadline_session)
+                .unwrap();
+            assert!(!deadline_scan.complete, "{deadline_scan:?}");
+            let deadline_answer = operation
+                .go_direct_supertypes(
+                    context,
+                    "go",
+                    go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "J"),
+                    &deadline,
+                    &deadline_session,
+                )
+                .unwrap();
+            assert!(
+                !deadline_answer.forward_satisfaction_enumerated,
+                "{deadline_answer:?}"
+            );
+            assert_eq!(deadline_session.scope_step_calls(), 0);
             // Every returned method ID is checked, including the absence of a
             // promoted owner behind shadowing and equal-depth ambiguity.
             for owner in ["m", "p", "v", "D", "shadow", "left", "right", "mixed"] {
@@ -4727,6 +9074,17 @@ type aliasPointerMixed struct { *MixedAlias }
                 assert_eq!(probe.fired_limit(), Some(ReceiverBudgetLimit::TotalWork));
                 assert!(stopped.implements.methods.is_empty(), "{stopped:?}");
                 assert!(!stopped.implements.is_complete(), "{stopped:?}");
+                assert!(
+                    !stopped.implemented_by.is_complete(),
+                    "unvisited inverse must stay open: {stopped:?}"
+                );
+                assert_eq!(
+                    Some(bounded.scope_step_calls()),
+                    probe.scope_steps_at_stop(),
+                    "no scope charges after the terminal stop"
+                );
+                assert!(matches!(bounded.finish(()), brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution::Exceeded { .. }));
+                assert!(!cancellation.is_cancelled());
                 assert!(
                     stopped
                         .implements
@@ -4805,14 +9163,20 @@ type aliasPointerMixed struct { *MixedAlias }
                 .unwrap();
             let mut expected_subtypes = [
                 "J",
+                "c",
+                "p",
                 "v",
                 "w",
+                "upper",
                 "D",
                 "valueEmbed",
                 "pointerEmbed",
                 "aliasEmbed",
                 "lower",
+                "shadow",
+                "mixed",
                 "pointerMixed",
+                "valueMixed",
                 "aliasPointerMixed",
             ]
             .into_iter()
@@ -4837,6 +9201,74 @@ type aliasPointerMixed struct { *MixedAlias }
                     .edges
                     .contains(&go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "c")),
                 "{subtype:?}"
+            );
+            let scan = operation
+                .go_forward_empty_interface_scan(
+                    context,
+                    "go",
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .unwrap();
+            let proof_session = ResolutionSession::bounded(ReceiverAnalysisBudget::default(), None);
+            let proof_probe = brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoForwardSatisfactionStopProbe::arm();
+            let stopped_forward = operation
+                .go_direct_supertypes_with_scan(
+                    context,
+                    "go",
+                    go_hierarchy_declaration(conn, GO_ROOT_PROVIDER_PATH, "v"),
+                    &scan,
+                    &cancellation,
+                    &proof_session,
+                )
+                .unwrap();
+            assert!(
+                !stopped_forward.forward_satisfaction_enumerated,
+                "{stopped_forward:?}"
+            );
+            assert_eq!(
+                Some(proof_session.scope_step_calls()),
+                proof_probe.scope_steps_at_stop()
+            );
+            assert!(matches!(proof_session.finish(()), brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution::Exceeded { .. }));
+            drop(proof_probe);
+            let selected_method = method("m", "A");
+            let lookup = operation.go_static_member_lookup("A");
+            drop(operation);
+            let selected_token = CancellationToken::new();
+            let caller_token = CancellationToken::new();
+            let operation = fixture.open_ready(&selected_token);
+            let unbounded = ResolutionSession::unbounded();
+            let probe = GoStrictPositiveStopProbe::arm_matching_selection_cancellation(
+                lookup,
+                selected_method,
+                selected_token.clone(),
+            );
+            let mut callbacks = 0;
+            let stopped = operation
+                .visit_go_native_method_family(
+                    context,
+                    "go",
+                    selected_method,
+                    &caller_token,
+                    &unbounded,
+                    |_, _| {
+                        callbacks += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(selected_token.is_cancelled());
+            assert!(!caller_token.is_cancelled());
+            assert!(!stopped.implements.is_complete(), "{stopped:?}");
+            assert!(!stopped.implemented_by.is_complete(), "{stopped:?}");
+            assert_eq!(
+                callbacks, 0,
+                "inverse projection must not begin after cancellation"
+            );
+            assert_eq!(
+                Some(unbounded.scope_step_calls()),
+                probe.scope_steps_at_stop()
             );
         }
 
@@ -5968,11 +10400,11 @@ type aliasPointerMixed struct { *MixedAlias }
         }
 
         #[test]
-        fn go_builtin_named_alias_terminal_is_open_without_selected_declaration() {
+        fn go_builtin_named_alias_terminal_is_proven_nonmatch() {
             let (project, go) = fixture("type E = error\ntype Any = any", None);
             let _scope = AnalyzerQueryScope::new(&go);
             let answer = direct(&go, &runner(&project, &go));
-            assert!(!answer.open.is_empty(), "{answer:?}");
+            assert!(answer.open.is_empty(), "{answer:?}");
         }
     }
 
@@ -6205,11 +10637,14 @@ type aliasPointerMixed struct { *MixedAlias }
         }
 
         #[test]
+        #[brokk_bifrost_test_macros::hardwon(
+            "#21396: a local hierarchy gap must not stop later interface proofs"
+        )]
         fn go_unstopped_forward_gap_stays_content_incomplete() {
             unsafe { std::env::set_var("BIFROST_TRIAL_NATIVE_GO_HIERARCHY", "1") };
             let project = InlineTestProject::with_language(Language::Go)
                 .file("go.mod", "module example.test/forwardgap\n\ngo 1.22\n")
-                .file("types.go", "package forwardgap\ntype T struct{}\nfunc (T) M(){}\ntype U interface{ M(); missing.X }\n")
+                .file("types.go", "package forwardgap\ntype T struct{}\nfunc (T) M(){}\ntype U interface{ M(); missing.X }\ntype V interface{ M() }\n")
                 .build();
             let go = GoAnalyzer::new(project.project_dyn());
             persist_live_go_sources_for_test(&go);
@@ -6224,6 +10659,10 @@ type aliasPointerMixed struct { *MixedAlias }
                 go.with_hierarchy_query(&mut |query| result = Some(query.direct_ancestors(&root)));
                 result.expect("public hierarchy walk ran")
             });
+            assert!(
+                answer.edges.iter().any(|unit| unit.identifier() == "V"),
+                "a recoverable unresolved interface must not suppress later proven interfaces: {answer:?}"
+            );
             assert!(
                 answer.open.iter().any(|reason| matches!(
                     reason,

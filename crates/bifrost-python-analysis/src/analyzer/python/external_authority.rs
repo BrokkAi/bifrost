@@ -1066,10 +1066,11 @@ pub fn python_imported_callee_shape<'tree>(
     let (callee, call) =
         python_selected_callee_call(tree, focus_start, focus_end, &mut scope_step)?;
     let focused_chain = call.child_by_field_name("function")?;
-    let path = brokk_bifrost_python::syntax::python_static_attribute_path_bounded(
+    let path = brokk_bifrost_python::syntax::python_static_value_path_bounded(
         focused_chain,
         &mut scope_step,
-    )?;
+    )
+    .flatten()?;
     if path.last()?.id() != callee.id() {
         return None;
     }
@@ -1114,15 +1115,6 @@ pub mod native {
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::PythonSelectedImportBoundary;
     use brokk_bifrost_core::analyzer::resolution_facts::PythonNativeImportForm;
     use brokk_bifrost_core::hash::HashMap;
-
-    /// Structured member spelling for a selected import expression. This does
-    /// not select a reaching binding; callers supply that authority separately.
-    pub fn member_chain(expression: tree_sitter::Node<'_>, source: &str) -> Option<Vec<String>> {
-        brokk_bifrost_python::syntax::python_static_attribute_path(expression)?
-            .iter()
-            .map(|node| node.utf8_text(source.as_bytes()).ok().map(str::to_owned))
-            .collect()
-    }
 
     /// Authored imported spelling only; this is not checked provider identity.
     pub fn imported_spelling(

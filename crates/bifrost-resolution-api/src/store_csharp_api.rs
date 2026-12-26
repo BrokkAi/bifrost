@@ -171,6 +171,7 @@ pub trait AnalyzerStoreCsharpApi: Send + Sync {
         workspace_id: &WorkspaceId,
         generation: GenerationId,
         captured: &[CSharpCapturedConfigurationInput<'_>],
+        unavailable: &[crate::workspace_inputs::UnavailableConfigurationInput],
     ) -> Result<Option<CSharpCompilationSetRef>>;
     fn selected_csharp_compilations_api(
         &self,
@@ -188,6 +189,6 @@ const _: fn(
     let _ = store.csharp_owner_environment(captured, 0);
     let _ = store.csharp_selected_compilation_set(snapshot);
     let _ = store.csharp_selected_unseen_branch_census(snapshot, generation, &[]);
-    let _ = store.derive_csharp_compilation_set(workspace, generation, &[]);
+    let _ = store.derive_csharp_compilation_set(workspace, generation, &[], &[]);
     let _ = store.selected_csharp_compilations_api(snapshot);
 };

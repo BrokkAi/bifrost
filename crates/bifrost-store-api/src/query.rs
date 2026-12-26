@@ -38,24 +38,17 @@ impl<'a, A: StoreLanguageAdapter + ?Sized> QueryResolver<'a, A> {
         }
     }
 
-    pub fn resolve_rows(
-        &self,
-        rows: impl IntoIterator<Item = HydratedCandidateRow>,
-    ) -> Vec<CodeUnit> {
-        self.resolve_rows_with_payload(rows.into_iter().map(|row| (row, ())))
-            .into_iter()
-            .map(|(unit, ())| unit)
-            .collect()
-    }
-
-    pub fn resolve_rows_with_payload<T>(
+    pub fn resolve_rows_with_payload_observing<T>(
         &self,
         rows: impl IntoIterator<Item = (HydratedCandidateRow, T)>,
-    ) -> Vec<(CodeUnit, T)>
+        on_unresolved: impl FnMut(&ProjectFile),
+    ) -> Result<Vec<(CodeUnit, T)>>
     where
         T: Clone,
     {
-        self.resolve_rows_with_payload_while(rows, || true).rows
+        Ok(self
+            .resolve_rows_with_payload_while_observing(rows, || true, on_unresolved)?
+            .rows)
     }
 
     #[doc(hidden)]
@@ -63,23 +56,26 @@ impl<'a, A: StoreLanguageAdapter + ?Sized> QueryResolver<'a, A> {
         &self,
         rows: impl IntoIterator<Item = (HydratedCandidateRow, T)>,
         cancellation: Option<&CancellationToken>,
-    ) -> LimitedQueryRows<(CodeUnit, T)>
+    ) -> Result<LimitedQueryRows<(CodeUnit, T)>>
     where
         T: Clone,
     {
         match cancellation {
-            Some(cancellation) => {
-                self.resolve_rows_with_payload_while(rows, || !cancellation.is_cancelled())
-            }
-            None => self.resolve_rows_with_payload_while(rows, || true),
+            Some(cancellation) => self.resolve_rows_with_payload_while_observing(
+                rows,
+                || !cancellation.is_cancelled(),
+                |_| {},
+            ),
+            None => self.resolve_rows_with_payload_while_observing(rows, || true, |_| {}),
         }
     }
 
-    fn resolve_rows_with_payload_while<T>(
+    fn resolve_rows_with_payload_while_observing<T>(
         &self,
         rows: impl IntoIterator<Item = (HydratedCandidateRow, T)>,
         mut continue_query: impl FnMut() -> bool,
-    ) -> LimitedQueryRows<(CodeUnit, T)>
+        mut on_unresolved: impl FnMut(&ProjectFile),
+    ) -> Result<LimitedQueryRows<(CodeUnit, T)>>
     where
         T: Clone,
     {
@@ -96,7 +92,7 @@ impl<'a, A: StoreLanguageAdapter + ?Sized> QueryResolver<'a, A> {
         let mut paths_by_row: HashMap<BlobKey, Vec<ProjectFile>> = HashMap::default();
         for (row, _) in &rows {
             if !continue_query() {
-                return LimitedQueryRows::incomplete(Vec::new(), inspected);
+                return Ok(LimitedQueryRows::incomplete(Vec::new(), inspected));
             }
             inspected = inspected.saturating_add(1);
             if self.snapshot.contains_oid(row.blob_oid) {
@@ -109,30 +105,50 @@ impl<'a, A: StoreLanguageAdapter + ?Sized> QueryResolver<'a, A> {
         }
 
         if !continue_query() {
-            return LimitedQueryRows::incomplete(Vec::new(), inspected);
+            return Ok(LimitedQueryRows::incomplete(Vec::new(), inspected));
         }
         let stale: HashSet<_> = self.snapshot.validate(files.iter()).into_iter().collect();
         if !continue_query() {
-            return LimitedQueryRows::incomplete(Vec::new(), inspected);
+            return Ok(LimitedQueryRows::incomplete(Vec::new(), inspected));
         }
 
         let mut out = Vec::new();
+        let mut complete = true;
+        let mut unresolved: Option<HashSet<ProjectFile>> = None;
         for (row, payload) in &rows {
             if !continue_query() {
-                return LimitedQueryRows::incomplete(out, inspected);
+                return Ok(LimitedQueryRows::incomplete(out, inspected));
             }
             inspected = inspected.saturating_add(1);
             for file in self.paths_for_row_memoized(row, &mut paths_by_row) {
                 if !continue_query() {
-                    return LimitedQueryRows::incomplete(out, inspected);
+                    return Ok(LimitedQueryRows::incomplete(out, inspected));
                 }
                 if !stale.contains(file) {
-                    out.push((self.code_unit_for_row(row, file), payload.clone()));
+                    let unit = match self.code_unit_for_row(row, file) {
+                        Ok(unit) => unit,
+                        Err(error) if error.is_unresolved_anchor() => {
+                            complete = false;
+                            if unresolved
+                                .get_or_insert_with(HashSet::default)
+                                .insert(file.clone())
+                            {
+                                on_unresolved(file);
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    out.push((unit, payload.clone()));
                 }
             }
         }
 
-        LimitedQueryRows::complete(out, inspected)
+        Ok(if complete {
+            LimitedQueryRows::complete(out, inspected)
+        } else {
+            LimitedQueryRows::incomplete(out, inspected)
+        })
     }
 
     /// Decide which persisted declarations a `search_symbols` pattern batch can
@@ -170,9 +186,10 @@ impl<'a, A: StoreLanguageAdapter + ?Sized> QueryResolver<'a, A> {
             &'a str,
             Option<brokk_bifrost_core::analyzer::PackageAnchor>,
         );
-        let mut packages: HashMap<PackageNameKey<'_>, Vec<String>> = HashMap::default();
+        let mut packages: HashMap<PackageNameKey<'_>, (Vec<String>, bool)> = HashMap::default();
         let mut out = Vec::new();
         let mut inspected = 0usize;
+        let mut complete = true;
         for row in rows {
             if cancellation.is_some_and(CancellationToken::is_cancelled) {
                 return Ok(LimitedQueryRows::incomplete(out, inspected));
@@ -209,13 +226,19 @@ impl<'a, A: StoreLanguageAdapter + ?Sized> QueryResolver<'a, A> {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     let mut names = Vec::new();
+                    let mut had_unresolved = false;
                     for file in files.iter() {
-                        names.extend(package_names_for_file(file, row)?);
+                        match package_names_for_file(file, row) {
+                            Ok(found) => names.extend(found),
+                            Err(error) if error.is_unresolved_anchor() => had_unresolved = true,
+                            Err(error) => return Err(error),
+                        }
                     }
-                    entry.insert(names)
+                    entry.insert((names, had_unresolved))
                 }
             };
-            if package_names.iter().any(|package_name| {
+            complete &= !package_names.1;
+            if package_names.0.iter().any(|package_name| {
                 keep(
                     package_name,
                     row.rust_tail.as_deref().unwrap_or(&row.short_name),
@@ -229,7 +252,11 @@ impl<'a, A: StoreLanguageAdapter + ?Sized> QueryResolver<'a, A> {
                 });
             }
         }
-        Ok(LimitedQueryRows::complete(out, inspected))
+        Ok(if complete {
+            LimitedQueryRows::complete(out, inspected)
+        } else {
+            LimitedQueryRows::incomplete(out, inspected)
+        })
     }
 
     fn paths_for_oid(&self, oid: Oid) -> Vec<ProjectFile> {
@@ -284,11 +311,19 @@ impl<'a, A: StoreLanguageAdapter + ?Sized> QueryResolver<'a, A> {
         rebase_project_file_to_root(file, self.project_root)
     }
 
-    fn code_unit_for_row(&self, row: &HydratedCandidateRow, file: &ProjectFile) -> CodeUnit {
+    fn code_unit_for_row(
+        &self,
+        row: &HydratedCandidateRow,
+        file: &ProjectFile,
+    ) -> Result<CodeUnit> {
         let (fq, package_segment_count) =
-            hydrate_unit_fq(self.adapter, row.fq.as_ref(), &row.content_qualifier, file)
-                .expect("candidate row must contain a valid structured FqName");
-        code_unit_from_hydrated_row(row, file, fq, package_segment_count)
+            hydrate_unit_fq(self.adapter, row.fq.as_ref(), &row.content_qualifier, file)?;
+        Ok(code_unit_from_hydrated_row(
+            row,
+            file,
+            fq,
+            package_segment_count,
+        ))
     }
 }
 

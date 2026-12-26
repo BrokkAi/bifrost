@@ -5,6 +5,7 @@ use crate::analyzer::Language;
 mod backward_client;
 mod client;
 mod discovery;
+mod liveness;
 mod model;
 pub mod plan;
 mod planned;
@@ -48,7 +49,8 @@ pub(crate) use client::{
     invalidates_source as rule_invalidates_source, kills_target as rule_kills_target,
 };
 pub(crate) use client::{
-    solve_value_flow_entry_with_reusable_summaries, solve_value_flow_with_reusable_summaries,
+    solve_live_value_flow, solve_value_flow_entry_with_reusable_summaries,
+    solve_value_flow_with_reusable_summaries,
 };
 pub use discovery::{
     BindingCoverage, CallSiteCoverage, ClosureCutDecider, ClosureLimits, ContextualClosureLimits,
@@ -56,6 +58,9 @@ pub use discovery::{
     DurableCallSiteKey, DurableProcedureKey, HydratedProcedureSurface, SkipReason,
     discover_closure, discover_closure_with, discover_closure_with_cuts,
     discover_contextual_closure,
+};
+pub(crate) use liveness::{
+    FilteredOutput, PlanLiveness, ValueLiveness, plan_reads_at, record_read,
 };
 pub(crate) use model::semantic_locator_heap_bytes;
 pub use model::{

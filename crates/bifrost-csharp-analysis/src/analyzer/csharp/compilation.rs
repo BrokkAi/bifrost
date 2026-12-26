@@ -15,10 +15,12 @@ mod sdk_properties;
 #[path = "compilation_symbols.rs"]
 mod symbols;
 pub(super) use symbols::{
-    capture_ancestor_configuration_paths, restore_paths_from_retained_inputs,
+    capture_ancestor_configuration_paths,
+    capture_ancestor_configuration_paths_capturing_unavailable, restore_paths_from_retained_inputs,
 };
 
 use brokk_bifrost_analysis::analyzer::IAnalyzer;
+use brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause;
 use brokk_bifrost_analysis::analyzer::store::csharp_compilation::SelectedCSharpCompilationsApi;
 use brokk_bifrost_analysis::analyzer::workspace_authority::{AuthorityInputs, memo_attribution};
 
@@ -352,6 +354,7 @@ fn read_config_digest(
     project: &dyn Project,
     request_listing: Option<&brokk_bifrost_analysis::analyzer::WorkspaceFileListingCell>,
 ) -> Option<CompilationConfigIdentities> {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
     let listing = match request_listing {
         Some(cell) => cell.listing(project),
         None => project.all_files_with_omissions(),
@@ -361,9 +364,18 @@ fn read_config_digest(
     let snapshot = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::WorkspaceBuildSnapshot::from_listing(
         project, None, &[], listing,
     );
-    let inputs = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer::workspace_configuration_inputs(
-        project, &super::adapter::CSharpAdapter, Some(snapshot.as_ref()),
-    ).ok()?;
+    let capture = TreeSitterAnalyzer::workspace_configuration_inputs(
+        project,
+        &super::adapter::CSharpAdapter,
+        Some(snapshot.as_ref()),
+    )
+    .ok()?;
+    // An input that could be neither read nor proven absent has no identity
+    // here, exactly as one over the byte cap has none.
+    if !capture.unavailable.is_empty() {
+        return None;
+    }
+    let inputs = capture.inputs;
     if inputs.len() > MAX_CONFIG_FILES {
         return None;
     }
@@ -490,6 +502,27 @@ fn compilation_facts_with_roots(
         if matches!(input.source, CSharpConfigurationSource::Absent) {
             continue;
         }
+        if let CSharpConfigurationSource::Unavailable(cause) = input.source {
+            // Neither read nor proven absent: its content is unknown, so
+            // anything it can influence is open.
+            facts.membership_complete = false;
+            let (code, evidence) = match cause {
+                UnavailableConfigurationCause::Oversized => (
+                    "configuration_byte_cap",
+                    "configuration input exceeds the capture byte cap".to_owned(),
+                ),
+                other => (
+                    "configuration_unavailable",
+                    format!("configuration input is unavailable ({})", other.as_str()),
+                ),
+            };
+            gap(&mut facts, code, &input.rel_path, &evidence);
+            parsed.insert(input.rel_path.as_str(), None);
+            if is_csharp_project_file(Path::new(&input.rel_path)) {
+                projects.push(input.rel_path.as_str());
+            }
+            continue;
+        }
         if input.source.is_none() {
             facts.membership_complete = false;
             gap(
@@ -578,7 +611,9 @@ fn compilation_facts_with_roots(
                     (gap.path == project_path
                         && matches!(
                             gap.code.as_str(),
-                            "configuration_byte_cap" | "configuration_not_utf8"
+                            "configuration_byte_cap"
+                                | "configuration_not_utf8"
+                                | "configuration_unavailable"
                         ))
                     .then_some(index)
                 })
@@ -2278,7 +2313,7 @@ pub(super) fn nearest_configuration<'a>(
                 CSharpConfigurationSource::Bytes(_) => {
                     return NearestConfiguration::Found(&input.rel_path);
                 }
-                CSharpConfigurationSource::Capped => {
+                CSharpConfigurationSource::Capped | CSharpConfigurationSource::Unavailable(_) => {
                     return NearestConfiguration::Unknown(candidate);
                 }
             },
@@ -4098,8 +4133,6 @@ mod tests {
 
     use brokk_bifrost_core::analyzer::model::Language;
 
-    use brokk_bifrost_analysis::revision_input::tree_builder::revision_project_with_edits;
-
     use brokk_bifrost_analysis::analyzer::store::WorkspaceConfigurationInput;
     use brokk_bifrost_core::analyzer::project::{
         SharedWorkspaceFileListing, TestProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
@@ -4767,7 +4800,7 @@ mod tests {
         // Absence is captured even when enumeration ignores obj. A later
         // restore changes the input digest without changing any project byte.
         let capture = || {
-            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer::workspace_configuration_inputs(project.as_ref(), analyzer.inner.adapter(), None).unwrap()
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer::workspace_configuration_inputs(project.as_ref(), analyzer.inner.adapter(), None).unwrap().inputs
         };
         let before = capture();
         assert!(before.iter().any(|input| input.relative_path()
@@ -6778,7 +6811,7 @@ mod tests {
         ]);
         let inputs = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer::workspace_configuration_inputs(
             project.as_ref(), analyzer.inner.adapter(), None,
-        ).unwrap();
+        ).unwrap().inputs;
         assert!(inputs.iter().any(
             |input| input.relative_path() == "App/Directory.Build.targets" && !input.file_present
         ));
@@ -6883,15 +6916,9 @@ mod tests {
             .compilation_config_digest()
             .expect("disk config identity");
 
-        let csproj = root.path().join("A/A.csproj");
-        let edited_project = revision_project_with_edits(
-            root.path(),
-            &[(
-                csproj.as_path(),
-                "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>",
-            )],
-        );
-        let cloned = analyzer.clone_with_project(edited_project);
+        let csproj = ProjectFile::new(root.path(), "A/A.csproj");
+        csproj.write("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><Nullable>enable</Nullable></PropertyGroup></Project>").unwrap();
+        let cloned = analyzer.update(&std::collections::BTreeSet::from([csproj]));
         let after = cloned
             .compilation_config_digest()
             .expect("edited config identity");
@@ -8616,5 +8643,393 @@ mod tests {
                 analyzed(&[("App.csproj", &project(content)), ("X.cs", "class X {}")]);
             assert_eq!(membership(&analyzer, "X.cs"), expected, "{content:?}");
         }
+    }
+
+    /// As [`facts_of`], with `unavailable` paths replaced (or added) as
+    /// unavailable configuration evidence.
+    fn facts_with_unavailable(
+        files: &[(&str, &str)],
+        unavailable: &[(&str, UnavailableConfigurationCause)],
+    ) -> CSharpCompilationFacts {
+        let mut inputs = files
+            .iter()
+            .filter(|(path, _)| unavailable.iter().all(|(gone, _)| gone != path))
+            .map(|(path, source)| CSharpConfigurationInput {
+                rel_path: (*path).to_owned(),
+                source: CSharpConfigurationSource::Bytes(source.as_bytes().into()),
+            })
+            .collect::<Vec<_>>();
+        for (path, cause) in unavailable {
+            inputs.push(CSharpConfigurationInput {
+                rel_path: (*path).to_owned(),
+                source: CSharpConfigurationSource::Unavailable(*cause),
+            });
+        }
+        for (path, _) in files.iter().filter(|(path, _)| path.ends_with(".csproj")) {
+            let directory = Path::new(path).parent().expect("project parent");
+            for ancestor in directory.ancestors() {
+                for name in [
+                    "Directory.Build.props",
+                    "Directory.Build.targets",
+                    "Directory.Packages.props",
+                ] {
+                    let candidate = portable_rel_path(&ancestor.join(name));
+                    if !inputs.iter().any(|input| input.rel_path == candidate) {
+                        inputs.push(CSharpConfigurationInput {
+                            rel_path: candidate,
+                            source: CSharpConfigurationSource::Absent,
+                        });
+                    }
+                }
+            }
+        }
+        inputs.sort_by(|left, right| left.rel_path.cmp(&right.rel_path));
+        compilation_facts(&inputs)
+    }
+
+    fn compilation_of<'a>(
+        facts: &'a CSharpCompilationFacts,
+        project: &str,
+    ) -> &'a CSharpCompilationFact {
+        facts
+            .compilations
+            .iter()
+            .find(|compilation| compilation.project_path.as_deref() == Some(project))
+            .unwrap_or_else(|| panic!("compilation {project} in {facts:?}"))
+    }
+
+    #[test]
+    #[hardwon("#22308: an unavailable .csproj was treated as absent or aborted the capture")]
+    fn an_unavailable_project_file_opens_only_its_own_compilation() {
+        let healthy = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        for cause in [
+            UnavailableConfigurationCause::Oversized,
+            UnavailableConfigurationCause::ReadUnavailable,
+        ] {
+            let facts = facts_with_unavailable(
+                &[("A/A.csproj", healthy), ("B/B.csproj", healthy)],
+                &[("A/A.csproj", cause)],
+            );
+            assert!(!facts.membership_complete, "{cause:?}: {facts:?}");
+            let broken = compilation_of(&facts, "A/A.csproj");
+            assert!(
+                broken
+                    .items
+                    .iter()
+                    .any(|item| item.kind == CSharpCompileItemKind::OpenTree),
+                "{cause:?}: {broken:?}"
+            );
+            assert!(
+                broken.symbols.open_reason.is_some(),
+                "{cause:?}: {broken:?}"
+            );
+            assert!(broken.symbols.symbols.is_empty(), "{cause:?}: {broken:?}");
+            let sibling = compilation_of(&facts, "B/B.csproj");
+            assert!(
+                sibling
+                    .items
+                    .iter()
+                    .all(|item| item.kind != CSharpCompileItemKind::OpenTree),
+                "{cause:?}: {sibling:?}"
+            );
+            let baseline = facts_of(&[("A/A.csproj", healthy), ("B/B.csproj", healthy)]);
+            let untouched = compilation_of(&baseline, "B/B.csproj");
+            assert_eq!(
+                sibling.symbols.open_reason, untouched.symbols.open_reason,
+                "{cause:?}"
+            );
+            assert_eq!(sibling.items.len(), untouched.items.len(), "{cause:?}");
+            let expected_code = if cause == UnavailableConfigurationCause::Oversized {
+                "configuration_byte_cap"
+            } else {
+                "configuration_unavailable"
+            };
+            assert!(
+                facts
+                    .gaps
+                    .iter()
+                    .any(|gap| gap.code == expected_code && gap.path == "A/A.csproj"),
+                "{cause:?}: {:?}",
+                facts.gaps
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22308: an unavailable ancestor Directory.Build.props was read as absent")]
+    fn an_unavailable_ancestor_props_opens_descendant_projects_only() {
+        let healthy = "<Project Sdk=\"Microsoft.NET.Sdk\" />";
+        let facts = facts_with_unavailable(
+            &[
+                ("App/App.csproj", healthy),
+                ("Other/Other.csproj", healthy),
+                ("App/Directory.Build.props", "<Project />"),
+            ],
+            &[(
+                "App/Directory.Build.props",
+                UnavailableConfigurationCause::Oversized,
+            )],
+        );
+        let app = compilation_of(&facts, "App/App.csproj");
+        assert_eq!(
+            app.symbols.open_reason.as_deref(),
+            Some("unknown_configuration_presence"),
+            "{app:?}"
+        );
+        let other = compilation_of(&facts, "Other/Other.csproj");
+        let baseline = facts_of(&[
+            ("App/App.csproj", healthy),
+            ("Other/Other.csproj", healthy),
+            ("App/Directory.Build.props", "<Project />"),
+        ]);
+        assert_ne!(
+            compilation_of(&baseline, "App/App.csproj")
+                .symbols
+                .open_reason
+                .as_deref(),
+            Some("unknown_configuration_presence"),
+            "the readable props is not an unknown input"
+        );
+        assert_eq!(
+            other.symbols.open_reason,
+            compilation_of(&baseline, "Other/Other.csproj")
+                .symbols
+                .open_reason,
+            "{other:?}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#22308: strict C# metadata hook dropped non-regular and refused ancestors")]
+    fn strict_metadata_hook_errors_on_any_unavailable_ancestor() {
+        use brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::contained_read::{ContainedReadRefusal, NonRegularFile};
+
+        struct OverrideKindProject {
+            delegate: TestProject,
+            target: PathBuf,
+            kind: WorkspacePathKind,
+        }
+
+        impl Project for OverrideKindProject {
+            fn root(&self) -> &Path {
+                self.delegate.root()
+            }
+
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.delegate.analyzer_languages()
+            }
+
+            fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>> {
+                self.delegate.all_files()
+            }
+
+            fn analyzable_files(&self, language: Language) -> io::Result<BTreeSet<ProjectFile>> {
+                self.delegate.analyzable_files(language)
+            }
+
+            fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+                self.delegate.file_by_rel_path(rel_path)
+            }
+
+            fn lookup_literal(&self, rel_path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                if rel_path == self.target {
+                    return (None, self.kind);
+                }
+                self.delegate.lookup_literal(rel_path)
+            }
+        }
+
+        let support = crate::analyzer::csharp::CSharpSupport;
+        for (kind, expected_cause) in [
+            (
+                WorkspacePathKind::Directory,
+                UnavailableConfigurationCause::NonRegular,
+            ),
+            (
+                WorkspacePathKind::Refused,
+                UnavailableConfigurationCause::Refused,
+            ),
+            (
+                WorkspacePathKind::Indeterminate,
+                UnavailableConfigurationCause::Indeterminate,
+            ),
+        ] {
+            let (_root, delegate, _) = fixture(&[
+                ("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+                ("App/A.cs", "class A {}"),
+            ]);
+            let files = delegate.all_files().expect("all files");
+            let target = PathBuf::from("App/Directory.Build.props");
+            let project = OverrideKindProject {
+                delegate,
+                target: target.clone(),
+                kind,
+            };
+
+            let mut strict_inputs = BTreeSet::new();
+            let err = support
+                .include_native_metadata_paths(&project, &files, &mut strict_inputs)
+                .expect_err("strict hook must fail closed on unavailable ancestor");
+            match expected_cause {
+                UnavailableConfigurationCause::Refused => {
+                    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err:?}");
+                    assert!(
+                        err.get_ref()
+                            .and_then(|inner| inner.downcast_ref::<ContainedReadRefusal>())
+                            .is_some(),
+                        "expected ContainedReadRefusal: {err:?}"
+                    );
+                }
+                UnavailableConfigurationCause::NonRegular => {
+                    assert!(
+                        err.get_ref()
+                            .and_then(|inner| inner.downcast_ref::<NonRegularFile>())
+                            .is_some(),
+                        "expected NonRegularFile: {err:?}"
+                    );
+                }
+                UnavailableConfigurationCause::Indeterminate => {
+                    assert_eq!(err.kind(), io::ErrorKind::Other, "{err:?}");
+                }
+                other => panic!("unexpected cause {other:?}"),
+            }
+
+            let mut captured_inputs = BTreeSet::new();
+            let mut unavailable = std::collections::BTreeMap::new();
+            support
+                .include_native_metadata_paths_capturing_unavailable(
+                    &project,
+                    &files,
+                    &mut captured_inputs,
+                    &mut unavailable,
+                )
+                .expect("capturing hook retains unavailable ancestor instead of failing");
+            let expected_file = ProjectFile::new(project.root(), target);
+            assert_eq!(unavailable.get(&expected_file), Some(&expected_cause));
+            assert!(
+                !captured_inputs.contains(&expected_file),
+                "unavailable ancestor must stay out of captured inputs"
+            );
+        }
+    }
+
+    fn strict_and_capturing(
+        project: &TestProject,
+        files: &BTreeSet<ProjectFile>,
+        seed: &BTreeSet<ProjectFile>,
+    ) -> (
+        io::Result<BTreeSet<ProjectFile>>,
+        BTreeSet<ProjectFile>,
+        std::collections::BTreeMap<ProjectFile, UnavailableConfigurationCause>,
+    ) {
+        use brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport;
+        let support = crate::analyzer::csharp::CSharpSupport;
+        let mut strict = seed.clone();
+        let strict = support
+            .include_native_metadata_paths(project, files, &mut strict)
+            .map(|()| strict);
+        let mut captured = seed.clone();
+        let mut unavailable = std::collections::BTreeMap::new();
+        support
+            .include_native_metadata_paths_capturing_unavailable(
+                project,
+                files,
+                &mut captured,
+                &mut unavailable,
+            )
+            .expect("capturing hook never fails on unavailable ancestors");
+        (strict, captured, unavailable)
+    }
+
+    #[test]
+    #[hardwon("#22308: strict C# capture returned proven-absent or synthetic root ancestors")]
+    fn projectless_workspace_captures_no_synthetic_absent_ancestors() {
+        use brokk_bifrost_core::contained_read::NonRegularFile;
+        let (root, project, _) = fixture(&[("Main.cs", "class Main {}")]);
+        let files = project.all_files().expect("all files");
+        let none = BTreeSet::new();
+
+        let (strict, captured, unavailable) = strict_and_capturing(&project, &files, &none);
+        assert_eq!(strict.expect("strict"), none);
+        assert_eq!(captured, none);
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+
+        fs::write(root.path().join("Directory.Build.props"), "<Project />").expect("write");
+        let props = ProjectFile::new(project.root(), "Directory.Build.props");
+        let present = BTreeSet::from([props.clone()]);
+        let (strict, captured, unavailable) = strict_and_capturing(&project, &files, &none);
+        assert_eq!(strict.expect("strict"), present);
+        assert_eq!(captured, present);
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+
+        fs::remove_file(root.path().join("Directory.Build.props")).expect("remove");
+        fs::create_dir(root.path().join("Directory.Build.props")).expect("directory");
+        let (strict, captured, unavailable) = strict_and_capturing(&project, &files, &none);
+        let err = strict.expect_err("an unavailable ancestor fails the strict hook");
+        assert!(
+            err.get_ref()
+                .is_some_and(|inner| inner.downcast_ref::<NonRegularFile>().is_some()),
+            "{err:?}"
+        );
+        assert_eq!(captured, none);
+        assert_eq!(
+            unavailable.into_iter().collect::<Vec<_>>(),
+            [(props, UnavailableConfigurationCause::NonRegular)]
+        );
+    }
+
+    #[test]
+    #[hardwon("#22308: strict C# capture returned synthetic nonexistent ancestors of a project")]
+    fn strict_capture_admits_only_present_ancestors_while_capturing_proves_absence() {
+        let (_root, project, _) = fixture(&[
+            ("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+            ("App/A.cs", "class A {}"),
+            ("Directory.Build.props", "<Project />"),
+        ]);
+        let files = project.all_files().expect("all files");
+        let none = BTreeSet::new();
+        let root_props = ProjectFile::new(project.root(), "Directory.Build.props");
+        let app_props = ProjectFile::new(project.root(), "App/Directory.Build.props");
+
+        let (strict, captured, unavailable) = strict_and_capturing(&project, &files, &none);
+        let strict = strict.expect("strict");
+        assert_eq!(strict, BTreeSet::from([root_props.clone()]));
+        for file in &strict {
+            project
+                .read_file_snapshot(file)
+                .expect("every strict entry is readable");
+        }
+        assert!(captured.contains(&root_props), "{captured:?}");
+        assert!(
+            captured.contains(&app_props),
+            "the capturing hook keeps its absence proof: {captured:?}"
+        );
+        assert!(unavailable.is_empty(), "{unavailable:?}");
+    }
+
+    #[test]
+    #[hardwon("#22308: a project supplied only through build inputs lost its ancestor capture")]
+    fn project_supplied_only_through_inputs_seeds_ancestors() {
+        let (_root, project, _) = fixture(&[
+            ("App/App.csproj", "<Project Sdk=\"Microsoft.NET.Sdk\" />"),
+            ("App/A.cs", "class A {}"),
+            ("Directory.Build.props", "<Project />"),
+        ]);
+        let source = ProjectFile::new(project.root(), "App/A.cs");
+        let files = BTreeSet::from([source]);
+        let csproj = ProjectFile::new(project.root(), "App/App.csproj");
+        let seed = BTreeSet::from([csproj.clone()]);
+        let root_props = ProjectFile::new(project.root(), "Directory.Build.props");
+        let app_props = ProjectFile::new(project.root(), "App/Directory.Build.props");
+
+        let (strict, captured, _) = strict_and_capturing(&project, &files, &seed);
+        assert_eq!(
+            strict.expect("strict"),
+            BTreeSet::from([csproj.clone(), root_props.clone()])
+        );
+        assert!(captured.contains(&root_props) && captured.contains(&app_props));
+        assert!(captured.contains(&csproj));
     }
 }

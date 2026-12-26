@@ -260,9 +260,25 @@ impl GoDiagnosticCollector<'_> {
                     ScanFrame::Node,
                 )
             }
-            "block" | "block_statement" => {
+            // Go's implicit blocks: each if/for/switch/select statement and
+            // each switch/select clause (including `for` initializers).
+            _ if crate::syntax::go_opens_implicit_block(node) => {
                 scopes.enter();
                 stack.push(ScanFrame::ExitScope);
+                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
+                    node,
+                    stack,
+                    ScanFrame::Node,
+                );
+            }
+            // A clause's receive `:=` names and type-switch alias are declared
+            // in the clause block after its receive expression or case types.
+            "statement_list" if node.parent().is_some_and(crate::syntax::is_clause) => {
+                if let Some(clause) = node.parent() {
+                    for name in crate::syntax::clause_binding_names(clause, self.source) {
+                        scopes.declare(name);
+                    }
+                }
                 brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
                     node,
                     stack,
@@ -272,15 +288,6 @@ impl GoDiagnosticCollector<'_> {
             "function_declaration" | "method_declaration" | "func_literal" => {
                 scopes.enter();
                 self.seed_function_scope(node, scopes);
-                stack.push(ScanFrame::ExitScope);
-                brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
-                    node,
-                    stack,
-                    ScanFrame::Node,
-                );
-            }
-            "for_statement" => {
-                scopes.enter();
                 stack.push(ScanFrame::ExitScope);
                 brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed_as(
                     node,
@@ -806,6 +813,10 @@ fn is_declaration_identifier(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
+    // Receive `:=` names and the type-switch alias bind, not reference.
+    if crate::syntax::is_clause_binding_identifier(node) {
+        return true;
+    }
     match parent.kind() {
         "function_declaration"
         | "method_declaration"

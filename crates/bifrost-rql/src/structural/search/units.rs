@@ -3483,6 +3483,12 @@ fn execute_seed_union_unit(
         &mut depth_bound_status,
         reconciled_depth_status(&depth_answers),
     );
+    if memory_peak.replay_unproven() {
+        let refusal = ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused);
+        reuse.join_in(refusal);
+        analyzer.refuse_read_reuse();
+        analyzer.join_reuse_verdict(refusal);
+    }
     budgeted_work.peak_tracked_bytes = budgeted_work
         .peak_tracked_bytes
         .max(memory_peak.additional_bytes());
@@ -5399,6 +5405,90 @@ impl DiscoveryScope {
     }
 }
 
+/// The languages whose files a seed can start from, for bounding its discovery
+/// steps to language families. Empty means every language.
+///
+/// A seed that names no language is bounded only by a path scope that names
+/// individual files. Any other scope could be bounded only by listing the
+/// workspace, which would make this refusal check depend on every file (#14646).
+fn seed_discovery_languages(
+    analyzer: &dyn IAnalyzer,
+    sources: &[RefusedSource],
+    present_languages: &BTreeSet<Language>,
+    languages: &[Language],
+    where_globs: &brokk_bifrost_rql_api::QueryPathScope,
+) -> Vec<Language> {
+    if !languages.is_empty() {
+        return languages.to_vec();
+    }
+    // This does not report refused sources, whose paths
+    // `named_file_languages` checks.
+    if analyzer.live_source_render_aliases_may_exist() {
+        return Vec::new();
+    }
+    // A path must match every group, so one group of named files is enough.
+    where_globs
+        .groups()
+        .iter()
+        .find_map(|group| named_file_languages(analyzer, sources, present_languages, group))
+        .map(|bound| bound.into_iter().collect())
+        .unwrap_or_default()
+}
+
+/// The languages of every file that `entries` select, or `None` unless each
+/// entry provably names one file whose language is known.
+fn named_file_languages(
+    analyzer: &dyn IAnalyzer,
+    sources: &[RefusedSource],
+    present_languages: &BTreeSet<Language>,
+    entries: &[crate::query::QueryPathEntry],
+) -> Option<BTreeSet<Language>> {
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::RenderAliasEvidence;
+    let membership = analyzer.generation_membership();
+    let mut bound = BTreeSet::new();
+    for entry in entries {
+        let crate::query::QueryPathEntry::LiteralPrefix(path) = entry else {
+            return None;
+        };
+        if path.is_empty() || Path::new(path).is_absolute() || path.contains('\\') {
+            return None;
+        }
+        let file = ProjectFile::new(analyzer.project().root(), path);
+        // An entry also matches displayed paths below it. A file has none,
+        // unless another native path is displayed there.
+        if rel_path_string(&file) != *path
+            || membership.listing_prefix_render_alias_evidence(path) != RenderAliasEvidence::Clear
+        {
+            return None;
+        }
+        // Only a file whose extension no language claims can be adopted by a
+        // language other than its own.
+        let language = crate::analyzer::common::language_for_file(&file);
+        if language == Language::None {
+            return None;
+        }
+        let is_file = analyzer.indexed_blob_oid(&file).is_some()
+            || sources
+                .iter()
+                .any(|source| source.blob.is_some() && source.file == file);
+        if !is_file {
+            return None;
+        }
+        bound.insert(language);
+        for source in sources.iter().filter(|source| entry.matches(&source.path)) {
+            let owner = source.owner?;
+            bound.insert(owner);
+            bound.insert(Language::from_path(Path::new(&source.path)));
+            match super::seeds::refused_source_coverage(source, owner, present_languages) {
+                RefusalCoverage::AnyLanguage => return None,
+                RefusalCoverage::Languages(covered) => bound.extend(covered),
+            }
+        }
+    }
+    bound.remove(&Language::None);
+    (!bound.is_empty()).then_some(bound)
+}
+
 /// The `source_admission_refused` gaps of `plan`: one per source file that
 /// admission refused inside a seed's language and path scope, or within its
 /// language families and the discovery steps' domain, and accepted by
@@ -5578,6 +5668,17 @@ pub(crate) fn plan_refused_source_gaps_backend(
             }
             continue;
         };
+        let discovery_languages = if discovery_workspace.has_discovery() {
+            seed_discovery_languages(
+                analyzer,
+                &sources,
+                &present_languages,
+                languages,
+                where_globs,
+            )
+        } else {
+            languages.to_vec()
+        };
         let row_local = !discovery_workspace.has_discovery()
             && root_attributed
             && match &node.source {
@@ -5614,7 +5715,7 @@ pub(crate) fn plan_refused_source_gaps_backend(
                 RefusalCoverage::AnyLanguage => true,
                 RefusalCoverage::Languages(covered) => covered
                     .iter()
-                    .any(|&language| discovery_workspace.covers(language, languages)),
+                    .any(|&language| discovery_workspace.covers(language, &discovery_languages)),
             };
             let covered = seed_covered || widened;
             // An omission that covers every language, or a language-wide
@@ -5629,12 +5730,12 @@ pub(crate) fn plan_refused_source_gaps_backend(
             // over-report a correlated absence that is file-local.
             let absence_widened = match &coverage {
                 RefusalCoverage::AnyLanguage => Language::ANALYZABLE.iter().any(|&language| {
-                    discovery_workspace.covers(language, languages)
-                        && absence_discovery.covers(language, languages)
+                    discovery_workspace.covers(language, &discovery_languages)
+                        && absence_discovery.covers(language, &discovery_languages)
                 }),
                 RefusalCoverage::Languages(covered) => covered.iter().any(|&language| {
-                    discovery_workspace.covers(language, languages)
-                        && absence_discovery.covers(language, languages)
+                    discovery_workspace.covers(language, &discovery_languages)
+                        && absence_discovery.covers(language, &discovery_languages)
                 }),
             };
             withholds_absence_rows |=
@@ -5647,12 +5748,12 @@ pub(crate) fn plan_refused_source_gaps_backend(
                 // the operand from another file through an incoming step.
                 let operand_widened = match &coverage {
                     RefusalCoverage::AnyLanguage => Language::ANALYZABLE.iter().any(|&language| {
-                        discovery_workspace.covers(language, languages)
-                            && operand_incoming.covers(language, languages)
+                        discovery_workspace.covers(language, &discovery_languages)
+                            && operand_incoming.covers(language, &discovery_languages)
                     }),
                     RefusalCoverage::Languages(covered) => covered.iter().any(|&language| {
-                        discovery_workspace.covers(language, languages)
-                            && operand_incoming.covers(language, languages)
+                        discovery_workspace.covers(language, &discovery_languages)
+                            && operand_incoming.covers(language, &discovery_languages)
                     }),
                 };
                 // A step after Except can lose output rows, but cannot change

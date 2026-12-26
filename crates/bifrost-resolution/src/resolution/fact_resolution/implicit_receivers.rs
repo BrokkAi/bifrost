@@ -2357,7 +2357,7 @@ impl SelectedReceiverStepSource for ReceiverStepReads<'_, '_, '_> {
             let Some(argument) = argument else {
                 return Ok(SelectedReceiverArguments::Incomplete);
             };
-            if argument.indirection_delta != 0 || argument.reference_indirection_delta != 0 {
+            if !argument.layers.is_empty() {
                 return Ok(SelectedReceiverArguments::Incomplete);
             }
             slots.push(argument.slot);

@@ -1,4 +1,5 @@
 use super::*;
+use brokk_bifrost_core::analyzer::type_layers::LayerChange;
 
 pub(super) fn spelling(node: Node<'_>, source: &str) -> String {
     if node.kind() != "generic_name" {
@@ -236,8 +237,7 @@ impl Producer<'_, '_> {
                     input,
                     receiver,
                     ResolutionTypeTransferKind::Receiver,
-                    0,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::Preserve,
                 ));
             input = self.member_projection(reference, namespace);
@@ -364,8 +364,7 @@ impl Producer<'_, '_> {
                     application,
                     slot,
                     ResolutionTypeTransferKind::Receiver,
-                    0,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 ));
         }

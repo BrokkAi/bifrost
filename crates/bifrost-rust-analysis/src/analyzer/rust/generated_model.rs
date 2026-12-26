@@ -56,7 +56,7 @@ fn module_at(extents: &[(String, usize, usize)], byte: usize) -> &str {
 /// The anchor must be an actual macro argument. A generated callable is owned
 /// by the invocation's lexical scope, not by the spelling of its argument.
 pub(crate) fn bind_generated_functions(
-    caches: &brokk_bifrost_rust::crate_naming::RustCrateNamingCaches,
+    package: &str,
     file: &ProjectFile,
     source: &str,
     symbols: &mut [SemanticModelSymbol],
@@ -68,11 +68,7 @@ pub(crate) fn bind_generated_functions(
     let Some(root) = context.root_node() else {
         return;
     };
-    let extents = rust_module_extents(
-        root,
-        source,
-        &brokk_bifrost_rust::declarations::rust_package_name_with(caches, file),
-    );
+    let extents = rust_module_extents(root, source, package);
     for symbol in symbols
         .iter_mut()
         .filter(|symbol| is_generated_function(symbol))
@@ -189,10 +185,34 @@ pub fn resolve_generated_functions(
         .collect::<Vec<_>>();
     let rust = resolve_analyzer::<RustAnalyzer>(analyzer)
         .expect("Rust generated-function resolution requires a Rust analyzer");
-    let file_module = brokk_bifrost_rust::declarations::rust_package_name_with(
-        &rust.inner.adapter().naming,
-        file,
-    );
+    // The referencing file's package comes from the same checked naming as
+    // its declarations; an unavailable manifest is a route gap, never a
+    // path-derived package.
+    let file_module = {
+        use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
+        use brokk_bifrost_rust::graph_support::RustCargoRouteError;
+        match rust.inner.adapter().hydrate_content_qualifier("", file) {
+            Ok(package) => package,
+            Err(error) if error.is_cancelled() => return Err(RustCargoRouteError::Cancelled),
+            Err(error) if error.is_unresolved_anchor() => {
+                brokk_bifrost_analysis::analyzer::i_analyzer::record_current_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceGap(
+                        format!(
+                            "generated Rust function references in `{}` cannot be named: {error}",
+                            brokk_bifrost_core::path_utils::rel_path_string(file)
+                        )
+                        .into(),
+                    ),
+                );
+                return Err(RustCargoRouteError::Unavailable);
+            }
+            Err(error) => {
+                return rust.store_result_or_unavailable(Err(error), || {
+                    "naming generated Rust function references".to_string()
+                });
+            }
+        }
+    };
     let extents = rust_module_extents(root, &source, &file_module);
     let module = module_at(&extents, node.start_byte());
     let crate_module = brokk_bifrost_rust::imports::rust_crate_root_package_with(

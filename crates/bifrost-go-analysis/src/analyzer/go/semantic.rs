@@ -287,6 +287,8 @@ fn lower_go_file(
         .collect::<HashMap<_, _>>();
     let struct_field_anchors = go_struct_field_anchors(prepared);
 
+    // A closure is lowered after the procedure that encloses it.
+    let mut closures_with_bound_captures = HashSet::<ProcedureId>::default();
     lower_procedure_batch(
         &specs,
         initial_work,
@@ -309,10 +311,13 @@ fn lower_go_file(
                 &procedure_targets,
                 &specs,
                 &indirect_callable_targets,
+                closures_with_bound_captures.contains(&spec.id),
                 staged_budget,
                 cancellation,
             )
             .map(|(mut parts, work)| {
+                closures_with_bound_captures
+                    .extend(parts.captures.iter().map(|capture| capture.target));
                 // The readings are file-wide: a procedure can reach a
                 // predeclared type through a type declared elsewhere in
                 // the file, and consumers check the artifact's whole set.
@@ -2220,6 +2225,7 @@ fn go_same_file_method_inventory(
     cancellation: &CancellationToken,
 ) -> Result<GoMethodInventory, GoInventoryPrepassStop> {
     let mut methods = GoMethodInventory::default();
+    let mut repeated = Vec::new();
     for spec in specs {
         charge_go_inventory_prepass(inventory, cancellation)?;
         if spec.callable.kind() != "method_declaration" {
@@ -2257,11 +2263,14 @@ fn go_same_file_method_inventory(
             pointer_receiver,
             procedure: spec.id,
         };
-        let previous = methods.insert((definition.declaration, name.into()), target);
-        debug_assert!(
-            previous.is_none_or(|previous| previous == target),
-            "one Go receiver type cannot declare the same method twice"
-        );
+        let key = (definition.declaration, name.into());
+        if methods.insert(key.clone(), target).is_some() {
+            repeated.push(key);
+        }
+    }
+    // The compiler rejects a repeated method, so its name selects no target.
+    for key in repeated {
+        methods.remove(&key);
     }
     Ok(methods)
 }
@@ -5423,21 +5432,15 @@ fn go_callable_lexical_bindings(
                 && existing.is_none()
             {
                 let receiver_type = if node.kind() == "receive_statement" {
-                    node.child_by_field_name("right")
-                        .filter(|receive| {
-                            receive.kind() == "unary_expression"
-                                && unary_operator_kind(*receive) == Some("<-")
-                        })
-                        .and_then(|receive| receive.child_by_field_name("operand"))
-                        .and_then(|channel| {
-                            go_prepass_channel_payload_type(
-                                channel,
-                                &bindings,
-                                source,
-                                named_type_definitions,
-                                node.start_byte(),
-                            )
-                        })
+                    receive_channel(node).and_then(|channel| {
+                        go_prepass_channel_payload_type(
+                            channel,
+                            &bindings,
+                            source,
+                            named_type_definitions,
+                            node.start_byte(),
+                        )
+                    })
                 } else if let Some(kind) = node.child_by_field_name("type") {
                     go_prepass_receiver_type_from_type(
                         kind,
@@ -7043,6 +7046,7 @@ fn lower_procedure<'tree>(
     procedure_targets: &HashMap<usize, GoProcedureTarget>,
     procedure_specs: &[ProcedureSpec<'tree>],
     indirect_callable_targets: &HashMap<usize, GoIndirectCallableTarget>,
+    captures_are_bound: bool,
     budget: &SemanticBudget,
     cancellation: &CancellationToken,
 ) -> Result<(ProcedureSemanticsParts, SemanticWork), GoLoweringError> {
@@ -7200,7 +7204,7 @@ fn lower_procedure<'tree>(
         spec.callable,
         spec.formal_layout_available,
     )?;
-    context.emit_capture_inputs(&mut builder, entry, spec)?;
+    context.emit_capture_inputs(&mut builder, entry, spec, captures_are_bound)?;
     context.emit_named_result_bindings(&mut builder, spec.callable, spec.body)?;
     context.emit_local_bindings(&mut builder, spec.body)?;
     context.emit_shared_binding_cells(&mut builder, entry, spec)?;
@@ -7642,6 +7646,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         builder: &mut ProcedureCfgBuilder,
         entry: ProgramPointId,
         spec: &ProcedureSpec<'tree>,
+        captures_are_bound: bool,
     ) -> Result<(), GoLoweringError> {
         let Some(lexical_parent) = spec.lexical_parent else {
             return Ok(());
@@ -7669,6 +7674,16 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 return Err(GoLoweringError::Invalid(format!(
                     "Go capture destination must be {expected}, allocated {location}"
                 )));
+            }
+            if !captures_are_bound {
+                self.session.record_gap(
+                    builder,
+                    entry,
+                    SemanticGapSubject::MemoryLocation(location),
+                    SemanticCapability::Captures,
+                    SemanticGapKind::Unknown,
+                    "the enclosing Go procedure does not lower this closure's creation",
+                )?;
             }
             if capture.storage == GoCaptureStorage::Value {
                 self.append_effect(
@@ -8378,15 +8393,9 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         builder: &mut ProcedureCfgBuilder,
         declaration: Node<'tree>,
     ) -> Result<(), GoLoweringError> {
-        let payload_type = declaration
-            .child_by_field_name("right")
-            .filter(|receive| {
-                receive.kind() == "unary_expression" && unary_operator_kind(*receive) == Some("<-")
-            })
-            .and_then(|receive| receive.child_by_field_name("operand"))
-            .and_then(|channel| {
-                self.expression_channel_payload_type(channel, declaration.start_byte())
-            });
+        let payload_type = receive_channel(declaration).and_then(|channel| {
+            self.expression_channel_payload_type(channel, declaration.start_byte())
+        });
         self.preindex_local_declaration_bindings(builder, declaration, payload_type)
     }
 
@@ -8886,6 +8895,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     }
                 }
                 "identifier" | "true" | "false" | "nil" | "iota" | "field_identifier" => {}
+                // Not assignable. Its body belongs to another procedure.
+                "func_literal" => {}
                 _ => {
                     let children = named_children(node);
                     for child in children.into_iter().rev() {
@@ -8985,13 +8996,15 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
     ///
     /// Shared by the three statements that write one: simple assignment,
     /// compound assignment, and increment or decrement.
-    fn binding_flow_kind(&self, name: &str, target: ValueId, byte: usize) -> ValueFlowKind {
-        let is_local = self.local_at(name, byte) == Some(target)
-            || self.captured_values.get(name).copied() == Some(target);
+    /// The role of a binding's own value. A malformed parameter list can leave
+    /// a binding that no lexical lookup finds again, so the role comes from the
+    /// value and not from a second lookup at some byte.
+    fn binding_flow_kind(&self, name: &str, value: ValueId) -> ValueFlowKind {
+        let is_parameter = self.parameters.get(name) == Some(&value);
         brokk_bifrost_semantic::analyzer::semantic::lowering::binding_flow_kind(
-            target,
+            value,
             self.receiver,
-            is_local.then_some(target),
+            (!is_parameter).then_some(value),
         )
     }
 
@@ -11774,6 +11787,20 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         )
     }
 
+    fn builtin_source_point(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<ProgramPointId, GoLoweringError> {
+        source_point(
+            &mut self.session,
+            builder,
+            node,
+            Vec::new(),
+            Some(self.structural_node_index),
+        )
+    }
+
     fn lower_non_call_builtin(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -11807,7 +11834,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 } else {
                     None
                 };
-                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                let boundary = self.builtin_source_point(builder, node)?;
                 if let Some((_, values)) = expanded {
                     for source in values {
                         self.append_effect(
@@ -11863,7 +11890,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             || (builtin == GoBuiltinCall::Clear && arguments.len() == 1)
             || (builtin == GoBuiltinCall::Copy && arguments.len() == 2))
         {
-            let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+            let boundary = self.builtin_source_point(builder, node)?;
             let base = self.expression_value(
                 builder,
                 arguments[0],
@@ -11978,16 +12005,27 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         }
 
         if builtin == GoBuiltinCall::Make {
+            let boundary = self.builtin_source_point(builder, node)?;
             self.session
-                .add_allocation(builder, entry, result, AllocationKind::Object)?;
+                .add_allocation(builder, boundary, result, AllocationKind::Object)?;
             self.session.add_gap(
                 builder,
-                entry,
+                boundary,
                 SemanticGapSubject::Value(result),
                 SemanticCapability::Allocations,
                 SemanticGapKind::Unsupported,
                 "Go make allocation kind is not resolved by the intrafile type declarations",
             )?;
+            self.session.add_target_edge(builder, boundary, next)?;
+            self.note_deterministic_evaluation_order(builder, entry, node, &arguments)?;
+            return self.schedule_expressions(
+                builder,
+                entry,
+                &arguments,
+                EdgeTarget::normal(boundary),
+                scope,
+                stack,
+            );
         }
         if matches!(
             builtin,
@@ -12001,7 +12039,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 | GoBuiltinCall::Imag
                 | GoBuiltinCall::Recover
         ) {
-            let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+            let boundary = self.builtin_source_point(builder, node)?;
             if matches!(
                 builtin,
                 GoBuiltinCall::Len | GoBuiltinCall::Cap | GoBuiltinCall::Copy
@@ -12055,8 +12093,17 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 stack,
             );
         }
+        let boundary = self.builtin_source_point(builder, node)?;
+        self.session.add_target_edge(builder, boundary, next)?;
         self.note_deterministic_evaluation_order(builder, entry, node, &arguments)?;
-        self.schedule_expressions(builder, entry, &arguments, next, scope, stack)
+        self.schedule_expressions(
+            builder,
+            entry,
+            &arguments,
+            EdgeTarget::normal(boundary),
+            scope,
+            stack,
+        )
     }
 
     /// Returns whether the read has a lowered source: a binding or a package
@@ -12103,15 +12150,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             return Ok(true);
         }
         self.static_type_copies.push((source, target));
-        let kind = if Some(source) == self.receiver {
-            ValueFlowKind::Receiver
-        } else if self.local_at(name, node.start_byte()) == Some(source)
-            || self.captured_values.get(name).copied() == Some(source)
-        {
-            ValueFlowKind::Local
-        } else {
-            ValueFlowKind::Parameter
-        };
+        let kind = self.binding_flow_kind(name, source);
         if source != target {
             // `point` is the entry selected by the enclosing evaluation and
             // may be wider than this identifier (for example `(value)`). The
@@ -13199,10 +13238,13 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             }
             "labeled_statement" => {
                 let label = required_field(node, "label")?;
-                let statement = named_children(node)
+                let Some(statement) = named_children(node)
                     .into_iter()
                     .find(|child| child.id() != label.id())
-                    .ok_or_else(|| missing_field(node, "statement"))?;
+                else {
+                    // `L: }` labels an empty statement.
+                    return self.schedule_statements(builder, entry, &[], next, scope, stack);
+                };
                 stack.push(Work::Statement {
                     node: statement,
                     entry,
@@ -13680,7 +13722,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
         )?;
         let mut index_gap = None;
         let target = if let Some((name, target)) = binding {
-            let kind = self.binding_flow_kind(name, target, node.end_byte());
+            let kind = self.binding_flow_kind(name, target);
             Some(CompoundAssignmentTarget::Binding {
                 value: target,
                 flow: kind,
@@ -13787,7 +13829,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                         self.expression_type_identity(source_node, node.start_byte())
                             .is_some_and(|source_type| source_type == *target_type)
                     });
-                let kind = self.binding_flow_kind(name, target, node.end_byte());
+                let kind = self.binding_flow_kind(name, target);
                 // A Go variable's static type is fixed by its declaration;
                 // a later assignment converts the value to that type. Only
                 // the declaring `:=` gives the binding its class and origin.
@@ -14041,7 +14083,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                         let newly_declared = node.kind() == "short_var_declaration"
                             && self.local_declaration_value(name, name_node.start_byte())
                                 == Some(target);
-                        let kind = self.binding_flow_kind(name, target, node.end_byte());
+                        let kind = self.binding_flow_kind(name, target);
                         if newly_declared {
                             self.static_type_copies.push((value, target));
                             self.append_binding_assignment(builder, boundary, target, value, kind)?;
@@ -14249,7 +14291,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 (
                     CompoundAssignmentTarget::Binding {
                         value: target,
-                        flow: self.binding_flow_kind(name, target, node.end_byte()),
+                        flow: self.binding_flow_kind(name, target),
                     },
                     go_update_integer_offset(self.prepared.source(), node, source_node),
                 )
@@ -14426,7 +14468,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     SemanticGapKind::Unknown,
                     "Go tuple result is unknown",
                 )?;
-                let kind = self.binding_flow_kind(name, target, node.end_byte());
+                let kind = self.binding_flow_kind(name, target);
                 self.append_converted_binding_assignment(
                     builder,
                     boundary,
@@ -14998,7 +15040,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     {
                         self.value_types.insert(target, identity);
                     }
-                    let kind = self.binding_flow_kind(name, target, node.end_byte());
+                    let kind = self.binding_flow_kind(name, target);
                     self.append_binding_assignment(builder, boundary, target, result, kind)?;
                 }
             }
@@ -15665,9 +15707,72 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
             let body_entry = body
                 .map(|body| self.session.add_node_point(builder, body, Vec::new()))
                 .transpose()?;
+            let communication = clause.child_by_field_name("communication");
+            let left =
+                communication.and_then(|communication| communication.child_by_field_name("left"));
+            let assigns =
+                communication.is_some_and(|communication| direct_child_kind(communication, "="));
+            // `(x) = <-ch` assigns to `x`, but `(x) := <-ch` is not Go.
+            let mut targets = left.map(expression_sequence).unwrap_or_default();
+            if assigns {
+                for target in &mut targets {
+                    *target = transparent_parenthesized_expression(*target);
+                }
+            }
+            // The grammar also accepts a case that is not a channel operation
+            // and a target that Go cannot assign to. Such a case keeps its
+            // body and evaluates its operand, but nothing else is guessed.
+            let operation = communication
+                .and_then(communication_operation_and_channel)
+                .filter(|_| {
+                    targets.len() <= 2
+                        && targets.iter().all(|target| {
+                            is_go_binding_reference_kind(target.kind())
+                                || assigns
+                                    && match target.kind() {
+                                        "selector_expression" | "index_expression" => true,
+                                        "unary_expression" => {
+                                            unary_operator_kind(*target) == Some("*")
+                                        }
+                                        _ => false,
+                                    }
+                        })
+                });
+            // A selected receive evaluates its assignment target after the
+            // receive and before the write. A `:=` target or a plain binding
+            // has nothing to evaluate, so its write stays at the clause.
+            let assigned = left.filter(|_| assigns && operation.is_some());
+            let target_evaluations = assigned
+                .map(|left| self.assignment_target_evaluation_nodes(left))
+                .unwrap_or_default();
+            let write_point = match assigned {
+                Some(left) if !target_evaluations.is_empty() => {
+                    let write_point = self.session.add_node_point(builder, left, Vec::new())?;
+                    let order = self.assignment_target_order_nodes(left);
+                    self.note_deterministic_evaluation_order(builder, write_point, left, &order)?;
+                    self.schedule_expressions(
+                        builder,
+                        clause_entry,
+                        &target_evaluations,
+                        EdgeTarget::normal(write_point),
+                        select_scope,
+                        stack,
+                    )?;
+                    self.add_non_rejoining_exceptional_exit_gap(
+                        builder,
+                        select_scope,
+                        write_point,
+                        SemanticGapSubject::Point,
+                        SemanticGapKind::Unsupported,
+                        "selected receive target evaluation and assignment panics are not lowered",
+                    )?;
+                    write_point
+                }
+                _ => clause_entry,
+            };
             self.session.add_target_edge(
                 builder,
-                clause_entry,
+                write_point,
                 body_entry.map(EdgeTarget::normal).unwrap_or(next),
             )?;
             if let Some(body) = body {
@@ -15679,11 +15784,25 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     label: None,
                 });
             }
-            let Some(communication) = clause.child_by_field_name("communication") else {
+            let Some(communication) = communication else {
                 continue;
             };
-            let (operation, channel) = communication_operation_and_channel(communication)
-                .ok_or_else(|| missing_field(communication, "channel communication"))?;
+            let Some((operation, channel)) = operation else {
+                self.session.add_gap_with_impacts(
+                    builder,
+                    clause_entry,
+                    SemanticGapSubject::Point,
+                    SemanticCapability::NormalControlFlow,
+                    SemanticGapImpacts::for_gap(
+                        SemanticCapability::NormalControlFlow,
+                        SemanticGapSubject::Point,
+                    )
+                    .with(SemanticGapImpact::CallEvaluation),
+                    SemanticGapKind::Unsupported,
+                    "a select case that is not a send or a receive into assignable targets is not lowered",
+                )?;
+                continue;
+            };
             let subject =
                 self.expression_value(builder, channel, self.expression_value_kind(channel))?;
             let payload = if operation == SynchronizationOperation::ChannelSend {
@@ -15713,13 +15832,12 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     payload,
                 },
             )?;
-            if communication.kind() == "receive_statement"
-                && let Some(left) = communication.child_by_field_name("left")
-            {
+            if !targets.is_empty() {
                 let mut rebound_bindings = Vec::new();
-                let targets = expression_sequence(left);
+                let mut writes_memory = false;
                 for target_node in &targets {
                     if !is_go_binding_reference_kind(target_node.kind()) {
+                        writes_memory = true;
                         continue;
                     }
                     let Some(name) = node_text(self.prepared.source(), *target_node) else {
@@ -15734,7 +15852,9 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     } else {
                         self.binding_value(name, communication.start_byte())
                     };
+                    // A name without a local value is package storage.
                     let Some(target) = target else {
+                        writes_memory = true;
                         continue;
                     };
                     // The selected receive has no exact payload relation yet,
@@ -15747,10 +15867,10 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                         *target_node,
                         SemanticValueKind::Temporary,
                     )?;
-                    let kind = self.binding_flow_kind(name, target, communication.end_byte());
+                    let kind = self.binding_flow_kind(name, target);
                     self.append_converted_binding_assignment(
                         builder,
-                        clause_entry,
+                        write_point,
                         *target_node,
                         opaque_source,
                         target,
@@ -15758,13 +15878,8 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     )?;
                     rebound_bindings.push(target);
                 }
-                if rebound_bindings.is_empty() {
-                    let impacts = if targets.iter().any(|target| {
-                        matches!(
-                            transparent_parenthesized_expression(*target).kind(),
-                            "selector_expression" | "index_expression" | "unary_expression"
-                        )
-                    }) {
+                if writes_memory || rebound_bindings.is_empty() {
+                    let impacts = if writes_memory {
                         SemanticGapImpacts::single(SemanticGapImpact::ValueFlow)
                             .with(SemanticGapImpact::HeapWrite)
                             .with(SemanticGapImpact::Aliasing)
@@ -15776,24 +15891,23 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                     };
                     self.session.add_gap_with_impacts(
                         builder,
-                        clause_entry,
+                        write_point,
                         SemanticGapSubject::Point,
                         SemanticCapability::Assignments,
                         impacts,
                         SemanticGapKind::Unsupported,
                         "selected receive assignment values are not yet related to their exact target bindings",
                     )?;
-                } else {
-                    for target in rebound_bindings {
-                        self.session.record_gap(
-                            builder,
-                            clause_entry,
-                            SemanticGapSubject::Value(target),
-                            SemanticCapability::Assignments,
-                            SemanticGapKind::Unsupported,
-                            "selected receive assignment value is not yet related to its exact payload",
-                        )?;
-                    }
+                }
+                for target in rebound_bindings {
+                    self.session.record_gap(
+                        builder,
+                        write_point,
+                        SemanticGapSubject::Value(target),
+                        SemanticCapability::Assignments,
+                        SemanticGapKind::Unsupported,
+                        "selected receive assignment value is not yet related to its exact payload",
+                    )?;
                 }
             }
             if operation == SynchronizationOperation::ChannelSend {
@@ -16459,7 +16573,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                         let Some(target) = target else {
                             continue;
                         };
-                        let kind = self.binding_flow_kind(name, target, body.start_byte());
+                        let kind = self.binding_flow_kind(name, target);
                         if declares {
                             self.append_binding_assignment(
                                 builder,
@@ -16800,16 +16914,19 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 Ok(())
             }
             "call_expression" if self.is_builtin_new_call(node) => {
+                let boundary = self.builtin_source_point(builder, node)?;
                 self.session
-                    .add_allocation(builder, entry, result, AllocationKind::Object)?;
-                self.session.add_target_edge(builder, entry, next)
+                    .add_allocation(builder, boundary, result, AllocationKind::Object)?;
+                self.session
+                    .add_target_edge(builder, entry, EdgeTarget::normal(boundary))?;
+                self.session.add_target_edge(builder, boundary, next)
             }
             "call_expression"
                 if self.builtin_call_kind(node) == Some(GoBuiltinCall::New)
                     && all_call_arguments(node).len() == 1 =>
             {
                 let argument = go_call_argument_value_node(all_call_arguments(node)[0]);
-                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                let boundary = self.builtin_source_point(builder, node)?;
                 self.session
                     .add_allocation(builder, boundary, result, AllocationKind::Object)?;
                 self.session.add_gap_with_impacts(
@@ -16834,7 +16951,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 let kind = self
                     .builtin_make_allocation_kind(node)
                     .expect("guard proves a structured builtin make allocation");
-                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                let boundary = self.builtin_source_point(builder, node)?;
                 if kind == AllocationKind::Slice {
                     self.value_storage_kinds
                         .insert(result, GoStorageKind::Slice);
@@ -16884,7 +17001,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 let argument = self
                     .builtin_panic_argument(node)
                     .expect("guard already matched a builtin panic argument");
-                let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+                let terminal = self.builtin_source_point(builder, node)?;
                 let source =
                     self.expression_value(builder, argument, self.expression_value_kind(argument))?;
                 let value = self.value(builder, terminal, SemanticValueKind::Exception)?;
@@ -16916,7 +17033,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 let argument = self
                     .builtin_close_argument(node)
                     .expect("guard already matched a builtin close argument");
-                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                let boundary = self.builtin_source_point(builder, node)?;
                 let subject =
                     self.expression_value(builder, argument, self.expression_value_kind(argument))?;
                 self.append_effect(
@@ -16949,7 +17066,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 let (destination_node, source_node, count) = self
                     .exact_builtin_copy(node)
                     .expect("guard proves an exact builtin copy");
-                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                let boundary = self.builtin_source_point(builder, node)?;
                 let destination = self.expression_value(
                     builder,
                     destination_node,
@@ -17037,7 +17154,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 )
             }
             "call_expression" if self.exact_append_backing(node).is_some() => {
-                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                let boundary = self.builtin_source_point(builder, node)?;
                 let backing = self
                     .exact_append_backing(node)
                     .expect("guard proves an exact append backing outcome");
@@ -17128,7 +17245,7 @@ impl<'tree, 'facts, 'targets, 'imports, 'procedure>
                 )
             }
             "call_expression" if self.builtin_append_source(node).is_some() => {
-                let boundary = self.session.add_node_point(builder, node, Vec::new())?;
+                let boundary = self.builtin_source_point(builder, node)?;
                 let source_node = self
                     .builtin_append_source(node)
                     .expect("guard proves a builtin append source");
@@ -21498,6 +21615,16 @@ fn runtime_expression_children(node: Node<'_>) -> Vec<Node<'_>> {
         .collect()
 }
 
+/// The channel operand of a select case's possibly parenthesized receive.
+fn receive_channel(node: Node<'_>) -> Option<Node<'_>> {
+    node.child_by_field_name("right")
+        .map(transparent_parenthesized_expression)
+        .filter(|receive| {
+            receive.kind() == "unary_expression" && unary_operator_kind(*receive) == Some("<-")
+        })
+        .and_then(|receive| receive.child_by_field_name("operand"))
+}
+
 fn communication_evaluations(node: Node<'_>) -> Vec<Node<'_>> {
     match node.kind() {
         "send_statement" => {
@@ -21505,13 +21632,10 @@ fn communication_evaluations(node: Node<'_>) -> Vec<Node<'_>> {
             result.extend(children_by_field_name(node, "value"));
             result
         }
-        "receive_statement" => node
-            .child_by_field_name("right")
-            .and_then(|receive| {
-                (receive.kind() == "unary_expression" && unary_operator_kind(receive) == Some("<-"))
-                    .then(|| receive.child_by_field_name("operand"))
-                    .flatten()
-            })
+        // The grammar accepts a case that is not a receive. Its expression is
+        // still evaluated, but nothing synchronizes.
+        "receive_statement" => receive_channel(node)
+            .or_else(|| node.child_by_field_name("right"))
             .into_iter()
             .collect(),
         _ => Vec::new(),
@@ -21525,13 +21649,9 @@ fn communication_operation_and_channel(
         "send_statement" => node
             .child_by_field_name("channel")
             .map(|channel| (SynchronizationOperation::ChannelSend, channel)),
-        "receive_statement" => node
-            .child_by_field_name("right")
-            .filter(|receive| {
-                receive.kind() == "unary_expression" && unary_operator_kind(*receive) == Some("<-")
-            })
-            .and_then(|receive| receive.child_by_field_name("operand"))
-            .map(|channel| (SynchronizationOperation::ChannelReceive, channel)),
+        "receive_statement" => {
+            receive_channel(node).map(|channel| (SynchronizationOperation::ChannelReceive, channel))
+        }
         _ => None,
     }
 }
@@ -22164,9 +22284,9 @@ fn go_local_scope(declaration: Node<'_>) -> Option<(usize, usize)> {
                 }),
             _ => false,
         };
-        let owns_case_clause_scope =
-            node.kind() == "statement_list" && node.parent().is_some_and(is_clause);
-        if owns_header_declaration || owns_case_clause_scope || node.kind() == "block" {
+        // A clause is one implicit block: a select receive header and the
+        // clause body share it, so a body `:=` can reuse the header's names.
+        if owns_header_declaration || is_clause(node) || node.kind() == "block" {
             return Some((node.start_byte(), node.end_byte()));
         }
         child = node;
@@ -22400,6 +22520,310 @@ mod tests {
             panic!("Go fixture lowering must complete");
         };
         value
+    }
+
+    fn attested_points_for_source(
+        procedure: &ProcedureSemanticsParts,
+        source: &str,
+        site: &str,
+    ) -> Vec<ProgramPointId> {
+        let mappings = procedure
+            .source_mappings
+            .iter()
+            .filter(|mapping| {
+                mapping.kind == SourceMappingKind::Exact
+                    && mapping.ast_identity.is_some()
+                    && source_text(source, mapping.locator.anchor().span()) == site
+            })
+            .collect::<Vec<_>>();
+        let [mapping] = mappings.as_slice() else {
+            panic!("{site} must have one exact structural source mapping: {mappings:#?}");
+        };
+        let identity = mapping.ast_identity.expect("filtered exact identity");
+        let aliases = procedure
+            .program_point_sources
+            .iter()
+            .filter(|site| {
+                procedure.source_mappings[site.source.index()].ast_identity == Some(identity)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            aliases.is_empty(),
+            "{site} must not add alias point associations: {aliases:#?}"
+        );
+        let mut points = procedure
+            .points
+            .iter()
+            .filter(|point| {
+                point.source == mapping.id
+                    && procedure.source_mappings[point.source.index()].ast_identity
+                        == Some(identity)
+            })
+            .map(|point| point.id)
+            .collect::<Vec<_>>();
+        points.sort_unstable();
+        points.dedup();
+        points
+    }
+
+    fn assert_single_attested_point(
+        procedure: &ProcedureSemanticsParts,
+        source: &str,
+        site: &str,
+    ) -> ProgramPointId {
+        let points = attested_points_for_source(procedure, source, site);
+        let [point] = points.as_slice() else {
+            panic!("{site} must select exactly one execution point, got {points:?}");
+        };
+        *point
+    }
+
+    fn calls_at_source<'a>(
+        procedure: &'a ProcedureSemanticsParts,
+        source: &str,
+        site: &str,
+    ) -> Vec<&'a SemanticCallSite> {
+        procedure
+            .call_sites
+            .iter()
+            .filter(|call| {
+                source_text(
+                    source,
+                    procedure.source_mappings[call.source.index()]
+                        .locator
+                        .anchor()
+                        .span(),
+                ) == site
+            })
+            .collect()
+    }
+
+    #[test]
+    #[hardwon("#22431: inline Go builtins had no exact structural execution-point attestation")]
+    fn builtin_categories_have_unique_structural_execution_points() {
+        const SOURCE: &str = r#"package p
+
+type Missing struct{}
+
+func run(src []int, extra []int, ch chan int, m map[string]int) {
+    retainedSource := make([]int, 1, 2)
+    retained := append(retainedSource, 1)
+    replacedSource := make([]int, 1, 1)
+    replaced := append(replacedSource, 2)
+    general := append(src, extra...)
+    resolved := make([]int, 2)
+    unresolved := make(Missing)
+    typed := new(int)
+    initialized := new(1)
+    length := len(src)
+    capacity := cap(src)
+    exactDestination := make([]int, 2, 2)
+    exactSource := []int{3, 4}
+    copiedExact := copy(exactDestination, exactSource)
+    copiedGeneral := copy(src, extra)
+    minimum := min(1, 2)
+    maximum := max(1, 2)
+    complexValue := complex(1, 2)
+    realPart := real(complexValue)
+    imaginaryPart := imag(complexValue)
+    recovered := recover()
+    delete(m, "x")
+    clear(m)
+    close(ch)
+    print(length)
+    println(capacity)
+    _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _ = retained, replaced, general, resolved, unresolved, typed, initialized, copiedExact, copiedGeneral, minimum, maximum, realPart, imaginaryPart, recovered, exactDestination, exactSource, complexValue, length, capacity
+}
+
+func panics() {
+    panic("stop")
+}
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let procedure = named_procedure(&procedures, "run");
+        let sites = [
+            "append(retainedSource, 1)",
+            "append(replacedSource, 2)",
+            "append(src, extra...)",
+            "make([]int, 1, 2)",
+            "make([]int, 1, 1)",
+            "make([]int, 2)",
+            "make([]int, 2, 2)",
+            "make(Missing)",
+            "new(int)",
+            "new(1)",
+            "len(src)",
+            "cap(src)",
+            "copy(exactDestination, exactSource)",
+            "copy(src, extra)",
+            "min(1, 2)",
+            "max(1, 2)",
+            "complex(1, 2)",
+            "real(complexValue)",
+            "imag(complexValue)",
+            "recover()",
+            "delete(m, \"x\")",
+            "clear(m)",
+            "close(ch)",
+            "print(length)",
+            "println(capacity)",
+        ];
+        for site in sites {
+            assert_single_attested_point(procedure, SOURCE, site);
+        }
+        assert!(
+            procedure.call_sites.is_empty(),
+            "all run operations must stay inline lowered: {:#?}",
+            procedure.call_sites
+        );
+        assert_single_attested_point(
+            named_procedure(&procedures, "panics"),
+            SOURCE,
+            "panic(\"stop\")",
+        );
+    }
+
+    #[test]
+    #[hardwon("#22431: builtin terminals aliased inherited predecessor points")]
+    fn builtin_boundaries_are_distinct_from_predecessors() {
+        const SOURCE: &str = r#"package p
+
+type Missing struct{}
+
+func run() {
+    typed := new(int)
+    unresolved := make(Missing)
+    print(unresolved)
+    println(typed)
+}
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let procedure = named_procedure(&procedures, "run");
+        let points = [
+            "new(int)",
+            "make(Missing)",
+            "print(unresolved)",
+            "println(typed)",
+        ]
+        .map(|site| assert_single_attested_point(procedure, SOURCE, site));
+        let unique = points.into_iter().collect::<HashSet<_>>();
+        assert_eq!(unique.len(), points.len(), "boundary points: {points:?}");
+        for point in &points[..2] {
+            assert!(
+                procedure.points[point.index()]
+                    .events
+                    .iter()
+                    .any(|event| { matches!(event.effect, SemanticEffect::Allocation { .. }) }),
+                "allocation must occur at its own builtin boundary: {:#?}",
+                procedure.points[point.index()]
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22431: builtin attestation must preserve user-declared shadowing")]
+    fn shadowed_append_remains_an_attested_ordinary_call() {
+        const SOURCE: &str = r#"package p
+
+func append(values []int, value int) []int { return values }
+
+func run(values []int) {
+    result := append(values, 1)
+    _ = result
+}
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let procedure = named_procedure(&procedures, "run");
+        let calls = calls_at_source(procedure, SOURCE, "append(values, 1)");
+        let [call] = calls.as_slice() else {
+            panic!("shadowed append must emit one ordinary call: {calls:#?}");
+        };
+        assert_eq!(call.invocation_mode, CallInvocationMode::Ordinary);
+        assert_eq!(call.execution_timing, ExecutionTiming::SameEvaluation);
+        assert_eq!(
+            assert_single_attested_point(procedure, SOURCE, "append(values, 1)"),
+            call.point
+        );
+        assert!(
+            !procedure
+                .go_predeclared_builtin_assumptions
+                .contains(&GoBuiltinCall::Append),
+            "a declared function must not record a predeclared append assumption"
+        );
+    }
+
+    #[test]
+    #[hardwon("#22431: the new(T) execution boundary disconnected its inherited entry")]
+    fn new_type_boundary_preserves_cfg_reachability() {
+        const SOURCE: &str = r#"package p
+
+type Record struct{}
+
+func use(value *Record) {}
+
+func run() {
+    p := new(Record)
+    use(p)
+}
+"#;
+        let procedures = lower_fixture(SOURCE);
+        let procedure = named_procedure(&procedures, "run");
+        let entry = procedure
+            .points
+            .iter()
+            .find(|point| {
+                point
+                    .events
+                    .iter()
+                    .any(|event| matches!(event.effect, SemanticEffect::Entry))
+            })
+            .map(|point| point.id)
+            .expect("procedure entry");
+        let normal_exit = procedure
+            .points
+            .iter()
+            .find(|point| {
+                point
+                    .events
+                    .iter()
+                    .any(|event| matches!(event.effect, SemanticEffect::NormalExit))
+            })
+            .map(|point| point.id)
+            .expect("procedure normal exit");
+        let boundary = assert_single_attested_point(procedure, SOURCE, "new(Record)");
+        let calls = calls_at_source(procedure, SOURCE, "use(p)");
+        let [call] = calls.as_slice() else {
+            panic!("the following statement must remain an ordinary call: {calls:#?}");
+        };
+        let reachable = |start| {
+            let mut reached = HashSet::default();
+            let mut frontier = vec![start];
+            while let Some(point) = frontier.pop() {
+                if !reached.insert(point) {
+                    continue;
+                }
+                frontier.extend(
+                    procedure
+                        .control_edges
+                        .iter()
+                        .filter(|edge| edge.source_point == point)
+                        .map(|edge| edge.target_point),
+                );
+            }
+            reached
+        };
+        let from_entry = reachable(entry);
+        assert!(from_entry.contains(&boundary), "entry must reach new(T)");
+        assert!(from_entry.contains(&call.point), "entry must reach use(p)");
+        let from_boundary = reachable(boundary);
+        assert!(
+            from_boundary.contains(&call.point),
+            "new(T) must reach use(p)"
+        );
+        assert!(
+            from_boundary.contains(&normal_exit),
+            "new(T) must retain a path to the normal exit"
+        );
     }
 
     #[test]

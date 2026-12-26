@@ -188,6 +188,37 @@ mod canonical_source_tests {
     }
 
     #[test]
+    fn missing_relative_load_records_absent_candidate() {
+        use brokk_bifrost_analysis::analyzer::capture_query_reads;
+        use brokk_bifrost_ruby::graph::resolver::RubySemanticIndex;
+
+        let fixture = InlineTestProject::with_language(Language::Ruby)
+            .file("main.rb", "require_relative 'missing.rb'\n")
+            .build();
+        let analyzer = RubyAnalyzer::new(fixture.certified_project_dyn());
+        let main = fixture.file("main.rb");
+        let (_, reads) = capture_query_reads(&analyzer, || {
+            crate::analyzer::usages::ruby_graph::with_ruby_graph_source(&analyzer, |graph| {
+                let semantic = RubySemanticIndex::build_for_lookup(graph, &analyzer);
+                assert!(
+                    semantic
+                        .visible_files_from(&main)
+                        .unwrap()
+                        .files
+                        .contains(&main)
+                );
+            });
+        });
+        assert!(
+            reads
+                .keys()
+                .contains(&ReadKey::path_absent(Language::Ruby, "missing.rb")),
+            "missing absent-path dependency: {:?}",
+            reads.keys()
+        );
+    }
+
+    #[test]
     fn require_probe_records_dirty_target_oid() {
         use brokk_bifrost_analysis::analyzer::capture_query_reads;
 
@@ -276,12 +307,7 @@ mod canonical_source_tests {
                 .contains_key("Outer$First")
         );
         file.write(source_b).unwrap();
-        let dirty = analyzer.clone_with_project(fixture.certified_project_dyn());
-        // Ordinary primary preparation establishes the edited source authority.
-        dirty
-            .inner
-            .prepare_canonical_source_facts(&file, source_b.to_owned())
-            .unwrap();
+        let dirty = analyzer.update(&std::collections::BTreeSet::from([file.clone()]));
         let loads = dirty.source_facts(&file).unwrap().loads;
         assert_eq!(
             loads[0].autoload_constant.as_deref().unwrap(),
@@ -297,7 +323,7 @@ mod canonical_source_tests {
                 .contains_key("Outer$First")
         );
         file.write(source_a).unwrap();
-        let again = analyzer.clone_with_project(fixture.certified_project_dyn());
+        let again = dirty.update(&std::collections::BTreeSet::from([file.clone()]));
         assert_eq!(
             again.source_facts(&file).unwrap().loads[0]
                 .autoload_constant

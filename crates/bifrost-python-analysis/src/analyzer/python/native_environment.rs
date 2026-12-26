@@ -200,8 +200,24 @@ pub fn python_environment_root(
                 .configuration_source(path)
                 .map(std::borrow::Cow::Borrowed))
         }
-        // PR 2 of #21881 owns parsed declarations, overlay anchors, refused or
-        // escaping manifests, and setup.cfg; this path covers retained bytes.
+        // Selected unavailable evidence (a refused, non-regular or
+        // indeterminate manifest or marker) joins undecodable retained bytes
+        // here, so it never reads as absent. Parsed declarations and overlay
+        // anchors are withheld by PR 2b of #21881, and `setup.cfg` belongs to
+        // #22070; this path covers the selected store inputs only.
+        fn marker_presence(
+            &self,
+            path: &Path,
+        ) -> brokk_bifrost_python::declarations::PythonMarkerPresence {
+            use brokk_bifrost_python::declarations::PythonMarkerPresence;
+            if self.0.unavailable_configuration.contains(path) {
+                PythonMarkerPresence::Unavailable
+            } else if self.0.contains(path) {
+                PythonMarkerPresence::Present
+            } else {
+                PythonMarkerPresence::Absent
+            }
+        }
         fn configuration_source_status(
             &self,
             path: &Path,
@@ -239,6 +255,8 @@ pub fn python_environment_root(
                         SourceCause::InvalidToml => Cause::InvalidToml,
                         SourceCause::InvalidTomlShape => Cause::InvalidTomlShape,
                         SourceCause::InvalidSetupSyntax => Cause::InvalidSetupSyntax,
+                        SourceCause::DynamicSetupArguments => Cause::DynamicSetupArguments,
+                        SourceCause::UnsupportedPackagingShape => Cause::UnsupportedPackagingShape,
                     },
                 },
             },
@@ -325,11 +343,17 @@ mod issue_21881_tests {
 
         let project = fixture.project_dyn();
         let targets = ["good/src/x.py", "good/src/y.py", "bad/src/x.py"].map(|path| {
-            brokk_bifrost_python::declarations::module_code_unit(
-                project.as_ref(),
-                &fixture.file(path),
-            )
-            .unwrap()
+            let file = fixture.file(path);
+            if path.starts_with("bad/") {
+                brokk_bifrost_python::declarations::module_code_unit_from_components(
+                    &file,
+                    &["x".to_owned()],
+                )
+                .unwrap()
+            } else {
+                brokk_bifrost_python::declarations::module_code_unit(project.as_ref(), &file)
+                    .unwrap()
+            }
         });
         let reverse = environment
             .confirm_usages(project.as_ref(), revision, &targets)
@@ -449,6 +473,79 @@ mod issue_21881_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22070: a dynamic setup.py leaves placement unknown while setuptools roots stay placed"
+    )]
+    fn dynamic_setup_py_is_unknown_and_siblings_stay_isolated() {
+        let probe = |module: &str, call: &str| format!("import {module}\n{module}.{call}()\n");
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file(
+                "dyn/setup.py",
+                "from setuptools import setup\nsetup(**options)\n",
+            )
+            .file("dyn/src/x.py", "def xcall(): pass\n")
+            .file("dyn/src/probe.py", "import x\nx.xcall()\n")
+            .file(
+                "static/pyproject.toml",
+                "[tool.setuptools]\npackage-dir = { '' = 'src' }\n[tool.setuptools.packages.find]\nwhere = ['src']\n",
+            )
+            .file("static/src/pkg/__init__.py", "")
+            .file("static/src/pkg/mod.py", "def pcall(): pass\n")
+            .file("static/src/probe.py", probe("pkg.mod", "pcall"))
+            .build();
+        let profile = PythonSummaryProfile {
+            authority: PythonSummaryAuthority::Workspace,
+            observation: PythonSummaryObservation::Runtime,
+            roots: vec![],
+            ordered: false,
+            target_digest: [0; 32],
+            python_version: None,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let environment = PythonNativeEnvironment::open(
+            &directory.path().join("test.db"),
+            fixture.root(),
+            profile,
+        )
+        .unwrap();
+        let revision = environment.publish_project(fixture.project_dyn()).unwrap();
+        let receipt = environment
+            .reconcile(revision, &CancellationToken::default())
+            .unwrap();
+        assert!(receipt.failed.is_empty(), "{receipt:?}");
+        let rendered = environment.render(revision).unwrap();
+        assert!(rendered.contains("python_manifest_unknown"), "{rendered}");
+        assert!(
+            rendered.contains("pkg.mod | module | selected"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("x | module | selected"), "{rendered}");
+        let output = environment
+            .route_probe(fixture.project_dyn().as_ref(), revision)
+            .unwrap();
+        for (file, source, name, complete) in [
+            ("dyn/src/probe.py", "import x\nx.xcall()\n", "xcall", false),
+            (
+                "static/src/probe.py",
+                "import pkg.mod\npkg.mod.pcall()\n",
+                "pcall",
+                true,
+            ),
+        ] {
+            let start = source.rfind(name).unwrap();
+            let locator = format!("{file}:{start}..{} ", start + name.len());
+            let answer = output
+                .lines()
+                .find(|line| line.starts_with(&locator))
+                .expect(&output);
+            assert!(
+                answer.contains(&format!("complete={complete}")),
+                "{answer}\n{output}"
+            );
+        }
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon("#21881: all unplaced Python files remain incomplete")]
     fn all_unknown_roots_do_not_report_corruption() {
         let fixture = InlineTestProject::with_language(Language::Python)
@@ -508,9 +605,9 @@ mod issue_21881_tests {
             .reconcile(revision, &CancellationToken::default())
             .unwrap();
         assert_eq!(warm.unchanged, 1, "{warm:?}");
-        let target = brokk_bifrost_python::declarations::module_code_unit(
-            project.as_ref(),
+        let target = brokk_bifrost_python::declarations::module_code_unit_from_components(
             &fixture.file("src/x.py"),
+            &["x".to_owned()],
         )
         .unwrap();
         let result = environment
@@ -699,7 +796,7 @@ mod issue_21881_tests {
         ] {
             assert_eq!(
                 parse_python_packaging_roots(Path::new("setup.py"), source),
-                Err(PythonImportRootUnknownCause::Unavailable)
+                Err(PythonImportRootUnknownCause::InvalidSetupSyntax)
             );
         }
         assert_eq!(
@@ -1020,6 +1117,464 @@ mod issue_21881_tests {
                 .obligations
                 .iter()
                 .any(|item| item == "python_manifest_unknown:bad/src/bridge.py")
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod issue_21881_unavailable_manifest_tests {
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::analyzer::store::python_unit_summaries::{
+        PythonSummaryAuthority, PythonSummaryObservation,
+    };
+    use brokk_bifrost_analysis::analyzer::store::{
+        UnavailableConfigurationCause, UnavailableConfigurationInput,
+    };
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer;
+    use brokk_bifrost_core::analyzer::project::AsProject;
+
+    const VALID: &str = "[tool.setuptools.packages.find]\nwhere=['src']\n";
+
+    fn profile() -> PythonSummaryProfile {
+        PythonSummaryProfile {
+            authority: PythonSummaryAuthority::Workspace,
+            observation: PythonSummaryObservation::Runtime,
+            roots: vec![],
+            ordered: false,
+            target_digest: [0; 32],
+            python_version: None,
+        }
+    }
+
+    fn gap(path: &str, cause: UnavailableConfigurationCause) -> UnavailableConfigurationInput {
+        UnavailableConfigurationInput {
+            rel_path: path.to_owned(),
+            cause,
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: refused and non-regular nested manifests were captured as absent"
+    )]
+    fn capture_records_refused_and_non_regular_manifests_without_aborting() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("outside.toml"), VALID).unwrap();
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("pyproject.toml", "[project]\nname = 'root'\n")
+            .file("healthy/pyproject.toml", VALID)
+            .file("healthy/src/a.py", "def a(): pass\n")
+            .file("pkg/b.py", "def b(): pass\n")
+            .file("other/c.py", "def c(): pass\n")
+            .build();
+        std::os::unix::fs::symlink(
+            outside.path().join("outside.toml"),
+            fixture.root().join("pkg/pyproject.toml"),
+        )
+        .unwrap();
+        std::fs::create_dir(fixture.root().join("other/setup.py")).unwrap();
+        let project = fixture.certified_project_dyn();
+        let adapter = PythonAdapter::default()
+            .for_project(project.clone())
+            .expect("project adapter");
+        let capture = TreeSitterAnalyzer::<PythonAdapter>::workspace_configuration_inputs(
+            project.as_ref(),
+            &adapter,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            capture.unavailable,
+            [
+                gap("other/setup.py", UnavailableConfigurationCause::NonRegular),
+                gap("pkg/pyproject.toml", UnavailableConfigurationCause::Refused),
+            ]
+        );
+        let captured: Vec<_> = capture
+            .inputs
+            .iter()
+            .map(|input| input.relative_path().to_owned())
+            .collect();
+        assert!(
+            captured.contains(&"pyproject.toml".to_owned()),
+            "{captured:?}"
+        );
+        assert!(
+            captured.contains(&"healthy/pyproject.toml".to_owned()),
+            "{captured:?}"
+        );
+        assert!(
+            capture
+                .unavailable
+                .iter()
+                .all(|gap| !captured.contains(&gap.rel_path)),
+            "an unavailable path is never also a captured input: {captured:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: an escaping nested manifest left the files below it complete in the store summary"
+    )]
+    fn refused_then_valid_then_absent_manifest_follows_each_revision_and_reopen() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_manifest = outside.path().join("outside.toml");
+        std::fs::write(&outside_manifest, VALID).unwrap();
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("pyproject.toml", "[project]\nname = 'root'\n")
+            .file("healthy/pyproject.toml", VALID)
+            .file("healthy/src/a.py", "def a(): pass\n")
+            .file("pkg/src/b.py", "def b(): pass\n")
+            .build();
+        let manifest = fixture.root().join("pkg/pyproject.toml");
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("test.db");
+        let environment = PythonNativeEnvironment::open(&db, fixture.root(), profile()).unwrap();
+        let render = |environment: &PythonNativeEnvironment| {
+            let revision = environment
+                .publish_project(fixture.certified_project_dyn())
+                .unwrap();
+            let receipt = environment
+                .reconcile(revision, &CancellationToken::default())
+                .unwrap();
+            assert!(receipt.failed.is_empty(), "{receipt:?}");
+            (revision, environment.render(revision).unwrap())
+        };
+
+        let (_, baseline) = render(&environment);
+        assert!(!baseline.contains("python_manifest_unknown"), "{baseline}");
+
+        std::os::unix::fs::symlink(&outside_manifest, &manifest).unwrap();
+        let (refused_revision, refused) = render(&environment);
+        assert!(
+            refused.contains("python_manifest_unknown | pkg/src/b.py"),
+            "{refused}"
+        );
+        assert!(
+            !refused.contains("python_manifest_unknown | healthy/src/a.py"),
+            "a healthy sibling subtree keeps running: {refused}"
+        );
+
+        // Reopening the store at the same revision keeps the recorded gap.
+        drop(environment);
+        let reopened = PythonNativeEnvironment::open(&db, fixture.root(), profile()).unwrap();
+        let receipt = reopened
+            .reconcile(refused_revision, &CancellationToken::default())
+            .unwrap();
+        assert!(receipt.failed.is_empty(), "{receipt:?}");
+        assert_eq!(reopened.render(refused_revision).unwrap(), refused);
+
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::write(&manifest, VALID).unwrap();
+        let (_, valid) = render(&reopened);
+        assert!(!valid.contains("python_manifest_unknown"), "{valid}");
+
+        std::fs::remove_file(&manifest).unwrap();
+        let (_, absent) = render(&reopened);
+        assert!(!absent.contains("python_manifest_unknown"), "{absent}");
+
+        // A directory in the manifest's place is a gap as well.
+        std::fs::create_dir(fixture.root().join("pkg/setup.py")).unwrap();
+        let (_, directory_gap) = render(&reopened);
+        assert!(
+            directory_gap.contains("python_manifest_unknown | pkg/src/b.py"),
+            "{directory_gap}"
+        );
+    }
+
+    /// A selected view whose lookup of one path cannot decide between file,
+    /// directory and absence, as an aliased spelling does.
+    struct IndeterminateLookup {
+        inner: brokk_bifrost_core::analyzer::project::FilesystemProject,
+        path: &'static str,
+        project_reads: brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot,
+    }
+    impl brokk_bifrost_core::analyzer::project::Project for IndeterminateLookup {
+        fn project_read_slot(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot> {
+            Some(&self.project_reads)
+        }
+        fn install_read_recorder(
+            &self,
+            capability: brokk_bifrost_core::analyzer::project_reads::ReadCapability,
+        ) -> bool {
+            self.inner.install_read_recorder(capability.clone());
+            self.project_reads.install(capability);
+            true
+        }
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+            self.project_reads
+                .languages(self.as_project(), || self.inner.analyzer_languages())
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            let _project_read = self.project_reads.inventory(self.as_project());
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            let _project_read = brokk_bifrost_core::analyzer::project_reads::listing_read(self);
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+            let _project_read = self.project_reads.path(self.as_project(), rel_path);
+            self.inner.file_by_rel_path(rel_path)
+        }
+        fn lookup_literal(
+            &self,
+            rel_path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            let _project_read = self.project_reads.path(self.as_project(), rel_path);
+            if rel_path == Path::new(self.path) {
+                return (
+                    None,
+                    brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Indeterminate,
+                );
+            }
+            self.inner.lookup_literal(rel_path)
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: a manifest whose path lookup is indeterminate was captured as absent"
+    )]
+    fn an_indeterminate_manifest_lookup_is_recorded_and_isolated_to_its_subtree() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("healthy/pyproject.toml", VALID)
+            .file("healthy/src/a.py", "def a(): pass\n")
+            .file("pkg/src/b.py", "def b(): pass\n")
+            .build();
+        let project: Arc<dyn Project> = Arc::new(IndeterminateLookup {
+            inner: brokk_bifrost_core::analyzer::project::FilesystemProject::new(fixture.root())
+                .unwrap(),
+            path: "pkg/pyproject.toml",
+            project_reads: brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot::default(),
+        });
+        let adapter = PythonAdapter::default()
+            .for_project(project.clone())
+            .expect("project adapter");
+        let capture = TreeSitterAnalyzer::<PythonAdapter>::workspace_configuration_inputs(
+            project.as_ref(),
+            &adapter,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            capture.unavailable,
+            [gap(
+                "pkg/pyproject.toml",
+                UnavailableConfigurationCause::Indeterminate
+            )]
+        );
+        assert!(
+            capture
+                .inputs
+                .iter()
+                .any(|input| input.relative_path() == "healthy/pyproject.toml"),
+            "the healthy sibling manifest is still captured"
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let environment = PythonNativeEnvironment::open(
+            &directory.path().join("test.db"),
+            fixture.root(),
+            profile(),
+        )
+        .unwrap();
+        let revision = environment.publish_project(project).unwrap();
+        let receipt = environment
+            .reconcile(revision, &CancellationToken::default())
+            .unwrap();
+        assert!(receipt.failed.is_empty(), "{receipt:?}");
+        let rendered = environment.render(revision).unwrap();
+        assert!(
+            rendered.contains("python_manifest_unknown | pkg/src/b.py"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("python_manifest_unknown | healthy/src/a.py"),
+            "{rendered}"
+        );
+    }
+    fn open_unavailable_rows(db: &Path) -> Vec<(String, String)> {
+        rusqlite::Connection::open(db)
+            .unwrap()
+            .prepare(
+                "SELECT rel_path, cause FROM workspace_unavailable_configuration_inputs
+                 WHERE valid_until IS NULL ORDER BY rel_path",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, rusqlite::Error>>()
+            .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: a literal Unix backslash was folded into a slash in an unavailable manifest path"
+    )]
+    // This drives the standalone `PythonNativeEnvironment`, which keys unavailable
+    // paths by their literal spelling. A workspace publisher folds a Unix
+    // backslash to `/` in its stored keys; that collision is tracked in #22411.
+    fn a_refused_manifest_under_a_backslash_directory_does_not_poison_the_slash_directory() {
+        let outside = tempfile::tempdir().unwrap();
+        let outside_manifest = outside.path().join("outside.toml");
+        std::fs::write(&outside_manifest, VALID).unwrap();
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("a/b/mod.py", "def slash(): pass\n")
+            .file("a\\b/mod.py", "def backslash(): pass\n")
+            .build();
+        std::os::unix::fs::symlink(
+            &outside_manifest,
+            fixture.root().join("a\\b").join("pyproject.toml"),
+        )
+        .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("test.db");
+        let environment = PythonNativeEnvironment::open(&db, fixture.root(), profile()).unwrap();
+        let revision = environment
+            .publish_project(fixture.certified_project_dyn())
+            .unwrap();
+        let receipt = environment
+            .reconcile(revision, &CancellationToken::default())
+            .unwrap();
+        assert!(receipt.failed.is_empty(), "{receipt:?}");
+        assert_eq!(
+            open_unavailable_rows(&db),
+            [("a\\b/pyproject.toml".to_owned(), "refused".to_owned())],
+            "the literal spelling is stored"
+        );
+        let rendered = environment.render(revision).unwrap();
+        assert!(
+            rendered.contains("python_manifest_unknown | a\\b/mod.py"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("python_manifest_unknown | a/b/mod.py"),
+            "the distinct slash directory stays healthy: {rendered}"
+        );
+    }
+
+    /// A selected view that lists a manifest as a regular file whose read then
+    /// fails for a path-local reason. Running as root makes `chmod 000`
+    /// unusable for this, so the failure is injected at the read.
+    struct UnreadableManifest {
+        inner: brokk_bifrost_core::analyzer::project::FilesystemProject,
+        path: &'static str,
+        project_reads: brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot,
+    }
+    impl brokk_bifrost_core::analyzer::project::Project for UnreadableManifest {
+        fn project_read_slot(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot> {
+            Some(&self.project_reads)
+        }
+        fn install_read_recorder(
+            &self,
+            capability: brokk_bifrost_core::analyzer::project_reads::ReadCapability,
+        ) -> bool {
+            self.inner.install_read_recorder(capability.clone());
+            self.project_reads.install(capability);
+            true
+        }
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+            self.project_reads
+                .languages(self.as_project(), || self.inner.analyzer_languages())
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            let _project_read = self.project_reads.inventory(self.as_project());
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            let _project_read = brokk_bifrost_core::analyzer::project_reads::listing_read(self);
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+            let _project_read = self.project_reads.path(self.as_project(), rel_path);
+            self.inner.file_by_rel_path(rel_path)
+        }
+        fn lookup_literal(
+            &self,
+            rel_path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            let _project_read = self.project_reads.path(self.as_project(), rel_path);
+            self.inner.lookup_literal(rel_path)
+        }
+        fn read_file_snapshot(
+            &self,
+            file: &ProjectFile,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
+            if file.rel_path() == Path::new(self.path) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected unreadable manifest",
+                ));
+            }
+            self.inner.read_file_snapshot(file)
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: a manifest that failed to read aborted the whole native Python publication"
+    )]
+    fn a_manifest_read_failure_is_recorded_without_aborting_publication() {
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("healthy/pyproject.toml", VALID)
+            .file("healthy/src/a.py", "def a(): pass\n")
+            .file("pkg/pyproject.toml", VALID)
+            .file("pkg/src/b.py", "def b(): pass\n")
+            .build();
+        let project: Arc<dyn Project> = Arc::new(UnreadableManifest {
+            inner: brokk_bifrost_core::analyzer::project::FilesystemProject::new(fixture.root())
+                .unwrap(),
+            path: "pkg/pyproject.toml",
+            project_reads: brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot::default(),
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("test.db");
+        let environment = PythonNativeEnvironment::open(&db, fixture.root(), profile()).unwrap();
+        let revision = environment.publish_project(project).unwrap();
+        let receipt = environment
+            .reconcile(revision, &CancellationToken::default())
+            .unwrap();
+        assert!(receipt.failed.is_empty(), "{receipt:?}");
+        assert_eq!(
+            open_unavailable_rows(&db),
+            [(
+                "pkg/pyproject.toml".to_owned(),
+                "read_unavailable".to_owned()
+            )]
+        );
+        let rendered = environment.render(revision).unwrap();
+        assert!(
+            rendered.contains("python_manifest_unknown | pkg/src/b.py"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("python_manifest_unknown | healthy/src/a.py"),
+            "{rendered}"
         );
     }
 }

@@ -127,7 +127,7 @@ fn activated_nonreturn_model_changes_flow_assertion_result() {
     ProjectFile::new(root.clone(), "main.go")
         .write("package sample\nimport \"os\"\ntype item struct { value int }\nfunc inspect(result *item, err error) int {\n  if err != nil { os.Exit(1) } else { result.value = 1 }\n  return result.value\n}\n")
         .unwrap();
-    let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Go));
+    let project: Arc<dyn Project> = crate::inline_project::certified_project_at(&root);
     let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
         project,
         AnalyzerConfig {

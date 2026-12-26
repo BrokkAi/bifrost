@@ -1410,7 +1410,11 @@ func recovered() { fallible( }
 ",
         )
         .build();
-    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        project.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .expect("certified Go workspace");
     let query = CodeQuery::from_source(r#"(call-result-obligations (call-shape (call)))"#)
         .expect("native Go obligation query");
     let result = execute_workspace(
@@ -5110,7 +5114,7 @@ fn execute_conditional_result_contract_files_with_operation(
         project = project.file(*path, *source);
     }
     let project = project.build();
-    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
     let pack_source = br#"{
         "schema_version": 2,
         "pack_id": "test.rql.go-conditional-result-contract",
@@ -8414,7 +8418,7 @@ func earlyUse() string {
     let project = InlineTestProject::with_language(Language::Go)
         .file("main.go", source)
         .build();
-    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
     // D2-2a (#18331) publishes Go per-file resolution lazily at the host
     // boundary. This direct query is below that boundary; prepare it before
     // calibrating the exact semantic ledger so the one-time preparation is not
@@ -9882,25 +9886,29 @@ fn python_module_qualifier_skips_receiver_solve() {
             "def mutate():\n    import os\n    os.chmod = repl\n",
             false,
         ),
+        // A shadowed name is not a module qualifier, but its callee lookup is
+        // incomplete and its dispatch answer cannot use a receiver proof.
+        // `module_qualifier_requires_an_unshadowed_import` in the Python
+        // adapter tells these two reasons apart.
         (
             "import os\ndef f(os, p):\n    os.chmod(p, 0o777)\n",
             "",
-            true,
+            false,
         ),
         (
             "import os\ndef f(p):\n    os = MyClass()\n    os.chmod(p, 0o777)\n",
             "",
-            true,
+            false,
         ),
         (
             "import os\ndef f(p):\n    global os\n    os = repl\n    os.chmod(p, 0o777)\n",
             "",
-            true,
+            false,
         ),
         (
             "if flag:\n    import os\ndef f(p):\n    os.chmod(p, 0o777)\n",
             "",
-            true,
+            false,
         ),
         (
             "from pkg import obj\ndef f(p):\n    obj.chmod(p, 0o777)\n",
@@ -9965,14 +9973,16 @@ fn python_module_qualifier_skips_receiver_solve() {
             "{source}: {profile:#?}"
         );
     }
-    for (source, member) in [
+    for (source, member, expected_solve) in [
         (
             "import os\ndef f(p):\n    os.path = Handler()\n    os.path.exists(p)\n",
             "exists",
+            false,
         ),
         (
             "import os.path\ndef f(p):\n    os.path.join(p, 'x')\n",
             "join",
+            true,
         ),
     ] {
         let (_project, workspace) = inline_project::python_workspace(&[("app.py", source)]);
@@ -9990,8 +10000,9 @@ fn python_module_qualifier_skips_receiver_solve() {
             panic!("expected profile")
         };
         assert!(!profile.result.results.is_empty(), "{source}: {profile:#?}");
-        assert!(
+        assert_eq!(
             profile.work.semantic.type_flow.solves > 0,
+            expected_solve,
             "{source}: {profile:#?}"
         );
     }
@@ -10499,7 +10510,7 @@ func BoxField() (Box[int], bool) { return Box[int]{}, false }
             .file("go.mod", "module example.com/app\n")
             .file("main.go", main_source)
             .build();
-        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
         let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default())
             .expect("ephemeral catalog");
         catalog
@@ -16268,4 +16279,174 @@ fn candidate_selection_label_survives_bounding_and_primary_ties() {
         "candidate selection is incomplete: public_module_inventory_unavailable (operational:provider; 3 observations)"
     );
     assert!(first.len() <= brokk_bifrost_core::bounded_output::MAX_DIAGNOSTIC_MESSAGE_BYTES);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22293: conditional pointee writes must invalidate the addressed local through an alias"
+)]
+fn go_conditional_pointee_write_alias_local() {
+    let result = execute_conditional_result_contract_files_with_operation(
+        &[(
+            "main.go",
+            r#"package main
+import "errors"
+type problem struct{}
+func (*problem) Error() string { return "problem" }
+func exitCode(err error) {
+    var x *problem
+    q := &x
+    if errors.As(err, q) {
+        _ = *x
+    }
+}
+"#,
+        )],
+        "nilness_operations",
+    );
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+    let row = result
+        .results
+        .iter()
+        .find_map(|item| match &item.value {
+            CodeQueryResultValue::NilnessOperation { value } if value.range.start_line == 9 => {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("the target dereference is reported");
+    assert_ne!(row.fact, "nil", "a successful As updates x: {result:#?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22293: conditional pointee writes must not ignore multi-origin pointers"
+)]
+fn go_conditional_pointee_write_multiple_origins() {
+    let result = execute_conditional_result_contract_files_with_operation(
+        &[(
+            "main.go",
+            r#"package main
+import "errors"
+type problem struct{}
+func (*problem) Error() string { return "problem" }
+func exitCode(err error, choose bool) {
+    var x, y *problem
+    p := &x
+    if choose { p = &x } else { p = &y }
+    if errors.As(err, p) {
+        _ = *x
+    }
+}
+"#,
+        )],
+        "nilness_operations",
+    );
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+    let row = result
+        .results
+        .iter()
+        .find_map(|item| match &item.value {
+            CodeQueryResultValue::NilnessOperation { value } if value.range.start_line == 10 => {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("the target dereference is reported");
+    assert_ne!(row.fact, "nil", "As may update x: {result:#?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22293: direct addressed binding preserves false branch precision"
+)]
+fn go_conditional_pointee_write_direct_origin() {
+    let result = execute_conditional_result_contract_files_with_operation(
+        &[(
+            "main.go",
+            r#"package main
+import "errors"
+type problem struct{}
+func (*problem) Error() string { return "problem" }
+func exitCode(err error) {
+ var x *problem
+ if errors.As(err, &x) {
+  _ = *x
+ } else {
+  _ = *x
+ }
+}
+"#,
+        )],
+        "nilness_operations",
+    );
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+    let facts = result
+        .results
+        .iter()
+        .filter_map(|row| match &row.value {
+            CodeQueryResultValue::NilnessOperation { value }
+                if value.range.start_line == 8 || value.range.start_line == 10 =>
+            {
+                Some((value.range.start_line, value.fact))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(facts.contains(&(8, "unknown")), "{result:#?}");
+    assert!(facts.contains(&(10, "nil")), "{result:#?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22293: incomplete pointer origins must retain conservative address escape invalidation"
+)]
+fn go_conditional_pointee_write_partial_origin() {
+    let result = execute_conditional_result_contract_files_with_operation(
+        &[(
+            "main.go",
+            r#"package main
+import "errors"
+type problem struct{}
+func (*problem) Error() string { return "problem" }
+func exitCode(err error, choose bool, other **problem) {
+ var x *problem
+ p := &x
+ if choose { p = other }
+ if errors.As(err, p) {
+  _ = *x
+ }
+}
+"#,
+        )],
+        "nilness_operations",
+    );
+    assert_eq!(
+        result.completion(),
+        CodeQueryCompletion::Complete,
+        "{result:#?}"
+    );
+    let row = result
+        .results
+        .iter()
+        .find_map(|row| match &row.value {
+            CodeQueryResultValue::NilnessOperation { value } if value.range.start_line == 10 => {
+                Some(value)
+            }
+            _ => None,
+        })
+        .expect("target dereference");
+    assert_ne!(row.fact, "nil", "{result:#?}");
 }

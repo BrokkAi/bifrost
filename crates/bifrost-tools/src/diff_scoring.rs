@@ -329,6 +329,18 @@ impl DiffScoringSession {
         cancellation: &CancellationToken,
         retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Result<DiffScoreResult, String> {
+        self.score_at_root_typed(root, params, options, cancellation, retention_budget)
+            .map_err(Into::into)
+    }
+
+    fn score_at_root_typed(
+        &self,
+        root: &Path,
+        params: ScoreDiffParams,
+        options: &DiffAnalysisOptions,
+        cancellation: &CancellationToken,
+        retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    ) -> Result<DiffScoreResult, crate::diff_analysis::WorktreeDiffError> {
         let prepared = PreparedDiff::at_root(
             root,
             DiffEndpointParams {
@@ -346,7 +358,7 @@ impl DiffScoringSession {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let whole_target = prepared.whole_target_analysis()?;
             return Ok(score_analyzed_diff(
-                analyzed,
+                &analyzed,
                 whole_target.analyzer(),
                 &ReferenceCache::default(),
                 cancellation,
@@ -356,7 +368,7 @@ impl DiffScoringSession {
         let analyzed =
             analyze_prepared_diff_with_target_image(&prepared, true, &whole_target.endpoint)?;
         Ok(score_analyzed_diff(
-            analyzed,
+            &analyzed,
             whole_target.endpoint.analyzer(),
             &whole_target.references,
             cancellation,
@@ -439,7 +451,7 @@ impl DiffScoringSession {
         options: &DiffAnalysisOptions,
         cancellation: &CancellationToken,
         retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    ) -> Result<DiffScoreResult, String> {
+    ) -> Result<DiffScoreResult, crate::diff_analysis::WorktreeDiffError> {
         assert!(
             params.targets_worktree(),
             "workspace reuse requires a worktree target"
@@ -450,7 +462,7 @@ impl DiffScoringSession {
             // Worktree endpoints select disk bytes over the complete project.
             // Partial analyzers and unsaved editor buffers cannot answer that
             // question, but the ordinary full disk analysis can.
-            return self.score_at_root(
+            return self.score_at_root_typed(
                 project.root(),
                 params,
                 options,
@@ -458,6 +470,21 @@ impl DiffScoringSession {
                 retention_budget,
             );
         }
+        let fence = crate::diff_analysis::WorktreeSourceFence::capture(
+            project.root(),
+            &DiffEndpointParams {
+                base: params.base.clone(),
+                target: params.target.clone(),
+            },
+            options,
+            analyzer,
+            cancellation,
+        );
+        let fence = match fence {
+            Ok(fence) => Some(fence),
+            Err(crate::diff_analysis::WorktreeDiffError::Cancelled) => None,
+            Err(error) => return Err(error),
+        };
         let prepared = PreparedDiff::at_root(
             workspace.analyzer().project().root(),
             DiffEndpointParams {
@@ -470,9 +497,30 @@ impl DiffScoringSession {
         )?;
         assert!(!prepared.target.is_immutable());
         let analyzed = analyze_prepared_diff_with_endpoints(&prepared, true)?;
+        let verified = match fence {
+            Some(fence) => fence.finish(
+                &prepared.file_changes,
+                &prepared.worktree_directory_paths,
+                analyzer,
+                cancellation,
+            ),
+            None => Err(crate::diff_analysis::WorktreeDiffError::Cancelled),
+        };
+        if matches!(
+            verified,
+            Err(crate::diff_analysis::WorktreeDiffError::Cancelled)
+        ) {
+            return Ok(score_analyzed_diff(
+                &analyzed,
+                analyzed.target.analyzer(),
+                &ReferenceCache::default(),
+                cancellation,
+            ));
+        }
+        verified?;
         crate::result_incomplete::ensure_resolution_allowing_cancellation(analyzer, cancellation)?;
         Ok(score_analyzed_diff(
-            analyzed,
+            &analyzed,
             workspace.analyzer(),
             &ReferenceCache::default(),
             cancellation,
@@ -513,7 +561,7 @@ impl ScoreDiffParams {
 }
 
 fn score_analyzed_diff(
-    analyzed: AnalyzedDiff,
+    analyzed: &AnalyzedDiff,
     whole_target: &dyn IAnalyzer,
     cache: &ReferenceCache,
     cancellation: &CancellationToken,
@@ -539,10 +587,10 @@ fn score_analyzed_diff(
         cache,
         cancellation,
     );
-    let coordination = coordination_features(&analyzed, &references, &changed_paths);
+    let coordination = coordination_features(analyzed, &references, &changed_paths);
     let verification =
         verification_features(&analyzed.result.patch_symbols, &references, whole_target);
-    let baseline = baseline_features(&analyzed);
+    let baseline = baseline_features(analyzed);
     let excluded = excluded_files(&analyzed.result.file_changes);
 
     let mut incomplete = analyzed.result.incomplete.clone();

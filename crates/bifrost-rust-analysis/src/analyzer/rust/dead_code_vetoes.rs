@@ -91,6 +91,7 @@ pub(super) fn coverage(
         }
     }
     Ok(DeadCodeCoverage {
+        name_reach: Default::default(),
         note: None,
         vetoes: vetoes
             .into_iter()

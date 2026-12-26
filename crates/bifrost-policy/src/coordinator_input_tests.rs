@@ -1914,6 +1914,167 @@ mod export_determined_base_reuse {
         );
     }
 
+    /// The workspace to test, in a child process that runs only `test`; `None`
+    /// in the parent once the child passed. Cargo home and the working directory
+    /// belong to the process, so no other test may share it.
+    fn cargo_environment_workspace(test: &str, cargo_home: &str) -> Option<PathBuf> {
+        const CHILD: &str = "BIFROST_14930_WORKSPACE";
+        const POLICY: &str = r#"(policy :schema-version 1 :id "test.persisted" :name "Persisted" :message "M" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language rust (callers :depth 1 (enclosing-decl (function :name "helper")))))))"#;
+        if let Some(root) = std::env::var_os(CHILD) {
+            return Some(root.into());
+        }
+        let repository = commit_repo(&[
+            ("workspace/policy.rqlp", POLICY),
+            (
+                "workspace/Cargo.toml",
+                "[package]\nname = 'example'\nversion = '0.1.0'\nedition = '2021'\n",
+            ),
+            (
+                "workspace/src/lib.rs",
+                "pub mod other;\npub fn helper() {}\n#[cfg(windows)]\npub fn on_windows() { helper(); }\n#[cfg(not(windows))]\npub fn elsewhere() { helper(); }\n#[cfg(not(windows))]\npub fn elsewhere_too() { helper(); }\n",
+            ),
+            ("workspace/src/other.rs", "pub fn other() {}\n"),
+        ]);
+        let root = repository.path().join("workspace");
+        for directory in [".cargo", "cargo-home"] {
+            std::fs::create_dir_all(repository.path().join(directory)).unwrap();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "coordinator::coordinator_input_tests::export_determined_base_reuse::{test}"
+                ),
+                "--nocapture",
+            ])
+            .env(CHILD, &root)
+            .env(
+                "CARGO_HOME",
+                cargo_home.replace("{repository}", repository.path().to_str().unwrap()),
+            )
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        None
+    }
+
+    /// Cargo reads configuration from Cargo home and from every ancestor of the
+    /// workspace. Neither is in the base tree, so the row records what they held
+    /// and replay asks the head again.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#14930: a base evaluation was reused after Cargo configuration outside the tree changed"
+    )]
+    fn a_cargo_environment_change_evaluates_the_base_again() {
+        use brokk_bifrost_analysis::analyzer::languages::language_support;
+        use brokk_bifrost_analysis::analyzer::semantic::read_ledger::CARGO_ENVIRONMENT;
+        const WINDOWS: &str = "[build]\ntarget = 'x86_64-pc-windows-msvc'\n";
+        let Some(root) = cargo_environment_workspace(
+            "a_cargo_environment_change_evaluates_the_base_again",
+            "{repository}/cargo-home",
+        ) else {
+            return;
+        };
+        let home = root.with_file_name("cargo-home").join("config.toml");
+        let ancestor = root.with_file_name(".cargo");
+        let counts = |outcome: &PolicyBatchOutcome| {
+            let diff = outcome.report().diff().unwrap();
+            (diff.fixed_count(), diff.persisting_count())
+        };
+        std::fs::write(&home, WINDOWS).unwrap();
+        touch(&root, "src/other.rs", "// before the first run\n");
+        let first = base_outcome(&root);
+        assert_eq!(
+            first.incremental().unwrap().base(),
+            IncrementalBaseState::Evaluated
+        );
+        assert_eq!(counts(&first), (0, 1));
+        touch(&root, "src/other.rs", "// an unrelated edit\n");
+        assert_eq!(base_state(&root), IncrementalBaseState::Reused);
+        for (config, contents, expected) in [
+            (
+                home.clone(),
+                "[build]\ntarget = 'x86_64-unknown-linux-gnu'\n",
+                (0, 2),
+            ),
+            (ancestor.join("config.toml"), WINDOWS, (0, 1)),
+            (
+                home.clone(),
+                "[build]\ntarget = 'x86_64-unknown-linux-gnu'\nrustflags = ['--extern', 'std=/x/libstd.rlib']\n",
+                (0, 3),
+            ),
+        ] {
+            std::fs::write(config, contents).unwrap();
+            let changed = base_outcome(&root);
+            assert_eq!(
+                changed.incremental().unwrap().base(),
+                IncrementalBaseState::Evaluated,
+                "{contents}"
+            );
+            assert_eq!(counts(&changed), expected, "{contents}");
+            touch(&root, "src/other.rs", "// another unrelated edit\n");
+            assert_eq!(
+                base_state(&root),
+                IncrementalBaseState::Reused,
+                "{contents}"
+            );
+        }
+        // EnvironmentOnly holds only while the answer reads no workspace file.
+        let build = || {
+            WorkspaceAnalyzer::build_persisted(
+                Arc::new(owned_policy_project(&root).unwrap()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap()
+        };
+        let environment = |workspace: &WorkspaceAnalyzer| {
+            language_support(Language::Rust)
+                .unwrap()
+                .workspace_fact_answer(
+                    workspace.analyzer(),
+                    WorkspaceFactFamily::SelectedDependencyEvidence,
+                    Language::Rust,
+                    &FactSubject::Named {
+                        name: CARGO_ENVIRONMENT.into(),
+                    },
+                )
+        };
+        let before = environment(&build()).expect("a complete acquisition");
+        std::fs::create_dir_all(root.join(".cargo")).unwrap();
+        std::fs::write(root.join(".cargo/config.toml"), WINDOWS).unwrap();
+        let retained = build();
+        assert_eq!(environment(&retained), Some(before));
+        // An analyzer kept from before an outside edit certifies nothing.
+        std::fs::write(&home, WINDOWS).unwrap();
+        assert_eq!(environment(&retained), None);
+        assert_ne!(
+            environment(&build()).expect("a complete acquisition"),
+            before
+        );
+    }
+
+    /// The live project records the directory a relative Cargo home resolves
+    /// against and an export does not, so the two must still compare equal.
+    #[test]
+    fn a_relative_cargo_home_keeps_the_base_reusable() {
+        let Some(root) = cargo_environment_workspace(
+            "a_relative_cargo_home_keeps_the_base_reusable",
+            "cargo-home",
+        ) else {
+            return;
+        };
+        touch(&root, "src/other.rs", "// before the first run\n");
+        assert_eq!(base_state(&root), IncrementalBaseState::Evaluated);
+        touch(&root, "src/other.rs", "// an unrelated edit\n");
+        assert_eq!(base_state(&root), IncrementalBaseState::Reused);
+    }
+
     const JAVA_POLICY: &str = r#"(policy :schema-version 1 :id "test.persisted" :name "Persisted" :message "M" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (call-sites-from (enclosing-decl (call :callee "add"))))))"#;
 
     #[test]

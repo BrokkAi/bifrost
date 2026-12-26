@@ -262,32 +262,57 @@ impl std::ops::Deref for RecordedMount {
 
 /// Run one registered question against a leased selection. This is shared by
 /// captured reads and quiet evidence verification; neither path reads disk.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "#12820: SelectedRead owns selected SQL execution"
-)]
 fn read_query<Q: sealed::Query>(
     inventory: &SelectedResolutionMountInventory<'_>,
     params: &Q::Params,
 ) -> Result<Q::Answer, SelectedReadError> {
-    let cancellation = inventory.selected_read_cancellation();
-    if cancellation.is_cancelled() {
+    read_query_with_cancellation::<Q>(inventory, None, params)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: SelectedRead owns selected SQL execution"
+)]
+fn read_query_with_cancellation<Q: sealed::Query>(
+    inventory: &SelectedResolutionMountInventory<'_>,
+    local_cancellation: Option<&crate::CancellationToken>,
+    params: &Q::Params,
+) -> Result<Q::Answer, SelectedReadError> {
+    let operation_cancellation = inventory.selected_read_cancellation();
+    let cancelled = || {
+        operation_cancellation.is_cancelled()
+            || local_cancellation.is_some_and(crate::CancellationToken::is_cancelled)
+    };
+    if cancelled() {
         return Err(StoreError::cancelled("selected read cancelled"));
     }
     let _coverage = brokk_bifrost_core::attribution::enter_scope("selected_read", Q::COVERAGE);
-    let answer = super::resolution::with_resolution_read_progress_handler(
+    let result = super::resolution::with_resolution_read_progress_handler(
         inventory.connection(),
-        &cancellation,
+        &operation_cancellation,
         |connection| {
-            let mut statement = connection.prepare_cached(Q::SQL)?;
-            assert!(
-                statement.readonly(),
-                "registered selected query is read-only"
-            );
-            Q::read(&sealed::execution_access(), &mut statement, params)
+            let run = |connection: &rusqlite::Connection| {
+                let mut statement = connection.prepare_cached(Q::SQL)?;
+                assert!(
+                    statement.readonly(),
+                    "registered selected query is read-only"
+                );
+                Q::read(&sealed::execution_access(), &mut statement, params)
+            };
+            if let Some(local) = local_cancellation {
+                super::resolution::with_resolution_read_progress_handler(connection, local, run)
+            } else {
+                run(connection)
+            }
         },
-    )?;
-    if cancellation.is_cancelled() {
+    );
+    let answer = match result {
+        Err(error) if error.is_sqlite_interrupted() && cancelled() => {
+            return Err(StoreError::cancelled("selected read cancelled"));
+        }
+        other => other?,
+    };
+    if cancelled() {
         return Err(StoreError::cancelled("selected read cancelled"));
     }
     Ok(answer)
@@ -385,6 +410,7 @@ pub struct SelectedRead<'a> {
     refusal: Option<&'a dyn ReadReuseRefusal>,
     recorder: Option<SelectedReadRecorder<'a>>,
     cancellation: crate::CancellationToken,
+    local_cancellation: Option<crate::CancellationToken>,
     cache: Rc<SelectedReadCache>,
     identity: InventoryIdentity,
     /// The model view the operation's model authority or outer request captured:
@@ -602,6 +628,7 @@ impl<'a> SelectedRead<'a> {
             refusal,
             recorder: services.and_then(SelectedAnalyzerServices::selected_read_recorder),
             cancellation: inventory.selected_read_cancellation(),
+            local_cancellation: None,
             cache,
             identity: InventoryIdentity {
                 store: inventory.store_identity(),
@@ -609,6 +636,10 @@ impl<'a> SelectedRead<'a> {
             },
             authority_models: None,
         }
+    }
+    pub fn with_cancellation(mut self, cancellation: crate::CancellationToken) -> Self {
+        self.local_cancellation = Some(cancellation);
+        self
     }
     /// The operation's captured model view (including an explicit `Absent`
     /// variant) is read before the analyzer's live published snapshot; pass
@@ -744,9 +775,16 @@ impl<'a> SelectedRead<'a> {
         self.refuse();
         self.report_failure(error)
     }
+    fn is_cancelled(&self) -> bool {
+        self.cancellation.is_cancelled()
+            || self
+                .local_cancellation
+                .as_ref()
+                .is_some_and(crate::CancellationToken::is_cancelled)
+    }
     fn report_failure<T>(&self, error: SelectedReadError) -> Result<T, SelectedReadError> {
         if let Some(services) = self.services {
-            services.selected_read_failed(&error, self.cancellation.is_cancelled());
+            services.selected_read_failed(&error, self.is_cancelled());
         }
         Err(error)
     }
@@ -754,8 +792,8 @@ impl<'a> SelectedRead<'a> {
         if self.recorder.is_none() {
             self.refuse();
         }
-        if self.cancellation.is_cancelled() {
-            return self.failed(StoreError::new("selected read cancelled"));
+        if self.is_cancelled() {
+            return self.failed(StoreError::cancelled("selected read cancelled"));
         }
         Ok(())
     }
@@ -820,9 +858,13 @@ impl<'a> SelectedRead<'a> {
             for ordinal in Q::ordinals(params) {
                 self.replay(&ordinal.receipt);
             }
-            let value = read_query::<Q>(self.inventory, params)?;
-            if self.cancellation.is_cancelled() {
-                return Err(StoreError::new("selected read cancelled"));
+            let value = read_query_with_cancellation::<Q>(
+                self.inventory,
+                self.local_cancellation.as_ref(),
+                params,
+            )?;
+            if self.is_cancelled() {
+                return Err(StoreError::cancelled("selected read cancelled"));
             }
             record.take().expect("query recording runs once")(&value, outer_recording_active)?;
             answer = Some(value);
@@ -1371,7 +1413,7 @@ impl<'a> SelectedRead<'a> {
         let type_ref_kind = super::resolution_prepare::resolution_rows::site_kind_code(
             ResolutionSiteKind::TypeReference,
         );
-        let is_import_site = shape.site_kind == import_kind;
+        let is_import_site = shape.site_kind == Some(import_kind);
         // A non-import site with a nonzero-position root route is a later
         // segment (such as `fs` or `read` in `std::fs::read`), never a path
         // root head; the crate route answers later segments from their prefix.
@@ -1379,7 +1421,7 @@ impl<'a> SelectedRead<'a> {
             return Ok(RustUnseededReferenceClassification::LocalItem);
         }
         let is_route_candidate = is_import_site
-            || (shape.site_kind == type_ref_kind
+            || (shape.site_kind == Some(type_ref_kind)
                 && (shape.has_zero_root_route || shape.has_root_segment_match));
         if !is_route_candidate {
             return Ok(RustUnseededReferenceClassification::LocalItem);

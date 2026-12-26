@@ -27,7 +27,7 @@ use brokk_bifrost_python::bindings::{
     PythonLexicalNameResolution, PythonLexicalScopeBindings, python_binding_targets_bounded,
     python_direct_scope_bindings_bounded,
 };
-use brokk_bifrost_python::declarations::{python_module_name, python_parameter_label_node};
+use brokk_bifrost_python::declarations::python_parameter_label_node;
 use brokk_bifrost_python::imports::{
     PythonImportDetails, python_import_details, python_import_syntaxes_from_node,
     resolve_python_module_specifier,
@@ -52,6 +52,7 @@ pub(in crate::analyzer::python::default_arguments) fn escaped_functions(
     }
     let files = analyzer.analyzed_files();
     let mut prepared_files = Vec::new();
+    let mut module_names = Vec::new();
     let mut graph = EscapeGraph::default();
     for file in &files {
         consume(remaining_nodes)?;
@@ -74,19 +75,29 @@ pub(in crate::analyzer::python::default_arguments) fn escaped_functions(
         let index = graph.add_scope(None, ScopeKind::Module, None, None);
         assert_eq!(index, prepared_files.len());
         graph.file_modules.insert(file.clone(), index);
-        let module = python_module_name(analyzer.project(), file);
+        let module = match super::super::mutation_facts::survey_module_name(analyzer, file) {
+            Ok(module) => module,
+            // A spelling the selected revision cannot produce is a
+            // deterministic state: the survey withholds itself silently, as it
+            // always has, instead of publishing an unattributed read that
+            // would keep every later survey uncacheable.
+            Err(super::super::mutation_facts::NamingStop::Unknown) => return None,
+            // The naming step already replayed its own evidence and reported
+            // the cause no reader reported; the survey adds nothing.
+            Err(super::super::mutation_facts::NamingStop::Unavailable) => return None,
+        };
         // These are structured module identities, not source spelling parses.
         *graph
             .module_tail_counts
             .entry(module.rsplit('.').next()?.to_owned())
             .or_default() += 1;
-        graph.modules.entry(module).or_default().push(index);
+        graph.modules.entry(module.clone()).or_default().push(index);
+        module_names.push(module);
         prepared_files.push(prepared);
     }
     // Namespace packages need identities too, but merely existing on disk
     // does not attach their children. Only imports add those namespace edges.
-    for file in &files {
-        let mut module = python_module_name(analyzer.project(), file);
+    for mut module in module_names {
         while let Some((parent, _)) = module.rsplit_once('.') {
             consume(remaining_nodes)?;
             module = parent.to_owned();

@@ -52,6 +52,8 @@ pub enum FactReferenceReceiverGap {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WithheldReferenceReason {
     IncompleteBinding,
+    /// The selected target has no single graph declaration.
+    UnprojectedTarget,
     /// The selected target is not proven eligible for this convention.
     ConventionEligibilityUnproven,
     /// The binding is closed, but its callable receiver is undecided, so
@@ -71,6 +73,7 @@ impl WithheldReferenceReason {
     pub fn edge_reason(self) -> EdgeIncompleteReason {
         match self {
             Self::IncompleteBinding
+            | Self::UnprojectedTarget
             | Self::ConventionEligibilityUnproven
             | Self::UndecidedCallableReceiver
             | Self::LegacyUnprovenSite => EdgeIncompleteReason::ForwardResolutionIncomplete,
@@ -87,6 +90,7 @@ impl WithheldReferenceReason {
     pub fn message(self) -> &'static str {
         match self {
             Self::IncompleteBinding => "The reference binding is incomplete.",
+            Self::UnprojectedTarget => "The reference target has no single graph declaration.",
             Self::ConventionEligibilityUnproven => {
                 "The convention reference target eligibility is not proven."
             }

@@ -58,6 +58,7 @@ pub mod kinds;
 pub mod materialization;
 pub mod native_obligation;
 pub mod occurrences;
+pub mod recovered_words;
 pub mod regex;
 pub mod resolution;
 pub mod result_use;

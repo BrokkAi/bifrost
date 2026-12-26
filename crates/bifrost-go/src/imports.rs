@@ -17,14 +17,34 @@ use std::sync::{Arc, LazyLock};
 static VERSION_SUFFIX_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\.v\d+$").expect("valid Go module version suffix regex"));
 
-/// The local name an unaliased Go import binds to: the path's last component,
-/// with a `.vN` module-version suffix stripped.
-pub fn default_go_import_local_name(import_path_or_identifier: &str) -> String {
-    let tail = import_path_or_identifier
-        .rsplit('/')
-        .next()
-        .unwrap_or(import_path_or_identifier);
+/// The local name an unaliased import of an unread Go package presumably
+/// binds. Only the package's `package` clause is authoritative; this is the
+/// path's last element, or the element before it when the last is a module
+/// major-version suffix (`/v2`, `/v10`), with a gopkg.in-style `.vN` suffix
+/// then stripped once. `v0` and `v1` are never major-version suffixes, so
+/// `k8s.io/api/core/v1` (which declares `package v1`) keeps `v1`.
+pub fn default_go_import_local_name(import_path: &str) -> String {
+    let mut elements = import_path.rsplit('/');
+    let last = elements.next().unwrap_or(import_path);
+    let tail = match elements.next() {
+        Some(parent) if !parent.is_empty() && is_go_major_version_suffix(last) => parent,
+        _ => last,
+    };
     VERSION_SUFFIX_RE.replace(tail, "").to_string()
+}
+
+/// Whether a path element is a Go module major-version suffix: `v` followed by
+/// a decimal number of at least 2 with no leading zero. The digits are checked
+/// as text, so a long digit run cannot overflow.
+fn is_go_major_version_suffix(element: &str) -> bool {
+    let Some(digits) = element.strip_prefix('v') else {
+        return false;
+    };
+    match digits.as_bytes() {
+        [b'1'] => false,
+        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
+        _ => false,
+    }
 }
 
 /// The quoted import path out of a raw `import ...` snippet.
@@ -659,6 +679,12 @@ mod tests {
         }
         fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.0.all_files()
+        }
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            self.0.all_files_with_omissions()
         }
         fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.0.analyzable_files(language)
@@ -1435,5 +1461,35 @@ mod tests {
                 .iter()
                 .any(|input| matches!(input, crate::packages::GoModuleInput::Unavailable))
         );
+    }
+
+    #[test]
+    #[hardwon("#23017: unaliased Go v2+ module imports bound their `/vN` suffix, not the package")]
+    fn presumed_import_name_steps_over_major_version_suffixes_only() {
+        let cases = [
+            ("github.com/Azure/sdk/compute/armcompute/v9", "armcompute"),
+            ("example.com/foo/v2", "foo"),
+            ("example.com/foo/v10", "foo"),
+            ("example.com/api/v0", "v0"),
+            ("k8s.io/api/core/v1", "v1"),
+            ("example.com/foo/v02", "v02"),
+            ("example.com/foo/V2", "V2"),
+            ("example.com/foo/v2beta1", "v2beta1"),
+            ("example.com/v2", "example.com"),
+            ("v2", "v2"),
+            ("/v2", "v2"),
+            ("foo/v2/sub", "sub"),
+            ("example.com/foo.v2/v3", "foo"),
+            ("gopkg.in/yaml.v3", "yaml"),
+        ];
+        let actual: Vec<_> = cases
+            .iter()
+            .map(|(path, _)| (*path, default_go_import_local_name(path)))
+            .collect();
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(path, name)| (*path, (*name).to_owned()))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

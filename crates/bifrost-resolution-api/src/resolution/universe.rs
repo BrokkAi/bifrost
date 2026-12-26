@@ -38,6 +38,19 @@ const fn go_primitive_type(
     }
 }
 
+/// A predeclared alias keeps its own source spelling but has the identity of the
+/// type it names.
+const fn go_primitive_type_alias(
+    spelling: &'static str,
+    identity_spelling: &'static str,
+    range_type: Option<GoRangeType>,
+) -> UniverseEntry {
+    UniverseEntry {
+        spelling,
+        ..go_primitive_type(identity_spelling, range_type)
+    }
+}
+
 const fn go_builtin_type(spelling: &'static str) -> UniverseEntry {
     UniverseEntry {
         language: Language::Go,
@@ -375,8 +388,8 @@ const RUST_UNIVERSE: &[UniverseEntry] = &[
 
 pub const GO_UNIVERSE: &[UniverseEntry] = &[
     go_primitive_type("bool", None),
-    go_primitive_type("byte", Some(GoRangeType::Integer)),
-    go_primitive_type("rune", Some(GoRangeType::Integer)),
+    go_primitive_type_alias("byte", "uint8", Some(GoRangeType::Integer)),
+    go_primitive_type_alias("rune", "int32", Some(GoRangeType::Integer)),
     go_primitive_type("int", Some(GoRangeType::Integer)),
     go_primitive_type("int8", Some(GoRangeType::Integer)),
     go_primitive_type("int16", Some(GoRangeType::Integer)),
@@ -567,20 +580,26 @@ pub fn identity_digest(entry: UniverseEntry) -> [u8; 32] {
     }
 }
 
+/// The spelling every descriptor of one intrinsic type identity must use. Go's
+/// predeclared aliases share the identity of the type they name.
+pub fn canonical_intrinsic_type_spelling(
+    language: Language,
+    kind: IntrinsicTypeKind,
+    spelling: &str,
+) -> &str {
+    match (language, kind, spelling) {
+        (Language::Go, IntrinsicTypeKind::Primitive, "byte") => "uint8",
+        (Language::Go, IntrinsicTypeKind::Primitive, "rune") => "int32",
+        _ => spelling,
+    }
+}
+
 pub fn intrinsic_type_identity_digest(
     language: Language,
     kind: IntrinsicTypeKind,
     spelling: &str,
 ) -> [u8; 32] {
-    let spelling = if language == Language::Go && kind == IntrinsicTypeKind::Primitive {
-        match spelling {
-            "byte" => "uint8",
-            "rune" => "int32",
-            spelling => spelling,
-        }
-    } else {
-        spelling
-    };
+    let spelling = canonical_intrinsic_type_spelling(language, kind, spelling);
     let mut hasher = CanonicalHasher::new(b"bifrost-resolution-intrinsic-type:v1");
     hasher.field(
         "language",
@@ -622,4 +641,46 @@ pub fn identity_digests(language: Language) -> Vec<(String, [u8; 32])> {
         .iter()
         .map(|entry| (entry.spelling.to_owned(), identity_digest(*entry)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn go_predeclared_aliases_share_one_canonical_descriptor() {
+        let go_type = |spelling| {
+            lookup(Language::Go, ResolutionNamespace::Type, spelling)
+                .unwrap_or_else(|| panic!("Go predeclares {spelling}"))
+        };
+        for (alias, canonical) in [("byte", "uint8"), ("rune", "int32")] {
+            let (alias_entry, canonical_entry) = (go_type(alias), go_type(canonical));
+            assert_eq!(alias_entry.spelling, alias);
+            assert_eq!(alias_entry.identity_spelling, canonical);
+            assert_eq!(canonical_entry.identity_spelling, canonical);
+            assert_eq!(alias_entry.range_type, canonical_entry.range_type);
+            assert_eq!(
+                identity_digest(alias_entry),
+                identity_digest(canonical_entry)
+            );
+        }
+        // The table and the function used for stored seeds must agree on every
+        // Go type, not only on the aliases.
+        for entry in go_entries() {
+            if let UniverseIdentityKind::Type(kind) = entry.identity_kind {
+                assert_eq!(
+                    canonical_intrinsic_type_spelling(Language::Go, kind, entry.spelling),
+                    entry.identity_spelling
+                );
+            }
+        }
+        assert_eq!(
+            canonical_intrinsic_type_spelling(Language::Java, IntrinsicTypeKind::Primitive, "byte"),
+            "byte"
+        );
+        assert_ne!(
+            intrinsic_type_identity_digest(Language::Java, IntrinsicTypeKind::Primitive, "byte"),
+            intrinsic_type_identity_digest(Language::Java, IntrinsicTypeKind::Primitive, "uint8")
+        );
+    }
 }

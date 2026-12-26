@@ -18,8 +18,12 @@ use crate::query::{
 };
 
 const MAX_OCCURRENCE_SPELLING_BYTES: usize = 256;
+const CERTIFIED_SPAN_BYTES: usize =
+    std::mem::size_of::<(usize, usize, Box<str>)>() + 4 * std::mem::size_of::<usize>();
 
 pub(super) struct OccurrenceTargetSummary {
+    certified_spans: Option<BTreeSet<(usize, usize, Box<str>)>>,
+    certified_reservation: MemoryReservation,
     primary: Option<(usize, usize, CodeQueryRange)>,
     spelling: String,
     label: Option<&'static str>,
@@ -46,9 +50,54 @@ fn bounded_spelling(spelling: &str) -> String {
 }
 
 impl OccurrenceTargetSummary {
+    fn clear_certified_spans(&mut self) {
+        self.certified_spans = None;
+        self.certified_reservation.release_all();
+    }
+
+    // Returns true only when optional memory pressure declined the certificate.
+    fn certify_span(&mut self, span: (usize, usize), spelling: &str) -> bool {
+        let Some(spans) = &self.certified_spans else {
+            return false;
+        };
+        if spans
+            .iter()
+            .any(|(start, end, raw)| (*start, *end) == span && raw.as_ref() == spelling)
+        {
+            return false;
+        }
+        if spans.len() >= 256 {
+            self.clear_certified_spans();
+            return false;
+        }
+        if let Some((_, budget)) = &self.retained_charge {
+            match budget.try_reserve_optional(CERTIFIED_SPAN_BYTES.saturating_add(spelling.len())) {
+                Ok(mut reservation) => {
+                    reservation.take_into(&mut self.certified_reservation);
+                    self.certified_spans
+                        .as_mut()
+                        .expect("certificate exists")
+                        .insert((span.0, span.1, spelling.into()));
+                }
+                Err(_) => {
+                    self.clear_certified_spans();
+                    return true;
+                }
+            }
+        } else {
+            self.certified_spans
+                .as_mut()
+                .expect("certificate exists")
+                .insert((span.0, span.1, spelling.into()));
+        }
+        false
+    }
+
     #[cfg(test)]
     pub(super) fn with_capacity() -> Self {
         Self {
+            certified_spans: Some(BTreeSet::new()),
+            certified_reservation: MemoryReservation::empty(),
             primary: None,
             spelling: String::with_capacity(MAX_OCCURRENCE_SPELLING_BYTES),
             label: None,
@@ -63,6 +112,8 @@ impl OccurrenceTargetSummary {
         memory_budget: Arc<ExecutionMemoryBudget>,
     ) -> Self {
         Self {
+            certified_spans: Some(BTreeSet::new()),
+            certified_reservation: MemoryReservation::empty(),
             primary: None,
             spelling: String::with_capacity(MAX_OCCURRENCE_SPELLING_BYTES),
             label: None,
@@ -263,11 +314,79 @@ pub(super) fn record_occurrence_gap(
             OccurrenceTargetSummary::with_reservation(reservation, memory_budget.clone())
         })
     };
+    group.clear_certified_spans();
     group.record_with_label(
         exact_range.map(|exact| (range.start_byte, range.end_byte, exact)),
         spelling,
         label,
     );
+    true
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shares the occurrence-gap recording context"
+)]
+pub(super) fn record_certified_python_selection_gap(
+    groups: &mut OccurrenceTargetGroups,
+    memory_budget: &Arc<ExecutionMemoryBudget>,
+    seed_cache: &mut SeedMemo,
+    row: &OccurrenceRow,
+    analyzer: &dyn IAnalyzer,
+    diagnostics: &mut Vec<CodeQueryDiagnostic>,
+    reuse: &mut ReuseVerdict,
+    cause: Option<DerivationExecutionCause>,
+    label: Option<&'static str>,
+) -> bool {
+    let status = "candidate selection incomplete";
+    let key = (row.file.clone(), status, cause);
+    let (previous, previous_reservations) = groups.get_mut(&key).map_or_else(
+        || (Some(BTreeSet::new()), MemoryReservation::empty()),
+        |g| {
+            (
+                g.certified_spans.take(),
+                std::mem::replace(&mut g.certified_reservation, MemoryReservation::empty()),
+            )
+        },
+    );
+    if !record_occurrence_gap(
+        groups,
+        memory_budget,
+        seed_cache,
+        row,
+        analyzer,
+        diagnostics,
+        reuse,
+        status,
+        cause,
+        label,
+    ) {
+        return false;
+    }
+    if let Some(group) = groups.get_mut(&key) {
+        let range = &row.range;
+        let valid = !row.raw_spelling.is_empty()
+            && row.raw_spelling.len() <= MAX_OCCURRENCE_SPELLING_BYTES
+            && range.start_byte < range.end_byte
+            && range.start_line > 0
+            && range.end_line > 0
+            && row.start_column > 0
+            && row.end_column > 0
+            && (range.start_line, row.start_column) < (range.end_line, row.end_column)
+            && WorkspaceRelativePath::try_from_path(row.file.rel_path()).is_ok();
+        group.certified_spans = previous;
+        group.certified_reservation = previous_reservations;
+        let span = (range.start_byte, range.end_byte);
+        if !valid {
+            group.clear_certified_spans();
+        } else {
+            if group.certify_span(span, &row.raw_spelling) {
+                // dual-write: reuse
+                analyzer.mark_execution_dependent();
+                reuse.join_in(EXECUTION_DEPENDENT);
+            }
+        }
+    }
     true
 }
 
@@ -388,7 +507,28 @@ pub(super) fn flush_occurrence_target_sites(
         } else {
             message
         };
-        let mut diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
+        let proof = group
+            .certified_spans
+            .filter(|spans| {
+                !spans.is_empty()
+                    && status == "candidate selection incomplete"
+                    && matches!(cause, None | Some(DerivationExecutionCause::Provider))
+                    && crate::analyzer::common::language_for_file(&file) == Language::Python
+            })
+            .and_then(|spans| {
+                WorkspaceRelativePath::try_from_path(file.rel_path())
+                    .ok()
+                    .map(|path| {
+                        GapCapture::open_candidate_selection_proof(
+                            path,
+                            spans.into_iter().collect(),
+                        )
+                    })
+            });
+        // Individual occurrence sites were already recorded as rows arrived;
+        // discard the grouped diagnostic's duplicate display observation.
+        let display_capture = brokk_bifrost_rql_api::structural::results::GapSiteCapture::enter();
+        let diagnostic = CodeQueryDiagnostic::new(CodeQueryDiagnostic {
             origin_paths: if cause.is_none() {
                 DiagnosticOriginPaths::single_file(&file)
             } else {
@@ -402,7 +542,7 @@ pub(super) fn flush_occurrence_target_sites(
             uses_omissions: Vec::new(),
             incompleteness: cause.map_or(Incompleteness::Content, Incompleteness::Operational),
             related: Vec::new(),
-            source: None,
+            source,
             code: if status == "candidate selection incomplete"
                 || status == "candidate trace unavailable"
             {
@@ -427,8 +567,9 @@ pub(super) fn flush_occurrence_target_sites(
             no_rows_reason: None,
             cause_codes: Vec::new(),
         });
-        diagnostic.source = source;
+        drop(display_capture);
         let mut diagnostic = super::QueryExecutionState::diagnostic(analyzer, diagnostic, cause);
+        drop(proof);
         if let Some((mut reservation, memory_budget)) = group.retained_charge {
             let actual_retained = retained_diagnostic_bytes(&diagnostic)
                 .saturating_add(UndecidedCallSites::allocation_overhead());
@@ -7688,7 +7829,10 @@ fn apply_pipeline_step_general<'a>(
     // Dropped upstream seeds can hide a shorter path or a frontier target's
     // bounded membership, even when this traversal itself finishes.
     call_depth_probe.undecided = input_incomplete;
-    let selected_python_callees = if matches!(step, QueryStep::CallShape) {
+    let selected_python_callees = if matches!(
+        step,
+        QueryStep::CallShape | QueryStep::ExactExternalCallee(_)
+    ) {
         call_cache
             .bindings
             .read_mut(&memo_attribution(analyzer), |memo| {
@@ -7735,7 +7879,11 @@ fn apply_pipeline_step_general<'a>(
                 memo.set_target_lookup_probe_for_test(probe);
             });
     }
+    use crate::analyzer::usages::call_relations::CallTargetScalarSession;
     let isolated_rust_refinement = call_cache.call_binding_receipts.is_none();
+    let mut call_shape_scalar_session =
+        matches!(step, QueryStep::CallShape).then(|| CallTargetScalarSession::new(analyzer));
+    let mut call_shape_session_file = None;
     let mut target_name = None;
     let mut deferred_defaults = DeferredDeclaredDefaults::new();
     let mut deferral_disabled = false;
@@ -8196,6 +8344,13 @@ fn apply_pipeline_step_general<'a>(
                             cancellation,
                         )
                     });
+            }
+        }
+        if let Some(session) = &mut call_shape_scalar_session {
+            let file = code_row_file(&row.value);
+            if call_shape_session_file.as_ref() != Some(file) {
+                session.close_file_window();
+                call_shape_session_file = Some(file.clone());
             }
         }
         // Only inspect rows that reached this step's limits and cancellation gate.
@@ -9458,6 +9613,16 @@ fn apply_pipeline_step_general<'a>(
             (PipelineValue::StructuralMatch(seed), QueryStep::RustMarkerImplsOf) => {
                 let (declaration, owner_omitted) =
                     enclosing_declaration_value(analyzer, seed, &mut enclosing_declarations);
+                // A type declared in a function body has no declaration of its
+                // own, so the smallest indexed one is the function around it.
+                // That function's marker impls do not answer for the type. A
+                // failed lookup may have missed the type, so keep that cause.
+                let (declaration, owner_omitted) = match declaration {
+                    Some(owner) if unindexed_type_inside_owner(seed, owner.range) => {
+                        (None, Some(owner_omitted.unwrap_or(Incompleteness::Content)))
+                    }
+                    declaration => (declaration, owner_omitted),
+                };
                 // An omitted or tied owner (one file mounted as two modules)
                 // is unknown, not a declaration without marker impls.
                 if declaration.is_none()
@@ -10298,6 +10463,7 @@ fn apply_pipeline_step_general<'a>(
                             memo,
                             selected_python_callees.get(&seed.file),
                             isolated_rust_refinement,
+                            call_shape_scalar_session.as_mut(),
                             receiver_facts,
                             budget,
                             limits,
@@ -10331,6 +10497,7 @@ fn apply_pipeline_step_general<'a>(
                                 value,
                                 targets.map(|names| &*names),
                                 target.as_ref(),
+                                selected_python_callees.get(&value.report.outcome.file),
                                 cancellation,
                             )
                         });
@@ -10361,6 +10528,7 @@ fn apply_pipeline_step_general<'a>(
                         memo,
                         None,
                         isolated_rust_refinement,
+                        call_shape_scalar_session.as_mut(),
                         receiver_facts,
                         budget,
                         limits,
@@ -10555,6 +10723,7 @@ fn apply_pipeline_step_general<'a>(
                             memo,
                             None,
                             isolated_rust_refinement,
+                            call_shape_scalar_session.as_mut(),
                             receiver_facts,
                             budget,
                             limits,
@@ -10838,6 +11007,7 @@ fn apply_pipeline_step_general<'a>(
                                     .as_mut()
                                     .expect("semantic context exists for semantic steps"),
                                 memo,
+                                environment_cache,
                                 bindings,
                                 diagnostics,
                                 value,
@@ -15294,5 +15464,165 @@ mod flow_relation_step_lifecycle_tests {
                 "{diagnostics:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod issue_22034_budget_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: occurrence gap base budget survives optional certificate refusal"
+    )]
+    fn occurrence_groups_do_not_require_certificate_budget() {
+        use crate::analyzer::TestProject;
+        use crate::analyzer::structural::occurrence_rows::occurrences_for_file;
+        use brokk_bifrost_python_analysis::PythonAnalyzer;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), "main.py");
+        file.write("object.member()\n").unwrap();
+        let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+        let mut row = occurrences_for_file(&analyzer, &file, &CancellationToken::default())
+            .unwrap()
+            .rows
+            .into_iter()
+            .next()
+            .unwrap();
+        row.range.start_byte = 1;
+        row.range.end_byte = 2;
+        row.range.start_line = 1;
+        row.range.end_line = 1;
+        row.start_column = 2;
+        row.end_column = 3;
+        let mut groups = OccurrenceTargetGroups::new();
+        let bytes = occurrence_target_group_bytes(&groups, &file);
+        let budget = ExecutionMemoryBudget::new(bytes, None);
+        let mut seed = SeedMemo::default();
+        let mut diagnostics = Vec::new();
+        let mut reuse = ReuseVerdict::Content;
+        assert!(record_occurrence_gap(
+            &mut groups,
+            &budget,
+            &mut seed,
+            &row,
+            &analyzer,
+            &mut diagnostics,
+            &mut reuse,
+            "ordinary",
+            None,
+            None
+        ));
+        assert_eq!(budget.local_live_bytes(), bytes);
+        assert!(groups.values().next().unwrap().certified_spans.is_none());
+        groups.clear();
+        assert_eq!(budget.local_live_bytes(), 0);
+        assert!(record_certified_python_selection_gap(
+            &mut groups,
+            &budget,
+            &mut seed,
+            &row,
+            &analyzer,
+            &mut diagnostics,
+            &mut reuse,
+            None,
+            None
+        ));
+        assert_eq!(budget.local_live_bytes(), bytes);
+        assert!(groups.values().next().unwrap().certified_spans.is_none());
+        assert!(diagnostics.is_empty());
+        assert_eq!(reuse, EXECUTION_DEPENDENT);
+        groups.clear();
+        assert_eq!(budget.local_live_bytes(), 0);
+        let roomy =
+            ExecutionMemoryBudget::new(bytes + CERTIFIED_SPAN_BYTES + row.raw_spelling.len(), None);
+        let mut retry_reuse = ReuseVerdict::Content;
+        assert!(record_certified_python_selection_gap(
+            &mut groups,
+            &roomy,
+            &mut seed,
+            &row,
+            &analyzer,
+            &mut diagnostics,
+            &mut retry_reuse,
+            None,
+            None,
+        ));
+        assert_eq!(
+            groups
+                .values()
+                .next()
+                .unwrap()
+                .certified_spans
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(retry_reuse, ReuseVerdict::Content);
+        groups.clear();
+        assert_eq!(roomy.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: many class fields share one mounted definition catalog"
+    )]
+    fn many_class_fields_are_narrowed_against_one_open_site() {
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        let mut fields = String::from("class Fields:\n");
+        for n in 0..128 {
+            fields.push_str(&format!("    field_{n} = []\n"));
+        }
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("fields.py", fields)
+            .file("open.py", "class Cursor:\n    @property\n    @vendor.hook\n    def f(self):\n        self.field_0 = []\n")
+            .build();
+        let workspace = fixture.workspace_analyzer(Default::default());
+        let query = CodeQuery::from_sexp(r#"(limit 200 (except
+          (enclosing-decl (language python (assignment :left (identifier) :right (collection_literal))))
+          (candidate-target (filter :where ((outcome eq selected)) (candidates-of
+            (occurrences-in :class reference :role member_position (language python
+              (inside (assignment :left (field_access :object (identifier (name "self"))))
+                      (field_access :object (identifier (name "self")))))))))))"#).unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        let names: Vec<_> = result
+            .results
+            .iter()
+            .filter_map(|row| match &row.value {
+                CodeQueryResultValue::Declaration { value } => Some(value.fq_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names.len(), 127, "{result:#?}");
+        assert!(!names.iter().any(|name| name.ends_with("Fields.field_0")));
+        assert!(matches!(
+            result.completion(),
+            CodeQueryCompletion::Incomplete { .. }
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: optional certificate spans do not exhaust the base occurrence gap budget"
+    )]
+    fn occurrence_certificate_is_charged_only_when_retained() {
+        let budget = ExecutionMemoryBudget::new(100, None);
+        let mut reservation = MemoryReservation::new(budget.clone());
+        let mut seed = SeedMemo::default();
+        reserve_query_bytes(&mut seed, &mut reservation, 100).unwrap();
+        let mut group = OccurrenceTargetSummary::with_reservation(reservation, budget.clone());
+        assert_eq!(group.certified_reservation.bytes(), 0);
+        assert!(group.certify_span((1, 2), "x"));
+        assert!(group.certified_spans.is_none());
+        assert_eq!(group.certified_reservation.bytes(), 0);
+        assert_eq!(budget.local_live_bytes(), 100);
+        group.clear_certified_spans();
+        assert_eq!(budget.local_live_bytes(), 100);
     }
 }

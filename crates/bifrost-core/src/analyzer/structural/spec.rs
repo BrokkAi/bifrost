@@ -804,6 +804,23 @@ pub enum LoopChildFrequency {
 pub trait StructuralSpec: Send + Sync + 'static {
     fn language(&self) -> Language;
 
+    /// Whether `terminal`, one spelling of a queried name's last segment, is
+    /// shaped like a name this language synthesizes: a declaration the
+    /// resolvers report but no source token spells (#21856). A file that lost
+    /// declarations to error recovery may have lost the owner of such a name,
+    /// so a name tool treats it as possible in every malformed file of the
+    /// language. Plain source names are not synthesized names.
+    fn is_synthesized_name(&self, _terminal: &str) -> bool {
+        false
+    }
+
+    /// The words synthesized names are built from, for a pattern query: a
+    /// pattern literal that is part of one of them may match a synthesized
+    /// declaration whose words the source never spells.
+    fn synthesized_name_vocabulary(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Whether a decorator's callee is implicitly applied to its declaration.
     fn decorator_callee_is_implicit_application(&self) -> bool {
         false

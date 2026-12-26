@@ -28,6 +28,12 @@ pub const PACKAGE_MEMBER_READ_STATEMENTS_FOR_TEST: [&str; 2] = [
     super::package_context::STAGED_MEMBERS_BY_MOUNT,
 ];
 
+/// SQL used to select a production package from its mounted source.
+#[doc(hidden)]
+pub fn production_mount_package_sql() -> &'static str {
+    crate::analyzer::store::selected_read::queries::go::GO_WORLD_PRODUCTION_MOUNT_SQL
+}
+
 struct GoPackagePlanRules<'a, 'store, 'operation> {
     operation: &'a SelectedResolutionOperation<'store, 'operation>,
     request: &'a super::file_context::PeerSelection,
@@ -135,7 +141,7 @@ FROM ({}) caller
 JOIN main.go_package_instances package
   ON package.context_id=caller.context_id AND package.package_id=caller.package_id
 WHERE caller.context_id=?1 AND caller.file_version_id=?2 AND caller.source_role=?3
- AND ((?3 IN ('go','ignored') AND package.for_test='')
+ AND ((?3 IN ('go','cgo','ignored') AND package.for_test='')
    OR (?3 IN ('test','xtest') AND package.for_test<>'')
    OR (?3='test' AND package.for_test='' AND package.complete=0
        AND NOT EXISTS(
@@ -257,17 +263,51 @@ impl SelectedResolutionOperation<'_, '_> {
         context_id: i64,
         file_version_id: i64,
         source_role: &str,
-    ) -> Result<Option<i64>> {
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Option<i64>, super::go_world::GoReadError> {
+        use super::go_world::GoReadError;
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(GoReadError::Cancelled);
+        }
+        let active_world = self
+            .ready
+            .go_definition_contexts
+            .borrow()
+            .active_world
+            .clone();
+        if let Some(world) = active_world {
+            if world.context_id != context_id {
+                return Ok(None);
+            }
+            let placement = if matches!(
+                world.world,
+                crate::analyzer::resolution::go_external_authority::GoBuildWorld::Production
+            ) {
+                self.ready
+                    .go_production_version(context_id, file_version_id, cancellation)?
+            } else {
+                world.placement_for_version(file_version_id).cloned()
+            };
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                return Err(GoReadError::Cancelled);
+            }
+            return Ok(placement
+                .filter(|placement| placement.source_role == source_role)
+                .map(|placement| placement.package_id));
+        }
         let rows = read_placement_rows(
             &self.ready.inventory,
             CALLER_PACKAGE.as_str(),
             rusqlite::params![context_id, file_version_id, source_role],
             |row: &rusqlite::Row<'_>| Ok(row.get(0)?),
         )?;
-        let [package_id] = rows.as_slice() else {
-            return Ok(None);
-        };
-        Ok(Some(*package_id))
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(GoReadError::Cancelled);
+        }
+        Ok(match rows.as_slice() {
+            [package_id] => Some(*package_id),
+            _ => None,
+        })
     }
 
     /// Name the package whose own unselected-source gap or constrained source
@@ -282,8 +322,10 @@ impl SelectedResolutionOperation<'_, '_> {
         caller_path: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
         if cancellation.is_cancelled() {
-            return Ok(None);
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
         }
         let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
             return Ok(None);
@@ -299,9 +341,11 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(None);
         };
-        let Some(unit) =
-            self.go_package_stage_unit_for_path(context_id, caller_path, cancellation)?
-        else {
+        let Some(unit) = go_read_or_error!(self.go_package_stage_unit_for_path_read(
+            context_id,
+            caller_path,
+            cancellation
+        )) else {
             return Ok(None);
         };
         let package = self
@@ -319,11 +363,12 @@ impl SelectedResolutionOperation<'_, '_> {
                 |row| row.get(0),
             )
             .optional()?;
-        Ok(if cancellation.is_cancelled() {
-            None
-        } else {
-            package
-        })
+        #[cfg(any(test, feature = "test-support"))]
+        self.go_point_post_read_cancel_probe();
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
+        }
+        Ok(package)
     }
 
     /// Compose dot imports and protected same-package peers. Test files prefer
@@ -388,14 +433,30 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(GoDotImportContext::Unavailable);
         };
-        let Some(package) = self.go_selected_package_id(context_id, version, source_role)? else {
-            // Multiple package placements do not authorize an arbitrary choice.
+        let Some(package) = go_read_or!(
+            self.go_selected_package_id(context_id, version, source_role, cancellation),
+            GoDotImportContext::Cancelled
+        ) else {
             return Ok(GoDotImportContext::Unavailable);
+        };
+        // A production source compiled in an internal test replacement sees
+        // that package's test peers even though its own source role is `go`.
+        let (world, _) = go_read_or!(
+            self.go_world_witness(context_id, source.ordinal(), cancellation),
+            GoDotImportContext::Cancelled
+        );
+        let peer_role = match world {
+            Some(
+                brokk_bifrost_resolution::resolution::go_external_authority::GoBuildWorld::Test {
+                    ..
+                },
+            ) if source_role == "go" => "test",
+            _ => source_role,
         };
         let peer_request = super::file_context::PeerSelection {
             context_id,
             package,
-            source_role: source_role.to_owned(),
+            source_role: peer_role.to_owned(),
         };
         let Some(peers) = self.read_package_peers(&peer_request, cancellation)? else {
             return Ok(GoDotImportContext::Cancelled);

@@ -7,6 +7,7 @@ use brokk_bifrost_core::analyzer::canonical_hash::{hash_domain_bytes, lower_hex_
 use brokk_bifrost_core::analyzer::fq_name::{
     FqName, SegmentId, SegmentKind, joined_segments, segment_interner,
 };
+use brokk_bifrost_core::analyzer::model::ParseCompleteness;
 use brokk_bifrost_core::analyzer::model::StructuredTypeIdentityBuilder;
 use brokk_bifrost_core::analyzer::model::{
     CallableArity, CallableOverrideModifier, CodeUnit, CodeUnitType, DispatchExtensibility,
@@ -21,8 +22,10 @@ use brokk_bifrost_core::analyzer::source_facts::{
     PrimarySourceFactCollector, SourceDeclarationId, SourceOccurrenceProvenance,
 };
 use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollector;
+use brokk_bifrost_core::analyzer::structural::recovered_words::attach_recovered_words;
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use brokk_bifrost_core::analyzer::structural::spec::{CompiledKinds, StructuralSpec};
+use brokk_bifrost_core::analyzer::tree_walk::OWNER_SCOPE_MARKER;
 use brokk_bifrost_core::analyzer::tree_walk::{
     first_named_descendant_of_kind_inclusive, node_range,
 };
@@ -44,6 +47,12 @@ fn scala_package_fq(package_name: &str) -> FqName {
     fq
 }
 
+/// The labels Scala generated identities carry (`owner$decl:v1:<digest>$anon$0`,
+/// `$file$<digest>$anon$0`). The name tools derive the words a generated Scala
+/// identity can hold from these (#21856).
+pub const SCALA_ANONYMOUS_KIND: &str = "anon";
+pub const SCALA_ROOT_FILE_MARKER: &str = "file";
+
 fn scala_synthetic_name(node: Node<'_>, parsed: &ParsedFile) -> String {
     // Use precisely the named owners this producer retained. Local values and
     // local declarations captured only as source facts do not own CodeUnits.
@@ -59,7 +68,7 @@ fn scala_synthetic_name(node: Node<'_>, parsed: &ParsedFile) -> String {
         |candidate| {
             (candidate.kind() == "instance_expression"
                 && scala_anonymous_template_body(candidate).is_some())
-            .then_some("anon")
+            .then_some(SCALA_ANONYMOUS_KIND)
         },
         |candidate| owners.contains(&(candidate.start_byte(), candidate.end_byte())),
     )
@@ -72,7 +81,7 @@ fn scala_root_anonymous_name(file: &ProjectFile, name: &str) -> String {
         b"scala-root-anonymous-file-v1",
         path.as_bytes(),
     ));
-    format!("$file${file_id}{name}")
+    format!("${SCALA_ROOT_FILE_MARKER}${file_id}{name}")
 }
 
 /// The structured segment for a Scala type declaration's own name. A Scala
@@ -420,9 +429,16 @@ pub fn parse_scala_file(
         python: None,
         source_bytes: source.len(),
         occurrences,
-        structural: structural
-            .finish(root)
-            .expect("complete Scala structural collection"),
+        structural: attach_recovered_words(
+            structural
+                .finish(root)
+                .expect("complete Scala structural collection"),
+            root,
+            source,
+            parsed.completeness == ParseCompleteness::Partial,
+            None,
+        )
+        .expect("an uncancellable word walk completes"),
         native_site_occurrences: native.site_occurrences,
         native_declaration_sources: native.declaration_sources,
         declaration_visibilities: None,
@@ -686,7 +702,7 @@ impl ScalaVisitor<'_, '_> {
             .filter(|parent| parent.is_function())
             .map_or_else(
                 || name.clone(),
-                |parent| format!("$owner${}{name}", parent.declaration_id()),
+                |parent| format!("${OWNER_SCOPE_MARKER}${}{name}", parent.declaration_id()),
             );
         let anonymous_name = name[1..].to_owned();
         let mut fq = child_fq_base(parent.as_ref(), || scala_package_fq(&package_name));

@@ -169,9 +169,21 @@ pub fn parse_cpp_file_with_readings<'tree>(
 /// This is the "differs" test behind storing a header's C projection only when
 /// it says something the C++ projection does not (issue #1970): absence of the
 /// second row-set must unambiguously mean "identical", so anything a
-/// resolution surface can observe has to be compared here.
+/// resolution surface can observe has to be compared here. That includes the
+/// object-macro probe set: a C owner's macro-field certificate (#22279) reads
+/// the C reading's probes, and a missing C reading falls back to the C++
+/// rows, so the two readings may share rows only when their probes agree.
 pub fn cpp_projections_differ(left: &ParsedFile, right: &ParsedFile) -> bool {
-    left.declarations() != right.declarations()
+    left.source_facts
+        .as_ref()
+        .and_then(|s| s.cpp.as_ref())
+        .and_then(|s| s.object_macro_probes.as_ref())
+        != right
+            .source_facts
+            .as_ref()
+            .and_then(|s| s.cpp.as_ref())
+            .and_then(|s| s.object_macro_probes.as_ref())
+        || left.declarations() != right.declarations()
         || left.top_level_declarations != right.top_level_declarations
         || left.definition_lookup_units != right.definition_lookup_units
         || left.children != right.children

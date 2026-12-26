@@ -57,7 +57,8 @@ use brokk_bifrost_jvm::java::graph::extractor::{
     OwnedReturnTypeCaches,
 };
 use brokk_bifrost_jvm::java::graph::inverted::{
-    JavaEdgeScanCaches, scan_file as scan_inverted_file,
+    AnnotationOwnerIndex, AnnotationOwnerLookup, JavaEdgeScanCaches,
+    scan_file as scan_inverted_file,
 };
 use brokk_bifrost_jvm::java::graph::resolver::{TargetKind, TargetSpec};
 use brokk_bifrost_jvm::java::graph::return_type::{
@@ -383,13 +384,15 @@ pub(crate) fn merge_java_cached_file_evidence(
 pub(crate) fn build_java_usage_edges<F>(
     analyzer: &dyn IAnalyzer,
     nodes: &HashSet<String>,
+    kinds: &brokk_bifrost_core::analyzer::usages::inverted_edges::DeclarationKinds,
+    units: &[&CodeUnit],
     keep_file: F,
 ) -> Option<UsageEdges>
 where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     with_java_edge_resolver(analyzer, |resolver| {
-        resolver.build_edges(analyzer, nodes, keep_file)
+        resolver.build_edges(analyzer, nodes, kinds, units, keep_file)
     })
 }
 
@@ -409,13 +412,15 @@ where
 pub(crate) fn build_java_usage_edge_weights<F>(
     analyzer: &dyn IAnalyzer,
     nodes: &HashSet<String>,
+    kinds: &brokk_bifrost_core::analyzer::usages::inverted_edges::DeclarationKinds,
+    units: &[&CodeUnit],
     keep_file: F,
 ) -> Option<UsageEdgeWeights>
 where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
     with_java_edge_resolver(analyzer, |resolver| {
-        resolver.build_edge_weights(analyzer, nodes, keep_file)
+        resolver.build_edge_weights(analyzer, nodes, kinds, units, keep_file)
     })
 }
 
@@ -812,6 +817,68 @@ fn scan_scala_files_for_foreign_target(
     true
 }
 
+#[cfg(test)]
+thread_local! {
+    static ANNOTATION_OWNER_INDEX_BUILDS: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
+}
+
+struct LazyAnnotationOwners<'a> {
+    nodes: &'a HashSet<String>,
+    inventory: &'a brokk_bifrost_core::analyzer::usages::inverted_edges::DeclarationKinds,
+    units: &'a [&'a CodeUnit],
+    index: std::sync::OnceLock<AnnotationOwnerIndex>,
+    #[cfg(test)]
+    counter: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<'a> LazyAnnotationOwners<'a> {
+    fn new(
+        nodes: &'a HashSet<String>,
+        inventory: &'a brokk_bifrost_core::analyzer::usages::inverted_edges::DeclarationKinds,
+        units: &'a [&'a CodeUnit],
+    ) -> Self {
+        Self {
+            nodes,
+            inventory,
+            units,
+            index: std::sync::OnceLock::new(),
+            #[cfg(test)]
+            counter: ANNOTATION_OWNER_INDEX_BUILDS.with(std::sync::Arc::clone),
+        }
+    }
+}
+
+impl AnnotationOwnerLookup for LazyAnnotationOwners<'_> {
+    fn get(&self) -> &AnnotationOwnerIndex {
+        self.index.get_or_init(|| {
+            #[cfg(test)]
+            self.counter
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            annotation_owner_index(self.nodes, self.inventory, self.units)
+        })
+    }
+}
+
+fn annotation_owner_index(
+    nodes: &HashSet<String>,
+    inventory: &brokk_bifrost_core::analyzer::usages::inverted_edges::DeclarationKinds,
+    units: &[&CodeUnit],
+) -> AnnotationOwnerIndex {
+    for key in nodes {
+        assert!(
+            inventory.contains_key(key),
+            "graph node has indexed declaration kinds"
+        );
+    }
+    brokk_bifrost_core::analyzer::usages::inverted_edges::owner_member_index(
+        &brokk_bifrost_jvm::JavaKnowledge,
+        units
+            .iter()
+            .copied()
+            .filter(|unit| nodes.contains(unit.fq_name_str())),
+    )
+}
+
 /// The whole-workspace inverted pass: the shared driver's parallel fan-out plus
 /// on-demand parsing, with
 /// [`brokk_bifrost_jvm::java::graph::inverted::scan_file`] resolving each file.
@@ -829,6 +896,7 @@ fn build_java_edges<Output, F>(
         brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::FileState,
     >,
     domain: EdgeNodeDomain<'_>,
+    annotation_owners: Option<&dyn AnnotationOwnerLookup>,
     keep_file: F,
 ) -> Output
 where
@@ -837,6 +905,7 @@ where
 {
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
+    let retains_non_graph_inbound = Output::RETAINS_NON_GRAPH_INBOUND;
 
     use brokk_bifrost_core::analyzer::usages::inverted_edges::ClassRangeIndex;
 
@@ -856,6 +925,7 @@ where
     let file_return_cache: FileReturnCache = Default::default();
     let reads = java.read_capability();
     let caches = JavaEdgeScanCaches {
+        annotation_owners,
         reads: &reads,
         method_return: &method_return_cache,
         method_anonymous_return: &method_anonymous_return_cache,
@@ -894,7 +964,18 @@ where
                 domain,
                 ParseSpec::whole(&language),
                 declarations,
-                |input| scan_inverted_file(java, token, &graph, file, input, class_ranges, &caches),
+                |input| {
+                    scan_inverted_file(
+                        java,
+                        token,
+                        &graph,
+                        file,
+                        input,
+                        class_ranges,
+                        &caches,
+                        retains_non_graph_inbound,
+                    )
+                },
             )
         })
     })
@@ -916,6 +997,134 @@ mod relational_inverted_tests {
     use brokk_bifrost_core::analyzer::usages::model::{FuzzyResult, UsageHitKind, UsageProof};
     use brokk_bifrost_core::analyzer::usages::scan_scope::UsageScanScope;
     use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex};
+
+    #[test]
+    fn annotation_owner_index_is_built_once_and_does_not_probe_unrelated_methods() {
+        fn run(other_count: usize, use_count: usize) -> (usize, usize) {
+            let mut builder = InlineTestProject::with_language(Language::Java);
+            for n in 0..other_count {
+                builder = builder.file(
+                    format!("Other{n}.java"),
+                    format!("class Other{n} {{ int value() {{ return 0; }} }}"),
+                );
+            }
+            for n in 0..use_count.max(1) {
+                let annotations = if use_count == 0 {
+                    ""
+                } else {
+                    "@SuppressWarnings(\"x\") int x = 0; @Missing(\"y\") int y = 1;"
+                };
+                builder = builder.file(
+                    format!("Use{n}.java"),
+                    format!("class Use{n} {{ void f() {{ {annotations} }} }}"),
+                );
+            }
+            let project = builder.build();
+            let analyzer = JavaAnalyzer::from_project(project.project().clone());
+            let declarations = analyzer.all_declarations().collect::<Vec<_>>();
+            let nodes = declarations.iter().map(CodeUnit::fq_name).collect();
+            let inventory =
+                brokk_bifrost_core::analyzer::usages::inverted_edges::declaration_kind_index(
+                    &declarations,
+                );
+            analyzer.reset_definition_query_count_for_test();
+            let before = ANNOTATION_OWNER_INDEX_BUILDS
+                .with(|count| count.load(std::sync::atomic::Ordering::Relaxed));
+            let _edges = build_java_usage_edges(
+                &analyzer,
+                &nodes,
+                &inventory,
+                &declarations.iter().collect::<Vec<_>>(),
+                |file| file.rel_path().to_string_lossy().starts_with("Use"),
+            )
+            .unwrap();
+            let builds = ANNOTATION_OWNER_INDEX_BUILDS
+                .with(|count| count.load(std::sync::atomic::Ordering::Relaxed) - before);
+            (analyzer.definition_query_count_for_test(), builds)
+        }
+        let small = run(1, 1);
+        let large = run(50, 1);
+        assert_eq!(
+            small.0, large.0,
+            "definitions probes must not scale with unrelated value methods"
+        );
+        assert_eq!((run(1, 0).1, small.1, large.1, run(1, 4).1), (0, 1, 1, 1));
+    }
+
+    #[test]
+    fn annotation_owner_closed_and_rooted_unproven_rows_agree() {
+        let mut builder = InlineTestProject::with_language(Language::Java);
+        for n in 0..50 {
+            builder = builder.file(
+                format!("Other{n}.java"),
+                format!("class Other{n} {{ int value() {{ return 0; }} }}"),
+            );
+        }
+        let project = builder
+            .file("a/Ann.java", "package a; public @interface Ann { int value(); }")
+            .file("b/Ann.java", "package b; public @interface Ann { int value(); }")
+            .file("p/Use.java", "package p; import a.*; import b.*; class Use { void f() { @Ann(1) int x = 0; @SuppressWarnings(\"unchecked\") int y = 0; @SuppressWarnings(\"unused\") int z = 0; } }")
+            .file("p/Money.java", "package p; class Money { int value() { @SuppressWarnings(\"x\") int x = 0; return x; } }")
+            .build();
+        let analyzer = JavaAnalyzer::from_project(project.project().clone());
+        let declarations = analyzer.all_declarations().collect::<Vec<_>>();
+        let nodes = declarations.iter().map(CodeUnit::fq_name).collect();
+        let inventory =
+            brokk_bifrost_core::analyzer::usages::inverted_edges::declaration_kind_index(
+                &declarations,
+            );
+        let closed = build_java_usage_edges(
+            &analyzer,
+            &nodes,
+            &inventory,
+            &declarations.iter().collect::<Vec<_>>(),
+            |_| true,
+        )
+        .unwrap();
+        let rooted = build_rooted_java_usage_edges(&analyzer, &nodes, |_| true)
+            .unwrap()
+            .resolve(
+                &analyzer,
+                &brokk_bifrost_core::cancellation::CancellationToken::new(),
+            );
+        let rows = |edges: &UsageEdges| {
+            let mut rows = edges
+                .unproven_sites
+                .values()
+                .flatten()
+                .map(|site| {
+                    (
+                        site.path.to_string(),
+                        site.name.clone(),
+                        site.range.start_byte,
+                    )
+                })
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+        let closed_rows = rows(&closed);
+        assert_eq!(closed_rows, rows(&rooted));
+        for key in ["a.Ann.value", "b.Ann.value"] {
+            assert!(
+                closed.unproven_inbound.contains_key(key),
+                "{key}: {:?}",
+                closed.unproven_inbound
+            );
+        }
+        assert!(
+            closed_rows
+                .iter()
+                .any(|(path, name, _)| path.ends_with("Use.java") && name == "value"),
+            "{closed_rows:?}"
+        );
+        assert!(
+            !closed_rows
+                .iter()
+                .any(|(path, name, _)| path.ends_with("Money.java") && name == "value"),
+            "{closed_rows:?}"
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -1084,6 +1293,14 @@ mod relational_inverted_tests {
         let graph = build_java_usage_edges(
             &analyzer,
             &HashSet::from_iter([pair_fqn.clone(), triple_fqn.clone(), caller_fqn]),
+            &brokk_bifrost_core::analyzer::usages::inverted_edges::declaration_kind_index(
+                analyzer.all_declarations().collect::<Vec<_>>().iter(),
+            ),
+            &analyzer
+                .all_declarations()
+                .collect::<Vec<_>>()
+                .iter()
+                .collect::<Vec<_>>(),
             |_| true,
         )
         .expect("Java inverse usage graph");
@@ -1144,8 +1361,20 @@ mod relational_inverted_tests {
         ] {
             interesting.insert(fqn(&format!("app.Callers.{caller}")));
         }
-        let graph = build_java_usage_edges(&analyzer, &interesting, |_| true)
-            .expect("Java inverse usage graph");
+        let graph = build_java_usage_edges(
+            &analyzer,
+            &interesting,
+            &brokk_bifrost_core::analyzer::usages::inverted_edges::declaration_kind_index(
+                analyzer.all_declarations().collect::<Vec<_>>().iter(),
+            ),
+            &analyzer
+                .all_declarations()
+                .collect::<Vec<_>>()
+                .iter()
+                .collect::<Vec<_>>(),
+            |_| true,
+        )
+        .expect("Java inverse usage graph");
         let mut callers = graph
             .edges
             .keys()

@@ -382,7 +382,7 @@ pub(crate) fn select_with_explicit_self_cache<'analyzer>(
                 && expression.is_none()
                 && has_receiver
             {
-                let receiver_facts = factory.receiver_facts(file, &prepared);
+                let receiver_facts = factory.receiver_facts(file, &prepared, Some(cancellation));
                 function
                     .parent()
                     .filter(|node| node.kind() == "call_expression")
@@ -507,7 +507,7 @@ pub(crate) fn select_with_explicit_self_cache<'analyzer>(
             } else {
                 None
             };
-        let receiver_facts = factory.receiver_facts(file, &prepared);
+        let receiver_facts = factory.receiver_facts(file, &prepared, Some(cancellation));
         let active_model_set_hash = active.active_model_set_hash();
         let file_scope = cached_file_prelude_and_imports(
             analyzer,
@@ -531,6 +531,17 @@ pub(crate) fn select_with_explicit_self_cache<'analyzer>(
                 visible_imports.push(import.clone());
             }
         }
+        // The selected rows list module-level imports only. A trait imported in
+        // an enclosing block is a method candidate too (#22820).
+        let (block_indices, block_imports) = visible_block_imports(
+            analyzer,
+            rust,
+            file,
+            source,
+            tree,
+            terminal.start_byte(),
+            cancellation,
+        )?;
         fn route_frame<'input>(
             rust: &RustAnalyzer,
             operation: &dyn RustSelectedOperation<'input>,
@@ -563,6 +574,7 @@ pub(crate) fn select_with_explicit_self_cache<'analyzer>(
             source_oid,
             active_model_set_hash,
             imports,
+            &[],
             &visible_imports,
             visible_indices,
             factory,
@@ -572,6 +584,36 @@ pub(crate) fn select_with_explicit_self_cache<'analyzer>(
             &mut source_traits,
             &mut external_imports,
         )?;
+        // A batch of their own lets calls in different blocks share the
+        // module-level batch above. It also expands their globs, from the module
+        // each one resolves to. Only workspace traits are taken from it: they
+        // can block a modeled answer, never supply one. Supplying them (#11423)
+        // waits for #22862, or correct `std::io::Write` findings are lost.
+        if !block_imports.is_empty() {
+            let mut modeled_block_imports = Vec::new();
+            resolve_visible_imports_batched_memoized(
+                analyzer,
+                rust,
+                file,
+                source,
+                tree,
+                source_oid,
+                active_model_set_hash,
+                imports,
+                &block_imports,
+                &block_imports,
+                block_indices
+                    .into_iter()
+                    .map(|index| imports.len() + index)
+                    .collect(),
+                factory,
+                operation,
+                request_memo.as_deref(),
+                cancellation,
+                &mut source_traits,
+                &mut modeled_block_imports,
+            )?;
+        }
         let lexical = brokk_bifrost_rust::lexical_scope::rust_lexical_scope_index_with(
             rust.inner.adapter().lexical_caches(),
             source,
@@ -2183,6 +2225,66 @@ impl CachedPreludeAndImports {
     }
 }
 
+/// The `use` leaves of the blocks around `byte` in its own module, each with its
+/// position in the file's canonical import projection. A leaf is left out only
+/// when its `cfg` is proven inactive.
+fn visible_block_imports(
+    analyzer: &dyn IAnalyzer,
+    rust: &RustAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &tree_sitter::Tree,
+    byte: usize,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+) -> Option<(
+    Vec<usize>,
+    Vec<brokk_bifrost_core::analyzer::model::ImportInfo>,
+)> {
+    use brokk_bifrost_rust::imports::{RustImportOwner, rust_module_extent_at};
+    use brokk_bifrost_rust::selected_context::RustSelectedActivation;
+    let Ok(projection) = brokk_bifrost_rust::lexical_scope::rust_import_projection_with(
+        rust.inner.adapter().lexical_caches(),
+        tree,
+        source,
+        &|| !cancellation.is_cancelled(),
+    ) else {
+        note_cancelled_proof_stop();
+        return None;
+    };
+    let module = rust_module_extent_at(tree.root_node(), source, byte);
+    let visible = projection
+        .iter()
+        .enumerate()
+        .filter(|(_, projected)| {
+            matches!(projected.owner, RustImportOwner::LocalOnly { .. })
+                && projected.owner.visible_at(module, byte)
+        })
+        .collect::<Vec<_>>();
+    let conditions = visible
+        .iter()
+        .map(|(_, projected)| projected.cfg_condition.clone())
+        .collect::<Vec<_>>();
+    let activations = crate::analyzer::rust::std_types::selected_cfg_activations(
+        analyzer,
+        file,
+        &conditions,
+        cancellation,
+    )
+    .activations;
+    if cancellation.is_cancelled() {
+        note_cancelled_proof_stop();
+        return None;
+    }
+    Some(
+        visible
+            .into_iter()
+            .zip(activations)
+            .filter(|(_, activation)| *activation != RustSelectedActivation::Inactive)
+            .map(|((index, projected), _)| (index, projected.import.info.clone()))
+            .unzip(),
+    )
+}
+
 fn note_cancelled_proof_stop() {
     crate::analyzer::rust::std_types::operational_proof_stop(
         brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled("cancelled"),
@@ -2523,6 +2625,9 @@ fn resolve_visible_imports_batched_memoized<'analyzer, 'imports, S: std::hash::B
     source_oid: [u8; 20],
     active_model_set_hash: &str,
     imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
+    // Imports the selected rows do not list. Joined to `imports` only when a
+    // memo miss needs them, so a hit allocates nothing for them.
+    extra_imports: &[brokk_bifrost_core::analyzer::model::ImportInfo],
     visible_imports: &'imports [brokk_bifrost_core::analyzer::model::ImportInfo],
     visible_indices: Vec<usize>,
     factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
@@ -2825,6 +2930,11 @@ fn resolve_visible_imports_batched_memoized<'analyzer, 'imports, S: std::hash::B
         root_plan: Option<(String, usize)>,
     }
 
+    let imports = if extra_imports.is_empty() {
+        std::borrow::Cow::Borrowed(imports)
+    } else {
+        std::borrow::Cow::Owned([imports, extra_imports].concat())
+    };
     let ((sites, plan), plan_receipt) = QueryReadReceipt::capture(analyzer, || {
         let mut sites: Vec<ResolvedReferenceSite> = Vec::with_capacity(visible_imports.len() * 2);
         let mut plan: Vec<ImportBatchPlan> = Vec::with_capacity(visible_imports.len());
@@ -2855,7 +2965,7 @@ fn resolve_visible_imports_batched_memoized<'analyzer, 'imports, S: std::hash::B
                 root_name,
                 written.root.start_byte(),
                 tree,
-                imports,
+                &imports,
             )
             && crate::analyzer::rust::external_calls::selected_relative_extern_root_survives_globs(
                 analyzer,

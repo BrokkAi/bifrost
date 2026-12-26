@@ -397,8 +397,8 @@ slice, including blank lines between comments.
 
 | JSON `op` | RQL form | Input -> output | Options | Meaning |
 | --- | --- | --- | --- | --- |
-| `supertypes` | `supertypes` | `declaration` -> `declaration` | `depth` or `transitive` | Indexed supertypes: direct by default, up to `depth` hops, or the full closure. A semantic-model hierarchy that names a type no model declares stops there and reports the answer incomplete. |
-| `subtypes` | `subtypes` | `declaration` -> `declaration` | `depth` or `transitive` | Indexed subtypes: direct by default, up to `depth` hops, or the full closure. A semantic-model hierarchy that names a type no model declares stops there and reports the answer incomplete. |
+| `supertypes` | `supertypes` | `declaration` -> `declaration` | `depth` or `transitive` | Indexed supertypes: direct by default, up to `depth` hops, or the full closure. In Go, the supertypes of a type are the interfaces that a value of the type or a pointer to it implements. A semantic-model hierarchy that names a type no model declares stops there and reports the answer incomplete. |
+| `subtypes` | `subtypes` | `declaration` -> `declaration` | `depth` or `transitive` | Indexed subtypes: direct by default, up to `depth` hops, or the full closure. In Go, the subtypes of an interface include a type that implements it only through pointer-receiver methods. A semantic-model hierarchy that names a type no model declares stops there and reports the answer incomplete. |
 | `members` | `members` | `declaration` -> `declaration` | none | Direct indexed members of a type. |
 | `owner` | `owner` | `declaration` -> `declaration` | none | The exact indexed type that declares a member. |
 | `member_family` | `member-family`, `member_family` | `declaration` -> `member_family` | none | One method-family outcome row per member: the family ID when proven, otherwise a typed reason and unread ancestor names. Coverage is reported for the whole family and for each direction. |

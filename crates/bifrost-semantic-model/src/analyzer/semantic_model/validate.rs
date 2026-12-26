@@ -743,6 +743,511 @@ pub(crate) fn validate_alias_target_types(types: &[&TypeFact]) -> Option<Diagnos
     None
 }
 
+/// A borrowed target shared by authored and compiled pack validation.
+#[doc(hidden)]
+pub struct SummaryFormalTarget<'a> {
+    pub id: &'a str,
+    pub path: &'a str,
+    pub symbol: &'a str,
+    pub has_receiver: bool,
+    pub variadic: bool,
+    pub parameter_count: u32,
+    pub formals: &'a [AuthoredProcedureFormal],
+}
+
+const MAX_FORMAL_MISMATCH_DIAGNOSTICS: usize = 256;
+
+#[derive(Clone)]
+struct TwoWitness<'a, T> {
+    first: Option<(T, &'a str)>,
+    second: Option<(T, &'a str)>,
+}
+impl<T> Default for TwoWitness<'_, T> {
+    fn default() -> Self {
+        Self {
+            first: None,
+            second: None,
+        }
+    }
+}
+impl<'a, T: Copy + Eq> TwoWitness<'a, T> {
+    fn insert(&mut self, value: T, id: &'a str) {
+        match self.first {
+            None => self.first = Some((value, id)),
+            Some((first, _)) if first != value && self.second.is_none() => {
+                self.second = Some((value, id))
+            }
+            _ => {}
+        }
+    }
+    fn merge(&mut self, other: &Self) {
+        if let Some((value, id)) = other.first {
+            self.insert(value, id);
+        }
+        if let Some((value, id)) = other.second {
+            self.insert(value, id);
+        }
+    }
+    fn conflict(&self, actual: &T) -> Option<&'a str> {
+        self.first
+            .filter(|(v, _)| v != actual)
+            .or_else(|| self.second.filter(|(v, _)| v != actual))
+            .map(|(_, id)| id)
+    }
+}
+#[derive(Clone, Default)]
+struct ParamDemand<'a> {
+    kind: TwoWitness<
+        'a,
+        Option<
+            brokk_bifrost_semantic_api::analyzer::semantic::lexical_definitions::FormalVariadicKind,
+        >,
+    >,
+    passing: TwoWitness<'a, ParameterPassingMode>,
+    unnamed: Option<&'a str>,
+    optional: TwoWitness<'a, bool>,
+    name: TwoWitness<'a, &'a str>,
+}
+#[cfg(test)]
+thread_local! { static FORMAL_VISITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
+#[derive(Clone)]
+struct FamilyDemand<'a> {
+    requires_receiver: Option<&'a str>,
+    forbids_receiver: Option<&'a str>,
+    requires_variadic: Option<&'a str>,
+    forbids_variadic: Option<&'a str>,
+    params: Vec<ParamDemand<'a>>,
+}
+impl<'a> FamilyDemand<'a> {
+    fn new(arity: usize) -> Self {
+        Self {
+            requires_receiver: None,
+            forbids_receiver: None,
+            requires_variadic: None,
+            forbids_variadic: None,
+            params: vec![ParamDemand::default(); arity],
+        }
+    }
+    fn merge(&mut self, other: &Self) {
+        self.requires_receiver = self.requires_receiver.or(other.requires_receiver);
+        self.forbids_receiver = self.forbids_receiver.or(other.forbids_receiver);
+        self.requires_variadic = self.requires_variadic.or(other.requires_variadic);
+        self.forbids_variadic = self.forbids_variadic.or(other.forbids_variadic);
+        for (a, b) in self.params.iter_mut().zip(&other.params) {
+            a.kind.merge(&b.kind);
+            a.passing.merge(&b.passing);
+            a.unnamed = a.unnamed.or(b.unnamed);
+            a.optional.merge(&b.optional);
+            a.name.merge(&b.name);
+        }
+    }
+    fn insert(&mut self, language: &str, member: &'a MemberFact) {
+        #[cfg(test)]
+        FORMAL_VISITS.with(|count| {
+            let (members, params) = count.get();
+            count.set((
+                members + 1,
+                params
+                    + member
+                        .signature
+                        .as_ref()
+                        .expect("indexed signature")
+                        .parameters
+                        .len(),
+            ));
+        });
+        let id = member.id.as_str();
+        if member.member_kind == MemberKind::Method && (!member.is_static || language == "ruby") {
+            self.requires_receiver.get_or_insert(id);
+        }
+        if member.member_kind == MemberKind::Function && member.receiver.is_none() {
+            self.forbids_receiver.get_or_insert(id);
+        }
+        let params = &member
+            .signature
+            .as_ref()
+            .expect("indexed signature")
+            .parameters;
+        if params.iter().any(|p| p.variadic) {
+            self.requires_variadic.get_or_insert(id);
+        } else {
+            self.forbids_variadic.get_or_insert(id);
+        }
+        for (d, p) in self.params.iter_mut().zip(params) {
+            d.kind.insert(p.variadic_kind(), id);
+            if !p.variadic {
+                d.passing.insert(p.passing_mode, id);
+                d.optional.insert(p.optional, id);
+                if let Some(name) = p.name.as_deref().filter(|name| !name.trim().is_empty()) {
+                    d.name.insert(name, id);
+                } else {
+                    d.unnamed.get_or_insert(id);
+                }
+            }
+        }
+    }
+}
+/// Activation controls availability, but declarations and summaries in one pack must agree across shards.
+#[doc(hidden)]
+pub fn validate_summary_formals_against_declarations<'a>(
+    language: &str,
+    schema_version: u32,
+    types: &[&TypeFact],
+    members: &[&'a MemberFact],
+    summaries: impl IntoIterator<Item = (String, SummaryFormalTarget<'a>)>,
+) -> Vec<Diagnostic> {
+    use brokk_bifrost_semantic_api::analyzer::semantic::dispatch_identity::{
+        authored_procedure_target_identity_for_pack, split_ruby_member_domain,
+    };
+    use brokk_bifrost_semantic_api::analyzer::semantic::lexical_definitions::FormalVariadicKind;
+    if schema_version < PROCEDURE_FORMALS_MIN_SCHEMA_VERSION || members.is_empty() {
+        return Vec::new();
+    }
+    let summaries: Vec<_> = summaries
+        .into_iter()
+        .filter_map(|(prefix, target)| {
+            if target.formals.len() != target.parameter_count as usize {
+                return None;
+            }
+            let (owner, name) = authored_procedure_target_identity_for_pack(
+                language,
+                schema_version,
+                target.path,
+                target.symbol,
+            )?;
+            let domain = (language == "ruby"
+                && schema_version >= RUBY_MEMBER_DOMAIN_SYMBOLS_MIN_SCHEMA_VERSION)
+                .then(|| split_ruby_member_domain(target.symbol).map(|(_, _, is_static)| is_static))
+                .flatten();
+            Some((prefix, target, owner, name, domain))
+        })
+        .collect();
+    if summaries.is_empty() {
+        return Vec::new();
+    }
+    let names: HashSet<&str> = summaries
+        .iter()
+        .map(|(_, _, owner, _, _)| owner.as_ref())
+        .collect();
+    let wanted: HashSet<(&str, usize)> = summaries
+        .iter()
+        .map(|(_, target, _, name, _)| (*name, target.formals.len()))
+        .collect();
+    let mut owner_rank = HashMap::new();
+    let mut owner_spellings: HashMap<&str, Vec<usize>> = HashMap::new();
+    for owner in types {
+        if !std::iter::once(&owner.name)
+            .chain(&owner.aliases)
+            .any(|name| names.contains(name.as_str()))
+        {
+            continue;
+        }
+        let next = owner_rank.len();
+        let rank = *owner_rank.entry(owner.id.as_str()).or_insert(next);
+        for name in std::iter::once(&owner.name).chain(&owner.aliases) {
+            if names.contains(name.as_str()) {
+                owner_spellings.entry(name).or_default().push(rank);
+            }
+        }
+    }
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct OwnerGroupId(usize);
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    struct FamilyId(usize);
+    let mut owner_groups = Vec::new();
+    let mut owner_group_intern = HashMap::new();
+    let mut spelling_group = HashMap::new();
+    for (name, mut ranks) in owner_spellings {
+        ranks.sort_unstable();
+        ranks.dedup();
+        let id = *owner_group_intern.entry(ranks.clone()).or_insert_with(|| {
+            let id = OwnerGroupId(owner_groups.len());
+            owner_groups.push(ranks);
+            id
+        });
+        spelling_group.insert(name, id);
+    }
+    let mut raw_buckets: HashMap<(usize, &str, usize), Vec<usize>> = HashMap::new();
+    for (member_idx, member) in members.iter().copied().enumerate() {
+        if !matches!(
+            member.member_kind,
+            MemberKind::Method | MemberKind::Constructor | MemberKind::Function
+        ) {
+            continue;
+        }
+        let (Some(signature), Some(&rank)) =
+            (&member.signature, owner_rank.get(member.owner.as_str()))
+        else {
+            continue;
+        };
+        let arity = signature.parameters.len();
+        let mut seen = HashSet::new();
+        for name in std::iter::once(&member.name).chain(&member.aliases) {
+            if wanted.contains(&(name.as_str(), arity)) && seen.insert(name.as_str()) {
+                raw_buckets
+                    .entry((rank, name, arity))
+                    .or_default()
+                    .push(member_idx);
+            }
+        }
+    }
+    let mut families = Vec::new();
+    let mut family_intern = HashMap::new();
+    let mut buckets = HashMap::new();
+    let mut owners_for_name: HashMap<(&str, usize), Vec<usize>> = HashMap::new();
+    for ((rank, name, arity), indices) in raw_buckets {
+        let family = *family_intern.entry(indices.clone()).or_insert_with(|| {
+            let id = FamilyId(families.len());
+            families.push(indices);
+            id
+        });
+        buckets.insert((rank, name, arity), family);
+        owners_for_name.entry((name, arity)).or_default().push(rank);
+    }
+    for ranks in owners_for_name.values_mut() {
+        ranks.sort_unstable();
+        ranks.dedup();
+    }
+    #[derive(Clone, Copy)]
+    enum ResolvedDemand {
+        Empty,
+        Single(FamilyId, Option<bool>),
+        Merged(usize),
+    }
+    let mut family_demands: HashMap<(FamilyId, Option<bool>), FamilyDemand<'a>> = HashMap::new();
+    let mut merged_demands = Vec::new();
+    let mut merged_cache: HashMap<(Vec<FamilyId>, usize, Option<bool>), usize> = HashMap::new();
+    let mut group_cache = HashMap::new();
+    let mut empty_demands: HashMap<usize, FamilyDemand<'a>> = HashMap::new();
+    let mut diagnostics = Vec::new();
+    for (prefix, target, owner, name, domain) in &summaries {
+        let arity = target.formals.len();
+        let Some(&group) = spelling_group.get(owner.as_ref()) else {
+            continue;
+        };
+        let resolved = *group_cache
+            .entry((group, *name, arity, *domain))
+            .or_insert_with(|| {
+                let group_ranks = &owner_groups[group.0];
+                let Some(name_ranks) = owners_for_name.get(&(*name, arity)) else {
+                    return ResolvedDemand::Empty;
+                };
+                let matched: Vec<_> = if group_ranks.len() <= name_ranks.len() {
+                    group_ranks
+                        .iter()
+                        .filter_map(|rank| buckets.get(&(*rank, *name, arity)).copied())
+                        .collect()
+                } else {
+                    name_ranks
+                        .iter()
+                        .filter(|rank| group_ranks.binary_search(rank).is_ok())
+                        .filter_map(|rank| buckets.get(&(*rank, *name, arity)).copied())
+                        .collect()
+                };
+                for &family in &matched {
+                    family_demands.entry((family, *domain)).or_insert_with(|| {
+                        let mut demand = FamilyDemand::new(arity);
+                        for &index in &families[family.0] {
+                            let member = members[index];
+                            if domain.is_none_or(|value| member.is_static == value) {
+                                demand.insert(language, member);
+                            }
+                        }
+                        demand
+                    });
+                }
+                match matched.len() {
+                    0 => ResolvedDemand::Empty,
+                    1 => ResolvedDemand::Single(matched[0], *domain),
+                    _ => {
+                        let key = (matched, arity, *domain);
+                        let idx = *merged_cache.entry(key.clone()).or_insert_with(|| {
+                            let mut demand = FamilyDemand::new(arity);
+                            for family in &key.0 {
+                                demand.merge(&family_demands[&(*family, *domain)]);
+                            }
+                            let idx = merged_demands.len();
+                            merged_demands.push(demand);
+                            idx
+                        });
+                        ResolvedDemand::Merged(idx)
+                    }
+                }
+            });
+        let demand = match resolved {
+            ResolvedDemand::Empty => empty_demands
+                .entry(arity)
+                .or_insert_with(|| FamilyDemand::new(arity)),
+            ResolvedDemand::Single(family, domain) => &family_demands[&(family, domain)],
+            ResolvedDemand::Merged(index) => &merged_demands[index],
+        };
+        fn emit(
+            diagnostics: &mut Vec<Diagnostic>,
+            prefix: &str,
+            target_id: &str,
+            id: Option<&str>,
+            suffix: impl FnOnce() -> String,
+            detail: impl FnOnce() -> String,
+        ) {
+            if let Some(id) = id
+                && diagnostics.len() < MAX_FORMAL_MISMATCH_DIAGNOSTICS
+            {
+                diagnostics.push(Diagnostic::error(
+                    "summary.formals_declaration_mismatch",
+                    format!("{prefix}.target{}", suffix()),
+                    format!(
+                        "summary {target_id} conflicts with member {id}: {}",
+                        detail()
+                    ),
+                ));
+            }
+        }
+        macro_rules! emit {
+            ($id:expr, $suffix:expr, $detail:expr $(,)?) => {
+                emit(
+                    &mut diagnostics,
+                    prefix,
+                    target.id,
+                    $id,
+                    || ($suffix).to_string(),
+                    || $detail,
+                )
+            };
+        }
+        emit!(
+            if target.has_receiver {
+                demand.forbids_receiver
+            } else {
+                demand.requires_receiver
+            },
+            ".has_receiver",
+            format!(
+                "receiver declaration and summary disagree: {}",
+                target.has_receiver
+            ),
+        );
+        emit!(
+            if target.variadic {
+                demand.forbids_variadic
+            } else {
+                demand.requires_variadic
+            },
+            ".variadic",
+            format!(
+                "variadic declaration and summary disagree: {}",
+                target.variadic
+            ),
+        );
+        for (i, (formal, p)) in target.formals.iter().zip(&demand.params).enumerate() {
+            if schema_version >= PROCEDURE_VARIADIC_FORMALS_MIN_SCHEMA_VERSION {
+                let kind = match formal.variadic_kind {
+                    None => None,
+                    Some(AuthoredProcedureFormalVariadicKind::Positional) => {
+                        Some(FormalVariadicKind::Positional)
+                    }
+                    Some(AuthoredProcedureFormalVariadicKind::Keyword) => {
+                        Some(FormalVariadicKind::Keyword)
+                    }
+                    Some(AuthoredProcedureFormalVariadicKind::Both) => {
+                        Some(FormalVariadicKind::Both)
+                    }
+                };
+                emit!(
+                    p.kind.conflict(&kind),
+                    format!(".formals[{i}].variadic_kind"),
+                    format!("formal {i}: variadic kind disagrees"),
+                );
+            }
+            let passing = match formal.passing_mode {
+                AuthoredProcedureFormalPassingMode::PositionalOnly => {
+                    ParameterPassingMode::PositionalOnly
+                }
+                AuthoredProcedureFormalPassingMode::PositionalOrNamed => {
+                    ParameterPassingMode::PositionalOrNamed
+                }
+                AuthoredProcedureFormalPassingMode::NamedOnly => ParameterPassingMode::NamedOnly,
+            };
+            emit!(
+                p.passing.conflict(&passing),
+                format!(".formals[{i}].passing_mode"),
+                format!("formal {i}: passing mode disagrees"),
+            );
+            let id = p.name.conflict(&formal.name.as_str()).or_else(|| {
+                (passing != ParameterPassingMode::PositionalOnly)
+                    .then_some(p.unnamed)
+                    .flatten()
+            });
+            emit!(
+                id,
+                format!(".formals[{i}].name"),
+                format!("formal {i}: name disagrees"),
+            );
+            emit!(
+                p.optional.conflict(&formal.optional),
+                format!(".formals[{i}].optional"),
+                format!("formal {i}: optionality disagrees"),
+            );
+        }
+        if diagnostics.len() >= MAX_FORMAL_MISMATCH_DIAGNOSTICS {
+            break;
+        }
+    }
+    diagnostics
+}
+
+#[doc(hidden)]
+pub fn validate_compiled_summary_formals(
+    language: &str,
+    schema_version: u32,
+    shards: &[&crate::analyzer::semantic_model::artifact::CompiledShard],
+) -> Vec<Diagnostic> {
+    use crate::analyzer::semantic_model::artifact::CompiledPayload;
+    let types = shards
+        .iter()
+        .flat_map(|shard| match shard.payload() {
+            CompiledPayload::DeclarationFacts { types, .. } => types.as_slice(),
+            _ => &[],
+        })
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>();
+    let members = shards
+        .iter()
+        .flat_map(|shard| match shard.payload() {
+            CompiledPayload::DeclarationFacts { members, .. } => members.as_slice(),
+            _ => &[],
+        })
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>();
+    let summaries = shards
+        .iter()
+        .flat_map(|shard| match shard.payload() {
+            CompiledPayload::ProcedureSummaries { summaries } => summaries.as_slice(),
+            _ => &[],
+        })
+        .map(|summary| {
+            let target = &summary.target;
+            (
+                format!("$.summaries[{}]", summary.id),
+                SummaryFormalTarget {
+                    id: &summary.id,
+                    path: &target.path,
+                    symbol: &target.symbol,
+                    has_receiver: target.has_receiver,
+                    variadic: target.variadic,
+                    parameter_count: target.parameter_count,
+                    formals: &target.formals,
+                },
+            )
+        });
+    validate_summary_formals_against_declarations(
+        language,
+        schema_version,
+        &types,
+        &members,
+        summaries,
+    )
+}
+
 // Whole compiled-pack check: per-shard validation cannot see owner kind/arity
 // or cross-shard type references when a member and its owner live in different shards.
 pub(crate) fn validate_inherent_impl_headers_across_shards(
@@ -1698,6 +2203,47 @@ impl Validator {
                     self.limits.max_records_per_pack
                 ),
             );
+        }
+        if self.validate_references && !self.refused {
+            let members = pack
+                .shards
+                .iter()
+                .flat_map(|shard| match &shard.payload {
+                    AuthoredPayload::DeclarationFacts { members, .. } => members.as_slice(),
+                    _ => &[],
+                })
+                .collect::<Vec<_>>();
+            let summaries = pack.shards.iter().enumerate().flat_map(|(si, shard)| {
+                match &shard.payload {
+                    AuthoredPayload::ProcedureSummaries { summaries } => summaries.as_slice(),
+                    _ => &[],
+                }
+                .iter()
+                .enumerate()
+                .map(move |(sj, summary)| {
+                    let target = &summary.target;
+                    (
+                        format!("$.shards[{si}].payload.summaries[{sj}]"),
+                        SummaryFormalTarget {
+                            id: &summary.id,
+                            path: &target.path,
+                            symbol: &target.symbol,
+                            has_receiver: target.has_receiver,
+                            variadic: target.variadic,
+                            parameter_count: target.parameter_count,
+                            formals: &target.formals,
+                        },
+                    )
+                })
+            });
+            self.diagnostics
+                .extend(validate_summary_formals_against_declarations(
+                    &self.language,
+                    self.schema_version,
+                    &types,
+                    &members,
+                    summaries,
+                ));
         }
     }
 
@@ -11204,6 +11750,858 @@ mod rest_formal_regression_tests {
                 "{diagnostics:?}"
             ),
             other => panic!("expected semantic validation failure: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod summary_declaration_formals_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use serde_json::{Value, json};
+
+    fn owner() -> TypeFact {
+        serde_json::from_value(json!({"id":"type.test", "name":"pkg.C", "type_kind":"class", "visibility":"public", "locator":{"kind":"artifact", "path":"pkg.pyi", "symbol":"pkg.C"}})).unwrap()
+    }
+
+    fn member(parameters: Value) -> MemberFact {
+        serde_json::from_value(json!({"id":"member.test", "owner":"type.test", "name":"f", "member_kind":"method", "visibility":"public", "signature":{"parameters":parameters}, "locator":{"kind":"artifact", "path":"pkg.pyi", "symbol":"pkg.C.f"}})).unwrap()
+    }
+
+    fn target(formals: Value) -> AuthoredProcedureTarget {
+        serde_json::from_value(json!({"path":"pkg.pyi", "symbol":"pkg.C.f", "has_receiver":true, "parameter_count":2, "formals":formals})).unwrap()
+    }
+
+    fn errors(
+        language: &str,
+        member: &MemberFact,
+        target: &AuthoredProcedureTarget,
+    ) -> Vec<Diagnostic> {
+        let owner = owner();
+        validate_summary_formals_against_declarations(
+            language,
+            52,
+            &[&owner],
+            &[member],
+            [(
+                "$.test".to_owned(),
+                SummaryFormalTarget {
+                    id: "summary.test",
+                    path: &target.path,
+                    symbol: &target.symbol,
+                    has_receiver: target.has_receiver,
+                    variadic: target.variadic,
+                    parameter_count: target.parameter_count,
+                    formals: &target.formals,
+                },
+            )],
+        )
+    }
+
+    #[test]
+    #[hardwon(
+        "#22294: aliases must not form a Cartesian product and zero-argument receivers require validation"
+    )]
+    fn aliases_and_zero_argument_receivers() {
+        let mut owner = owner();
+        owner.aliases = (0..2000).map(|i| format!("pkg.alias{i}")).collect();
+        let mut method = member(json!([]));
+        method.aliases = (0..2000).map(|i| format!("method{i}")).collect();
+        let mut zero = target(json!([]));
+        zero.parameter_count = 0;
+        let validate = |method: &MemberFact, zero: &AuthoredProcedureTarget| {
+            validate_summary_formals_against_declarations(
+                "python",
+                52,
+                &[&owner],
+                &[method],
+                [(
+                    "$.test".into(),
+                    SummaryFormalTarget {
+                        id: "summary.test",
+                        path: &zero.path,
+                        symbol: &zero.symbol,
+                        has_receiver: zero.has_receiver,
+                        variadic: zero.variadic,
+                        parameter_count: zero.parameter_count,
+                        formals: &zero.formals,
+                    },
+                )],
+            )
+        };
+        assert!(validate(&method, &zero).is_empty());
+        zero.has_receiver = false;
+        assert!(
+            validate(&method, &zero)
+                .iter()
+                .any(|d| d.path.ends_with(".has_receiver"))
+        );
+        method.member_kind = MemberKind::Function;
+        assert!(validate(&method, &zero).is_empty());
+        zero.has_receiver = true;
+        assert!(
+            validate(&method, &zero)
+                .iter()
+                .any(|d| d.path.ends_with(".has_receiver"))
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22294: wide declarations with shared aliases do not allocate a demand per owner and alias"
+    )]
+    fn wide_shared_aliases_validate() {
+        let mut owners = Vec::new();
+        let mut members = Vec::new();
+        let parameters = (0..128)
+            .map(|i| json!({"name":format!("p{i}"), "type":{"kind":"unknown"}}))
+            .collect::<Vec<_>>();
+        let formals = (0..128)
+            .map(|i| json!({"name":format!("p{i}")}))
+            .collect::<Vec<_>>();
+        for i in 0..128 {
+            let mut o = owner();
+            o.id = format!("type.{i}");
+            o.aliases.push("pkg.Shared".into());
+            let mut m = member(json!(parameters));
+            m.id = format!("member.{i}");
+            m.owner = o.id.clone();
+            m.aliases = (0..128).map(|n| format!("alias{n}")).collect();
+            owners.push(o);
+            members.push(m);
+        }
+        let mut target = target(json!(formals));
+        target.parameter_count = 128;
+        let symbols = (0..128)
+            .map(|n| format!("pkg.Shared.alias{n}"))
+            .collect::<Vec<_>>();
+        let summaries = symbols.iter().map(|symbol| {
+            (
+                "$.test".to_owned(),
+                SummaryFormalTarget {
+                    id: "summary.test",
+                    path: &target.path,
+                    symbol,
+                    has_receiver: true,
+                    variadic: false,
+                    parameter_count: 128,
+                    formals: &target.formals,
+                },
+            )
+        });
+        let refs = owners.iter().collect::<Vec<_>>();
+        let member_refs = members.iter().collect::<Vec<_>>();
+        assert!(
+            validate_summary_formals_against_declarations(
+                "python",
+                52,
+                &refs,
+                &member_refs,
+                summaries
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    #[hardwon("#22294: equivalent owner and member aliases reuse declaration folds")]
+    fn equivalent_alias_families_fold_once() {
+        for (arity, aliases, owner_aliases) in [(128, 1000, true), (64, 256, false)] {
+            let mut owner = owner();
+            let params = (0..arity)
+                .map(|i| json!({"name":format!("p{i}"), "type":{"kind":"unknown"}}))
+                .collect::<Vec<_>>();
+            let formals = (0..arity)
+                .map(|i| json!({"name":format!("p{i}")}))
+                .collect::<Vec<_>>();
+            let mut members = Vec::new();
+            let names = (0..aliases)
+                .map(|i| format!("alias{i}"))
+                .collect::<Vec<_>>();
+            if owner_aliases {
+                owner.aliases = names.iter().map(|name| format!("pkg.{name}")).collect();
+            }
+            for i in 0..1000 {
+                let mut m = member(json!(params));
+                m.id = format!("member.{i}");
+                if !owner_aliases {
+                    m.aliases = names.clone();
+                }
+                members.push(m);
+            }
+            let mut target = target(json!(formals));
+            target.parameter_count = arity as u32;
+            let symbols = names
+                .iter()
+                .map(|name| {
+                    if owner_aliases {
+                        format!("pkg.{name}.f")
+                    } else {
+                        format!("pkg.C.{name}")
+                    }
+                })
+                .collect::<Vec<_>>();
+            let summaries = symbols.iter().map(|symbol| {
+                (
+                    "$.test".to_owned(),
+                    SummaryFormalTarget {
+                        id: "summary.test",
+                        path: &target.path,
+                        symbol,
+                        has_receiver: true,
+                        variadic: false,
+                        parameter_count: arity as u32,
+                        formals: &target.formals,
+                    },
+                )
+            });
+            let refs = members.iter().collect::<Vec<_>>();
+            FORMAL_VISITS.with(|count| count.set((0, 0)));
+            assert!(
+                validate_summary_formals_against_declarations(
+                    "python",
+                    52,
+                    &[&owner],
+                    &refs,
+                    summaries
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                FORMAL_VISITS.with(|count| count.get()),
+                (1000, 1000 * arity)
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22294: overlapping owner aliases share folds without losing disagreement witnesses"
+    )]
+    fn overlapping_alias_groups_share_declarations() {
+        let mut huge = owner();
+        huge.id = "type.huge".into();
+        huge.name = "pkg.Huge".into();
+        huge.aliases = vec!["pkg.A".into(), "pkg.B".into()];
+        let mut a = owner();
+        a.id = "type.a".into();
+        a.name = "pkg.A".into();
+        let mut b = owner();
+        b.id = "type.b".into();
+        b.name = "pkg.B".into();
+        let mut m_huge = member(
+            json!([{"name":"a","type":{"kind":"unknown"}}, {"name":"b","type":{"kind":"unknown"},"optional":true}]),
+        );
+        m_huge.owner = huge.id.clone();
+        m_huge.id = "member.huge".into();
+        let mut m_a = m_huge.clone();
+        m_a.owner = a.id.clone();
+        m_a.id = "member.a".into();
+        let mut m_b = m_huge.clone();
+        m_b.owner = b.id.clone();
+        m_b.id = "member.b".into();
+        m_b.signature.as_mut().unwrap().parameters[0].name = Some("wrong".into());
+        let target = target(json!([{"name":"a"},{"name":"b","optional":true}]));
+        let summaries = ["pkg.A.f", "pkg.B.f"].into_iter().map(|symbol| {
+            (
+                symbol.to_owned(),
+                SummaryFormalTarget {
+                    id: "summary.test",
+                    path: &target.path,
+                    symbol,
+                    has_receiver: true,
+                    variadic: false,
+                    parameter_count: 2,
+                    formals: &target.formals,
+                },
+            )
+        });
+        FORMAL_VISITS.with(|count| count.set((0, 0)));
+        let diagnostics = validate_summary_formals_against_declarations(
+            "python",
+            52,
+            &[&huge, &a, &b],
+            &[&m_huge, &m_a, &m_b],
+            summaries,
+        );
+        assert_eq!(FORMAL_VISITS.with(|count| count.get()), (3, 6));
+        assert!(diagnostics.iter().all(|d| d.path.starts_with("pkg.B.f")));
+        assert!(diagnostics.iter().any(|d| d.message.contains("member.b")));
+    }
+
+    #[test]
+    #[hardwon("#22294: multi-owner alias witnesses and Ruby domains match a naive ordered scan")]
+    fn multi_owner_ruby_alias_witnesses_match_ordered_reference() {
+        for domain in [".", "#", "::"] {
+            for static_bits in 0..4 {
+                for bad_bits in 0..4 {
+                    for arity in [1_usize, 2] {
+                        let mut owners = [owner(), owner()];
+                        for (i, owner) in owners.iter_mut().enumerate() {
+                            owner.id = format!("type.{i}");
+                            owner.name = format!("pkg.C{i}");
+                            owner.aliases = vec!["pkg.Shared".into()];
+                        }
+                        let mut declarations = Vec::new();
+                        for (i, owner) in owners.iter().enumerate() {
+                            let params = (0..arity).map(|p| json!({"name":if p == 0 && bad_bits & (1 << i) != 0 { "bad" } else { "good" }, "type":{"kind":"unknown"}})).collect::<Vec<_>>();
+                            let mut declaration = member(json!(params));
+                            declaration.owner = owner.id.clone();
+                            declaration.id = format!("member.{i}");
+                            declaration.name = "f".into();
+                            declaration.aliases = vec!["alias".into()];
+                            declaration.is_static = static_bits & (1 << i) != 0;
+                            declarations.push(declaration);
+                        }
+                        let mut target = target(json!(
+                            (0..arity)
+                                .map(|_| json!({"name":"good"}))
+                                .collect::<Vec<_>>()
+                        ));
+                        target.parameter_count = arity as u32;
+                        let symbol = format!("pkg.Shared{domain}alias");
+                        let summary = SummaryFormalTarget {
+                            id: "summary.test",
+                            path: &target.path,
+                            symbol: &symbol,
+                            has_receiver: true,
+                            variadic: false,
+                            parameter_count: arity as u32,
+                            formals: &target.formals,
+                        };
+                        let actual = validate_summary_formals_against_declarations(
+                            "ruby",
+                            52,
+                            &[&owners[0], &owners[1]],
+                            &[&declarations[0], &declarations[1]],
+                            [("$.test".into(), summary)],
+                        );
+                        let expected = declarations.iter().find(|m| {
+                            (domain == "." || (domain == "::") == m.is_static)
+                                && m.signature.as_ref().unwrap().parameters[0].name.as_deref()
+                                    == Some("bad")
+                        });
+                        let expected = expected.map(|m| Diagnostic::error("summary.formals_declaration_mismatch", "$.test.target.formals[0].name", format!("summary summary.test conflicts with member {}: formal 0: name disagrees", m.id))).into_iter().collect::<Vec<_>>();
+                        assert_eq!(
+                            actual, expected,
+                            "domain={domain} static={static_bits} bad={bad_bits} arity={arity}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#22294: many summaries sharing many declarations have bounded diagnostics")]
+    fn shared_family_demand_is_bounded() {
+        let owner = owner();
+        let mut members = Vec::new();
+        for i in 0..2000 {
+            let mut m = member(
+                json!([{"name":"a","type":{"kind":"unknown"}}, {"name":"b","type":{"kind":"unknown"},"optional":true}]),
+            );
+            m.id = format!("member.{i}");
+            members.push(m);
+        }
+        let paths = (0..2000)
+            .map(|i| format!("pkg/file{i}.pyi"))
+            .collect::<Vec<_>>();
+        let target = target(json!([{"name":"a"},{"name":"b","optional":true}]));
+        let check = |members: &[MemberFact]| {
+            let refs = members.iter().collect::<Vec<_>>();
+            let summaries = paths.iter().enumerate().map(|(i, path)| {
+                (
+                    format!("$.summary[{i}]"),
+                    SummaryFormalTarget {
+                        id: "summary.test",
+                        path,
+                        symbol: &target.symbol,
+                        has_receiver: true,
+                        variadic: false,
+                        parameter_count: 2,
+                        formals: &target.formals,
+                    },
+                )
+            });
+            validate_summary_formals_against_declarations("python", 52, &[&owner], &refs, summaries)
+        };
+        assert!(check(&members).is_empty());
+        for m in &mut members {
+            m.signature.as_mut().unwrap().parameters[0].name = Some("wrong".into());
+        }
+        let errors = check(&members);
+        assert!(!errors.is_empty());
+        assert!(errors.len() <= MAX_FORMAL_MISMATCH_DIAGNOSTICS);
+    }
+
+    #[test]
+    #[hardwon(
+        "#22294: reduced family witnesses agree with brute force for mixed declaration layouts"
+    )]
+    fn family_witnesses_match_brute_force() {
+        use std::collections::BTreeSet;
+        let mut owner = owner();
+        owner.aliases.push("pkg.Alias".into());
+        for language in ["python", "ruby"] {
+            for domain in ["#", "::", "."] {
+                for is_static in [true, false] {
+                    for function in [true, false] {
+                        for named in [true, false] {
+                            for optional in [true, false] {
+                                for rest in [true, false] {
+                                    for passing in [
+                                        ParameterPassingMode::PositionalOnly,
+                                        ParameterPassingMode::PositionalOrNamed,
+                                        ParameterPassingMode::NamedOnly,
+                                    ] {
+                                        for formal_mode in [
+                                            AuthoredProcedureFormalPassingMode::PositionalOnly,
+                                            AuthoredProcedureFormalPassingMode::PositionalOrNamed,
+                                            AuthoredProcedureFormalPassingMode::NamedOnly,
+                                        ] {
+                                            for formal_rest in [true, false] {
+                                                for receiver in [true, false] {
+                                                    if language == "python" && domain != "." {
+                                                        continue;
+                                                    }
+                                                    let mut m = member(
+                                                        json!([{"name":"a","type":{"kind":"unknown"}}]),
+                                                    );
+                                                    m.aliases.push("alias".into());
+                                                    m.is_static = is_static;
+                                                    if function {
+                                                        m.member_kind = MemberKind::Function;
+                                                    }
+                                                    let p = &mut m
+                                                        .signature
+                                                        .as_mut()
+                                                        .unwrap()
+                                                        .parameters[0];
+                                                    p.name = named.then(|| "a".into());
+                                                    p.optional = optional;
+                                                    p.variadic = rest;
+                                                    p.passing_mode = passing;
+                                                    let mut other = member(
+                                                        json!([{"name":"x","type":{"kind":"unknown"}},{"name":"y","type":{"kind":"unknown"}}]),
+                                                    );
+                                                    other.aliases.push("alias".into());
+                                                    let mut t = target(json!([{"name":"a"}]));
+                                                    t.parameter_count = 1;
+                                                    t.has_receiver = receiver;
+                                                    t.variadic = formal_rest;
+                                                    t.formals[0].passing_mode = formal_mode;
+                                                    t.formals[0].variadic_kind = formal_rest.then_some(AuthoredProcedureFormalVariadicKind::Positional);
+                                                    t.symbol = format!("pkg.Alias{domain}alias");
+                                                    let active = language != "ruby"
+                                                        || domain == "."
+                                                        || (domain == "::") == is_static;
+                                                    let mut expected = BTreeSet::new();
+                                                    if active {
+                                                        if (function && receiver)
+                                                            || (!function
+                                                                && (!is_static
+                                                                    || language == "ruby")
+                                                                && !receiver)
+                                                        {
+                                                            expected.insert("has_receiver");
+                                                        }
+                                                        if rest != formal_rest {
+                                                            expected.insert("variadic");
+                                                        }
+                                                        let declared_kind = if !rest {
+                                                            None
+                                                        } else if passing
+                                                            == ParameterPassingMode::NamedOnly
+                                                        {
+                                                            Some(AuthoredProcedureFormalVariadicKind::Keyword)
+                                                        } else {
+                                                            Some(AuthoredProcedureFormalVariadicKind::Positional)
+                                                        };
+                                                        if declared_kind
+                                                            != t.formals[0].variadic_kind
+                                                        {
+                                                            expected.insert("variadic_kind");
+                                                        }
+                                                        if !rest {
+                                                            let expected_mode = match formal_mode { AuthoredProcedureFormalPassingMode::PositionalOnly => ParameterPassingMode::PositionalOnly, AuthoredProcedureFormalPassingMode::PositionalOrNamed => ParameterPassingMode::PositionalOrNamed, AuthoredProcedureFormalPassingMode::NamedOnly => ParameterPassingMode::NamedOnly };
+                                                            if passing != expected_mode {
+                                                                expected.insert("passing_mode");
+                                                            }
+                                                            if !named && expected_mode != ParameterPassingMode::PositionalOnly { expected.insert("name"); }
+                                                            if optional {
+                                                                expected.insert("optional");
+                                                            }
+                                                        }
+                                                    }
+                                                    let diagnostics = validate_summary_formals_against_declarations(language,52,&[&owner],&[&m,&other],[("$.x".into(), SummaryFormalTarget { id:"summary.test",path:&t.path,symbol:&t.symbol,has_receiver:t.has_receiver,variadic:t.variadic,parameter_count:1,formals:&t.formals })]);
+                                                    let actual = diagnostics
+                                                        .iter()
+                                                        .map(|d| d.path.rsplit('.').next().unwrap())
+                                                        .collect::<BTreeSet<_>>();
+                                                    assert_eq!(
+                                                        actual, expected,
+                                                        "language={language} domain={domain} static={is_static} function={function} named={named} optional={optional} rest={rest} passing={passing:?} formal_mode={formal_mode:?} formal_rest={formal_rest} receiver={receiver}"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22294: structured summary formals must agree with matching declaration binding layouts"
+    )]
+    fn rejects_conflicting_formal_layouts_and_receiver_shapes() {
+        let decl = json!([{"name":"a","type":{"kind":"unknown"}}, {"name":"b","type":{"kind":"unknown"},"optional":true}]);
+        let formals = json!([{"name":"a"},{"name":"b","optional":true}]);
+        let mut member = member(decl);
+        let mut target = target(formals);
+        assert!(errors("python", &member, &target).is_empty());
+        target.formals.swap(0, 1);
+        assert!(
+            errors("python", &member, &target)
+                .iter()
+                .any(|d| d.path.ends_with(".name"))
+        );
+        target.formals.swap(0, 1);
+        target.formals[0].passing_mode = AuthoredProcedureFormalPassingMode::PositionalOnly;
+        assert!(
+            errors("python", &member, &target)
+                .iter()
+                .any(|d| d.path.ends_with(".passing_mode"))
+        );
+        target.formals[0].passing_mode = AuthoredProcedureFormalPassingMode::PositionalOrNamed;
+        target.formals[1].optional = false;
+        assert!(
+            errors("python", &member, &target)
+                .iter()
+                .any(|d| d.path.ends_with(".optional"))
+        );
+        target.formals[1].optional = true;
+        member.signature.as_mut().unwrap().parameters[0].name = None;
+        assert!(
+            errors("python", &member, &target)
+                .iter()
+                .any(|d| d.path.ends_with(".name"))
+        );
+        member.signature.as_mut().unwrap().parameters[0].passing_mode =
+            ParameterPassingMode::PositionalOnly;
+        target.formals[0].passing_mode = AuthoredProcedureFormalPassingMode::PositionalOnly;
+        assert!(errors("python", &member, &target).is_empty());
+        target.has_receiver = false;
+        assert!(
+            errors("python", &member, &target)
+                .iter()
+                .any(|d| d.path.ends_with(".has_receiver"))
+        );
+        member.member_kind = MemberKind::Function;
+        target.has_receiver = true;
+        assert!(
+            errors("python", &member, &target)
+                .iter()
+                .any(|d| d.path.ends_with(".has_receiver"))
+        );
+    }
+
+    #[test]
+    #[hardwon("#22294: rest domains and every same-arity overload must agree with summary formals")]
+    fn rest_and_overloads_are_checked() {
+        let mut first = member(
+            json!([{"name":"a","type":{"kind":"unknown"}}, {"name":"args","type":{"kind":"unknown"},"variadic":true}]),
+        );
+        let mut target = target(
+            json!([{"name":"a"},{"name":"renamed","passing_mode":"positional_only","variadic_kind":"positional"}]),
+        );
+        target.variadic = true;
+        assert!(errors("python", &first, &target).is_empty());
+        target.formals[1].variadic_kind = Some(AuthoredProcedureFormalVariadicKind::Both);
+        assert!(
+            errors("python", &first, &target)
+                .iter()
+                .any(|d| d.path.ends_with(".variadic_kind"))
+        );
+        target.formals[1].variadic_kind = Some(AuthoredProcedureFormalVariadicKind::Keyword);
+        assert!(
+            errors("python", &first, &target)
+                .iter()
+                .any(|d| d.path.ends_with(".variadic_kind"))
+        );
+        target.formals[1].variadic_kind = Some(AuthoredProcedureFormalVariadicKind::Positional);
+        let mut other = first.clone();
+        other.id = "member.other".into();
+        other.signature.as_mut().unwrap().parameters[0].name = Some("wrong".into());
+        let owner = owner();
+        let target_view = || SummaryFormalTarget {
+            id: "summary.test",
+            path: &target.path,
+            symbol: &target.symbol,
+            has_receiver: target.has_receiver,
+            variadic: target.variadic,
+            parameter_count: target.parameter_count,
+            formals: &target.formals,
+        };
+        let result = validate_summary_formals_against_declarations(
+            "python",
+            52,
+            &[&owner],
+            &[&first, &other],
+            [("$.test".to_owned(), target_view())],
+        );
+        assert!(
+            result
+                .iter()
+                .any(|d| d.path.ends_with(".name") && d.message.contains("member.other"))
+        );
+        other.signature = first.signature.clone();
+        assert!(
+            validate_summary_formals_against_declarations(
+                "python",
+                52,
+                &[&owner],
+                &[&other, &first],
+                [("$.test".to_owned(), target_view())]
+            )
+            .is_empty()
+        );
+        first.signature.as_mut().unwrap().parameters.insert(
+            0,
+            serde_json::from_value(json!({"name":"self","type":{"kind":"unknown"}})).unwrap(),
+        );
+        assert!(errors("python", &first, &target).is_empty());
+    }
+    #[test]
+    #[hardwon(
+        "#22294: domain, aliases, legacy rest, and receiver-inclusive declarations are not confused"
+    )]
+    fn domain_aliases_and_receiver_inclusive_layouts() {
+        let mut owner = owner();
+        owner.aliases.push("Alias".into());
+        let mut instance = member(
+            json!([{"name":"a","type":{"kind":"unknown"}}, {"name":"b","type":{"kind":"unknown"},"optional":true}]),
+        );
+        instance.aliases.push("renamed".into());
+        let mut class = instance.clone();
+        class.id = "member.static".into();
+        class.is_static = true;
+        class.signature.as_mut().unwrap().parameters[0].name = Some("different".into());
+        let target = target(json!([{"name":"a"},{"name":"b","optional":true}]));
+        let view = |symbol| SummaryFormalTarget {
+            id: "summary.test",
+            path: "pkg.rb",
+            symbol,
+            has_receiver: true,
+            variadic: false,
+            parameter_count: 2,
+            formals: &target.formals,
+        };
+        for members in [vec![&instance, &class], vec![&class, &instance]] {
+            assert!(
+                validate_summary_formals_against_declarations(
+                    "ruby",
+                    52,
+                    &[&owner],
+                    &members,
+                    [("$.x".into(), view("Alias#renamed"))]
+                )
+                .is_empty()
+            );
+            assert!(
+                validate_summary_formals_against_declarations(
+                    "ruby",
+                    52,
+                    &[&owner],
+                    &members,
+                    [("$.x".into(), view("Alias::renamed"))]
+                )
+                .iter()
+                .any(|d| d.message.contains("member.static"))
+            );
+        }
+        assert!(
+            validate_summary_formals_against_declarations(
+                "ruby",
+                52,
+                &[&owner],
+                &[],
+                [("$.x".into(), view("Alias#renamed"))]
+            )
+            .is_empty()
+        );
+        assert!(
+            validate_summary_formals_against_declarations(
+                "ruby",
+                10,
+                &[&owner],
+                &[&class],
+                [("$.x".into(), view("Alias::renamed"))]
+            )
+            .is_empty()
+        );
+        let mut with_receiver = instance.clone();
+        with_receiver.signature.as_mut().unwrap().parameters.insert(
+            0,
+            serde_json::from_value(json!({"name":"self", "type":{"kind":"unknown"}})).unwrap(),
+        );
+        assert!(
+            validate_summary_formals_against_declarations(
+                "ruby",
+                52,
+                &[&owner],
+                &[&with_receiver],
+                [("$.x".into(), view("Alias#renamed"))]
+            )
+            .is_empty()
+        );
+        with_receiver.signature.as_mut().unwrap().parameters[0].optional = true;
+        assert!(
+            validate_summary_formals_against_declarations(
+                "ruby",
+                52,
+                &[&owner],
+                &[&with_receiver],
+                [("$.x".into(), view("Alias#renamed"))]
+            )
+            .is_empty()
+        );
+    }
+    #[test]
+    #[hardwon(
+        "#22294: authored and compiled mixed packs reject contradictory cross-shard formal names"
+    )]
+    fn whole_pack_cross_shard_formal_validation() {
+        use crate::analyzer::semantic_model::compiler::{CompilerOptions, compile_pack};
+        let value = json!({
+            "schema_version": 52, "pack_id":"test.formal-declarations", "version":"1.0.0",
+            "producer":{"name":"test", "version":"1.0.0"}, "language":"python", "ecosystem":"python",
+            "compatibility":{"toolchains":[]}, "provenance":{"source":"test"}, "license":"MIT",
+            "completeness":"complete", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[
+                {"id":"declarations", "activation":[{"targets":[],"configurations":[]}],
+                    "payload":{"kind":"declaration_facts", "types":[owner()],
+                        "members":[member(json!([{"name":"a","type":{"kind":"unknown"}}, {"name":"b","type":{"kind":"unknown"},"optional":true}]))],"relations":[]}},
+                {"id":"summaries", "activation":[{"targets":[],"configurations":[]}],
+                    "payload":{"kind":"procedure_summaries", "summaries":[{"id":"summary.test", "target":target(json!([{"name":"a"},{"name":"b","optional":true}])), "completeness":"complete", "transfers":[], "effects":[]}]}}
+            ]
+        });
+        let mut disjoint = value.clone();
+        disjoint["shards"][0]["activation"] = json!([{"targets":["linux"],"configurations":["debug"],"artifact_sha256":"a".repeat(64)}]);
+        disjoint["shards"][1]["activation"] = json!([{"targets":["windows"],"configurations":["release"],"artifact_sha256":"b".repeat(64)}]);
+        disjoint["shards"][0]["payload"]["members"][0]["signature"]["parameters"][0]["name"] =
+            "different".into();
+        let pack: AuthoredSemanticModelPack = serde_json::from_value(disjoint).unwrap();
+        assert!(
+            compile_pack(&pack, &CompilerOptions::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "summary.formals_declaration_mismatch")
+        );
+        let mut zero = value.clone();
+        zero["shards"][0]["payload"]["members"][0]["signature"]["parameters"] = json!([]);
+        zero["shards"][1]["payload"]["summaries"][0]["target"]["parameter_count"] = json!(0);
+        zero["shards"][1]["payload"]["summaries"][0]["target"]["formals"] = json!([]);
+        let pack: AuthoredSemanticModelPack = serde_json::from_value(zero.clone()).unwrap();
+        compile_pack(&pack, &CompilerOptions::default()).expect("valid zero-argument method");
+        zero["shards"][1]["payload"]["summaries"][0]["target"]["has_receiver"] = false.into();
+        let pack: AuthoredSemanticModelPack = serde_json::from_value(zero).unwrap();
+        assert!(
+            compile_pack(&pack, &CompilerOptions::default())
+                .unwrap_err()
+                .iter()
+                .any(|d| d.code == "summary.formals_declaration_mismatch")
+        );
+        for reverse in [false, true] {
+            let mut v = value.clone();
+            if reverse {
+                v["shards"].as_array_mut().unwrap().reverse();
+            }
+            for shard in v["shards"].as_array_mut().unwrap() {
+                shard["activation"] = if shard["id"] == "declarations" {
+                    json!([{"targets":["linux"],"configurations":["debug"],"artifact_sha256":"a".repeat(64)}])
+                } else {
+                    json!([{"targets":["windows"],"configurations":["release"],"artifact_sha256":"b".repeat(64)}])
+                };
+            }
+            let pack: AuthoredSemanticModelPack = serde_json::from_value(v.clone()).unwrap();
+            let mut compiled =
+                compile_pack(&pack, &CompilerOptions::default()).expect("valid cross-shard pack");
+            {
+                use crate::analyzer::semantic_model::artifact::{
+                    ArtifactEncoding, CompiledPayload, DecodeLimits, canonical_json,
+                    content_digest, decode_shard, manifest_content_digest,
+                    manifest_semantic_digest, semantic_digest,
+                };
+                let shard = compiled
+                    .shards
+                    .iter_mut()
+                    .find(|s| s.descriptor.shard_id == "declarations")
+                    .unwrap();
+                let mut decoded =
+                    decode_shard(&shard.descriptor, &shard.bytes, &DecodeLimits::default())
+                        .unwrap();
+                let CompiledPayload::DeclarationFacts { members, .. } = &mut decoded.payload else {
+                    unreachable!()
+                };
+                std::sync::Arc::make_mut(&mut members[0])
+                    .signature
+                    .as_mut()
+                    .unwrap()
+                    .parameters[0]
+                    .name = Some("incorrect".into());
+                let bytes = canonical_json(&decoded).unwrap();
+                shard.descriptor.encoding = ArtifactEncoding::Raw;
+                shard.descriptor.raw_size = bytes.len() as u64;
+                shard.descriptor.stored_size = bytes.len() as u64;
+                shard.descriptor.content_sha256 = content_digest(&bytes);
+                shard.descriptor.stored_sha256 = content_digest(&bytes);
+                shard.descriptor.semantic_sha256 = semantic_digest(&decoded).unwrap();
+                shard.bytes = bytes;
+                *compiled
+                    .manifest
+                    .shards
+                    .iter_mut()
+                    .find(|d| d.shard_id == shard.descriptor.shard_id)
+                    .unwrap() = shard.descriptor.clone();
+                compiled.manifest.semantic_sha256 =
+                    manifest_semantic_digest(&compiled.manifest).unwrap();
+                compiled.manifest.content_sha256 =
+                    manifest_content_digest(&compiled.manifest).unwrap();
+                compiled.manifest_bytes = canonical_json(&compiled.manifest).unwrap();
+                let error = crate::analyzer::semantic_model::catalog::validate_pack(
+                    &compiled,
+                    &DecodeLimits::default(),
+                )
+                .err()
+                .expect("contradictory compiled pack rejected");
+                assert!(
+                    format!("{error:?}").contains("summary.formals_declaration_mismatch"),
+                    "{error:?}"
+                );
+            }
+            let summaries = v["shards"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|s| s["id"] == "summaries")
+                .unwrap();
+            summaries["payload"]["summaries"][0]["target"]["formals"][0]["name"] =
+                "incorrect".into();
+            let broken: AuthoredSemanticModelPack = serde_json::from_value(v).unwrap();
+            let errors = compile_pack(&broken, &CompilerOptions::default()).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|d| d.code == "summary.formals_declaration_mismatch"),
+                "{errors:#?}"
+            );
         }
     }
 }

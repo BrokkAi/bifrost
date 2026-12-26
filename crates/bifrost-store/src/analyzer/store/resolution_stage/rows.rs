@@ -99,14 +99,14 @@ const TYPED_FAMILIES: &[TypedFamily] = &[
     TypedFamily {
         name: "type_transfers",
         semantics: &["source_slot", "rule", "target_slot"],
-        columns: "kind INTEGER NOT NULL, indirection_delta INTEGER NOT NULL, reference_indirection_delta INTEGER NOT NULL, value_transform INTEGER NOT NULL, completion BLOB CHECK(completion IS NULL OR json_valid(completion,8))",
+        columns: "kind INTEGER NOT NULL, indirection_delta INTEGER NOT NULL, reference_indirection_delta INTEGER NOT NULL, mutable_references INTEGER, value_transform INTEGER NOT NULL, completion BLOB CHECK(completion IS NULL OR json_valid(completion,8))",
         unique: &[&["rule"]],
         seeks: &[&["source_slot"], &["target_slot"], &["rule"]],
     },
     TypedFamily {
         name: "binary_operations",
         semantics: &["output_slot", "left_slot", "right_slot"],
-        columns: "operator INTEGER NOT NULL CHECK(operator IN (0,1,2,3,4,5,6,7,8,9)), right_reference INTEGER NOT NULL CHECK(right_reference IN (0,1,2))",
+        columns: "operator INTEGER NOT NULL CHECK(operator IN (0,1,2,3,4,5,6,7,8,9))",
         unique: &[&["output_slot"]],
         seeks: &[&["output_slot"]],
     },
@@ -134,14 +134,14 @@ const TYPED_FAMILIES: &[TypedFamily] = &[
     TypedFamily {
         name: "type_arguments",
         semantics: &["application_slot", "argument_slot"],
-        columns: "ordinal INTEGER NOT NULL, indirection_delta INTEGER NOT NULL, reference_indirection_delta INTEGER NOT NULL",
+        columns: "ordinal INTEGER NOT NULL, indirection_delta INTEGER NOT NULL, reference_indirection_delta INTEGER NOT NULL, mutable_references INTEGER",
         unique: &[&["application_slot", "ordinal"]],
         seeks: &[&["application_slot"], &["argument_slot"]],
     },
     TypedFamily {
         name: "generic_type_alias_parameters",
         semantics: &["alias_definition", "parameter_definition", "target_slot"],
-        columns: "ordinal INTEGER NOT NULL, indirection_delta INTEGER NOT NULL, reference_indirection_delta INTEGER NOT NULL",
+        columns: "ordinal INTEGER NOT NULL, indirection_delta INTEGER NOT NULL, reference_indirection_delta INTEGER NOT NULL, mutable_references INTEGER",
         unique: &[&["alias_definition", "ordinal"]],
         seeks: &[
             &["alias_definition"],

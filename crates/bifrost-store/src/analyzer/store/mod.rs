@@ -9,6 +9,7 @@ pub use prepared_api::{inject_invalid_prepared_range_for_test, mutate_prepared_b
 use workspace_inputs::WorkspaceConfigurationInputStorage;
 mod prepared_api;
 mod prepared_blob;
+mod recovered_words;
 pub use brokk_bifrost_resolution::prepared_publication::{
     PreparedAnalysisPublication, PreparedParsedBlob, PreparedParsedBlobPreparation,
 };
@@ -195,8 +196,6 @@ pub use brokk_bifrost_core::analyzer::query_batch::LimitedQueryRows;
 
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionScopeId;
 
-use brokk_bifrost_core::analyzer::rust_facts::RUST_OCCURRENCE_CODE;
-use brokk_bifrost_core::analyzer::rust_facts::RUST_OCCURRENCE_MACRO;
 use brokk_bifrost_core::analyzer::rust_facts::RustExportFact;
 use brokk_bifrost_core::analyzer::rust_facts::RustIdentifierOccurrence;
 use brokk_bifrost_core::analyzer::rust_facts::RustImportTargetFact;
@@ -303,12 +302,18 @@ pub(crate) use workspace_inputs::NativeConfigurationOverlayAuthority;
 pub use workspace_inputs::WorkspaceConfigurationInput;
 #[doc(hidden)]
 pub use workspace_inputs::{PinnedWorkspaceInputKind, PinnedWorkspaceInputRow};
+#[doc(hidden)]
+pub use workspace_inputs::{
+    UnavailableConfigurationCause, UnavailableConfigurationInput, WorkspaceConfigurationCapture,
+};
 
 #[doc(hidden)]
 pub use workspace_inputs::WorkspaceSourceRefusalRow;
 
 #[doc(hidden)]
-pub use workspace_inputs::{bind_acquired_configuration_digest, configuration_digest};
+pub use workspace_inputs::{
+    bind_acquired_configuration_digest, bind_unavailable_configuration_digest, configuration_digest,
+};
 
 use writer::StoreWriter;
 
@@ -1475,6 +1480,10 @@ pub struct AnalyzerStore {
     parsed_blob_membership_calls: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     structural_recovered_inventory_reads: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    recovered_word_reads: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    recovered_word_vocabulary_rows: AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     import_graph_resolver_checks: [AtomicUsize; 2],
     #[cfg(any(test, feature = "test-support"))]
@@ -4086,14 +4095,21 @@ impl AnalyzerStore {
         package_files: &[WorkspacePackageFileRow],
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
+        withheld_paths: &HashSet<String>,
         foreign_source_paths: &[String],
     ) -> Result<HashSet<String>> {
         let foreign = foreign_source_paths
             .iter()
             .cloned()
             .collect::<crate::hash::HashSet<_>>();
-        let projections =
+        let mut projections =
             workspace_file_projections(files, path_symbols, package_files, package_edges, anchors);
+        for path in withheld_paths {
+            projections
+                .get_mut(path.as_str())
+                .expect("selected mount")
+                .withheld_identity = true;
+        }
         let digests = files
             .iter()
             .map(|file| workspace_file_projection_digest(file, &projections[&*file.rel_path]))
@@ -4189,10 +4205,54 @@ impl AnalyzerStore {
     }
 
     /// The version belongs to the producer's listing rules. Other callers
-    /// cannot manufacture a positive Rust listing certificate.
+    /// cannot manufacture a positive Rust listing certificate. This publisher
+    /// captures no unavailable configuration inputs.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]
     pub fn sync_workspace_inputs_with_rust_listing(
+        &self,
+        workspace_id: &WorkspaceId,
+        lang: &str,
+        generation: GenerationId,
+        files: &[WorkspaceFileRow],
+        path_symbols: &[PathSymbolRow],
+        packages: &[String],
+        package_files: &[WorkspacePackageFileRow],
+        package_edges: &[WorkspacePackageEdgeRow],
+        anchors: &[WorkspaceAnchorRow],
+        configuration: &[WorkspaceConfigurationInput],
+        foreign_source_paths: &[String],
+        refusals: &[WorkspaceSourceRefusalRow],
+        inventories: &[WorkspaceFileDefinitionInventory],
+        rust_listing: Option<RustListingInput>,
+    ) -> Result<WorkspaceSnapshotId> {
+        self.sync_workspace_inputs_with_unavailable_configuration(
+            workspace_id,
+            lang,
+            generation,
+            files,
+            path_symbols,
+            packages,
+            package_files,
+            package_edges,
+            anchors,
+            configuration,
+            &[],
+            foreign_source_paths,
+            refusals,
+            inventories,
+            rust_listing,
+        )
+    }
+
+    /// As [`Self::sync_workspace_inputs_with_rust_listing`], also publishing
+    /// the configuration inputs the capture could neither read nor prove
+    /// absent. `unavailable` is the complete set for the storage language: it
+    /// is empty for a language that does not opt in, disjoint from
+    /// `configuration`, and replaces every open unavailable row.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn sync_workspace_inputs_with_unavailable_configuration(
         &self,
         workspace_id: &WorkspaceId,
         lang: &str,
@@ -4204,11 +4264,67 @@ impl AnalyzerStore {
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
         configuration: &[WorkspaceConfigurationInput],
+        unavailable: &[UnavailableConfigurationInput],
         foreign_source_paths: &[String],
         refusals: &[WorkspaceSourceRefusalRow],
         inventories: &[WorkspaceFileDefinitionInventory],
         rust_listing: Option<RustListingInput>,
     ) -> Result<WorkspaceSnapshotId> {
+        self.sync_workspace_inputs_with_acquired_configuration(
+            workspace_id,
+            lang,
+            generation,
+            files,
+            path_symbols,
+            _packages,
+            package_files,
+            package_edges,
+            anchors,
+            configuration,
+            unavailable,
+            foreign_source_paths,
+            refusals,
+            inventories,
+            &HashSet::default(),
+            rust_listing,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn sync_workspace_inputs_with_acquired_configuration(
+        &self,
+        workspace_id: &WorkspaceId,
+        lang: &str,
+        generation: GenerationId,
+        files: &[WorkspaceFileRow],
+        path_symbols: &[PathSymbolRow],
+        _packages: &[String],
+        package_files: &[WorkspacePackageFileRow],
+        package_edges: &[WorkspacePackageEdgeRow],
+        anchors: &[WorkspaceAnchorRow],
+        configuration: &[WorkspaceConfigurationInput],
+        unavailable: &[UnavailableConfigurationInput],
+        foreign_source_paths: &[String],
+        refusals: &[WorkspaceSourceRefusalRow],
+        inventories: &[WorkspaceFileDefinitionInventory],
+        withheld_paths: &brokk_bifrost_core::hash::HashSet<String>,
+        rust_listing: Option<RustListingInput>,
+        acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
+    ) -> Result<WorkspaceSnapshotId> {
+        if !unavailable.is_empty() {
+            let captured = configuration
+                .iter()
+                .map(WorkspaceConfigurationInput::relative_path)
+                .collect::<crate::hash::HashSet<_>>();
+            assert!(
+                unavailable
+                    .iter()
+                    .all(|gap| !captured.contains(gap.rel_path.as_str())),
+                "an unavailable configuration path is not also a captured input: {unavailable:?}"
+            );
+        }
         let _rust_write =
             (lang == "rust").then(|| self.enter_rust_resolution_write_for_workspace(workspace_id));
         assert!(rust_listing.is_none() || lang == "rust");
@@ -4216,7 +4332,9 @@ impl AnalyzerStore {
             lang == "csharp" || files.iter().all(|file| file.decision.is_none()),
             "only C# rows carry decisions"
         );
+        let acquired = acquired.cloned();
         let configuration = configuration.to_vec();
+        let unavailable = unavailable.to_vec();
         let refusals = refusals.to_vec();
         let foreign_source_paths = foreign_source_paths
             .iter()
@@ -4229,6 +4347,7 @@ impl AnalyzerStore {
         let package_files = package_files.to_vec();
         let package_edges = package_edges.to_vec();
         let anchors = anchors.to_vec();
+        let withheld_paths = withheld_paths.clone();
         let inventories = inventories
             .iter()
             .map(|inventory| (inventory.rel_path.clone(), inventory.clone()))
@@ -4243,13 +4362,19 @@ impl AnalyzerStore {
             let anchors = anchors.as_slice();
             let _retained_rust_write;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let projections = workspace_file_projections(
+            let mut projections = workspace_file_projections(
                 files,
                 path_symbols,
                 package_files,
                 package_edges,
                 anchors,
             );
+            for path in &withheld_paths {
+                projections
+                    .get_mut(path.as_str())
+                    .expect("selected mount")
+                    .withheld_identity = true;
+            }
             let digests = files
                 .iter()
                 .map(|file| workspace_file_projection_digest(file, &projections[&*file.rel_path]))
@@ -4294,6 +4419,14 @@ impl AnalyzerStore {
                 &refusals,
                 &foreign_source_paths,
             )?;
+            let unavailable_changes =
+                workspace_inputs::WorkspaceUnavailableConfigurationChanges::replacing(
+                    &tx,
+                    &workspace_id,
+                    lang,
+                    generation,
+                    &unavailable,
+                )?;
             let head_before = tx
                 .query_row(
                     "SELECT revision FROM workspace_heads
@@ -4321,8 +4454,11 @@ impl AnalyzerStore {
                     },
                 ],
                 &refusal_changes,
+                &unavailable_changes,
                 if lang == "rust" {
-                    WorkspaceConfigurationInput::rust_cargo_acquisition(&configuration)
+                    acquired.as_ref().or_else(|| {
+                        WorkspaceConfigurationInput::rust_cargo_acquisition(&configuration)
+                    })
                 } else {
                     None
                 },
@@ -5180,6 +5316,7 @@ impl AnalyzerStore {
             package_edges,
             anchors,
             None,
+            false,
             refusal,
             rust_listing,
         )
@@ -5202,6 +5339,7 @@ impl AnalyzerStore {
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
         inventory: Option<&WorkspaceFileDefinitionInventory>,
+        withheld_identity: bool,
         refusal: Option<(&str, &WorkspaceSourceRefusalRow)>,
         rust_listing: Option<&RustListingInput>,
     ) -> Result<WorkspaceSnapshots> {
@@ -5306,13 +5444,15 @@ impl AnalyzerStore {
                     .filter(|(replacement_lang, _)| *replacement_lang == lang)
                     .map(|(_, row)| std::slice::from_ref(row))
                     .unwrap_or_default();
-                let replacement_projection = workspace_file_projection(
+                let mut replacement_projection = workspace_file_projection(
                     rel_path,
                     replacement_symbols,
                     package_files,
                     package_edges,
                     anchors,
                 );
+                replacement_projection.withheld_identity = withheld_identity
+                    && file_replacement.is_some_and(|(owner, _, _)| owner == lang);
                 let new_digest = replacement_file
                     .as_ref()
                     .map(|file| workspace_file_projection_digest(file, &replacement_projection));
@@ -5356,6 +5496,7 @@ impl AnalyzerStore {
                     closed.as_slice(),
                     replacements.as_slice(),
                     &refusal_changes,
+                    &Default::default(),
                     None,
                 )?;
                 for id in inserted.into_values() {
@@ -5407,6 +5548,7 @@ impl AnalyzerStore {
         path_symbol_replacement: Option<(&str, &PathSymbolRow)>,
         package_files: &[WorkspacePackageFileRow],
         package_edges: &[WorkspacePackageEdgeRow],
+        withheld_identity: bool,
         anchors: &[WorkspaceAnchorRow],
     ) -> Result<bool> {
         let Some((lang, blob_oid, decision)) = file_replacement else {
@@ -5440,8 +5582,9 @@ impl AnalyzerStore {
             .filter(|(replacement_lang, _)| *replacement_lang == lang)
             .map(|(_, row)| std::slice::from_ref(row))
             .unwrap_or_default();
-        let projection =
+        let mut projection =
             workspace_file_projection(rel_path, symbols, package_files, package_edges, anchors);
+        projection.withheld_identity = withheld_identity;
         let digest = workspace_file_projection_digest(&file, &projection);
         Ok(
             open_file_version_changed(old.as_ref(), Some(&digest), decision)
@@ -5449,6 +5592,54 @@ impl AnalyzerStore {
                     definition_inventory_refillable(state.as_deref())
                 }),
         )
+    }
+
+    /// Query the pinned revision, including when a newer head closed its interval.
+    /// Read the selected content independently of the mount's name-row state.
+    /// A ready empty file and a withdrawn blob both have no identifiers, but
+    /// only the former can support a negative answer.
+    pub fn withheld_file_identifiers_for_paths(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        paths: &[String],
+        visit: &mut dyn FnMut(&str, bool, Option<&str>),
+    ) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let paths = serde_json::to_string(paths).expect("path strings serialize");
+        self.with_current_generation_read_transaction(&snapshot.lang, snapshot.generation, |tx| {
+            let mut statement = tx.prepare_cached(concat!(
+                "WITH withheld_paths(path) AS (SELECT value FROM json_each(?1))
+                 SELECT asked.path, blobs.id, u.identifier
+                 FROM withheld_paths AS asked
+                 LEFT JOIN main.workspace_file_versions AS fv
+                   ON fv.workspace_id=?2 AND fv.lang=?3 AND fv.generation=?4
+                  AND fv.rel_path=asked.path AND fv.input_kind='source'
+                  AND fv.valid_from<=?5 AND (fv.valid_until IS NULL OR fv.valid_until>?5)
+                 LEFT JOIN main.blobs AS blobs
+                   ON blobs.blob_oid=fv.blob_oid AND blobs.lang=fv.lang
+                  AND blobs.generation=fv.generation AND ",
+                brokk_bifrost_core::definition_inventory_selected_variant!(),
+                " AND ",
+                brokk_bifrost_core::definition_inventory_blob_ready!(),
+                " LEFT JOIN main.code_units AS u ON u.blob_id=blobs.id AND u.lang=blobs.lang"
+            ))?;
+            let mut rows = statement.query(params![
+                paths,
+                snapshot.workspace_id.as_str(),
+                snapshot.lang,
+                snapshot.generation.0,
+                snapshot.revision,
+            ])?;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(0)?;
+                let ready = row.get::<_, Option<i64>>(1)?.is_some();
+                let identifier: Option<String> = row.get(2)?;
+                visit(&path, ready, identifier.as_deref());
+            }
+            Ok(())
+        })
     }
 
     /// Publish one changed configuration input at the next revision of every
@@ -5471,6 +5662,34 @@ impl AnalyzerStore {
         WorkspaceSnapshots,
         crate::analyzer::semantic::ids::StableDigest,
     )> {
+        self.replace_configuration_input_with_acquired(
+            workspace_id,
+            base_snapshots,
+            base_incarnations,
+            storage_langs,
+            generations,
+            input,
+            rust_listing,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn replace_configuration_input_with_acquired(
+        &self,
+        workspace_id: &WorkspaceId,
+        base_snapshots: &WorkspaceSnapshots,
+        base_incarnations: &WorkspaceProjectionIncarnations,
+        storage_langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        input: WorkspaceConfigurationInput,
+        rust_listing: Option<&RustListingInput>,
+        acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
+    ) -> Result<(
+        WorkspaceSnapshots,
+        crate::analyzer::semantic::ids::StableDigest,
+    )> {
         let _rust_write = storage_langs
             .iter()
             .any(|lang| lang == "rust")
@@ -5486,6 +5705,7 @@ impl AnalyzerStore {
                 "Python runtime configuration belongs to runtime selection",
             ));
         }
+        let acquired = acquired.cloned();
         let rust_listing = rust_listing.cloned();
         let workspace_id = workspace_id.clone();
         let base_snapshots = base_snapshots.clone();
@@ -5543,9 +5763,12 @@ impl AnalyzerStore {
                     closed.as_slice(),
                     replacements.as_slice(),
                     &Default::default(),
-                    WorkspaceConfigurationInput::rust_cargo_acquisition(std::slice::from_ref(
-                        &input,
-                    )),
+                    &Default::default(),
+                    acquired.as_ref().or_else(|| {
+                        WorkspaceConfigurationInput::rust_cargo_acquisition(std::slice::from_ref(
+                            &input,
+                        ))
+                    }),
                 )?;
                 let rows = tx
                     .prepare_cached(
@@ -5587,6 +5810,22 @@ impl AnalyzerStore {
                         None
                     },
                 );
+                let lang_digest = if workspace_inputs::tracks_unavailable_configuration(lang) {
+                    let unavailable = workspace_inputs::read_open_unavailable_configuration(
+                        &tx,
+                        &workspace_id,
+                        lang,
+                        generation,
+                    )?;
+                    workspace_inputs::bind_unavailable_configuration_digest(
+                        lang_digest,
+                        unavailable
+                            .iter()
+                            .map(|gap| (gap.rel_path.as_str(), gap.cause.as_str())),
+                    )
+                } else {
+                    lang_digest
+                };
                 assert!(
                     digest.is_none_or(|digest| digest == lang_digest),
                     "storage languages of one analyzer share its configuration: {rows:?}"
@@ -5743,6 +5982,10 @@ impl AnalyzerStore {
             #[cfg(any(test, feature = "test-support"))]
             structural_recovered_inventory_reads: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
+            recovered_word_reads: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            recovered_word_vocabulary_rows: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
             import_graph_resolver_checks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             before_import_graph_publish_hook: Mutex::new(None),
@@ -5872,6 +6115,10 @@ impl AnalyzerStore {
             parsed_blob_membership_calls: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             structural_recovered_inventory_reads: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            recovered_word_reads: AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            recovered_word_vocabulary_rows: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             import_graph_resolver_checks: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -9160,13 +9407,12 @@ impl AnalyzerStore {
                 out.insert(
                     file.clone(),
                     ImportFacts {
-                        package_name: adapter.hydrate_content_qualifier_with_conn(
-                            &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(
-                                &CountedConnection {
-                                    conn,
-                                    failures: &self.selected_failure_counter,
-                                },
-                            ),
+                        package_name: hydrate_content_qualifier_content_conn(
+                            &CountedConnection {
+                                conn,
+                                failures: &self.selected_failure_counter,
+                            },
+                            adapter,
                             package,
                             &file,
                         )?,
@@ -9272,7 +9518,7 @@ impl AnalyzerStore {
                 };
                 for (file, oid) in group {
                     if let Some((package, _)) = metadata.get(&oid.to_string()) {
-                        let package = adapter.hydrate_content_qualifier_with_conn(
+                        let package = match adapter.hydrate_content_qualifier_with_conn(
                             &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(
                                 &CountedConnection {
                                     conn,
@@ -9281,7 +9527,11 @@ impl AnalyzerStore {
                             ),
                             package,
                             &file,
-                        )?;
+                        ) {
+                            Ok(package) => package,
+                            Err(error) if error.is_unresolved_anchor() => continue,
+                            Err(error) => return Err(error),
+                        };
                         out.insert(file, package);
                     }
                 }
@@ -12182,164 +12432,6 @@ impl AnalyzerStore {
         )
     }
 
-    /// Every item-position macro invocation of one placed file, with its
-    /// unqualified name when it has one and what the crates that place the
-    /// file decided about it.
-    ///
-    /// An invocation is decided only when every crate that places the file
-    /// decided it; a file no crate places has no decision. A decided
-    /// invocation's items are compiled unless its decoration is inactive in
-    /// every such crate, as the crate's own cfg atoms evaluate it.
-    #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn rust_item_macro_decisions(
-        &self,
-        snapshots: &WorkspaceSnapshots,
-        key: &BlobKey,
-        rel_path: &str,
-        cancellation: &brokk_bifrost_core::CancellationToken,
-    ) -> Result<Option<Vec<StoredItemMacroDecision>>> {
-        use brokk_bifrost_rust::graph_support::RustItemMacroDecided;
-        use brokk_bifrost_rust::selected_context::RustSelectedActivation;
-        let conn = self.read_conn_for_workspace(snapshots)?;
-        resolution::read_resolution_statement(&conn, cancellation, |conn| {
-            let mut stmt = conn.prepare_cached(RUST_ITEM_MACRO_DECISIONS_SQL)?;
-            let rows =
-                stmt.query_map(params![key.oid.to_string(), rel_path, key.variant], |row| {
-                    Ok((
-                        row.get::<_, u32>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, Option<i64>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                    ))
-                })?;
-            /// One invocation's rows: per selected unit summary, the decoration
-            /// and that crate's cfg atoms when it decided it, `None` when it did not.
-            struct Placed {
-                invocation: u32,
-                name: Option<String>,
-                placements: HashMap<i64, Option<(String, String)>>,
-            }
-            let mut invocations: Vec<Placed> = Vec::new();
-            for row in rows {
-                if cancellation.is_cancelled() {
-                    return Ok(None);
-                }
-                let (invocation, name, owner_summary, decoration, atoms) = row?;
-                if invocations
-                    .last()
-                    .is_none_or(|last| last.invocation != invocation)
-                {
-                    invocations.push(Placed {
-                        invocation,
-                        name,
-                        placements: HashMap::default(),
-                    });
-                }
-                let placements = &mut invocations.last_mut().expect("pushed above").placements;
-                if let Some(owner_summary) = owner_summary {
-                    let atoms = atoms.expect("a placing crate has cfg atoms");
-                    placements.insert(
-                        owner_summary,
-                        decoration.map(|decoration| (decoration, atoms)),
-                    );
-                }
-            }
-            let mut out = Vec::with_capacity(invocations.len());
-            for Placed {
-                invocation,
-                name,
-                placements,
-            } in invocations
-            {
-                if cancellation.is_cancelled() {
-                    return Ok(None);
-                }
-                let decided = if placements.is_empty() || placements.values().any(Option::is_none) {
-                    RustItemMacroDecided::Undecided
-                } else {
-                    let mut compiled = false;
-                    for (decoration, atoms) in placements.values().flatten() {
-                        if cancellation.is_cancelled() {
-                            return Ok(None);
-                        }
-                        let condition = decode_rust_cfg_condition(decoration).ok_or_else(|| {
-                            StoreError::corrupt(format!(
-                                "decided item macro decoration {decoration:?}"
-                            ))
-                        })?;
-                        let atoms = serde_json::from_str(atoms)
-                            .map_err(|error| StoreError::corrupt(error.to_string()))?;
-                        compiled |= brokk_bifrost_rust::cfg::crate_activation(&atoms, &condition)
-                            != RustSelectedActivation::Inactive;
-                    }
-                    RustItemMacroDecided::Passthrough { compiled }
-                };
-                out.push(StoredItemMacroDecision {
-                    invocation,
-                    name,
-                    decided,
-                });
-            }
-            Ok(Some(out))
-        })
-    }
-
-    /// The blobs whose item macros could expand to an item that names one of
-    /// `names`, a trait's spellings.
-    ///
-    /// A blob writes one of the names inside a macro token tree (`via` is
-    /// `None`), or it writes, in code or in a token tree, the name of a macro
-    /// defined in such a blob (`via` is that macro and its defining blob): the
-    /// definition may be what writes the name, and its invocations elsewhere
-    /// expand it into files that never spell it. The step repeats for the
-    /// macros' own names, so a macro whose body invokes one of them joins too.
-    ///
-    /// File granularity throughout: a blob that defines several macros offers
-    /// all of them, and a blob that writes a macro's name need not invoke it.
-    /// The caller decides what each blob's invocations can expand to.
-    #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn rust_macro_expansion_blobs(
-        &self,
-        names: &[String],
-    ) -> Result<Vec<StoredMacroExpansionBlob>> {
-        let conn = self.read_conn()?;
-        let mut stmt = conn.prepare_cached(RUST_MACRO_EXPANSION_BLOBS_SQL)?;
-        let names = serde_json::to_string(names).expect("names serialize");
-        let rows = stmt.query_map(
-            params![
-                names,
-                RUST_OCCURRENCE_MACRO,
-                RUST_OCCURRENCE_CODE | RUST_OCCURRENCE_MACRO
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            },
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (blob, macro_name, defining_blob) = row?;
-            let via = match (macro_name, defining_blob) {
-                (Some(name), Some(defining)) => Some((name, Oid::from_str(&defining)?)),
-                (None, None) => None,
-                other => unreachable!("a macro reason names its macro and its file: {other:?}"),
-            };
-            out.push(StoredMacroExpansionBlob {
-                blob: Oid::from_str(&blob)?,
-                via,
-            });
-        }
-        out.sort();
-        out.dedup();
-        Ok(out)
-    }
-
     /// The names the impls of one placed trait declaration wrote for it.
     ///
     /// Crate derivation bound each `impl Name for Type` to the trait `Name`
@@ -13073,80 +13165,6 @@ fn trait_impl_counterpart_sql(asked: &str, counterpart: &str) -> String {
     )
 }
 
-pub use brokk_bifrost_resolution::store_rust_go_types::StoredItemMacroDecision;
-
-pub use brokk_bifrost_store_api::rust_inventory::StoredMacroExpansionBlob;
-
-/// `source_position` 0 and 1 are the item positions: a direct item
-/// (`name! { .. }`) and an expression statement at item level (`name!(..);`).
-/// The name row exists only for an unqualified invocation, which is the only
-/// kind textual `macro_rules!` scoping decides.
-const RUST_ITEM_MACRO_DECISIONS_SQL: &str =
-    "SELECT invocation.invocation_occurrence_id, head.macro_name, member.summary_id,
-            decided.decoration_cfg, json(context.cfg_atoms)
-     FROM blobs AS keys
-     CROSS JOIN source_rust_item_macro_expansions AS invocation
-       ON invocation.blob_id = keys.id
-     LEFT JOIN source_rust_macro_invocations AS head
-       ON head.blob_id = invocation.blob_id
-      AND head.occurrence_id = invocation.invocation_occurrence_id
-     LEFT JOIN main.resolution_unit_summary_members AS member
-       INDEXED BY resolution_unit_summary_members_path
-       ON member.rel_path = ?2
-      AND EXISTS(SELECT 1 FROM temp.selected_rust_unit_summary_route_owners AS live
-                 WHERE live.summary_id = member.summary_id)
-      AND EXISTS(SELECT 1 FROM temp.selected_workspace_file_versions AS files
-                 WHERE files.lang = 'rust' AND files.rel_path = member.rel_path
-                   AND files.blob_oid = keys.blob_oid)
-     LEFT JOIN main.rust_resolution_unit_summary_macro_decisions AS decided
-       ON decided.summary_id = member.summary_id
-      AND decided.member_ordinal = member.member_ordinal
-      /* Rust-only derived-from blob until #11183 M3 converts Rust child rows */
-      AND invocation.blob_id = member.blob_id
-      AND invocation.invocation_occurrence_id = decided.invocation_occurrence_id
-     LEFT JOIN main.rust_resolution_unit_summary_contexts AS context
-       ON context.summary_id = member.summary_id
-     WHERE keys.blob_oid = ?1 AND keys.lang = 'rust' AND keys.parse_variant = ?3 AND invocation.source_position IN (0, 1)
-     ORDER BY invocation.invocation_occurrence_id";
-
-/// `?1` is a JSON array of names, `?2` the macro-token-tree occurrence bit and
-/// `?3` the bits a macro's name is written with where it is invoked.
-const RUST_MACRO_EXPANSION_BLOBS_SQL: &str = "WITH RECURSIVE
-     names(name) AS (
-       SELECT asked.value FROM json_each(?1) AS asked
-       UNION
-       SELECT definition.macro_name
-       FROM names
-       CROSS JOIN rust_identifier_occurrences AS occurrence
-         ON occurrence.lang = 'rust' AND occurrence.identifier = names.name
-        AND (occurrence.context_mask & ?2) != 0
-       CROSS JOIN source_rust_item_macros AS definition
-         ON definition.blob_id = occurrence.blob_id
-     ),
-     writers(blob_id) AS (
-       SELECT occurrence.blob_id
-       FROM names
-       CROSS JOIN rust_identifier_occurrences AS occurrence
-         ON occurrence.lang = 'rust' AND occurrence.identifier = names.name
-        AND (occurrence.context_mask & ?2) != 0
-     ),
-     macros(name, blob_id) AS (
-       SELECT DISTINCT definition.macro_name, definition.blob_id
-       FROM writers
-       CROSS JOIN source_rust_item_macros AS definition
-         ON definition.blob_id = writers.blob_id
-     )
-     SELECT keys.blob_oid, NULL, NULL
-     FROM writers CROSS JOIN blobs AS keys ON keys.id = writers.blob_id
-     UNION
-     SELECT keys.blob_oid, macros.name, defining.blob_oid
-     FROM macros
-     CROSS JOIN rust_identifier_occurrences AS occurrence
-       ON occurrence.lang = 'rust' AND occurrence.identifier = macros.name
-      AND (occurrence.context_mask & ?3) != 0
-     CROSS JOIN blobs AS keys ON keys.id = occurrence.blob_id
-     CROSS JOIN blobs AS defining ON defining.id = macros.blob_id";
-
 /// One impl row of a trait, as [`AnalyzerStore::rust_trait_impl_rows`] reads it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[doc(hidden)]
@@ -13432,7 +13450,36 @@ fn partial_inventory_paths_conn(
     } else {
         "SELECT files.rel_path, meta.parse_completeness FROM live_workspace_files AS files JOIN main.blob_meta AS meta ON meta.blob_id = files.blob_id WHERE files.lang = ?1 AND meta.parse_completeness != 'complete'"
     };
-    let mut statement = conn.prepare_cached(sql)?;
+    // Check both kinds of partial inventory in one metadata statement.
+    let unresolved = if path.is_some() {
+        "SELECT files.rel_path, 'partial' FROM live_workspace_files AS files
+             JOIN main.workspace_file_versions AS version
+               ON version.file_version_id = files.file_id
+             WHERE files.lang = ?1 AND files.rel_path = ?2
+               AND version.definition_inventory_state = 'unresolved_anchor'"
+    } else {
+        "SELECT unknown.rel_path, 'partial' FROM selected_workspace_revisions AS selected
+             CROSS JOIN main.workspace_file_versions AS unknown
+               INDEXED BY idx_workspace_file_definition_inventory_unknown
+               ON unknown.lang = selected.lang AND unknown.workspace_id = selected.workspace_id
+              AND unknown.generation = selected.generation
+             WHERE selected.lang = ?1 AND unknown.definition_inventory_state IS NOT 'known'
+               AND unknown.definition_inventory_state = 'unresolved_anchor'
+               AND unknown.input_kind = 'source' AND unknown.valid_from <= selected.revision
+               AND unknown.valid_until IS NULL
+             UNION ALL
+             SELECT unknown.rel_path, 'partial' FROM selected_workspace_revisions AS selected
+             CROSS JOIN main.workspace_file_versions AS unknown
+               INDEXED BY idx_workspace_file_definition_inventory_unknown
+               ON unknown.lang = selected.lang AND unknown.workspace_id = selected.workspace_id
+              AND unknown.generation = selected.generation
+             WHERE selected.lang = ?1 AND unknown.definition_inventory_state IS NOT 'known'
+               AND unknown.definition_inventory_state = 'unresolved_anchor'
+               AND unknown.input_kind = 'source' AND unknown.valid_from <= selected.revision
+               AND unknown.valid_until > selected.revision"
+    };
+    let sql = format!("{sql} UNION ALL {unresolved}");
+    let mut statement = conn.prepare_cached(&sql)?;
     let mut rows = if let Some(path) = path {
         statement.query(params![lang, path])?
     } else {
@@ -13451,6 +13498,8 @@ fn partial_inventory_paths_conn(
             }
         }
     }
+    partial.sort();
+    partial.dedup();
     Ok(partial)
 }
 
@@ -17680,20 +17729,7 @@ fn lower_parse_time_semantic_ir(
     memory_owner: &brokk_bifrost_core::retention_budget::RetentionBudget,
     budget: &SemanticBudget,
 ) -> Option<SemanticIrLoweringOutcome> {
-    let lowered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        lowerer.lower(file, prepared, budget, cancellation, memory_owner)
-    }));
-    let lowered = match lowered {
-        Ok(lowered) => lowered,
-        Err(payload) => {
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("non-string panic payload");
-            return Some(SemanticIrLoweringOutcome::Panicked(message.to_owned()));
-        }
-    };
+    let lowered = lowerer.lower(file, prepared, budget, cancellation, memory_owner);
     if cancellation.is_cancelled() {
         return None;
     }
@@ -18827,7 +18863,7 @@ fn hydrate_file_state_conn<A: StoreLanguageAdapter + ?Sized>(
         return Ok(None);
     };
 
-    let rows = read_unit_rows(conn, key, adapter, file)?;
+    let rows = read_unit_rows_content(conn, key, adapter, file)?;
     if rows.len() != meta.stored_unit_count {
         return Ok(None);
     }
@@ -18999,6 +19035,13 @@ fn summary_file_projection_conn<A: StoreLanguageAdapter + ?Sized>(
     };
 
     let rows = read_unit_rows(conn, key, adapter, file)?;
+    if rows.is_empty() && adapter.missing_path_module_is_unresolved() {
+        adapter.hydrate_content_qualifier_with_conn(
+            &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
+            "",
+            file,
+        )?;
+    }
     if rows.len() != meta.stored_unit_count {
         return Ok(None);
     }
@@ -19135,6 +19178,13 @@ fn enclosing_declarations_for_file_conn<A: StoreLanguageAdapter + ?Sized>(
     }
     drop(rows);
     drop(statement);
+    if raw_declarations.is_empty() && adapter.missing_path_module_is_unresolved() {
+        adapter.hydrate_content_qualifier_with_conn(
+            &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
+            "",
+            file,
+        )?;
+    }
     let mut raw_units_by_key = HashMap::default();
     for (raw, _) in &raw_declarations {
         raw_units_by_key
@@ -19232,8 +19282,13 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter + ?Sized>(
         }
         let mut by_key = HashMap::default();
         for raw in raw_units {
-            let (fq, package_segment_count) =
-                hydrate_unit_fq_conn(conn, adapter, raw.fq.as_ref(), &raw.content_qualifier, file)?;
+            let (fq, package_segment_count) = hydrate_unit_fq_content_conn(
+                conn,
+                adapter,
+                raw.fq.as_ref(),
+                &raw.content_qualifier,
+                file,
+            )?;
             let unit = CodeUnit::from_fq(
                 file.clone(),
                 raw.kind,
@@ -19338,8 +19393,9 @@ fn hydrate_file_states_conn<A: StoreLanguageAdapter + ?Sized>(
         let mut state = FileState {
             retention_charge: Default::default(),
             source: source.unwrap_or("").to_string(),
-            package_name: adapter.hydrate_content_qualifier_with_conn(
-                &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
+            package_name: hydrate_content_qualifier_content_conn(
+                conn,
+                adapter,
                 &meta.content_package,
                 file,
             )?,
@@ -19441,8 +19497,9 @@ pub fn read_blob_meta<A: StoreLanguageAdapter + ?Sized>(
     let side_counts = side_table_counts_from_raw(raw_side_counts)?;
     Ok(Some(BlobMetaRow {
         contains_tests: adapter.hydrate_contains_tests(contains_tests != 0, file, source),
-        content_package: adapter.hydrate_content_qualifier_with_conn(
-            &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
+        content_package: hydrate_content_qualifier_content_conn(
+            conn,
+            adapter,
             &content_package,
             file,
         )?,
@@ -22387,6 +22444,72 @@ pub fn read_unit_rows_while<A: StoreLanguageAdapter + ?Sized>(
     file: &ProjectFile,
     keep_going: &dyn Fn() -> bool,
 ) -> Result<Option<Vec<UnitRow>>> {
+    let Some(rows) = read_raw_unit_rows_while(conn, key, keep_going)? else {
+        return Ok(None);
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if !keep_going() {
+            return Ok(None);
+        }
+        let (fq, package_segment_count) =
+            hydrate_unit_fq_conn(conn, adapter, row.fq.as_ref(), &row.content_qualifier, file)?;
+        out.push(unit_row_from_raw(row, file, fq, package_segment_count));
+    }
+    Ok(keep_going().then_some(out))
+}
+
+fn read_unit_rows_content<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
+    key: &BlobKey,
+    adapter: &A,
+    file: &ProjectFile,
+) -> Result<Vec<UnitRow>> {
+    let rows = read_raw_unit_rows_while(conn, key, &|| true)?
+        .expect("unconditional raw unit read cannot be cancelled");
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (fq, package_segment_count) = hydrate_unit_fq_content_conn(
+            conn,
+            adapter,
+            row.fq.as_ref(),
+            &row.content_qualifier,
+            file,
+        )?;
+        out.push(unit_row_from_raw(row, file, fq, package_segment_count));
+    }
+    Ok(out)
+}
+
+fn unit_row_from_raw(
+    row: RawUnitRow,
+    file: &ProjectFile,
+    fq: FqName,
+    package_segment_count: usize,
+) -> UnitRow {
+    UnitRow {
+        key: row.key,
+        unit: CodeUnit::from_fq(
+            file.clone(),
+            row.kind,
+            fq,
+            package_segment_count,
+            row.signature,
+            row.synthetic,
+        ),
+        is_type_alias: row.is_type_alias,
+        top_level_ordinal: row.top_level_ordinal,
+        in_declarations: row.in_declarations,
+        in_definition_lookup: row.in_definition_lookup,
+        in_test_region: row.in_test_region,
+    }
+}
+
+fn read_raw_unit_rows_while(
+    conn: &CountedConnection<'_>,
+    key: &BlobKey,
+    keep_going: &dyn Fn() -> bool,
+) -> Result<Option<Vec<RawUnitRow>>> {
     let oid = key.oid.to_string();
     let lang = key.lang.as_str();
 
@@ -22421,32 +22544,7 @@ pub fn read_unit_rows_while<A: StoreLanguageAdapter + ?Sized>(
         return Ok(None);
     }
 
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        if !keep_going() {
-            return Ok(None);
-        }
-        let (fq, package_segment_count) =
-            hydrate_unit_fq_conn(conn, adapter, row.fq.as_ref(), &row.content_qualifier, file)?;
-        let unit = CodeUnit::from_fq(
-            file.clone(),
-            row.kind,
-            fq,
-            package_segment_count,
-            row.signature,
-            row.synthetic,
-        );
-        out.push(UnitRow {
-            key: row.key,
-            unit,
-            is_type_alias: row.is_type_alias,
-            top_level_ordinal: row.top_level_ordinal,
-            in_declarations: row.in_declarations,
-            in_definition_lookup: row.in_definition_lookup,
-            in_test_region: row.in_test_region,
-        });
-    }
-    Ok(keep_going().then_some(out))
+    Ok(Some(rows))
 }
 
 #[doc(hidden)]
@@ -24701,6 +24799,40 @@ fn hydrate_unit_fq_conn<A: StoreLanguageAdapter + ?Sized>(
         .flatten();
     hydrate_unit_fq_with_anchor(persisted, content_qualifier, file, |_, _, _| prefix)?
         .ok_or_else(brokk_bifrost_store_api::declaration_candidates::anchor_unavailable_error)
+}
+
+fn hydrate_unit_fq_content_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
+    adapter: &A,
+    persisted: Option<&RelationalUnitFq>,
+    content_qualifier: &str,
+    file: &ProjectFile,
+) -> Result<(FqName, usize)> {
+    match hydrate_unit_fq_conn(conn, adapter, persisted, content_qualifier, file) {
+        Err(error) if error.is_unresolved_anchor() => {
+            hydrate_unit_fq_with_anchor(persisted, content_qualifier, file, |_, _, _| {
+                Some(FqName::new())
+            })?
+            .ok_or_else(brokk_bifrost_store_api::declaration_candidates::anchor_unavailable_error)
+        }
+        result => result,
+    }
+}
+
+fn hydrate_content_qualifier_content_conn<A: StoreLanguageAdapter + ?Sized>(
+    conn: &CountedConnection<'_>,
+    adapter: &A,
+    qualifier: &str,
+    file: &ProjectFile,
+) -> Result<String> {
+    match adapter.hydrate_content_qualifier_with_conn(
+        &crate::analyzer::store::pinned_reads::ConnectionPinnedSelectionReads(conn),
+        qualifier,
+        file,
+    ) {
+        Err(error) if error.is_unresolved_anchor() => Ok(String::new()),
+        result => result,
+    }
 }
 
 fn hydrate_mounted_candidate_conn<A: StoreLanguageAdapter + ?Sized>(
@@ -31725,6 +31857,96 @@ pub mod tests {
             large <= small + 250,
             "one selected file: small={small}, large={large}"
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: unresolved Python inventory is visible to point and workspace scans"
+    )]
+    fn partial_inventory_paths_reports_unresolved_python_only() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let oid = test_blob_oid(b"unresolved inventory");
+        {
+            let conn = store.conn.lock().unwrap();
+            seed_definition_fixture_blob(&conn, oid, &[]);
+        }
+        let workspace = WorkspaceId("a".repeat(64));
+        let file = WorkspaceFileRow {
+            decision: None,
+            rel_path: "bad/x.py".into(),
+            blob_oid: oid,
+        };
+        let snapshot = store
+            .sync_workspace_snapshot_for_workspace(
+                &workspace,
+                "python",
+                GenerationId::BOOTSTRAP,
+                &[file],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(|conn| -> Result<()> {
+                let tx = conn.transaction()?;
+                let version = tx.query_row(
+                    "SELECT file_version_id FROM workspace_file_versions WHERE valid_until IS NULL",
+                    [],
+                    |row| row.get(0),
+                )?;
+                replace_workspace_file_definition_inventory(
+                    &tx,
+                    version,
+                    &[],
+                    DefinitionInventoryState::UnresolvedAnchor,
+                )?;
+                tx.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        let snapshots = WorkspaceSnapshots::from_iter([("python".to_owned(), snapshot)]);
+        let generations = HashMap::from_iter([("python".to_owned(), GenerationId::BOOTSTRAP)]);
+        let languages = vec!["python".to_owned()];
+        let (_, all) = store
+            .mounted_declaration_rows_for_langs(&snapshots, &languages, &generations)
+            .unwrap();
+        assert_eq!(all, ["bad/x.py"]);
+        let (_, point) = store
+            .mounted_declaration_rows_for_files(
+                &snapshots,
+                &languages,
+                &generations,
+                &[("bad/x.py".to_owned(), BlobKey::unvaried(oid, "python"))],
+            )
+            .unwrap();
+        assert_eq!(point, ["bad/x.py"]);
+        let rust_snapshot = store
+            .sync_workspace_snapshot_for_workspace(
+                &workspace,
+                "rust",
+                GenerationId::BOOTSTRAP,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let rust_snapshots = WorkspaceSnapshots::from_iter([("rust".to_owned(), rust_snapshot)]);
+        let rust_generations = HashMap::from_iter([("rust".to_owned(), GenerationId::BOOTSTRAP)]);
+        let (_, rust_partial) = store
+            .mounted_declaration_rows_for_langs(
+                &rust_snapshots,
+                &["rust".to_owned()],
+                &rust_generations,
+            )
+            .unwrap();
+        assert!(rust_partial.is_empty());
     }
 
     /// Batches (arity two or more) must answer each request exactly as the

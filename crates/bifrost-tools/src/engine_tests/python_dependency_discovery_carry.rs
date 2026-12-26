@@ -21,7 +21,8 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     SemanticModelRuntimeLimits, SemanticPackCatalog,
 };
 use brokk_bifrost_analysis::analyzer::workspace::{
-    DependencyPackEcosystem, DependencyPackWorkspaceContext, WorkspaceAnalyzer,
+    DependencyPackActivationOutcome, DependencyPackEcosystem, DependencyPackWorkspaceContext,
+    WorkspaceAnalyzer,
 };
 use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
@@ -124,8 +125,15 @@ fn python_present(workspace: &WorkspaceAnalyzer) -> bool {
 }
 
 /// Activate the Python ecosystem so the workspace publishes discovery evidence.
-fn activate(workspace: &WorkspaceAnalyzer) {
+fn activate(workspace: &WorkspaceAnalyzer) -> DependencyPackActivationOutcome {
     let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    activate_with_catalog(workspace, &catalog)
+}
+
+fn activate_with_catalog(
+    workspace: &WorkspaceAnalyzer,
+    catalog: &SemanticPackCatalog,
+) -> DependencyPackActivationOutcome {
     let cancellation = CancellationToken::default();
     let activation = SemanticModelActivationRequest {
         release_selection: Default::default(),
@@ -141,13 +149,13 @@ fn activate(workspace: &WorkspaceAnalyzer) {
         &AnalyzerConfig::default(),
         &[DependencyPackEcosystem::Python],
         DependencyPackWorkspaceContext {
-            catalog: &catalog,
+            catalog,
             persistence: None,
             activation: &activation,
             limits: DependencyPackLimits::default(),
             cancellation: &cancellation,
         },
-    );
+    )
 }
 
 /// Whether the generation still holds Python dependency-discovery evidence.
@@ -491,6 +499,365 @@ fn npm_symlink_input_updates_discard_carried_discovery() {
         assert_eq!(
             warm.complete, cold.complete,
             "{case}: warm/cold completeness diverged"
+        );
+    }
+}
+
+fn discover(
+    workspace: &WorkspaceAnalyzer,
+) -> (
+    Vec<String>,
+    Arc<[brokk_bifrost_analysis::analyzer::ReadKey]>,
+) {
+    discover_with_project(
+        workspace,
+        workspace.analyzer().project_for_language(Language::Python),
+    )
+}
+
+fn discover_production(
+    workspace: &WorkspaceAnalyzer,
+) -> (
+    Vec<String>,
+    Arc<[brokk_bifrost_analysis::analyzer::ReadKey]>,
+) {
+    let project = workspace.dependency_discovery_project().unwrap();
+    discover_with_project(workspace, project.as_ref())
+}
+
+fn discover_with_project(
+    workspace: &WorkspaceAnalyzer,
+    project: &dyn Project,
+) -> (
+    Vec<String>,
+    Arc<[brokk_bifrost_analysis::analyzer::ReadKey]>,
+) {
+    use brokk_bifrost_analysis::analyzer::semantic_model::dependency::capture_dependency_discovery;
+    use brokk_bifrost_python_analysis::analyzer::python::external::resolve_python_semantic_pack_dependencies;
+
+    let config = AnalyzerConfig::default();
+    let limits = DependencyPackLimits::default();
+    let captured = capture_dependency_discovery(workspace.analyzer(), &config, limits, || {
+        resolve_python_semantic_pack_dependencies(&config.python, project, &limits, None)
+    });
+    let keys = captured.project_read_keys;
+    let ids = captured
+        .outcome
+        .dependencies
+        .iter()
+        .map(|d| d.id.clone())
+        .collect();
+    (ids, keys)
+}
+
+#[test]
+#[hardwon("#20910: Python toolchain declarations track warm workspace changes")]
+fn python_toolchain_reads_follow_warm_changes() {
+    let fixture = Fixture::new(&[("keep.py", KEEP_PY)]);
+    let mut workspace = fixture.workspace();
+    let (initial, _) = discover_production(&workspace);
+    for (path, contents) in [
+        ("setup.cfg", "[options]\npython_requires = >=3.11\n"),
+        (".python-version", "3.12.1\n"),
+    ] {
+        fixture.write(path, contents);
+        workspace = workspace.update(&fixture.changes(&[path]));
+        assert!(!workspace.has_update_failure());
+        let (warm, _) = discover_production(&workspace);
+        let (cold, _) = discover_production(&fixture.workspace());
+        assert_eq!(warm, cold, "{path}");
+        let replacement = if path == "setup.cfg" {
+            "[options]\npython_requires = >=3.12\n"
+        } else {
+            "3.13.1\n"
+        };
+        fixture.write(path, replacement);
+        workspace = workspace.update(&fixture.changes(&[path]));
+        assert!(!workspace.has_update_failure());
+        assert_eq!(discover(&workspace).0, discover(&fixture.workspace()).0);
+    }
+    let (version, _) = discover(&workspace);
+    fixture.remove(".python-version");
+    workspace = workspace.update(&fixture.changes(&[".python-version"]));
+    assert!(!workspace.has_update_failure());
+    let (fallback, _) = discover(&workspace);
+    assert_eq!(fallback, discover(&fixture.workspace()).0);
+    assert_ne!(version, fallback);
+    fixture.remove("setup.cfg");
+    workspace = workspace.update(&fixture.changes(&["setup.cfg"]));
+    assert!(!workspace.has_update_failure());
+    assert_eq!(discover(&workspace).0, initial);
+}
+
+fn selected_python_configuration(workspace: &WorkspaceAnalyzer, name: &str) -> Option<Vec<u8>> {
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+    use brokk_bifrost_analysis::analyzer::store::concrete_store_for_test;
+    use brokk_bifrost_python_analysis::analyzer::PythonAnalyzer;
+    let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
+    let snapshots = python.selected_workspace_snapshots_for_reads().unwrap();
+    let store = concrete_store_for_test(python.analyzer_store_for_reads().unwrap().as_ref());
+    store
+        .selected_configuration_source(&snapshots["python"], name)
+        .unwrap()
+}
+
+#[test]
+#[hardwon("#20910: reopened Python configuration reflects changed toolchain declarations")]
+fn python_toolchain_reopens_persisted_configuration() {
+    use brokk_bifrost_analysis::analyzer::store::ConcreteAnalyzerStore;
+    use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+    let fixture = Fixture::new(&[("keep.py", KEEP_PY)]);
+    let db = fixture._temp.path().join("store.db");
+    let build = || {
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&fixture.root).unwrap());
+        let store = Arc::new(ConcreteAnalyzerStore::open_persistent(&db).unwrap());
+        let context = store_context_from_shared_store(project.as_ref(), store, false);
+        WorkspaceAnalyzer::build_with_store_context_for_test(
+            project,
+            AnalyzerConfig::default(),
+            context,
+        )
+        .unwrap()
+    };
+    for (name, old, new) in [
+        (
+            "setup.cfg",
+            "[options]\npython_requires = >=3.11\n",
+            "[options]\npython_requires = >=3.12\n",
+        ),
+        (".python-version", "3.11.7\n", "3.12.1\n"),
+    ] {
+        let workspace = build();
+        assert_eq!(
+            selected_python_configuration(&workspace, name),
+            None,
+            "{name}: absent"
+        );
+        let absent = discover(&workspace).0;
+        drop(workspace);
+        fixture.write(name, old);
+        let workspace = build();
+        assert_eq!(
+            selected_python_configuration(&workspace, name).as_deref(),
+            Some(old.as_bytes()),
+            "{name}: created"
+        );
+        let before = discover(&workspace).0;
+        drop(workspace);
+        assert_ne!(absent, before, "{name}: creation");
+        fixture.write(name, new);
+        let workspace = build();
+        assert_eq!(
+            selected_python_configuration(&workspace, name).as_deref(),
+            Some(new.as_bytes()),
+            "{name}: edited"
+        );
+        let after = discover(&workspace).0;
+        drop(workspace);
+        assert_eq!(after, discover(&fixture.workspace()).0, "{name}");
+        assert_ne!(before, after, "{name}");
+        fixture.remove(name);
+        let workspace = build();
+        assert_eq!(
+            selected_python_configuration(&workspace, name),
+            None,
+            "{name}: deleted"
+        );
+        assert_eq!(discover(&workspace).0, absent, "{name}: deletion");
+    }
+}
+
+#[test]
+#[hardwon("#20910: ignored root toolchain files remain reachable during updates")]
+fn python_ignored_toolchain_changes_match_cold_discovery() {
+    let fixture = Fixture::new(&[
+        ("keep.py", KEEP_PY),
+        (".gitignore", "setup.cfg\n.python-version\n"),
+    ]);
+    git2::Repository::init(&fixture.root).unwrap();
+    let mut workspace = fixture.workspace();
+    for (name, content) in [
+        ("setup.cfg", "[options]\npython_requires = >=3.11\n"),
+        (".python-version", "3.12.1\n"),
+    ] {
+        fixture.write(name, content);
+        workspace = workspace.update(&fixture.changes(&[name]));
+        assert!(!workspace.has_update_failure());
+        assert_eq!(
+            selected_python_configuration(&workspace, name).as_deref(),
+            Some(content.as_bytes()),
+            "{name}"
+        );
+        assert_eq!(
+            discover(&workspace).0,
+            discover(&fixture.workspace()).0,
+            "{name}"
+        );
+    }
+    for (name, content) in [
+        ("setup.cfg", "[options]\npython_requires = >=3.12\n"),
+        (".python-version", "3.13.1\n"),
+    ] {
+        fixture.write(name, content);
+        workspace = workspace.update(&fixture.changes(&[name]));
+        assert!(!workspace.has_update_failure());
+        assert_eq!(
+            selected_python_configuration(&workspace, name).as_deref(),
+            Some(content.as_bytes()),
+            "{name}"
+        );
+        assert_eq!(
+            discover(&workspace).0,
+            discover(&fixture.workspace()).0,
+            "{name}"
+        );
+    }
+    for name in [".python-version", "setup.cfg"] {
+        fixture.remove(name);
+        workspace = workspace.update(&fixture.changes(&[name]));
+        assert!(!workspace.has_update_failure());
+        assert_eq!(
+            selected_python_configuration(&workspace, name),
+            None,
+            "{name}"
+        );
+        assert_eq!(
+            discover(&workspace).0,
+            discover(&fixture.workspace()).0,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#20910: a non-regular toolchain declaration is not an absent file")]
+fn python_nonregular_toolchain_is_incomplete() {
+    use brokk_bifrost_python_analysis::analyzer::python::external::resolve_python_semantic_pack_dependencies;
+    for name in ["setup.cfg", ".python-version"] {
+        let fixture = Fixture::new(&[("keep.py", KEEP_PY)]);
+        std::fs::create_dir(fixture.root.join(name)).unwrap();
+        let workspace = fixture.workspace();
+        let project = workspace.dependency_discovery_project().unwrap();
+        let outcome = resolve_python_semantic_pack_dependencies(
+            &AnalyzerConfig::default().python,
+            project.as_ref(),
+            &DependencyPackLimits::default(),
+            None,
+        );
+        assert!(!outcome.complete, "{name}: {outcome:?}");
+        assert!(!outcome.diagnostics.is_empty(), "{name}: {outcome:?}");
+    }
+}
+
+#[test]
+#[hardwon("#20910: in-place setup.cfg edits invalidate actual Python discovery carry")]
+fn python_setup_cfg_edit_reactivates_discovery() {
+    for ignored in [false, true] {
+        let fixture = Fixture::new(&[
+            ("keep.py", KEEP_PY),
+            ("setup.cfg", "[options]\npackages = demo\n"),
+        ]);
+        if ignored {
+            fixture.write(".gitignore", "setup.cfg\n");
+            git2::Repository::init(&fixture.root).unwrap();
+        }
+        let workspace = fixture.workspace();
+        activate(&workspace);
+        assert!(carried(workspace.analyzer()), "ignored={ignored}");
+        fixture.write("setup.cfg", "[options]\npython_requires = >=3.11\n");
+        let updated = workspace.update(&fixture.changes(&["setup.cfg"]));
+        assert!(!updated.has_update_failure());
+        assert!(!carried(updated.analyzer()), "ignored={ignored}");
+        let warm = activate(&updated);
+        let cold = activate(&fixture.workspace());
+        let ids = |outcome: &DependencyPackActivationOutcome| {
+            outcome
+                .ecosystems
+                .iter()
+                .flat_map(|ecosystem| {
+                    ecosystem
+                        .discovery
+                        .dependencies
+                        .iter()
+                        .map(|dependency| dependency.id.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&warm), ids(&cold));
+        assert!(
+            ids(&warm)
+                .iter()
+                .any(|id| id == "python:stdlib:declared:cpython:3.11.0"),
+            "{:?}",
+            ids(&warm)
+        );
+    }
+}
+
+#[test]
+#[hardwon("#20910: empty-delta updates invalidate and reactivate edited Python toolchain inputs")]
+fn python_unreported_toolchain_edit_reactivates_new_version() {
+    let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+    let pack = brokk_bifrost_analysis::test_support::compile_semantic_pack_fixture(
+        r#"{
+      "schema_version": 2, "pack_id": "fixture.python-stdlib", "version": "2026.8.31",
+      "producer": {"name": "bifrost-fixture", "version": "1.0.0"},
+      "language": "python", "ecosystem": "python",
+      "compatibility": {"bifrost": ">=0.8.0, <1.0.0", "toolchains": [{"name": "cpython", "requirement": ">=3.10.0, <3.15.0"}]},
+      "provenance": {"source": "checked-in test source", "revision": "fixture-v1"},
+      "license": "Apache-2.0", "completeness": "complete", "safety": {"generated_code_only": false, "review_required": false},
+      "shards": [{"id": "python.stdlib", "activation": [{"toolchain": {"name": "cpython", "version": ">=3.10.0, <3.15.0"}, "targets": []}],
+      "payload": {"kind": "declaration_facts", "types": [{"id": "python.builtins-str", "name": "builtins.str", "type_kind": "class", "visibility": "public", "type_parameters": [], "hierarchy": [], "aliases": [], "extension_surfaces": [], "locator": {"kind": "artifact", "path": "builtins.pyi", "symbol": "builtins.str"}}], "members": []}}]
+    }"#,
+    );
+    brokk_bifrost_analysis::test_support::install_pre_shipped_semantic_pack(
+        &catalog,
+        &pack,
+        "test:20910-empty-delta",
+    );
+    for (name, before, after, expected) in [
+        (
+            ".python-version",
+            "3.11.7\n",
+            "3.12.1\n",
+            "python:stdlib:declared:cpython:3.12.1",
+        ),
+        (
+            "setup.cfg",
+            "[options]\npython_requires = >=3.11\n",
+            "[options]\npython_requires = >=3.12\n",
+            "python:stdlib:declared:cpython:3.12.0",
+        ),
+    ] {
+        let fixture = Fixture::new(&[("keep.py", KEEP_PY), (name, before)]);
+        let workspace = fixture.workspace();
+        let first = activate_with_catalog(&workspace, &catalog);
+        assert!(first.complete(), "{first:#?}");
+        assert!(carried(workspace.analyzer()), "{name}");
+        fixture.write(name, after);
+        let updated = workspace.update(&Default::default());
+        assert!(!updated.has_update_failure());
+        assert!(!carried(updated.analyzer()), "{name}");
+        let warm = activate_with_catalog(&updated, &catalog);
+        let cold = activate_with_catalog(&fixture.workspace(), &catalog);
+        let ids = |outcome: &DependencyPackActivationOutcome| {
+            outcome
+                .ecosystems
+                .iter()
+                .flat_map(|ecosystem| {
+                    ecosystem
+                        .discovery
+                        .dependencies
+                        .iter()
+                        .map(|dependency| dependency.id.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&warm), ids(&cold), "{name}");
+        assert!(
+            ids(&warm).iter().any(|id| id == expected),
+            "{name}: {:?}",
+            ids(&warm)
         );
     }
 }

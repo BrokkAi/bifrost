@@ -1,4 +1,4 @@
-//! Executable schema metadata for RQLP schema version 8.
+//! Executable schema metadata for RQLP schema version 9.
 //!
 //! This module is the single vocabulary registry for policy and endpoint
 //! authoring.  The source decoder, hover/completion support, formatter, and
@@ -13,7 +13,10 @@ use brokk_bifrost_analysis::schema_version::{
 use std::sync::OnceLock;
 
 // #11466: typed return-value paths require explicit policy syntax support.
-pub const POLICY_SCHEMA_VERSION: u32 = 8;
+pub const POLICY_SCHEMA_VERSION: u32 = 9;
+
+/// First policy syntax that states what a guard operand is.
+pub(crate) const GUARD_OPERAND_ASSUMPTION_SCHEMA_VERSION: u32 = 9;
 
 pub(crate) const FILE_TARGET_OWNERSHIP_SCHEMA_VERSION: u32 = 7;
 
@@ -34,7 +37,8 @@ const POLICY_SCHEMA_VERSIONS: &[SchemaVersionDescriptor] = &[
     SchemaVersionDescriptor::new(5, Some(4), true),
     SchemaVersionDescriptor::new(6, Some(5), true),
     SchemaVersionDescriptor::new(7, Some(6), true),
-    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(7), true),
+    SchemaVersionDescriptor::new(8, Some(7), true),
+    SchemaVersionDescriptor::new(POLICY_SCHEMA_VERSION, Some(8), true),
 ];
 
 static POLICY_SCHEMA_VERSION_REGISTRY: OnceLock<SchemaVersionRegistry> = OnceLock::new();
@@ -58,6 +62,7 @@ const POLICY_SCHEMA_CHANGES: &[(u32, SchemaVersionChange)] = &[
     (6, SchemaVersionChange::Additive),
     (7, SchemaVersionChange::Additive),
     (8, SchemaVersionChange::Additive),
+    (9, SchemaVersionChange::Additive),
 ];
 
 fn policy_schema_registry() -> &'static SchemaVersionRegistry {
@@ -390,7 +395,7 @@ policy_records! {
     EndpointRef { labels: ["endpoint-ref"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT_OR_TYPESTATE, signature: "(endpoint-ref (:local ID | :catalog CATALOG :entry ID | :match-endpoint ID))", description: "Name one endpoint in the current policy, an explicit catalog, or the endpoint index." }
     Source { labels: ["source"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(source :id ID :display-name TEXT :categories [...] :selector SELECTOR :bind PORT :labels [...] [:threat-model KIND] [:evidence EVIDENCE])", description: "Declare one policy-local taint source." }
     Sink { labels: ["sink"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(sink :id ID :display-name TEXT :categories [...] :selector SELECTOR :dangerous-operand PORT :accepts [...] [:tags [...]] [:impacts [...]])", description: "Declare one policy-local taint sink." }
-    GuardBarrier { labels: ["guard-barrier"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: "(guard-barrier :id ID :predicate PREDICATE :clean-when BOOL :removes [LABEL...])", description: "Remove labels only on the proven accepting edge for the selected operand definition." }
+    GuardBarrier { labels: ["guard-barrier"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: "(guard-barrier :id ID :predicate PREDICATE [:assume-operand text] :clean-when BOOL :removes [LABEL...])", description: "Remove labels only on the proven accepting edge for the selected operand definition." }
     CallGuard { labels: ["call-guard"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: "(call-guard :selector SELECTOR :operand receiver|(argument :index N) [:requires [...]])", description: "Select a statically targeted Boolean call and its guarded operand." }
     ComparisonGuard { labels: ["comparison-guard"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: "(comparison-guard :relation equality|inequality|ordering :operand either|lesser|greater)", description: "Select comparison operands by their structured relation." }
     Barrier { labels: ["barrier"], layout: KeywordPairs, owner: OwnerApplicability::POLICY_TAINT, signature: "(barrier :id ID :value-type (intrinsic bool|numeric)|(enum :fieldless true))", description: "Stop this policy's taint at value observations proven to satisfy the type predicate." }
@@ -680,6 +685,7 @@ macro_rules! value_shapes {
                     Self::IntrinsicValueType => Some(AtomDomain::IntrinsicValueType),
                     Self::GuardRelation => Some(AtomDomain::GuardRelation),
                     Self::GuardOperand => Some(AtomDomain::GuardOperand),
+                    Self::GuardOperandAssumption => Some(AtomDomain::GuardOperandAssumption),
                     Self::FieldlessRequirement => Some(AtomDomain::FieldlessRequirement),
                     Self::PrecedenceTier => Some(AtomDomain::PrecedenceTier),
                     Self::GenerationKind => Some(AtomDomain::GenerationKind),
@@ -993,6 +999,7 @@ macro_rules! value_shapes {
                     | Self::Boolean
                     | Self::GuardRelation
                     | Self::GuardOperand
+                    | Self::GuardOperandAssumption
                     | Self::IntrinsicValueType
                     | Self::FieldlessRequirement
                     | Self::RowJoinKind
@@ -1201,6 +1208,7 @@ value_shapes! {
     GuardPredicate => "a call-guard or comparison-guard record",
     GuardRelation => "equality, inequality, or ordering",
     GuardOperand => "either, lesser, or greater",
+    GuardOperandAssumption => "the text operand assumption",
     ValueTypePredicate => "an intrinsic or fieldless enum type predicate",
     IntrinsicValueType => "an intrinsic bool or numeric type identity",
     FieldlessRequirement => "true (an exhaustive payload-free variant inventory)",
@@ -1572,6 +1580,7 @@ policy_fields! {
     WithoutFlowGuardBarriers { record: WithoutFlow, labels: ["guard-barriers"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: ValueMultiplicity::set(0, 256), shape: GuardBarriers, owner: OwnerApplicability::POLICY_TAINT, signature: ":guard-barriers [(guard-barrier ...)...]", description: "Declare secondary policy-owned branch barriers." }
     GuardBarrierId { record: GuardBarrier, labels: ["id"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: LocalEntryId, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: ":id ID", description: "Name the local guard barrier." }
     GuardBarrierPredicate { record: GuardBarrier, labels: ["predicate"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: GuardPredicate, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: ":predicate (call-guard ...)|(comparison-guard ...)", description: "Select guard evidence and its operand." }
+    GuardBarrierAssumeOperand { record: GuardBarrier, labels: ["assume-operand"], placement: FieldPlacement::Keyword, required: Optional, multiplicity: SCALAR, shape: GuardOperandAssumption, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: ":assume-operand text", description: "State, without an engine check, that the guarded operand is ordinary text; used only where the language's text is immutable." }
     GuardBarrierCleanWhen { record: GuardBarrier, labels: ["clean-when"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Boolean, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: ":clean-when true|false", description: "Choose the Boolean outcome on which the operand is clean." }
     GuardBarrierRemoves { record: GuardBarrier, labels: ["removes"], placement: FieldPlacement::Keyword, required: Required, multiplicity: NON_EMPTY_SET_64, shape: TaintLabels, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: ":removes [LABEL...]", description: "Remove only these labels." }
     CallGuardSelector { record: CallGuard, labels: ["selector"], placement: FieldPlacement::Keyword, required: Required, multiplicity: SCALAR, shape: Selector, owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, signature: ":selector SELECTOR", description: "Select resolved call targets according to this policy." }
@@ -1929,6 +1938,7 @@ pub enum AtomDomain {
     IntrinsicValueType,
     GuardRelation,
     GuardOperand,
+    GuardOperandAssumption,
     FieldlessRequirement,
     RowJoinKind,
     RowAggregateOp,
@@ -2033,6 +2043,7 @@ atom_values! {
     GuardEither { domain: GuardOperand, spellings: ["either"], owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, description: "Both compared operand reads." }
     GuardLesser { domain: GuardOperand, spellings: ["lesser"], owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, description: "The lesser-side operand of an ordered comparison." }
     GuardGreater { domain: GuardOperand, spellings: ["greater"], owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, description: "The greater-side operand of an ordered comparison." }
+    GuardOperandText { domain: GuardOperandAssumption, spellings: ["text"], owner: OwnerApplicability::POLICY_MATCH_OR_TAINT, description: "The operand is ordinary text of the analyzed language." }
     IntrinsicNumeric { domain: IntrinsicValueType, spellings: ["numeric"], owner: OwnerApplicability::POLICY_TAINT, description: "Integer and floating-point types; Go includes named numeric underlying types. Excludes complex numbers and untyped constants." }
     IntrinsicBool { domain: IntrinsicValueType, spellings: ["bool"], owner: OwnerApplicability::POLICY_TAINT, description: "The resolved intrinsic Boolean identity." }
     FieldlessTrue { domain: FieldlessRequirement, spellings: ["true"], owner: OwnerApplicability::POLICY_TAINT, description: "Require an exhaustive inventory with no payload fields." }

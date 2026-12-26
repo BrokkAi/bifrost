@@ -540,6 +540,10 @@ macro_rules! forward_query_read_ledger {
             $crate::analyzer::IAnalyzer::additional_render_aliases_may_exist(&self.inner)
         }
 
+        fn live_source_render_aliases_may_exist(&self) -> bool {
+            $crate::analyzer::IAnalyzer::live_source_render_aliases_may_exist(&self.inner)
+        }
+
         fn source_publication_incomplete_languages(&self) -> Vec<$crate::analyzer::Language> {
             $crate::analyzer::IAnalyzer::source_publication_incomplete_languages(&self.inner)
         }
@@ -4225,6 +4229,26 @@ pub(crate) fn record_selected_store_failure(
     record_current_query_incomplete(QueryReadIncomplete::StoreFailure(error));
 }
 
+#[cfg(any(test, feature = "test-support"))]
+static WITHHELD_GAPS_WITHOUT_QUERY: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Withheld-configuration gaps recorded without a current query context.
+#[cfg(any(test, feature = "test-support"))]
+pub fn withheld_gap_without_query_count() -> u64 {
+    WITHHELD_GAPS_WITHOUT_QUERY.load(AtomicOrdering::Relaxed)
+}
+
+/// Record a withheld-configuration incompleteness gap on the current query
+/// contexts, tracking scope-less hits under test-support.
+pub(crate) fn record_withheld_gap_on_current_contexts(reason: QueryReadIncomplete) {
+    #[cfg(any(test, feature = "test-support"))]
+    if current_query_contexts().next().is_none() {
+        WITHHELD_GAPS_WITHOUT_QUERY.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    record_current_query_incomplete(reason);
+}
+
 /// Record `reason` on the query contexts the calling thread is reading under,
 /// for a reader that learns of a gap outside any analyzer handle.
 pub fn record_current_query_incomplete(reason: QueryReadIncomplete) {
@@ -4628,6 +4652,234 @@ impl SourceInventoryPreflight {
             },
         }
     }
+}
+
+/// Whether `(path, reason)` is the caller's own scoped-selection boundary row.
+///
+/// A recorded source selection (`--sources`, or a subset revision image)
+/// states the rest of the workspace with one workspace-root `NotSelected`
+/// omission. Generation-scoped scans operate over that declared domain, so
+/// the row names files outside it rather than a hidden source. Every real
+/// omission inside the selection still fails closed.
+pub(crate) fn is_scoped_selection_boundary(
+    path: &std::path::Path,
+    reason: WorkspaceFileOmissionReason,
+) -> bool {
+    path.as_os_str().is_empty() && reason == WorkspaceFileOmissionReason::NotSelected
+}
+
+fn undelegated_language_is_empty_where(
+    analyzer: &(impl IAnalyzer + ?Sized),
+    language: crate::analyzer::Language,
+    hides_source: &impl Fn(&WorkspaceFileOmission) -> bool,
+) -> bool {
+    let membership = analyzer.generation_membership();
+    let Ok(listing) = membership.listing() else {
+        return false;
+    };
+    // This proves zero selected sources in the enrolled domain, the same
+    // domain as the delegated arm. It says nothing about paths outside it;
+    // per-coordinate coverage checks remain separate.
+    if !membership.configuration_omissions_complete()
+        || listing.omissions().iter().any(|omission| {
+            brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedFile::classify_listing_omission(
+                omission.clone(),
+                hides_source,
+            ).is_err()
+        })
+    {
+        return false;
+    }
+    membership
+        .selected_files_of(language)
+        .is_some_and(|files| files.is_empty())
+}
+
+/// Prove an undelegated language was empty in the captured generation.
+#[doc(hidden)]
+pub fn undelegated_language_is_empty(
+    analyzer: &(impl IAnalyzer + ?Sized),
+    language: crate::analyzer::Language,
+) -> bool {
+    undelegated_language_is_empty_where(analyzer, language, &|entry| {
+        super::languages::omission_hides_source(language, entry)
+    })
+}
+
+fn undelegated_language_is_empty_in_declared_domain(
+    analyzer: &(impl IAnalyzer + ?Sized),
+    language: crate::analyzer::Language,
+) -> bool {
+    undelegated_language_is_empty_where(analyzer, language, &|entry| {
+        !is_scoped_selection_boundary(&entry.path, entry.reason)
+            && super::languages::omission_hides_source(language, entry)
+    })
+}
+
+/// Whether a delegated source batch is complete over a generation-scoped
+/// scan's declared source domain.
+///
+/// A scoped selection records its boundary as one workspace-root `NotSelected`
+/// omission. That row names files outside the requested domain rather than a
+/// hidden source, so it does not refuse the scan's inventory. Every other
+/// incompleteness, including a non-root `NotSelected` row, still refuses it.
+fn indexed_source_batch_complete_in_declared_scope(batch: &QueryBatch<ProjectFile>) -> bool {
+    use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
+
+    if batch.complete {
+        return true;
+    }
+    if batch.incomplete_reasons.is_empty() {
+        return false;
+    }
+    batch.incomplete_reasons.iter().all(|reason| {
+        matches!(
+            reason,
+            QueryIncompleteReason::WorkspaceFileOmission(omission)
+                if is_scoped_selection_boundary(&omission.path, omission.reason)
+        )
+    })
+}
+
+/// A selected inventory and whether its certificate can be reused.
+pub struct SelectedGenerationInventory {
+    pub files: BTreeSet<ProjectFile>,
+    pub reusable: bool,
+}
+
+/// Compute the value and its certificate from one ownership decision. The caller
+/// captures all reads and either substitutes the certificate or replays them.
+pub(crate) fn selected_language_inventory_inner(
+    analyzer: &dyn IAnalyzer,
+    language: crate::analyzer::Language,
+) -> Option<(
+    BTreeSet<ProjectFile>,
+    Option<super::semantic::ids::StableDigest>,
+)> {
+    use super::semantic::ids::StableDigest;
+    use brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedReason;
+
+    let delegated = analyzer.languages().contains(&language);
+    let files: BTreeSet<_> = if delegated {
+        let batch = analyzer.indexed_source_files_of(language);
+        if !indexed_source_batch_complete_in_declared_scope(&batch)
+            || batch.known_non_indexed.iter().any(|entry| {
+                matches!(
+                    entry.reason(),
+                    KnownNonIndexedReason::SourceAdmissionRefused { .. }
+                )
+            })
+        {
+            return None;
+        }
+        batch
+            .rows
+            .into_iter()
+            .filter(|file| file.language() == language)
+            .collect()
+    } else {
+        if !undelegated_language_is_empty_in_declared_domain(analyzer, language) {
+            return None;
+        }
+        BTreeSet::new()
+    };
+    let digest = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
+        let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+            b"bifrost:selected-language-file-inventory:v2",
+        );
+        hash.field("language", language.config_label().as_bytes());
+        if delegated {
+            let rules = analyzer.selected_generation_ignore_rules(language)?;
+            let mut entries = Vec::new();
+            for file in &files {
+                let path = brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path())?;
+                entries.push((path, analyzer.selected_parse_variant(file)?));
+            }
+            entries.sort_unstable();
+            hash.field("ownership", b"delegated");
+            hash.field("rules", &rules);
+            hash.sequence("files", &entries, |hash, (path, variant)| {
+                hash.field("path", path.as_bytes());
+                hash.field("parse_variant", variant.as_bytes());
+            });
+        } else {
+            hash.field("ownership", b"undelegated-empty");
+        }
+        Some(StableDigest::from_array(hash.finish()))
+    });
+    Some((files, digest))
+}
+
+/// Verify the selected inventory without publishing its implementation reads.
+pub(crate) fn selected_language_inventory_for_verification(
+    analyzer: &dyn IAnalyzer,
+    language: crate::analyzer::Language,
+) -> Option<(BTreeSet<ProjectFile>, super::semantic::ids::StableDigest)> {
+    let (result, receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+        selected_language_inventory_inner(analyzer, language)
+    });
+    if !receipt.reusable_closed_component() {
+        return None;
+    }
+    let (files, digest) = result?;
+    Some((files, digest?))
+}
+
+/// Exact selected source paths for a generation-scoped scan.
+///
+/// A recorded scoped selection's workspace-root `NotSelected` row is its
+/// declared domain, so it does not refuse the inventory; every other omission
+/// or refusal still does.
+#[doc(hidden)]
+pub fn selected_generation_inventory(
+    analyzer: &dyn IAnalyzer,
+    languages: &[crate::analyzer::Language],
+) -> Option<SelectedGenerationInventory> {
+    use crate::analyzer::{FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily};
+    let (answers, receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+        languages
+            .iter()
+            .copied()
+            .map(|language| {
+                selected_language_inventory_inner(analyzer, language)
+                    .map(|answer| (language, answer))
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let Some(answers) = answers else {
+        receipt.replay(analyzer);
+        analyzer.record_unattributed_read();
+        analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
+            "selected generation source inventory unavailable".into(),
+        ));
+        return None;
+    };
+    let reusable = receipt.reusable_closed_component()
+        && answers.iter().all(|(_, (_, digest))| digest.is_some())
+        && !brokk_bifrost_core::analyzer::project_reads::project_read_memo_replay_blocked();
+    if reusable {
+        for (language, (_, digest)) in &answers {
+            analyzer.record_read(ReadKey::lookup(
+                LookupKind::WorkspaceFact,
+                LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::SelectedLanguageFileInventory,
+                    language: *language,
+                    subject: FactSubject::Whole,
+                },
+                digest.expect("certified inventory"),
+            ));
+        }
+    } else {
+        receipt.replay(analyzer);
+        analyzer.record_unattributed_read();
+    }
+    Some(SelectedGenerationInventory {
+        files: answers
+            .into_iter()
+            .flat_map(|(_, (files, _))| files)
+            .collect(),
+        reusable,
+    })
 }
 
 /// Enumerate source identities independently of persisted parse-product readiness.
@@ -5422,6 +5674,14 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         true
     }
 
+    /// Like [`Self::additional_render_aliases_may_exist`], but does not report
+    /// a source that admission refused. Only a caller that checks the paths of
+    /// [`Self::known_refused_sources`] itself may use this instead.
+    #[doc(hidden)]
+    fn live_source_render_aliases_may_exist(&self) -> bool {
+        true
+    }
+
     #[doc(hidden)]
     fn generation_snapshot(
         &self,
@@ -5489,6 +5749,16 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
     /// Delegate languages whose source publication inventory is incomplete.
     fn source_publication_incomplete_languages(&self) -> Vec<crate::analyzer::Language> {
         Vec::new()
+    }
+
+    /// Return only targets proved disjoint from every open candidate site.
+    fn exclude_open_candidate_sites(
+        &self,
+        _targets: &[CodeUnit],
+        _open_sites: &[(std::path::PathBuf, usize, usize, Box<str>)],
+        _cancellation: &CancellationToken,
+    ) -> Option<std::collections::HashSet<CodeUnit>> {
+        Some(std::collections::HashSet::new())
     }
 
     /// Selected source paths unavailable without a reusable blob identity.
@@ -5918,6 +6188,40 @@ pub trait IAnalyzer: CodeUnitIndex + Send + Sync + Any {
         &self,
         _reader: crate::analyzer::tree_sitter_analyzer::ProjectVariantReader,
     ) {
+    }
+
+    /// Inventory of the delegate owning `language`, without workspace-wide omission
+    /// reclassification, for proofs restricted to selected languages.
+    fn indexed_source_files_of(
+        &self,
+        _language: crate::analyzer::Language,
+    ) -> QueryBatch<ProjectFile> {
+        self.indexed_source_files()
+    }
+
+    /// The selected generation's captured ignore-rule identity.
+    fn selected_generation_ignore_rules(
+        &self,
+        _language: crate::analyzer::Language,
+    ) -> Option<[u8; 32]> {
+        None
+    }
+
+    /// Read only bytes owned by this published generation.
+    fn selected_generation_source(
+        &self,
+        file: &ProjectFile,
+        _max_source_bytes: Option<usize>,
+    ) -> Result<
+        Option<(
+            git2::Oid,
+            brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot,
+        )>,
+        crate::analyzer::tree_sitter_analyzer::PreparedSourceFailure,
+    > {
+        self.record_unattributed_read();
+        self.record_query_incomplete(QueryReadIncomplete::generation_source_unavailable(file));
+        Ok(None)
     }
 
     /// The variant of the bytes this analyzer currently serves for the path, overlay included.
@@ -8312,6 +8616,7 @@ impl carried_context::RequestCompletion for AnalyzerRequestState {
 
 #[derive(Clone)]
 enum AttributionFrame {
+    BuildPhase,
     Broadcast,
     Ledgers(Vec<AttributionLedger>),
 }
@@ -8326,6 +8631,7 @@ impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal for Attrib
                     ledger.refuse_read_reuse();
                 }
             }
+            Self::BuildPhase => {}
             Self::Broadcast => {
                 let contexts = current_query_contexts().collect::<Vec<_>>();
                 for_each_unshadowed_active_ledger(&contexts, |ledger| ledger.refuse_read_reuse());
@@ -8359,6 +8665,10 @@ impl carried_context::ExecutionAttribution for AttributionFrame {
 
     fn has_capture_verdict_sink(&self) -> bool {
         matches!(self, Self::Ledgers(ledgers) if !ledgers.is_empty())
+    }
+
+    fn records_evaluation_selection_reads(&self) -> bool {
+        !matches!(self, Self::BuildPhase)
     }
 
     #[track_caller]
@@ -8423,14 +8733,13 @@ impl ReadAttribution {
     /// Attribute build-phase work that must not record into any caller's
     /// ledger.
     ///
-    /// Semantic IR ensure runs while a request waits, often inside a policy
-    /// evaluation's ledger scope. Its listing and syntax reads are inputs of
-    /// the build, not of that request, so they are recorded nowhere: an empty
-    /// ledger frame shadows every enclosing ledger and suppresses the
-    /// broadcast fallback, and no request state or listing holder is carried.
+    /// Resolution and semantic IR preparation may run inside a policy
+    /// evaluation. Build inputs belong to neither the caller's ledger nor
+    /// its evaluation selection. An ordinary empty request frame would
+    /// still collect selection reads. Carry no request state or listings.
     pub(crate) fn for_build_phase() -> Self {
         Self {
-            frame: AttributionFrame::Ledgers(Vec::new()),
+            frame: AttributionFrame::BuildPhase,
             request_state: None,
             request_listings: carried_context::RequestListingsHandle::default(),
         }
@@ -8688,6 +8997,7 @@ pub fn record_unit_dependency_discovery_read(
 pub fn read_attribution_records_reads(analyzer_has_ledger: impl FnOnce() -> bool) -> bool {
     with_attribution_frame(|frame| match frame {
         Some(AttributionFrame::Ledgers(ledgers)) => !ledgers.is_empty(),
+        Some(AttributionFrame::BuildPhase) => false,
         _ => analyzer_has_ledger(),
     })
 }
@@ -8716,7 +9026,7 @@ pub fn record_position_read(analyzer: &dyn IAnalyzer, file: &ProjectFile) {
 
 /// True when recording can use the thread frame without analyzer contexts.
 pub(crate) fn has_read_attribution_ledgers() -> bool {
-    with_attribution_frame(|frame| matches!(frame, Some(AttributionFrame::Ledgers(_))))
+    attribution_ledger_frame_active()
 }
 
 /// Releases request-scoped analyzer memoization on every return path.
@@ -10052,7 +10362,7 @@ fn read_channels_allow_content(
     channels.is_bounded() && !channels.store_failed && channels.explicit_verdict.is_content()
 }
 
-fn read_channels_allow_strict_replay(
+pub(crate) fn read_channels_allow_strict_replay(
     channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels,
 ) -> bool {
     read_channels_allow_content(channels) && channels.persistence_refusals == 0
@@ -11096,7 +11406,16 @@ pub(crate) fn record_read_on_active_ledgers(
 /// Whether a request ledger frame is active on this thread, opened here or
 /// carried from the thread that handed this work over.
 pub(crate) fn attribution_ledger_frame_active() -> bool {
-    with_attribution_frame(|frame| matches!(frame, Some(AttributionFrame::Ledgers(_))))
+    with_attribution_frame(|frame| {
+        matches!(
+            frame,
+            Some(AttributionFrame::Ledgers(_) | AttributionFrame::BuildPhase)
+        )
+    })
+}
+
+pub(crate) fn in_build_phase_attribution() -> bool {
+    with_attribution_frame(|frame| matches!(frame, Some(AttributionFrame::BuildPhase)))
 }
 
 /// Handle the common request-frame route before consulting analyzer registries.
@@ -11106,7 +11425,7 @@ pub(crate) fn record_read_on_attribution_frame(key: &crate::analyzer::ReadKey) -
     crate::analyzer::read_ledger::record_evaluation_selection_read(key);
     with_attribution_frame(|frame| {
         let Some(AttributionFrame::Ledgers(ledgers)) = frame else {
-            return false;
+            return matches!(frame, Some(AttributionFrame::BuildPhase));
         };
         let mut hash = None;
         for (ledger, _) in ledgers {
@@ -11267,6 +11586,7 @@ pub(super) fn for_each_unshadowed_active_ledger(
             }
             true
         }
+        Some(AttributionFrame::BuildPhase) => true,
         Some(AttributionFrame::Broadcast) => false,
         None => false,
     });
@@ -15258,6 +15578,58 @@ mod read_ledger_scope_tests {
         for present in [fallback, metadata] {
             assert!(keys.contains(&present), "missing control read: {present:?}");
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21825: readiness collected evaluation selection reads")]
+    fn build_phase_isolates_evaluation_selection_reads() {
+        use crate::analyzer::read_ledger::{
+            EvaluationSelectionReads, FactSubject, LookupKind, LookupQuestion, WorkspaceFactFamily,
+        };
+        use crate::analyzer::workspace_authority::{
+            AuthorityInputs, memo_attribution, record_workspace_authority_read,
+        };
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+
+        let analyzer = crate::analyzer::MultiAnalyzer::default();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let reads = evaluation.selection_reads::<EvaluationSelectionReads>();
+        let key = ReadKey::Lookup {
+            kind: LookupKind::WorkspaceFact,
+            question: LookupQuestion::WorkspaceFact {
+                family: WorkspaceFactFamily::GoBuildSelection,
+                language: crate::Language::Go,
+                subject: FactSubject::Named {
+                    name: "profile".into(),
+                },
+            },
+            digest: StableDigest::from_array([7; 32]),
+        };
+        let unnamed = || {
+            record_workspace_authority_read(
+                &analyzer,
+                WorkspaceFactFamily::GoBuildSelection,
+                AuthorityInputs::Unnamed,
+            );
+        };
+        let _request = super::ReadAttribution::for_request().install();
+        {
+            let _build = super::ReadAttribution::for_build_phase().install();
+            assert!(!memo_attribution(&analyzer).is_recording_authorities());
+            assert!(super::record_read_on_attribution_frame(&key));
+            assert!(reads.keys().is_empty());
+            let ledger = crate::analyzer::ReadLedger::new();
+            ledger.record(key.clone());
+            assert!(reads.keys().is_empty());
+            unnamed();
+            assert!(evaluation.verdict().is_content());
+        }
+        assert!(memo_attribution(&analyzer).is_recording_authorities());
+        assert!(super::record_read_on_attribution_frame(&key));
+        assert_eq!(reads.keys(), vec![key]);
+        unnamed();
+        assert!(!evaluation.verdict().is_content());
     }
 
     #[test]

@@ -367,6 +367,17 @@ pub trait RqlEngine: Send + Sync + 'static {
         execution_scope: CodeQueryExecutionScope<'_>,
     ) -> DetailedCodeQueryResult;
 
+    fn execute_exact_call_reachability_workspace(
+        &self,
+        workspace: &WorkspaceAnalyzer,
+        flow_state: SemanticFlowResources,
+        file: &ProjectFile,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        query: &CodeQuery,
+        limits: CodeQueryExecutionLimits,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<DetailedCodeQueryResult>;
+
     fn execute_code_query_selector_rows(
         &self,
         workspace: &WorkspaceAnalyzer,

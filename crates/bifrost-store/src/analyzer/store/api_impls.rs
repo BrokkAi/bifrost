@@ -167,7 +167,7 @@ impl StoreLifecycleApi for AnalyzerStore {
     ) -> Result<WorkspaceSnapshots> {
         AnalyzerStore::workspace_snapshots_for_langs(self, workspace_id, langs, generations)
     }
-    fn workspace_inventories_needed(
+    fn workspace_mount_inventories_needed(
         &self,
         workspace_id: &WorkspaceId,
         lang: &str,
@@ -177,6 +177,7 @@ impl StoreLifecycleApi for AnalyzerStore {
         package_files: &[WorkspacePackageFileRow],
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
+        withheld_paths: &HashSet<String>,
         foreign_source_paths: &[String],
     ) -> Result<HashSet<String>> {
         AnalyzerStore::workspace_inventories_needed(
@@ -189,6 +190,7 @@ impl StoreLifecycleApi for AnalyzerStore {
             package_files,
             package_edges,
             anchors,
+            withheld_paths,
             foreign_source_paths,
         )
     }
@@ -303,6 +305,41 @@ impl StoreBlobApi for AnalyzerStore {
     ) -> Result<brokk_bifrost_store_api::structural_vocabulary::StructuralRecoveredBlobInventory>
     {
         AnalyzerStore::structural_recovered_blob_inventory(self, entries, generations, cancellation)
+    }
+    fn malformed_blobs_with_words(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        words: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<BlobKey>> {
+        AnalyzerStore::malformed_blobs_with_words(
+            self,
+            snapshots,
+            langs,
+            generations,
+            words,
+            cancellation,
+        )
+    }
+    fn malformed_blobs(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<BlobKey>> {
+        AnalyzerStore::malformed_blobs(self, snapshots, langs, generations, cancellation)
+    }
+    fn malformed_blob_vocabulary(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(BlobKey, Vec<Box<str>>)>> {
+        AnalyzerStore::malformed_blob_vocabulary(self, snapshots, langs, generations, cancellation)
     }
     fn contains_blob(&self, key: &BlobKey) -> Result<bool> {
         AnalyzerStore::contains_blob(self, key)
@@ -628,6 +665,8 @@ impl StoreIdentities for StoreIdentitiesImpl {
 }
 const _: fn(&StoreIdentitiesImpl) -> &dyn StoreIdentities = |s| s;
 
+pub(super) const SELECTED_CONFIGURATION_INPUT_PATHS_SQL: &str = "SELECT rel_path, file_present FROM workspace_file_versions INDEXED BY idx_workspace_file_versions_snapshot_kind WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND input_kind = 'configuration' AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until) ORDER BY rel_path";
+
 impl brokk_bifrost_resolution::store_api::AnalyzerStoreApi for AnalyzerStore {
     fn selected_failure_counter(
         &self,
@@ -639,6 +678,46 @@ impl brokk_bifrost_resolution::store_api::AnalyzerStoreApi for AnalyzerStore {
         AnalyzerStore::source_withdrawal_epoch(self)
     }
 
+    fn selected_configuration_input_paths(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(String, Option<bool>)>> {
+        let result = (|| {
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled("selected configuration path read"));
+            }
+            let mut conn = self.revision_read(&WorkspaceSnapshots::from_iter([(
+                snapshot.lang.clone(),
+                snapshot.clone(),
+            )]))?;
+            conn.with_read_transaction(|conn| {
+                let mut statement = conn.prepare_cached(SELECTED_CONFIGURATION_INPUT_PATHS_SQL)?;
+                let rows = statement.query_map(
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.lang,
+                        snapshot.generation.0,
+                        snapshot.revision
+                    ],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                let mut result = Vec::new();
+                for row in rows {
+                    if cancellation.is_cancelled() {
+                        return Err(StoreError::cancelled("selected configuration path read"));
+                    }
+                    result.push(row?);
+                }
+                Ok(result)
+            })
+        })();
+        result.inspect_err(|error: &StoreError| {
+            if !error.is_cancelled() {
+                self.selected_failure_counter.bump();
+            }
+        })
+    }
     fn selected_configuration_inputs_at_paths(
         &self,
         snapshot: &WorkspaceSnapshotId,
@@ -695,6 +774,147 @@ impl brokk_bifrost_resolution::store_api::AnalyzerStoreApi for AnalyzerStore {
                 self.selected_failure_counter.bump();
             }
         })
+    }
+    fn selected_unavailable_configuration_inputs(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<brokk_bifrost_resolution::workspace_inputs::UnavailableConfigurationInput>>
+    {
+        if !super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang) {
+            return Ok(Vec::new());
+        }
+        let result = (|| {
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled(
+                    "selected unavailable configuration read",
+                ));
+            }
+            let mut conn = self.revision_read(&WorkspaceSnapshots::from_iter([(
+                snapshot.lang.clone(),
+                snapshot.clone(),
+            )]))?;
+            conn.with_read_transaction(|conn| {
+                super::workspace_inputs::read_selected_unavailable_configuration(conn, snapshot)
+            })
+        })();
+        result.inspect_err(|error: &StoreError| {
+            if !error.is_cancelled() {
+                self.selected_failure_counter.bump();
+            }
+        })
+    }
+    fn selected_unavailable_configuration_input_at_path(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        rel_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<brokk_bifrost_resolution::workspace_inputs::UnavailableConfigurationCause>>
+    {
+        if !super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang) {
+            return Ok(None);
+        }
+        let result = (|| {
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled(
+                    "selected unavailable configuration path read",
+                ));
+            }
+            let mut conn = self.revision_read(&WorkspaceSnapshots::from_iter([(
+                snapshot.lang.clone(),
+                snapshot.clone(),
+            )]))?;
+            conn.with_read_transaction(|conn| {
+                super::workspace_inputs::read_selected_unavailable_configuration_for_path(
+                    conn, snapshot, rel_path,
+                )
+            })
+        })();
+        result.inspect_err(|error: &StoreError| {
+            if !error.is_cancelled() {
+                self.selected_failure_counter.bump();
+            }
+        })
+    }
+    fn selected_configuration_source_or_unavailable(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<brokk_bifrost_resolution::workspace_inputs::SelectedConfigurationLookup<Vec<u8>>>
+    {
+        AnalyzerStore::selected_configuration_source_or_unavailable(self, snapshot, relative_path)
+    }
+    fn selected_configuration_source_length_or_unavailable(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<brokk_bifrost_resolution::workspace_inputs::SelectedConfigurationLookup<u64>> {
+        AnalyzerStore::selected_configuration_source_length_or_unavailable(
+            self,
+            snapshot,
+            relative_path,
+        )
+    }
+    fn selected_configuration_source_bounded_or_unavailable(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<brokk_bifrost_resolution::workspace_inputs::SelectedConfigurationBoundedRead> {
+        AnalyzerStore::selected_configuration_source_bounded_or_unavailable(
+            self,
+            snapshot,
+            relative_path,
+            max_bytes,
+        )
+    }
+    fn tracks_unavailable_configuration(&self, lang: &str) -> bool {
+        super::workspace_inputs::tracks_unavailable_configuration(lang)
+    }
+    fn selected_unavailable_configuration_map(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<
+        Option<
+            brokk_bifrost_core::hash::HashMap<
+                String,
+                brokk_bifrost_resolution::workspace_inputs::UnavailableConfigurationCause,
+            >,
+        >,
+    > {
+        AnalyzerStore::selected_unavailable_configuration_map(self, snapshot, cancellation)
+    }
+    fn selected_configuration_source_for_revision(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        AnalyzerStore::selected_configuration_source_for_revision(self, snapshot, relative_path)
+    }
+    fn selected_configuration_source_length_for_revision(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<u64>> {
+        AnalyzerStore::selected_configuration_source_length_for_revision(
+            self,
+            snapshot,
+            relative_path,
+        )
+    }
+    fn selected_configuration_source_bounded_for_revision(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<brokk_bifrost_resolution::workspace_inputs::SelectedConfigurationBoundedRead> {
+        AnalyzerStore::selected_configuration_source_bounded_for_revision(
+            self,
+            snapshot,
+            relative_path,
+            max_bytes,
+        )
     }
     fn selected_placements(
         &self,
@@ -796,6 +1016,36 @@ impl brokk_bifrost_resolution::store_api::AnalyzerStoreApi for AnalyzerStore {
             generations,
             input,
             rust_listing,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn replace_configuration_input_with_acquired(
+        &self,
+        workspace_id: &brokk_bifrost_store_api::snapshot::WorkspaceId,
+        base_snapshots: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
+        base_incarnations: &brokk_bifrost_store_api::snapshot::WorkspaceProjectionIncarnations,
+        storage_langs: &[String],
+        generations: &brokk_bifrost_core::hash::HashMap<
+            String,
+            brokk_bifrost_store_api::snapshot::GenerationId,
+        >,
+        input: brokk_bifrost_resolution::workspace_inputs::WorkspaceConfigurationInput,
+        rust_listing: Option<&brokk_bifrost_store_api::workspace_inputs::RustListingInput>,
+        acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
+    ) -> brokk_bifrost_store_api::error::Result<(
+        brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
+        brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest,
+    )> {
+        AnalyzerStore::replace_configuration_input_with_acquired(
+            self,
+            workspace_id,
+            base_snapshots,
+            base_incarnations,
+            storage_langs,
+            generations,
+            input,
+            rust_listing,
+            acquired,
         )
     }
     fn as_store_any(&self) -> Option<&dyn std::any::Any> {

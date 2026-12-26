@@ -896,7 +896,10 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                 self.workspace
                     .ownership_procedure_handle(base, request)
                     .map(|outcome| match outcome {
-                        SemanticOutcome::Unknown { work, .. } => SemanticOutcome::Unknown {
+                        SemanticOutcome::Unknown {
+                            partial: None,
+                            work,
+                        } => SemanticOutcome::Unknown {
                             partial: Some(crate::analyzer::semantic::service::SelectedProcedureHandle {
                                 handle: base.clone(),
                                 side: crate::analyzer::semantic::service::CandidateProcedureSide::Base,

@@ -1347,9 +1347,7 @@ fn guard_binding_condition(
         | GuardPredicate::ValueOrdering { .. }
         | GuardPredicate::Opaque { .. } => return None,
     };
-    let binding = binding_origins
-        .unique_binding_origin(subject)
-        .unwrap_or(subject);
+    let binding = binding_origins.tested_binding(subject);
     semantics
         .value(binding)?
         .kind

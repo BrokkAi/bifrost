@@ -62,11 +62,12 @@ use crate::analyzer::semantic::{
 use crate::analyzer::semantic_model::{
     CompiledConditionalIndirectWrite, CompiledConditionalResultRefinement,
     CompiledIndirectWriteTarget, CompiledNormalReturnRefinement, CompiledOperationPrecondition,
-    CompiledPredicateProofEffect, CompiledResultContract, CompiledResultMemberContract,
-    CompiledResultPredicate, CompiledResultUseObligation, CompiledSummaryInput, Completeness,
-    ProcedureSummaryDeclarationKey, ResolvedActiveSemanticModels, ResultUseObligationKind,
-    ReviewedBuiltinReceiverAssumption, ReviewedObligationBasis, ReviewedObligationTarget,
-    SemanticModelActivationEvidence, SemanticModelMatchDisposition, SemanticModelOverlay,
+    CompiledPredicateProofEffect, CompiledProcedureTarget, CompiledResultContract,
+    CompiledResultMemberContract, CompiledResultPredicate, CompiledResultUseObligation,
+    CompiledSummaryInput, Completeness, ProcedureSummaryDeclarationKey,
+    ResolvedActiveSemanticModels, ResultUseObligationKind, ReviewedBuiltinReceiverAssumption,
+    ReviewedObligationBasis, ReviewedObligationTarget, SemanticModelActivationEvidence,
+    SemanticModelMatchDisposition, SemanticModelOverlay,
 };
 use crate::analyzer::usages::CallRelationLimits;
 use crate::analyzer::usages::call_shape::{call_shape_for_call, call_shapes_in_file};
@@ -651,6 +652,7 @@ enum ModelAnswer {
     /// "this procedure performs no declared effect", while the same empty list
     /// on a partial summary says nothing at all.
     Modeled {
+        target: Arc<CompiledProcedureTarget>,
         complete: bool,
         callback_not_followed: bool,
         unknown_execution: bool,
@@ -669,6 +671,66 @@ enum ModelAnswer {
     /// reason, and is never an absence.
     InputUnavailable,
     Empty,
+}
+
+/// Argument-bound facts require a complete ordinary-argument mapping.
+/// Receiver preconditions and other argument-independent facts do not.
+/// Receiver routing is separately established from explicit application proof.
+/// A failed mapping declines only facts that depend on ordinary arguments.
+fn summary_argument_mapping(
+    target: &CompiledProcedureTarget,
+    arguments: &[crate::analyzer::semantic::SemanticCallArgument],
+) -> Option<Box<[u32]>> {
+    if !target.formals.is_empty() {
+        let layout =
+            brokk_bifrost_analysis::analyzer::semantic_model::runtime::summary_formal_layout(
+                target,
+            )?;
+        let mapping = crate::analyzer::semantic::call_binding::bind_semantic_call_arguments(
+            arguments, &layout,
+        )?;
+        return (mapping.len() == arguments.len()).then_some(mapping);
+    }
+    if arguments.iter().any(|arg| {
+        arg.keyword.is_some()
+            || arg.expansion != CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+    }) {
+        return None;
+    }
+    let count = u32::try_from(arguments.len()).ok()?;
+    if !target.accepts_parameter_count(count) {
+        return None;
+    }
+    let last = if target.variadic {
+        Some(target.parameter_count.checked_sub(1)?)
+    } else {
+        None
+    };
+    Some(
+        (0..count)
+            .map(|index| last.map_or(index, |last| index.min(last)))
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FormalActualBinding {
+    Unique(usize),
+    Omitted,
+    Repeated,
+}
+
+fn formal_actual(mapping: &[u32], formal: u32) -> FormalActualBinding {
+    let mut indices = mapping
+        .iter()
+        .enumerate()
+        .filter(|(_, value)| **value == formal);
+    match (indices.next(), indices.next()) {
+        (None, _) => FormalActualBinding::Omitted,
+        (Some((index, _)), None) => FormalActualBinding::Unique(index),
+        (Some(_), Some(_)) => FormalActualBinding::Repeated,
+    }
 }
 
 /// Classification shared by candidate discovery and contract projection.
@@ -2482,7 +2544,7 @@ impl ResultContractArities {
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
-    static EFFECT_DISPATCH_PROVIDER_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EFFECT_UNKNOWN_DISPATCH: std::cell::Cell<Option<Incompleteness>> = const { std::cell::Cell::new(None) };
     static EFFECT_DISPATCH_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EFFECT_MODEL_CENSUS_OPEN: std::cell::Cell<Option<crate::analyzer::semantic_model::FamilyOpen>> = const { std::cell::Cell::new(None) };
     static EFFECT_MODEL_CENSUS_FILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2491,15 +2553,29 @@ thread_local! {
 /// Exercise propagation of a provider failure through effect projections.
 #[cfg(any(test, feature = "test-support"))]
 pub fn with_effect_dispatch_provider_failure_for_test<T>(run: impl FnOnce() -> T) -> T {
+    with_unknown_dispatch(
+        Incompleteness::Operational(DerivationExecutionCause::Provider),
+        run,
+    )
+}
+
+/// Exercise fallback after an unknown dispatch without a provider failure.
+#[cfg(any(test, feature = "test-support"))]
+pub fn with_effect_unknown_dispatch_for_test<T>(run: impl FnOnce() -> T) -> T {
+    with_unknown_dispatch(Incompleteness::Content, run)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn with_unknown_dispatch<T>(cause: Incompleteness, run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            EFFECT_DISPATCH_PROVIDER_FAILURE.set(false);
+            EFFECT_UNKNOWN_DISPATCH.set(None);
         }
     }
     assert!(
-        !EFFECT_DISPATCH_PROVIDER_FAILURE.replace(true),
-        "nested provider failure injection"
+        EFFECT_UNKNOWN_DISPATCH.replace(Some(cause)).is_none(),
+        "nested dispatch injection"
     );
     let _reset = Reset;
     run()
@@ -2729,14 +2805,14 @@ impl EffectTraversalCache {
         #[cfg(any(test, feature = "test-support"))]
         EFFECT_DISPATCH_COUNT.set(EFFECT_DISPATCH_COUNT.get() + 1);
         #[cfg(any(test, feature = "test-support"))]
-        if EFFECT_DISPATCH_PROVIDER_FAILURE.get() {
+        if let Some(cause) = EFFECT_UNKNOWN_DISPATCH.get() {
             return (
                 Arc::new(super::dispatch::DispatchSiteAnswer::interrupted(
                     super::dispatch::DispatchStatus::Unknown,
                     None,
                     None,
                 )),
-                Incompleteness::Operational(DerivationExecutionCause::Provider),
+                cause,
             );
         }
         let Self {
@@ -3595,6 +3671,7 @@ fn lookup_declared_effects(
                 "normal_continuation_absent summary must not carry normal-return result contracts"
             );
             ModelAnswer::Modeled {
+                target: Arc::new(selected.record.target.clone()),
                 complete: selected.record.completeness == Completeness::Complete,
                 callback_not_followed: selected
                     .record
@@ -5423,7 +5500,14 @@ fn native_go_call_result_obligation_expansions(
             [metadata] if !metadata.result_type_identities().is_empty() => {
                 Some(metadata.result_type_identities().len())
             }
-            [metadata] if metadata.return_type_identity().is_some() => Some(1),
+            [metadata]
+                if !(target.is_field()
+                    && crate::analyzer::common::language_for_file(target.source())
+                        == crate::analyzer::Language::Java)
+                    && metadata.return_type_identity().is_some() =>
+            {
+                Some(1)
+            }
             _ => None,
         };
         all_arm_signatures_known &= result_count.is_some();
@@ -5877,6 +5961,7 @@ fn python_call_result_obligation_expansions(
     analyzer: &dyn IAnalyzer,
     semantic: &mut SemanticQueryContext<'_>,
     cache: &mut EffectTraversalCache,
+    environment: &mut super::environment::EnvironmentTraversalCache,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     shape: &CallShapeValue,
 ) -> Vec<PipelineExpansion> {
@@ -5904,7 +5989,11 @@ fn python_call_result_obligation_expansions(
         terminal: true,
     };
     let dispatch_incompleteness = Incompleteness::Content;
-    let result_use = match super::python_rule_facts::python_result_use_for_call_shape(shape) {
+    let result_use = match super::python_rule_facts::python_result_use_for_call_shape(
+        analyzer,
+        environment,
+        shape,
+    ) {
         Ok(result_use) => result_use,
         Err(reason) => {
             row.result_use = "open";
@@ -5952,11 +6041,10 @@ fn python_call_result_obligation_expansions(
     ) {
         return expansions;
     }
-    let exact_builtin_str_receiver = semantic.python_exact_builtin_str_receiver(shape);
     let (answer, mut dispatch_incompleteness) =
         cache.dispatch_at_source_with_cause(semantic, &outcome.file, outcome.range);
     let synthetic_target = if answer.arms.is_empty()
-        && exact_builtin_str_receiver
+        && dispatch_incompleteness.execution_cause().is_none()
         && answer.semantic_unsupported.is_none()
         && answer.exceeded_limit.is_none()
         && !matches!(
@@ -5979,6 +6067,18 @@ fn python_call_result_obligation_expansions(
     } else {
         None
     };
+    // The receiver proof solves type flow for the whole enclosing procedure,
+    // so ask for it last. A proven absent summary leaves the row terminal
+    // whatever the receiver is. Any other lookup answer, or no snapshot at
+    // all, still needs the proof to name the row's reason.
+    let synthetic_target = synthetic_target.filter(|target| {
+        cache.models(analyzer).is_none_or(|models| {
+            models
+                .procedure_summaries_for_external_target(target)
+                .disposition
+                != SemanticModelMatchDisposition::Empty
+        }) && semantic.python_exact_builtin_str_receiver(shape)
+    });
     let synthetic_dispatch = synthetic_target.is_some();
     let arm_targets = if synthetic_dispatch {
         vec![synthetic_target]
@@ -6351,6 +6451,12 @@ fn csharp_call_result_obligation_expansions(
                 break;
             }
             let matched = models.procedure_summaries_for_external_target(target);
+            if matched.applicability
+                != crate::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
+            {
+                row.reason = Some("model_unavailable");
+                break;
+            }
             let summary = match (matched.disposition, matched.records.as_slice()) {
                 (SemanticModelMatchDisposition::Unique, [summary]) => summary,
                 (SemanticModelMatchDisposition::Conflict, _) => {
@@ -7786,6 +7892,7 @@ pub(super) fn call_result_obligation_expansions(
     analyzer: &dyn IAnalyzer,
     semantic: &mut SemanticQueryContext<'_>,
     cache: &mut EffectTraversalCache,
+    environment: &mut super::environment::EnvironmentTraversalCache,
     bindings: &mut crate::analyzer::usages::call_relations::CallBindingCache,
     diagnostics: &mut Vec<CodeQueryDiagnostic>,
     shape: &CallShapeValue,
@@ -7825,6 +7932,7 @@ pub(super) fn call_result_obligation_expansions(
             analyzer,
             semantic,
             cache,
+            environment,
             diagnostics,
             shape,
         );
@@ -8241,14 +8349,25 @@ struct NilnessOperationCandidate {
     origin: &'static str,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BoundConditionalIndirectWrite {
+    actual_index: usize,
+    result_ordinal: u32,
+    target: CompiledIndirectWriteTarget,
+    outcome: bool,
+}
+
+struct ModeledCallFacts {
+    indirect_writes: Option<Vec<BoundConditionalIndirectWrite>>,
+    preconditions: Option<Vec<CompiledOperationPrecondition>>,
+}
+
 fn complete_modeled_call_facts(
     analyzer: &dyn IAnalyzer,
     cache: &mut EffectTraversalCache,
     shape: &crate::analyzer::usages::call_shape::CallShapeReport,
-) -> Option<(
-    Vec<CompiledConditionalIndirectWrite>,
-    Option<Vec<CompiledOperationPrecondition>>,
-)> {
+    call: &crate::analyzer::semantic::SemanticCallSite,
+) -> Option<ModeledCallFacts> {
     let answer = cache
         .modeled_call_targets
         .read(&memo_attribution(analyzer), |targets| {
@@ -8261,12 +8380,13 @@ fn complete_modeled_call_facts(
     if answer.coverage != ModeledCallTargetCoverage::Exhaustive || answer.arms.is_empty() {
         return None;
     }
-    let mut common_writes = None::<Vec<CompiledConditionalIndirectWrite>>;
+    let mut possible_writes = Some(Vec::<BoundConditionalIndirectWrite>::new());
     let mut common_preconditions = None::<Vec<CompiledOperationPrecondition>>;
     let mut preconditions_reviewed = true;
     for arm in &answer.arms {
         let ModelAnswer::Modeled {
             complete: true,
+            target,
             conditional_indirect_writes,
             preconditions,
             ..
@@ -8274,9 +8394,40 @@ fn complete_modeled_call_facts(
         else {
             return None;
         };
-        match &mut common_writes {
-            None => common_writes = Some(conditional_indirect_writes),
-            Some(common) => common.retain(|write| conditional_indirect_writes.contains(write)),
+        match answer.call_application {
+            ModeledCallApplication::PackageFunction
+                if call.receiver.is_none() && !target.has_receiver => {}
+            ModeledCallApplication::BoundReceiver
+                if call.receiver.is_some() && target.has_receiver => {}
+            _ => return None,
+        }
+        if possible_writes.is_some() && !conditional_indirect_writes.is_empty() {
+            if let Some(mapping) = summary_argument_mapping(&target, &call.arguments) {
+                for write in conditional_indirect_writes {
+                    match formal_actual(&mapping, write.parameter_ordinal) {
+                        FormalActualBinding::Unique(actual_index) => {
+                            let bound = BoundConditionalIndirectWrite {
+                                actual_index,
+                                result_ordinal: write.result_ordinal,
+                                target: write.target,
+                                outcome: write.outcome,
+                            };
+                            if let Some(writes) = &mut possible_writes
+                                && !writes.contains(&bound)
+                            {
+                                writes.push(bound);
+                            }
+                        }
+                        FormalActualBinding::Omitted => {}
+                        FormalActualBinding::Repeated => {
+                            possible_writes = None;
+                            break;
+                        }
+                    }
+                }
+            } else {
+                possible_writes = None;
+            }
         }
         match (
             preconditions_reviewed,
@@ -8291,10 +8442,10 @@ fn complete_modeled_call_facts(
             (false, Some(_), _) => {}
         }
     }
-    Some((
-        common_writes.unwrap_or_default(),
-        preconditions_reviewed.then(|| common_preconditions.unwrap_or_default()),
-    ))
+    Some(ModeledCallFacts {
+        indirect_writes: possible_writes,
+        preconditions: preconditions_reviewed.then(|| common_preconditions.unwrap_or_default()),
+    })
 }
 
 fn receiver_requires_non_null(preconditions: Option<&[CompiledOperationPrecondition]>) -> bool {
@@ -8499,51 +8650,65 @@ pub(super) fn nilness_operation_expansions<'a>(
             infeasible_edges.extend(normal_edges);
         }
         stop_if_cancelled!();
-        let modeled_facts = complete_modeled_call_facts(analyzer, cache, shape);
+        let modeled_facts = complete_modeled_call_facts(analyzer, cache, shape, call);
         stop_if_cancelled!();
-        let Some((conditional_writes, preconditions)) = modeled_facts else {
+        let Some(facts) = modeled_facts else {
             continue;
         };
-        modeled_address_calls.push(call.id);
-        for write in conditional_writes {
-            checkpoint!();
-            if write.target != CompiledIndirectWriteTarget::Pointee {
-                continue;
+        if let Some(conditional_writes) = facts.indirect_writes {
+            let mut call_edge_writes = Vec::new();
+            let mut all_writes_represented = true;
+            for write in conditional_writes {
+                checkpoint!();
+                if write.target != CompiledIndirectWriteTarget::Pointee {
+                    all_writes_represented = false;
+                    break;
+                }
+                let Some(argument) = call.arguments.get(write.actual_index) else {
+                    all_writes_represented = false;
+                    break;
+                };
+                stop_if_cancelled!();
+                let target = binding_origins
+                    .get_or_insert_with(|| BindingOriginIndex::new(&procedure.handle))
+                    .addressed_binding_origins(argument.value)
+                    .unique_binding();
+                stop_if_cancelled!();
+                let Some(target) = target else {
+                    all_writes_represented = false;
+                    break;
+                };
+                let Some(result) = call.normal_result(write.result_ordinal as usize) else {
+                    all_writes_represented = false;
+                    break;
+                };
+                stop_if_cancelled!();
+                let Some((true_edge, false_edge)) =
+                    direct_boolean_guard_edges(&procedure.handle, result)
+                else {
+                    all_writes_represented = false;
+                    break;
+                };
+                stop_if_cancelled!();
+                call_edge_writes.push(ScalarEdgeWrite {
+                    edge: if write.outcome {
+                        true_edge.id()
+                    } else {
+                        false_edge.id()
+                    },
+                    target,
+                    fact: ScalarFact::Unknown,
+                });
             }
-            let Some(argument) = call.arguments.get(write.parameter_ordinal as usize) else {
-                continue;
-            };
-            stop_if_cancelled!();
-            let target = binding_origins
-                .get_or_insert_with(|| BindingOriginIndex::new(&procedure.handle))
-                .unique_binding_origin(argument.value);
-            stop_if_cancelled!();
-            let Some(target) = target else {
-                continue;
-            };
-            let Some(result) = call.normal_result(write.result_ordinal as usize) else {
-                continue;
-            };
-            stop_if_cancelled!();
-            let guard_edges = direct_boolean_guard_edges(&procedure.handle, result);
-            stop_if_cancelled!();
-            let Some((true_edge, false_edge)) = guard_edges else {
-                continue;
-            };
-            edge_writes.push(ScalarEdgeWrite {
-                edge: if write.outcome {
-                    true_edge.id()
-                } else {
-                    false_edge.id()
-                },
-                target,
-                fact: ScalarFact::Unknown,
-            });
+            if all_writes_represented {
+                modeled_address_calls.push(call.id);
+                edge_writes.extend(call_edge_writes);
+            }
         }
         let Some(receiver) = call.receiver else {
             continue;
         };
-        if !receiver_requires_non_null(preconditions.as_deref())
+        if !receiver_requires_non_null(facts.preconditions.as_deref())
             || !shape.outcome.coverage.is_exact()
             || shape.outcome.call_kind != CallKind::Method
         {
@@ -11232,10 +11397,11 @@ fn exact_positional_call_argument<'a>(
             .iter()
             .any(|argument| argument.name.is_some() || argument.spread)
         || call.arguments.iter().any(|argument| {
-            !matches!(
-                argument.expansion,
-                CallArgumentExpansion::Direct(ArgumentDomain::Positional)
-            )
+            argument.keyword.is_some()
+                || !matches!(
+                    argument.expansion,
+                    CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+                )
         })
     {
         return None;
@@ -11289,12 +11455,11 @@ impl CallArgumentOperationClassification {
             parameter_ordinal: None,
         }
     }
-
     const fn unknown_at(parameter_count: u32, parameter_ordinal: u32) -> Self {
-        let mut unknown = Self::unknown();
-        unknown.parameter_count = Some(parameter_count);
-        unknown.parameter_ordinal = Some(parameter_ordinal);
-        unknown
+        let mut result = Self::unknown();
+        result.parameter_count = Some(parameter_count);
+        result.parameter_ordinal = Some(parameter_ordinal);
+        result
     }
 }
 
@@ -11307,10 +11472,9 @@ fn exact_call_argument_parameter(
     semantics: &crate::analyzer::semantic::ProcedureSemantics,
     shape: &crate::analyzer::usages::call_shape::CallShapeReport,
     call: &crate::analyzer::semantic::SemanticCallSite,
-    indexed: &IndexedCallArgumentUse,
     answer: &ModeledCallTargetLookup,
-) -> Option<(u32, u32)> {
-    let receiver_application_exact = match answer.call_application {
+) -> bool {
+    match answer.call_application {
         ModeledCallApplication::PackageFunction => {
             call.receiver.is_none()
                 && semantics.proven_caller_receiver_binding(call.id)
@@ -11318,7 +11482,9 @@ fn exact_call_argument_parameter(
                 && answer.arms.iter().all(|arm| !arm.key.has_receiver)
         }
         ModeledCallApplication::BoundReceiver => {
-            let receiver = call.receiver?;
+            let Some(receiver) = call.receiver else {
+                return false;
+            };
             shape.outcome.call_kind == CallKind::Method
                 && shape.outcome.receiver_range.is_some()
                 && (semantics.proven_caller_receiver_binding(call.id)
@@ -11327,21 +11493,7 @@ fn exact_call_argument_parameter(
                 && answer.arms.iter().all(|arm| arm.key.has_receiver)
         }
         ModeledCallApplication::ReceiverBindingUnknown | ModeledCallApplication::Unknown => false,
-    };
-    if !receiver_application_exact {
-        return None;
     }
-
-    let parameter_count = answer.arms.first()?.key.parameter_count;
-    if !answer
-        .arms
-        .iter()
-        .all(|arm| arm.key.parameter_count == parameter_count)
-        || indexed.argument_ordinal >= parameter_count
-    {
-        return None;
-    }
-    Some((parameter_count, indexed.argument_ordinal))
 }
 
 fn classify_call_argument_operation(
@@ -11371,31 +11523,51 @@ fn classify_call_argument_operation(
     else {
         return unknown;
     };
-    let Some((parameter_count, parameter_ordinal)) =
-        exact_call_argument_parameter(semantics, shape, call, indexed, &answer)
-    else {
-        return unknown;
-    };
-    let unknown =
-        CallArgumentOperationClassification::unknown_at(parameter_count, parameter_ordinal);
-    if answer.coverage != ModeledCallTargetCoverage::Exhaustive || answer.arms.is_empty() {
+    if !exact_call_argument_parameter(semantics, shape, call, &answer) || answer.arms.is_empty() {
         return unknown;
     }
-
-    let mut common = None;
+    let mut models = Vec::with_capacity(answer.arms.len());
+    let mut coordinates = None;
     for arm in &answer.arms {
-        let preconditions = match cache.answer_for(analyzer, &arm.key) {
-            ModelAnswer::Modeled {
-                complete: true,
-                preconditions: Some(preconditions),
-                ..
-            } => preconditions,
-            ModelAnswer::Modeled { .. }
-            | ModelAnswer::Conflict
-            | ModelAnswer::InputUnavailable
-            | ModelAnswer::Empty => {
-                return unknown;
+        let model = cache.answer_for(analyzer, &arm.key);
+        let coord = match &model {
+            ModelAnswer::Modeled { target, .. } => {
+                let Some(mapping) = summary_argument_mapping(target, &call.arguments) else {
+                    return unknown;
+                };
+                let Some(formal) = mapping.get(indexed.argument_ordinal as usize) else {
+                    return unknown;
+                };
+                (target.parameter_count, *formal)
             }
+            ModelAnswer::Empty | ModelAnswer::Conflict | ModelAnswer::InputUnavailable => {
+                if indexed.argument_ordinal >= arm.key.parameter_count {
+                    return unknown;
+                }
+                (arm.key.parameter_count, indexed.argument_ordinal)
+            }
+        };
+        if coordinates.is_some_and(|previous| previous != coord) {
+            return unknown;
+        }
+        coordinates = Some(coord);
+        models.push(model);
+    }
+    let (parameter_count, parameter_ordinal) = coordinates.expect("nonempty arms");
+    let unknown =
+        CallArgumentOperationClassification::unknown_at(parameter_count, parameter_ordinal);
+    if answer.coverage != ModeledCallTargetCoverage::Exhaustive {
+        return unknown;
+    }
+    let mut common = None;
+    for model in models {
+        let ModelAnswer::Modeled {
+            complete: true,
+            preconditions: Some(preconditions),
+            ..
+        } = model
+        else {
+            return unknown;
         };
         let matching = preconditions
             .iter()
@@ -12107,6 +12279,21 @@ enum ConditionalProcedureSummaryAnswer {
     Open,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct BoundConditionalResultRefinement {
+    result_ordinal: u32,
+    outcome: bool,
+    actual_index: usize,
+    predicate: CompiledResultPredicate,
+    proof_effect: CompiledPredicateProofEffect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConditionalCallSummaryAnswer {
+    Complete(Vec<BoundConditionalResultRefinement>),
+    Open,
+}
+
 #[derive(Debug, Clone)]
 enum ConditionalGuardArmEvidence {
     Positive(crate::analyzer::semantic::ControlEdgeHandle),
@@ -12167,34 +12354,6 @@ fn exact_semantic_call_range(
         return None;
     }
     semantic_call_range(semantics, call)
-}
-
-fn direct_conditional_summary(
-    analyzer: &dyn IAnalyzer,
-    cache: &mut EffectTraversalCache,
-    key: &ModeledProcedureKey,
-) -> ConditionalProcedureSummaryAnswer {
-    match cache.answer_for(analyzer, key) {
-        ModelAnswer::Modeled {
-            complete: true,
-            covers_overrides,
-            conditional_result_refinements,
-            ..
-        } if covers_overrides || !target_needs_override_claim(key.has_receiver, false) => {
-            ConditionalProcedureSummaryAnswer::Complete(conditional_result_refinements)
-        }
-        ModelAnswer::Modeled { .. }
-        | ModelAnswer::Conflict
-        | ModelAnswer::InputUnavailable
-        | ModelAnswer::Empty => ConditionalProcedureSummaryAnswer::Open,
-    }
-}
-
-fn common_conditional_refinements(
-    common: &mut Vec<CompiledConditionalResultRefinement>,
-    candidate: &[CompiledConditionalResultRefinement],
-) {
-    common.retain(|refinement| candidate.contains(refinement));
 }
 
 struct ExactConditionalWrapper {
@@ -12477,7 +12636,7 @@ fn exact_tail_normal_path(
 }
 
 fn map_conditional_wrapper_refinements(
-    refinements: Vec<CompiledConditionalResultRefinement>,
+    refinements: Vec<BoundConditionalResultRefinement>,
     wrapper: &ExactConditionalWrapper,
 ) -> Option<Vec<CompiledConditionalResultRefinement>> {
     let mut mapped = refinements
@@ -12491,7 +12650,7 @@ fn map_conditional_wrapper_refinements(
                 outcome: refinement.outcome,
                 parameter_ordinal: *wrapper
                     .inner_parameter_to_outer_parameter
-                    .get(refinement.parameter_ordinal as usize)?,
+                    .get(refinement.actual_index)?,
                 predicate: refinement.predicate,
                 proof_effect: refinement.proof_effect,
             })
@@ -12569,9 +12728,10 @@ fn conditional_summary_for_workspace_procedure(
                     cache,
                     unit.source(),
                     range,
+                    call,
                     depth.saturating_add(1),
                 );
-                let ConditionalProcedureSummaryAnswer::Complete(refinements) = inner else {
+                let ConditionalCallSummaryAnswer::Complete(refinements) = inner else {
                     return None;
                 };
                 map_conditional_wrapper_refinements(refinements, &wrapper)
@@ -12596,8 +12756,9 @@ fn conditional_summary_for_call(
     cache: &mut EffectTraversalCache,
     file: &ProjectFile,
     range: Range,
+    call: &crate::analyzer::semantic::SemanticCallSite,
     depth: usize,
-) -> ConditionalProcedureSummaryAnswer {
+) -> ConditionalCallSummaryAnswer {
     let (answer, _dispatch_incompleteness) =
         cache.dispatch_at_source_with_cause(semantic, file, range);
     if answer.arms.is_empty()
@@ -12606,70 +12767,121 @@ fn conditional_summary_for_call(
             "ambiguous" | "cancelled" | "exceeded_budget" | "unsupported" | "unproven"
         )
     {
-        return ConditionalProcedureSummaryAnswer::Open;
+        return ConditionalCallSummaryAnswer::Open;
     }
-
-    let mut common = None::<Vec<CompiledConditionalResultRefinement>>;
+    let mut common: Option<Vec<BoundConditionalResultRefinement>> = None;
     let mut every_arm_closes_residual = true;
     for arm in &answer.arms {
-        if arm.proof != DispatchProof::Proven {
-            return ConditionalProcedureSummaryAnswer::Open;
+        if arm.proof != DispatchProof::Proven
+            || arm
+                .unmaterialized_target
+                .as_ref()
+                .is_some_and(|t| t.receiver_is_first_argument())
+        {
+            return ConditionalCallSummaryAnswer::Open;
         }
-        let (arm_answer, closes_residual) = match &arm.target_unit {
+        let key = match &arm.target_unit {
             Some(unit) => {
                 if arm.completeness != DispatchCompleteness::Complete {
-                    return ConditionalProcedureSummaryAnswer::Open;
+                    return ConditionalCallSummaryAnswer::Open;
                 }
-                (
-                    match cache
-                        .key_for(analyzer, unit)
-                        .map(|key| cache.answer_for(analyzer, &key))
-                    {
-                        Some(ModelAnswer::Modeled {
-                            complete: true,
-                            conditional_result_refinements,
-                            ..
-                        }) => ConditionalProcedureSummaryAnswer::Complete(
-                            conditional_result_refinements,
-                        ),
-                        Some(ModelAnswer::Empty) | None => {
-                            conditional_summary_for_workspace_procedure(
-                                analyzer, semantic, cache, unit, depth,
-                            )
-                        }
-                        Some(
-                            ModelAnswer::Modeled { .. }
-                            | ModelAnswer::Conflict
-                            | ModelAnswer::InputUnavailable,
-                        ) => ConditionalProcedureSummaryAnswer::Open,
-                    },
-                    false,
-                )
+                cache.key_for(analyzer, unit)
             }
-            None => {
-                let Some(key) = arm
+            None => arm
+                .unmaterialized_target
+                .as_ref()
+                .and_then(external_modeled_key),
+        };
+        let model = key.as_ref().map(|key| cache.answer_for(analyzer, key));
+        let (refinements, closes_residual) = match model {
+            Some(ModelAnswer::Modeled {
+                complete: true,
+                target,
+                covers_overrides,
+                conditional_result_refinements,
+                ..
+            }) => {
+                let Some(key) = key.as_ref() else {
+                    return ConditionalCallSummaryAnswer::Open;
+                };
+                let implicit_receiver = arm
                     .unmaterialized_target
                     .as_ref()
-                    .and_then(external_modeled_key)
-                else {
-                    return ConditionalProcedureSummaryAnswer::Open;
+                    .is_some_and(|t| t.implicit_receiver);
+                if (target.has_receiver && !implicit_receiver)
+                    || (arm.target_unit.is_none()
+                        && !covers_overrides
+                        && target_needs_override_claim(key.has_receiver, false))
+                {
+                    return ConditionalCallSummaryAnswer::Open;
+                }
+                let Some(mapping) = summary_argument_mapping(&target, &call.arguments) else {
+                    return ConditionalCallSummaryAnswer::Open;
                 };
-                let answer = direct_conditional_summary(analyzer, cache, &key);
-                let closes_residual = !key.has_receiver
-                    && matches!(&answer, ConditionalProcedureSummaryAnswer::Complete(_));
-                (answer, closes_residual)
+                let bound = conditional_result_refinements
+                    .into_iter()
+                    .filter_map(|r| {
+                        let FormalActualBinding::Unique(actual_index) =
+                            formal_actual(&mapping, r.parameter_ordinal)
+                        else {
+                            return None;
+                        };
+                        Some(BoundConditionalResultRefinement {
+                            result_ordinal: r.result_ordinal,
+                            outcome: r.outcome,
+                            actual_index,
+                            predicate: r.predicate,
+                            proof_effect: r.proof_effect,
+                        })
+                    })
+                    .collect();
+                (bound, arm.target_unit.is_none() && !key.has_receiver)
             }
-        };
-        let ConditionalProcedureSummaryAnswer::Complete(refinements) = arm_answer else {
-            return ConditionalProcedureSummaryAnswer::Open;
+            Some(ModelAnswer::Empty) | None if arm.target_unit.is_some() => {
+                if call.arguments.iter().any(|a| {
+                    a.keyword.is_some()
+                        || !matches!(
+                            a.expansion,
+                            CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+                        )
+                }) {
+                    return ConditionalCallSummaryAnswer::Open;
+                }
+                let Some(unit) = arm.target_unit.as_ref() else {
+                    return ConditionalCallSummaryAnswer::Open;
+                };
+                let ConditionalProcedureSummaryAnswer::Complete(refinements) =
+                    conditional_summary_for_workspace_procedure(
+                        analyzer, semantic, cache, unit, depth,
+                    )
+                else {
+                    return ConditionalCallSummaryAnswer::Open;
+                };
+                let bound = refinements
+                    .into_iter()
+                    .filter_map(|r| {
+                        let actual_index = r.parameter_ordinal as usize;
+                        (actual_index < call.arguments.len()).then_some(
+                            BoundConditionalResultRefinement {
+                                result_ordinal: r.result_ordinal,
+                                outcome: r.outcome,
+                                actual_index,
+                                predicate: r.predicate,
+                                proof_effect: r.proof_effect,
+                            },
+                        )
+                    })
+                    .collect();
+                (bound, false)
+            }
+            _ => return ConditionalCallSummaryAnswer::Open,
         };
         every_arm_closes_residual &= closes_residual;
         match &mut common {
             None => common = Some(refinements),
-            Some(common) => common_conditional_refinements(common, &refinements),
+            Some(common) => common.retain(|r| refinements.contains(r)),
         }
     }
-
     let exhaustive = answer.coverage == crate::analyzer::semantic::CandidateCoverage::Exhaustive
         || (answer.coverage == crate::analyzer::semantic::CandidateCoverage::Open
             && residual_discharged(
@@ -12678,9 +12890,9 @@ fn conditional_summary_for_call(
                 every_arm_closes_residual,
             ));
     if exhaustive {
-        ConditionalProcedureSummaryAnswer::Complete(common.unwrap_or_default())
+        ConditionalCallSummaryAnswer::Complete(common.unwrap_or_default())
     } else {
-        ConditionalProcedureSummaryAnswer::Open
+        ConditionalCallSummaryAnswer::Open
     }
 }
 
@@ -12934,9 +13146,20 @@ fn detached_consumers_are_irrelevant_for_uses(
     answers.into_boxed_slice()
 }
 
+fn is_direct_bindable_argument(argument: &crate::analyzer::semantic::SemanticCallArgument) -> bool {
+    matches!(
+        argument.expansion,
+        CallArgumentExpansion::Direct(
+            ArgumentDomain::Positional
+                | ArgumentDomain::Keyword
+                | ArgumentDomain::PositionalOrKeyword
+        )
+    )
+}
+
 fn conditional_guard_arm(
     call: &crate::analyzer::semantic::SemanticCallSite,
-    refinements: &[CompiledConditionalResultRefinement],
+    refinements: &[BoundConditionalResultRefinement],
     result_consumptions: &HashMap<crate::analyzer::semantic::ValueId, ConditionalResultConsumption>,
     exact_condition_values: &HashSet<crate::analyzer::semantic::ValueId>,
     predicate: CompiledResultPredicate,
@@ -12947,12 +13170,10 @@ fn conditional_guard_arm(
         .filter(|refinement| refinement.outcome == outcome && refinement.predicate == predicate)
         .filter(|refinement| {
             call.arguments
-                .get(refinement.parameter_ordinal as usize)
+                .get(refinement.actual_index)
                 .is_some_and(|argument| {
-                    matches!(
-                        argument.expansion,
-                        CallArgumentExpansion::Direct(ArgumentDomain::Positional)
-                    ) && exact_condition_values.contains(&argument.value)
+                    is_direct_bindable_argument(argument)
+                        && exact_condition_values.contains(&argument.value)
                 })
         })
         .collect::<Vec<_>>();
@@ -13016,10 +13237,8 @@ fn conditional_predicate_calls(
             continue;
         }
         let exact_condition_argument = call.arguments.iter().any(|argument| {
-            matches!(
-                argument.expansion,
-                CallArgumentExpansion::Direct(ArgumentDomain::Positional)
-            ) && candidate_condition_values.contains(&argument.value)
+            is_direct_bindable_argument(argument)
+                && candidate_condition_values.contains(&argument.value)
         });
         let exact_modelable_condition_argument = call.arguments.iter().any(|argument| {
             matches!(
@@ -13098,23 +13317,21 @@ fn conditional_predicate_calls(
             continue;
         };
         let summary = if exact_condition_argument && call.receiver.is_none() {
-            conditional_summary_for_call(analyzer, semantic, cache, file, range, 0)
+            conditional_summary_for_call(analyzer, semantic, cache, file, range, call, 0)
         } else {
-            ConditionalProcedureSummaryAnswer::Open
+            ConditionalCallSummaryAnswer::Open
         };
         let (true_arm, false_arm) = match summary {
-            ConditionalProcedureSummaryAnswer::Complete(refinements) => {
+            ConditionalCallSummaryAnswer::Complete(refinements) => {
                 let modeled_results = refinements
                     .iter()
                     .filter(|refinement| refinement.predicate == predicate)
                     .filter(|refinement| {
                         call.arguments
-                            .get(refinement.parameter_ordinal as usize)
+                            .get(refinement.actual_index)
                             .is_some_and(|argument| {
-                                matches!(
-                                    argument.expansion,
-                                    CallArgumentExpansion::Direct(ArgumentDomain::Positional)
-                                ) && modelable_condition_values.contains(&argument.value)
+                                is_direct_bindable_argument(argument)
+                                    && modelable_condition_values.contains(&argument.value)
                             })
                     })
                     .filter_map(|refinement| call.normal_result(refinement.result_ordinal as usize))
@@ -13191,7 +13408,7 @@ fn conditional_predicate_calls(
                     ),
                 )
             }
-            ConditionalProcedureSummaryAnswer::Open => (
+            ConditionalCallSummaryAnswer::Open => (
                 ConditionalGuardArmEvidence::Open,
                 ConditionalGuardArmEvidence::Open,
             ),
@@ -14726,6 +14943,60 @@ fn validate_result_contract_uses<'a>(
     attach_observed_result_uses(validation, &observed_uses, &required_uses, &guard_verdicts)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoundNormalReturnSubject {
+    Receiver,
+    Argument(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoundNormalReturnRefinement {
+    subject: BoundNormalReturnSubject,
+    predicate: CompiledResultPredicate,
+}
+
+fn reduced_receiver_argument_mapping(
+    target: &CompiledProcedureTarget,
+    arguments: &[crate::analyzer::semantic::SemanticCallArgument],
+) -> Option<Box<[u32]>> {
+    if target.formals.is_empty() {
+        let written_count = target.parameter_count.checked_sub(1)?;
+        if target.variadic || arguments.len() != written_count as usize {
+            return None;
+        }
+        if arguments.iter().any(|a| {
+            a.keyword.is_some()
+                || a.expansion != CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+        }) {
+            return None;
+        }
+        let count = u32::try_from(arguments.len()).ok()?.checked_add(1)?;
+        return target
+            .accepts_parameter_count(count)
+            .then(|| (1..count).collect::<Vec<_>>().into_boxed_slice());
+    }
+    let mut layout =
+        brokk_bifrost_analysis::analyzer::semantic_model::runtime::summary_formal_layout(target)?;
+    if layout
+        .slots
+        .first()
+        .is_none_or(|slot| slot.variadic.is_some())
+    {
+        return None;
+    }
+    layout.slots.remove(0);
+    let mapping =
+        crate::analyzer::semantic::call_binding::bind_semantic_call_arguments(arguments, &layout)?;
+    if mapping.len() != arguments.len() {
+        return None;
+    }
+    mapping
+        .iter()
+        .map(|index| index.checked_add(1))
+        .collect::<Option<Vec<_>>>()
+        .map(Vec::into_boxed_slice)
+}
+
 fn normal_return_refinement_calls(
     analyzer: &dyn IAnalyzer,
     semantic: &mut SemanticQueryContext<'_>,
@@ -14753,11 +15024,12 @@ fn normal_return_refinement_calls(
         // dispatching: calls that cannot possibly refine this condition are
         // irrelevant, however many other calls the procedure contains.
         if !call.arguments.iter().any(|argument| {
-            matches!(
-                argument.expansion,
-                CallArgumentExpansion::Direct(ArgumentDomain::Positional)
-            ) && condition_values.contains(&argument.value)
-        }) {
+            matches!(argument.expansion, CallArgumentExpansion::Direct(_))
+                && condition_values.contains(&argument.value)
+        }) && !call
+            .receiver
+            .is_some_and(|receiver| condition_values.contains(&receiver))
+        {
             continue;
         }
         let Some(range) = semantic_call_range(semantics, call) else {
@@ -14769,7 +15041,10 @@ fn normal_return_refinement_calls(
             continue;
         }
         let mut every_arm_closed = true;
-        let mut common: Option<Vec<CompiledNormalReturnRefinement>> = None;
+        let mut common: Option<Vec<BoundNormalReturnRefinement>> = None;
+        let Some(call_handle) = procedure.call_site_handle(call.id) else {
+            continue;
+        };
         for arm in &answer.arms {
             let key = match &arm.target_unit {
                 Some(unit) => cache.key_for(analyzer, unit),
@@ -14782,14 +15057,16 @@ fn normal_return_refinement_calls(
                 common = Some(Vec::new());
                 break;
             };
-            let (refinements, closes) = match cache.answer_for(analyzer, &key) {
+            let (refinements, target, closes) = match cache.answer_for(analyzer, &key) {
                 ModelAnswer::Modeled {
                     complete,
                     covers_overrides,
                     normal_return_refinements,
+                    target,
                     ..
                 } if !normal_return_refinements.is_empty() => (
                     normal_return_refinements,
+                    target,
                     complete
                         && (covers_overrides
                             || !target_needs_override_claim(key.has_receiver, false)),
@@ -14802,6 +15079,61 @@ fn normal_return_refinement_calls(
                     break;
                 }
             };
+            let reduced = arm
+                .unmaterialized_target
+                .as_ref()
+                .is_some_and(|t| t.receiver_is_first_argument());
+            let implicit = arm
+                .unmaterialized_target
+                .as_ref()
+                .is_some_and(|t| t.implicit_receiver);
+            let (ordinary, offset) = if reduced {
+                if call.receiver.is_none() {
+                    common = Some(Vec::new());
+                    break;
+                }
+                (&call.arguments[..], 0)
+            } else if !target.has_receiver || implicit || call.receiver.is_some() {
+                (&call.arguments[..], 0)
+            } else if call_handle.receiver_argument_index(true) == Some(0)
+                && call.arguments.first().is_some_and(|a| {
+                    a.keyword.is_none()
+                        && a.expansion == CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+                })
+            {
+                (&call.arguments[1..], 1)
+            } else {
+                common = Some(Vec::new());
+                break;
+            };
+            let mapping = if reduced {
+                reduced_receiver_argument_mapping(&target, ordinary)
+            } else {
+                summary_argument_mapping(&target, ordinary)
+            };
+            let Some(mapping) = mapping else {
+                common = Some(Vec::new());
+                break;
+            };
+            let refinements = refinements
+                .into_iter()
+                .filter_map(|r| {
+                    let subject = if reduced && r.parameter_ordinal == 0 {
+                        BoundNormalReturnSubject::Receiver
+                    } else {
+                        let FormalActualBinding::Unique(index) =
+                            formal_actual(&mapping, r.parameter_ordinal)
+                        else {
+                            return None;
+                        };
+                        BoundNormalReturnSubject::Argument(offset + index)
+                    };
+                    Some(BoundNormalReturnRefinement {
+                        subject,
+                        predicate: r.predicate,
+                    })
+                })
+                .collect::<Vec<_>>();
             every_arm_closed &= closes;
             match &mut common {
                 None => common = Some(refinements),
@@ -14816,16 +15148,14 @@ fn normal_return_refinement_calls(
             continue;
         }
         let establishes = common.unwrap_or_default().into_iter().any(|refinement| {
+            let value = match refinement.subject {
+                BoundNormalReturnSubject::Receiver => call.receiver,
+                BoundNormalReturnSubject::Argument(index) => {
+                    call.arguments.get(index).map(|argument| argument.value)
+                }
+            };
             refinement.predicate == predicate
-                && call
-                    .arguments
-                    .get(refinement.parameter_ordinal as usize)
-                    .is_some_and(|argument| {
-                        matches!(
-                            argument.expansion,
-                            CallArgumentExpansion::Direct(ArgumentDomain::Positional)
-                        ) && condition_values.contains(&argument.value)
-                    })
+                && value.is_some_and(|value| condition_values.contains(&value))
         });
         if establishes {
             candidates.push(
@@ -17414,11 +17744,1090 @@ mod inline_project;
 
 #[cfg(test)]
 mod modeled_call_target_window_tests {
+    fn test_summary_target() -> super::CompiledProcedureTarget {
+        super::CompiledProcedureTarget {
+            path: String::new(),
+            symbol: String::new(),
+            has_receiver: false,
+            variadic: false,
+            parameter_count: 0,
+            formals: Vec::new(),
+        }
+    }
     use super::inline_project::InlineTestProject;
     use super::*;
 
     use crate::analyzer::AnalyzerConfig;
     use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22157: bind summary input formals to caller actuals before composing and intersecting refinements"
+    )]
+    fn effects_summary_formals_bind_to_actuals_before_composition() {
+        use crate::analyzer::semantic::{CallSiteId, SemanticCallArgument, ValueId};
+        let arg = |n| SemanticCallArgument::direct(ValueId::new(n), ArgumentDomain::Positional);
+        let keyword = |n, name| SemanticCallArgument::keyword(ValueId::new(n), name);
+        let target: CompiledProcedureTarget = serde_json::from_value(serde_json::json!({
+            "path": "m.py", "symbol": "f", "has_receiver": false,
+            "parameter_count": 3, "variadic": false,
+            "formals": [
+                {"name":"obj"}, {"name":"optional", "optional":true}, {"name":"cls"}
+            ]
+        }))
+        .unwrap();
+        let mapping = summary_argument_mapping(&target, &[arg(0), keyword(1, "cls")]).unwrap();
+        assert_eq!(&*mapping, &[0, 2]);
+        assert_eq!(formal_actual(&mapping, 1), FormalActualBinding::Omitted);
+        assert_eq!(formal_actual(&mapping, 2), FormalActualBinding::Unique(1));
+        let reordered =
+            summary_argument_mapping(&target, &[keyword(0, "cls"), keyword(1, "obj")]).unwrap();
+        assert_eq!(&*reordered, &[2, 0]);
+        let leading: CompiledProcedureTarget = serde_json::from_value(serde_json::json!({
+            "path":"m.py", "symbol":"f", "has_receiver":false, "parameter_count":2,
+            "formals":[{"name":"optional","optional":true},{"name":"obj"}]
+        }))
+        .unwrap();
+        let mapping = summary_argument_mapping(&leading, &[keyword(0, "obj")]).unwrap();
+        assert_eq!(&*mapping, &[1]);
+        let rest: CompiledProcedureTarget = serde_json::from_value(serde_json::json!({
+            "path":"m.py", "symbol":"f", "has_receiver":false, "parameter_count":2,"variadic":true,
+            "formals":[{"name":"obj"},{"name":"args","variadic_kind":"positional"}]
+        }))
+        .unwrap();
+        let mapping = summary_argument_mapping(&rest, &[arg(0), arg(1), arg(2)]).unwrap();
+        assert_eq!(&*mapping, &[0, 1, 1]);
+        assert_eq!(formal_actual(&mapping, 1), FormalActualBinding::Repeated);
+        let legacy = CompiledProcedureTarget {
+            parameter_count: 1,
+            ..test_summary_target()
+        };
+        assert!(summary_argument_mapping(&legacy, &[keyword(0, "obj")]).is_none());
+        let legacy_rest = CompiledProcedureTarget {
+            parameter_count: 2,
+            variadic: true,
+            ..test_summary_target()
+        };
+        let mapping = summary_argument_mapping(&legacy_rest, &[arg(0), arg(1), arg(2)]).unwrap();
+        assert_eq!(&*mapping, &[0, 1, 1]);
+        assert_eq!(formal_actual(&mapping, 0), FormalActualBinding::Unique(0));
+        assert_eq!(formal_actual(&mapping, 1), FormalActualBinding::Repeated);
+        assert!(reduced_receiver_argument_mapping(&legacy_rest, &[arg(0)]).is_none());
+        let rest_receiver = CompiledProcedureTarget {
+            parameter_count: 1,
+            variadic: true,
+            formals: rest.formals[1..].to_vec(),
+            ..test_summary_target()
+        };
+        assert!(reduced_receiver_argument_mapping(&rest_receiver, &[arg(0)]).is_none());
+        let mut trailing = arg(0);
+        trailing.expansion = CallArgumentExpansion::LastFormal;
+        assert!(summary_argument_mapping(&legacy, &[trailing]).is_none());
+        assert_eq!(
+            &*summary_argument_mapping(&legacy, &[arg(0)]).unwrap(),
+            &[0]
+        );
+        let wrapper = ExactConditionalWrapper {
+            call: CallSiteId::new(0),
+            inner_parameter_to_outer_parameter: vec![2, 0],
+        };
+        let refinement = BoundConditionalResultRefinement {
+            result_ordinal: 0,
+            outcome: true,
+            actual_index: 1,
+            predicate: CompiledResultPredicate::NonNull,
+            proof_effect: CompiledPredicateProofEffect::Establishes,
+        };
+        let mapped =
+            map_conditional_wrapper_refinements(vec![refinement.clone()], &wrapper).unwrap();
+        assert_eq!(mapped[0].parameter_ordinal, 0);
+        assert_eq!(mapped[0].result_ordinal, 0);
+        let mut distinct = refinement.clone();
+        distinct.actual_index = 0;
+        assert_ne!(refinement, distinct);
+        assert_eq!(refinement, refinement.clone());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22157: indirect writes preserve all possible caller actuals"
+    )]
+    fn effects_indirect_writes_union_bound_actuals() {
+        use crate::analyzer::semantic::{
+            CallInvocationMode, CallableTargetResolution, ControlContinuation, ExecutionTiming,
+            SemanticCallArgument, SemanticCallSite, ValueId,
+        };
+        use crate::analyzer::usages::effects::{ModeledCallTargetArm, ModeledCallTargetOrigin};
+        let project = InlineTestProject::with_language(Language::Go)
+            .file(
+                "main.go",
+                "package main\nfunc target(x int) {}\nfunc f() { target(1) }\n",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("main.go");
+        let shape = test_result_contract_shape(&workspace, &file, "target");
+        let mut call = SemanticCallSite {
+            id: Default::default(),
+            point: Default::default(),
+            invocation_mode: CallInvocationMode::Ordinary,
+            execution_timing: ExecutionTiming::SameInvocation,
+            callee: ValueId::new(0),
+            receiver: None,
+            member_selection: None,
+            arguments: vec![
+                SemanticCallArgument::keyword(ValueId::new(1), "a"),
+                SemanticCallArgument::keyword(ValueId::new(2), "b"),
+            ]
+            .into_boxed_slice(),
+            normal_results: Box::new([]),
+            result: None,
+            thrown: None,
+            declared_targets: CallableTargetResolution::Unknown,
+            target_evidence: Default::default(),
+            normal_continuation: ControlContinuation::Unknown,
+            exceptional_continuation: ControlContinuation::Unknown,
+            source: Default::default(),
+            evidence: Default::default(),
+        };
+        let target = |first: &str, second: &str| -> CompiledProcedureTarget {
+            serde_json::from_value(serde_json::json!({
+                "path":"x.py", "symbol":"f", "has_receiver":false, "parameter_count":2,
+                "formals":[{"name": first},{"name":second}]
+            }))
+            .unwrap()
+        };
+        let key = ModeledProcedureKey {
+            ruby_is_static: None,
+            ruby_workspace_source_path: None,
+            language: "python".into(),
+            owner: "x".into(),
+            member: "one".into(),
+            has_receiver: false,
+            parameter_count: 2,
+        };
+        let mut other = key.clone();
+        other.member = "two".into();
+        let model = |target| ModelAnswer::Modeled {
+            target: Arc::new(target),
+            complete: true,
+            callback_not_followed: false,
+            unknown_execution: false,
+            normal_continuation_absent: false,
+            covers_overrides: false,
+            effects: vec![],
+            result_contracts: vec![],
+            normal_return_refinements: vec![],
+            conditional_result_refinements: vec![],
+            conditional_indirect_writes: vec![CompiledConditionalIndirectWrite {
+                result_ordinal: 0,
+                outcome: true,
+                parameter_ordinal: 1,
+                target: CompiledIndirectWriteTarget::Pointee,
+            }],
+            preconditions: Some(vec![]),
+        };
+        let mut cache = EffectTraversalCache::default();
+        let attribution = memo_attribution(analyzer);
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), model(target("a", "b")));
+            answers.insert(other.clone(), model(target("b", "a")));
+        });
+        cache.replace_modeled_call_target_window(
+            analyzer,
+            file.clone(),
+            [(
+                shape.report.outcome.site_id.clone(),
+                ModeledCallTargetLookup {
+                    arms: vec![
+                        ModeledCallTargetArm {
+                            key: key.clone(),
+                            origin: ModeledCallTargetOrigin::UnmaterializedExternal,
+                        },
+                        ModeledCallTargetArm {
+                            key: other.clone(),
+                            origin: ModeledCallTargetOrigin::UnmaterializedExternal,
+                        },
+                    ],
+                    call_application: ModeledCallApplication::PackageFunction,
+                    coverage: ModeledCallTargetCoverage::Exhaustive,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let writes = complete_modeled_call_facts(analyzer, &mut cache, &shape.report, &call)
+            .expect("bound call")
+            .indirect_writes
+            .unwrap();
+        let mut indices = writes
+            .iter()
+            .map(|write| write.actual_index)
+            .collect::<Vec<_>>();
+        indices.sort_unstable();
+        assert_eq!(
+            indices,
+            [0, 1],
+            "both possible writes must invalidate their actuals"
+        );
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(other.clone(), model(target("a", "b")));
+        });
+        let writes = complete_modeled_call_facts(analyzer, &mut cache, &shape.report, &call)
+            .expect("agreeing arms")
+            .indirect_writes
+            .unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].actual_index, 1);
+        let omitted: CompiledProcedureTarget = serde_json::from_value(serde_json::json!({
+            "path":"x.py", "symbol":"f", "has_receiver":false, "parameter_count":3,
+            "formals":[{"name":"a"},{"name":"b","optional":true},{"name":"c"}]
+        }))
+        .unwrap();
+        call.arguments = vec![
+            SemanticCallArgument::keyword(ValueId::new(1), "a"),
+            SemanticCallArgument::keyword(ValueId::new(2), "c"),
+        ]
+        .into_boxed_slice();
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), model(omitted.clone()));
+            answers.insert(other.clone(), model(omitted));
+        });
+        let writes = complete_modeled_call_facts(analyzer, &mut cache, &shape.report, &call)
+            .expect("omitted write")
+            .indirect_writes
+            .unwrap();
+        assert!(writes.is_empty());
+        let repeated: CompiledProcedureTarget = serde_json::from_value(serde_json::json!({
+            "path":"x.py", "symbol":"f", "has_receiver":false, "parameter_count":2, "variadic":true,
+            "formals":[{"name":"a"},{"name":"args","variadic_kind":"positional"}]
+        }))
+        .unwrap();
+        call.arguments = (0..3)
+            .map(|i| SemanticCallArgument::direct(ValueId::new(i), ArgumentDomain::Positional))
+            .collect();
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), model(repeated.clone()));
+            answers.insert(other.clone(), model(repeated));
+        });
+        let facts =
+            complete_modeled_call_facts(analyzer, &mut cache, &shape.report, &call).unwrap();
+        assert!(facts.preconditions.is_some());
+        assert!(
+            facts.indirect_writes.is_none(),
+            "a repeated formal must not select an arbitrary pointer"
+        );
+        call.receiver = Some(ValueId::new(0));
+        assert!(complete_modeled_call_facts(analyzer, &mut cache, &shape.report, &call).is_none());
+        call.arguments[0].expansion = CallArgumentExpansion::Spread(ArgumentDomain::Positional);
+        let mut receiver_model = model(target("a", "b"));
+        let ModelAnswer::Modeled {
+            target,
+            conditional_indirect_writes,
+            preconditions,
+            ..
+        } = &mut receiver_model
+        else {
+            panic!("model")
+        };
+        Arc::make_mut(target).has_receiver = true;
+        conditional_indirect_writes.clear();
+        *preconditions = Some(vec![CompiledOperationPrecondition {
+            input: CompiledSummaryInput::Receiver { path: None },
+            predicate: CompiledResultPredicate::NonNull,
+        }]);
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), receiver_model.clone());
+            answers.insert(other.clone(), receiver_model.clone());
+        });
+        cache.replace_modeled_call_target_window(
+            analyzer,
+            file.clone(),
+            [(
+                shape.report.outcome.site_id.clone(),
+                ModeledCallTargetLookup {
+                    arms: vec![ModeledCallTargetArm {
+                        key: key.clone(),
+                        origin: ModeledCallTargetOrigin::UnmaterializedExternal,
+                    }],
+                    call_application: ModeledCallApplication::BoundReceiver,
+                    coverage: ModeledCallTargetCoverage::Exhaustive,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let facts =
+            complete_modeled_call_facts(analyzer, &mut cache, &shape.report, &call).unwrap();
+        assert!(facts.indirect_writes.unwrap().is_empty());
+        assert!(receiver_requires_non_null(facts.preconditions.as_deref()));
+        let ModelAnswer::Modeled {
+            conditional_indirect_writes,
+            ..
+        } = &mut receiver_model
+        else {
+            panic!("model")
+        };
+        conditional_indirect_writes.push(CompiledConditionalIndirectWrite {
+            result_ordinal: 0,
+            outcome: true,
+            parameter_ordinal: 0,
+            target: CompiledIndirectWriteTarget::Pointee,
+        });
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), receiver_model);
+        });
+        let facts =
+            complete_modeled_call_facts(analyzer, &mut cache, &shape.report, &call).unwrap();
+        assert!(facts.indirect_writes.is_none());
+        assert!(receiver_requires_non_null(facts.preconditions.as_deref()));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22157: modeled preconditions and return refinements use bound caller arguments"
+    )]
+    fn effects_formal_preconditions_and_return_refinements_bind_actuals() {
+        use super::super::dispatch::{DispatchArm, DispatchSiteAnswer, DispatchStatus};
+        use crate::analyzer::semantic::{
+            CandidateCoverage, ExecutionTiming, SemanticBudget, SemanticRequest,
+        };
+        use crate::analyzer::usages::effects::{
+            ModeledCallTargetArm, ModeledCallTargetOrigin, modeled_procedure_key_for_unit,
+        };
+        let source = "package main\nfunc target(a, b *int) bool { return true }\nfunc target2(a, b *int) bool { return true }\nfunc f(a, b *int) { if target(a, b) {} }\n";
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("main.go", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("main.go");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .expect("semantic artifact");
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|p| {
+                p.locator()
+                    .declaration()
+                    .segments()
+                    .last()
+                    .and_then(|s| s.name())
+                    == Some("f")
+            })
+            .and_then(|p| artifact.procedure_handle(p.id()))
+            .expect("f procedure");
+        let call = procedure
+            .semantics()
+            .call_sites()
+            .first()
+            .expect("target call");
+        let shape = test_result_contract_shape(&workspace, &file, "target");
+        let unit = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.identifier() == "target")
+            .expect("target unit");
+        let key = modeled_procedure_key_for_unit(analyzer, &unit).expect("target key");
+        let target: CompiledProcedureTarget = serde_json::from_value(serde_json::json!({
+            "path":"m.go", "symbol":"target", "has_receiver":false, "parameter_count":3,
+            "formals":[{"name":"a"},{"name":"omitted","optional":true,"passing_mode":"named_only"},{"name":"b"}]
+        })).unwrap();
+        let mut cache = EffectTraversalCache::default();
+        let attribution = memo_attribution(analyzer);
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(
+                key.clone(),
+                ModelAnswer::Modeled {
+                    target: Arc::new(target),
+                    complete: true,
+                    callback_not_followed: false,
+                    unknown_execution: false,
+                    normal_continuation_absent: false,
+                    covers_overrides: false,
+                    effects: vec![],
+                    result_contracts: vec![],
+                    normal_return_refinements: vec![CompiledNormalReturnRefinement {
+                        parameter_ordinal: 2,
+                        predicate: CompiledResultPredicate::NonNull,
+                    }],
+                    conditional_result_refinements: vec![CompiledConditionalResultRefinement {
+                        result_ordinal: 0,
+                        outcome: true,
+                        parameter_ordinal: 2,
+                        predicate: CompiledResultPredicate::NonNull,
+                        proof_effect: CompiledPredicateProofEffect::Establishes,
+                    }],
+                    conditional_indirect_writes: vec![],
+                    preconditions: Some(vec![CompiledOperationPrecondition {
+                        input: CompiledSummaryInput::Parameter {
+                            ordinal: 2,
+                            path: None,
+                        },
+                        predicate: CompiledResultPredicate::NonNull,
+                    }]),
+                },
+            );
+        });
+        cache.replace_modeled_call_target_window(
+            analyzer,
+            file.clone(),
+            [(
+                shape.report.outcome.site_id.clone(),
+                ModeledCallTargetLookup {
+                    arms: vec![ModeledCallTargetArm {
+                        key: key.clone(),
+                        origin: ModeledCallTargetOrigin::WorkspaceBody,
+                    }],
+                    call_application: ModeledCallApplication::PackageFunction,
+                    coverage: ModeledCallTargetCoverage::Exhaustive,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let indexed = IndexedCallArgumentUse {
+            call: call.id,
+            argument_ordinal: 1,
+            range: shape.report.arguments[1].range,
+            semantic_range: Some(shape.report.arguments[1].range),
+            range_exact: true,
+            expansion_exact: true,
+        };
+        let operation = classify_call_argument_operation(
+            analyzer,
+            &mut cache,
+            procedure.semantics(),
+            Some(&shape.report),
+            call,
+            &indexed,
+        );
+        assert_eq!(
+            operation.operation.applicability,
+            OperationApplicability::Required
+        );
+        assert_eq!(operation.parameter_count, Some(3));
+        assert_eq!(operation.parameter_ordinal, Some(2));
+        let original = cache
+            .answers
+            .read(&attribution, |answers| answers.get(&key).unwrap().clone());
+        for reviewed in [Some(CompiledResultPredicate::Null), None] {
+            let mut model = original.clone();
+            let ModelAnswer::Modeled { preconditions, .. } = &mut model else {
+                panic!("model")
+            };
+            *preconditions = reviewed.map(|predicate| {
+                vec![CompiledOperationPrecondition {
+                    input: CompiledSummaryInput::Parameter {
+                        ordinal: 2,
+                        path: None,
+                    },
+                    predicate,
+                }]
+            });
+            cache.answers.read_mut(&attribution, |answers| {
+                answers.insert(key.clone(), model);
+            });
+            let result = classify_call_argument_operation(
+                analyzer,
+                &mut cache,
+                procedure.semantics(),
+                Some(&shape.report),
+                call,
+                &indexed,
+            );
+            assert_eq!(
+                result.operation.applicability,
+                OperationApplicability::Unknown
+            );
+            assert_eq!(
+                (result.parameter_count, result.parameter_ordinal),
+                (Some(3), Some(2))
+            );
+        }
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), ModelAnswer::Empty);
+        });
+        let result = classify_call_argument_operation(
+            analyzer,
+            &mut cache,
+            procedure.semantics(),
+            Some(&shape.report),
+            call,
+            &indexed,
+        );
+        assert_eq!(
+            (result.parameter_count, result.parameter_ordinal),
+            (Some(2), Some(1))
+        );
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), original);
+        });
+        let range = exact_semantic_call_range(procedure.semantics(), call).expect("exact call");
+        let mut dispatch = DispatchSiteAnswer::interrupted(DispatchStatus::Resolved, None, None);
+        dispatch.has_operational_stop = false;
+        dispatch.coverage = CandidateCoverage::Exhaustive;
+        dispatch.arms.push(DispatchArm {
+            call_context: 0,
+            target_kind: None,
+            target_procedure: None,
+            target_locator: None,
+            boundary: None,
+            execution_timing: ExecutionTiming::SameInvocation,
+            target_id: "target".into(),
+            target_path: "main.go".into(),
+            target_unit: Some(unit.clone()),
+            external_callee_identity: None,
+            exact_external_target: None,
+            unmaterialized_target: None,
+            proof: DispatchProof::Proven,
+            override_demoted: false,
+            static_member: false,
+            completeness: DispatchCompleteness::Complete,
+            boundary_kind: None,
+            boundary_reason: None,
+        });
+        cache.dispatch_answers.read_mut(&attribution, |answers| {
+            answers.insert(
+                (file.clone(), range),
+                (Arc::new(dispatch.clone()), Incompleteness::Content),
+            );
+        });
+        let mut semantic =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let ConditionalCallSummaryAnswer::Complete(refinements) = conditional_summary_for_call(
+            analyzer,
+            &mut semantic,
+            &mut cache,
+            &file,
+            range,
+            call,
+            0,
+        ) else {
+            panic!("modeled conditional answer")
+        };
+        assert_eq!(refinements.len(), 1);
+        assert_eq!(refinements[0].actual_index, 1);
+        assert_eq!(refinements[0].result_ordinal, 0);
+        let mut keyword_call = call.clone();
+        keyword_call.arguments[1] =
+            crate::analyzer::semantic::SemanticCallArgument::keyword(call.arguments[1].value, "b");
+        let ConditionalCallSummaryAnswer::Complete(keyword_refinements) =
+            conditional_summary_for_call(
+                analyzer,
+                &mut semantic,
+                &mut cache,
+                &file,
+                range,
+                &keyword_call,
+                0,
+            )
+        else {
+            panic!("keyword call must bind")
+        };
+        let result = call.normal_result(0).expect("guard result");
+        let (true_edge, false_edge) =
+            direct_boolean_guard_edges(&procedure, result).expect("direct guard edges");
+        let consumptions = [(
+            result,
+            ConditionalResultConsumption::DirectGuard {
+                true_edge,
+                false_edge,
+            },
+        )]
+        .into_iter()
+        .collect();
+        let values = [call.arguments[1].value].into_iter().collect();
+        assert!(matches!(
+            conditional_guard_arm(
+                &keyword_call,
+                &keyword_refinements,
+                &consumptions,
+                &values,
+                CompiledResultPredicate::NonNull,
+                true
+            ),
+            ConditionalGuardArmEvidence::Positive(_)
+        ));
+        let original = cache
+            .answers
+            .read(&attribution, |answers| answers.get(&key).unwrap().clone());
+        let mut legacy = original.clone();
+        let ModelAnswer::Modeled { target, .. } = &mut legacy else {
+            panic!("modeled answer")
+        };
+        Arc::make_mut(target).formals.clear();
+        Arc::make_mut(target).parameter_count = 2;
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), legacy);
+        });
+        assert!(matches!(
+            conditional_summary_for_call(
+                analyzer,
+                &mut semantic,
+                &mut cache,
+                &file,
+                range,
+                &keyword_call,
+                0
+            ),
+            ConditionalCallSummaryAnswer::Open
+        ));
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key.clone(), original);
+        });
+        let calls = normal_return_refinement_calls(
+            analyzer,
+            &mut semantic,
+            &mut cache,
+            &file,
+            &procedure,
+            &[call.arguments[1].value].into_iter().collect(),
+            CompiledResultPredicate::NonNull,
+        );
+        assert_eq!(calls.len(), 1);
+        let calls = normal_return_refinement_calls(
+            analyzer,
+            &mut semantic,
+            &mut cache,
+            &file,
+            &procedure,
+            &[call.arguments[0].value].into_iter().collect(),
+            CompiledResultPredicate::NonNull,
+        );
+        assert!(calls.is_empty());
+        let unit2 = analyzer
+            .get_all_declarations()
+            .into_iter()
+            .find(|unit| unit.identifier() == "target2")
+            .expect("second target unit");
+        let key2 = modeled_procedure_key_for_unit(analyzer, &unit2).expect("second key");
+        let mut second = cache
+            .answers
+            .read(&attribution, |answers| answers.get(&key).unwrap().clone());
+        let ModelAnswer::Modeled { target, .. } = &mut second else {
+            panic!("modeled answer")
+        };
+        *Arc::make_mut(target) = serde_json::from_value(serde_json::json!({
+            "path":"m.go", "symbol":"target2", "has_receiver":false, "parameter_count":4,
+            "formals":[{"name":"skip0","optional":true,"passing_mode":"named_only"},{"name":"skip1","optional":true,"passing_mode":"named_only"},{"name":"subject"},{"name":"other"}]
+        })).unwrap();
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key2.clone(), second);
+        });
+        let mut second_arm = dispatch.arms[0].clone();
+        second_arm.target_id = "target2".into();
+        second_arm.target_unit = Some(unit2);
+        dispatch.arms.push(second_arm);
+        cache.dispatch_answers.read_mut(&attribution, |answers| {
+            answers.insert(
+                (file.clone(), range),
+                (Arc::new(dispatch), Incompleteness::Content),
+            );
+        });
+        let ConditionalCallSummaryAnswer::Complete(refinements) = conditional_summary_for_call(
+            analyzer,
+            &mut semantic,
+            &mut cache,
+            &file,
+            range,
+            call,
+            0,
+        ) else {
+            panic!("two-arm answer")
+        };
+        assert!(
+            refinements.is_empty(),
+            "different caller actuals must not intersect"
+        );
+        assert!(
+            normal_return_refinement_calls(
+                analyzer,
+                &mut semantic,
+                &mut cache,
+                &file,
+                &procedure,
+                &[call.arguments[1].value].into_iter().collect(),
+                CompiledResultPredicate::NonNull
+            )
+            .is_empty()
+        );
+        let mut agreed = cache
+            .answers
+            .read(&attribution, |answers| answers.get(&key).unwrap().clone());
+        let ModelAnswer::Modeled { target, .. } = &mut agreed else {
+            panic!("modeled answer")
+        };
+        *Arc::make_mut(target) = serde_json::from_value(serde_json::json!({
+            "path":"m.go", "symbol":"target2", "has_receiver":false, "parameter_count":4,
+            "formals":[{"name":"a"},{"name":"skip","optional":true,"passing_mode":"named_only"},{"name":"b"},{"name":"tail","optional":true,"passing_mode":"named_only"}]
+        })).unwrap();
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key2.clone(), agreed);
+        });
+        cache.replace_modeled_call_target_window(
+            analyzer,
+            file.clone(),
+            [(
+                shape.report.outcome.site_id.clone(),
+                ModeledCallTargetLookup {
+                    arms: vec![
+                        ModeledCallTargetArm {
+                            key: key.clone(),
+                            origin: ModeledCallTargetOrigin::WorkspaceBody,
+                        },
+                        ModeledCallTargetArm {
+                            key: key2.clone(),
+                            origin: ModeledCallTargetOrigin::WorkspaceBody,
+                        },
+                    ],
+                    call_application: ModeledCallApplication::PackageFunction,
+                    coverage: ModeledCallTargetCoverage::Exhaustive,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let operation = classify_call_argument_operation(
+            analyzer,
+            &mut cache,
+            procedure.semantics(),
+            Some(&shape.report),
+            call,
+            &indexed,
+        );
+        assert_eq!(
+            operation.operation.applicability,
+            OperationApplicability::Unknown
+        );
+        assert_eq!(operation.parameter_ordinal, None);
+        let ConditionalCallSummaryAnswer::Complete(refinements) = conditional_summary_for_call(
+            analyzer,
+            &mut semantic,
+            &mut cache,
+            &file,
+            range,
+            call,
+            0,
+        ) else {
+            panic!("agreeing answer")
+        };
+        assert_eq!(refinements.len(), 1);
+        assert_eq!(refinements[0].actual_index, 1);
+        assert_eq!(
+            normal_return_refinement_calls(
+                analyzer,
+                &mut semantic,
+                &mut cache,
+                &file,
+                &procedure,
+                &[call.arguments[1].value].into_iter().collect(),
+                CompiledResultPredicate::NonNull
+            )
+            .len(),
+            1
+        );
+        let mut differing_precondition = cache
+            .answers
+            .read(&attribution, |answers| answers.get(&key).unwrap().clone());
+        let ModelAnswer::Modeled { preconditions, .. } = &mut differing_precondition else {
+            panic!("model")
+        };
+        *preconditions = Some(Vec::new());
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key2.clone(), differing_precondition.clone());
+        });
+        let operation = classify_call_argument_operation(
+            analyzer,
+            &mut cache,
+            procedure.semantics(),
+            Some(&shape.report),
+            call,
+            &indexed,
+        );
+        assert_eq!(
+            operation.operation.applicability,
+            OperationApplicability::Unknown
+        );
+        assert_eq!(
+            (operation.parameter_count, operation.parameter_ordinal),
+            (Some(3), Some(2))
+        );
+        let ModelAnswer::Modeled { target, .. } = &mut differing_precondition else {
+            panic!("model")
+        };
+        *Arc::make_mut(target) = serde_json::from_value(serde_json::json!({"path":"m.go", "symbol":"target2", "has_receiver":false, "parameter_count":3, "formals":[{"name":"a"},{"name":"b"},{"name":"skip","optional":true,"passing_mode":"named_only"}]})).unwrap();
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(key2, differing_precondition);
+        });
+        let operation = classify_call_argument_operation(
+            analyzer,
+            &mut cache,
+            procedure.semantics(),
+            Some(&shape.report),
+            call,
+            &indexed,
+        );
+        assert_eq!(
+            (operation.parameter_count, operation.parameter_ordinal),
+            (None, None)
+        );
+        let mut external = UnmaterializedExternalTarget::new_modeled(
+            "example.Owner",
+            "validate",
+            SemanticLanguage::Standard(Language::Java),
+            2,
+            true,
+        )
+        .unwrap();
+        external.implicit_receiver = true;
+        let external_key = external_modeled_key(&external).expect("modeled external target");
+        let mut external_model = cache
+            .answers
+            .read(&attribution, |answers| answers.get(&key).unwrap().clone());
+        let ModelAnswer::Modeled {
+            target,
+            covers_overrides,
+            ..
+        } = &mut external_model
+        else {
+            panic!("model")
+        };
+        Arc::make_mut(target).has_receiver = true;
+        *covers_overrides = true;
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(external_key, external_model);
+        });
+        let mut external_dispatch =
+            DispatchSiteAnswer::interrupted(DispatchStatus::Resolved, None, None);
+        external_dispatch.has_operational_stop = false;
+        external_dispatch.coverage = CandidateCoverage::Exhaustive;
+        external_dispatch.arms.push(DispatchArm {
+            call_context: 0,
+            target_kind: None,
+            target_procedure: None,
+            target_locator: None,
+            boundary: None,
+            execution_timing: ExecutionTiming::SameInvocation,
+            target_id: "external".into(),
+            target_path: "external".into(),
+            target_unit: None,
+            external_callee_identity: None,
+            exact_external_target: None,
+            unmaterialized_target: Some(external.clone()),
+            proof: DispatchProof::Proven,
+            override_demoted: false,
+            static_member: false,
+            completeness: DispatchCompleteness::Complete,
+            boundary_kind: None,
+            boundary_reason: None,
+        });
+        cache.dispatch_answers.read_mut(&attribution, |answers| {
+            answers.insert(
+                (file.clone(), range),
+                (Arc::new(external_dispatch.clone()), Incompleteness::Content),
+            );
+        });
+        assert!(
+            matches!(conditional_summary_for_call(analyzer, &mut semantic, &mut cache, &file, range, call, 0), ConditionalCallSummaryAnswer::Complete(refinements) if refinements.len() == 1)
+        );
+        external.implicit_receiver = false;
+        external_dispatch.arms[0].unmaterialized_target = Some(external);
+        cache.dispatch_answers.read_mut(&attribution, |answers| {
+            answers.insert(
+                (file.clone(), range),
+                (Arc::new(external_dispatch), Incompleteness::Content),
+            );
+        });
+        assert!(matches!(
+            conditional_summary_for_call(
+                analyzer,
+                &mut semantic,
+                &mut cache,
+                &file,
+                range,
+                call,
+                0
+            ),
+            ConditionalCallSummaryAnswer::Open
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22157: nilness_operation_expansions preserves receiver preconditions on unbindable spreads and keeps conservative address invalidation when conditional writes are unrepresented"
+    )]
+    fn nilness_operation_preserves_receiver_and_conservative_address_invalidation() {
+        use crate::analyzer::semantic::{SemanticBudget, SemanticRequest};
+        use crate::analyzer::usages::effects::{ModeledCallTargetArm, ModeledCallTargetOrigin};
+        use brokk_bifrost_flow_api::scalar_state::ScalarFact;
+        let source = "package p\ntype T struct{}\nfunc (m *T) Check(args ...int) bool { return true }\nfunc tryFill(x **T) bool { return true }\nfunc discarded(m *T, args ...int) {\n var x *T\n m.Check(args...)\n tryFill(&x)\n x.Check(args...)\n}\nfunc guarded(m *T, args ...int) {\n var x *T\n if tryFill(&x) {} else { x.Check(args...) }\n}\n";
+        let project = InlineTestProject::with_language(Language::Go)
+            .file("main.go", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = workspace.analyzer();
+        let file = project.file("main.go");
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let artifact = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .cloned()
+            .expect("semantic artifact");
+        let facts = analyzer
+            .structural_fact_providers()
+            .into_iter()
+            .find_map(|p| p.structural_facts(&file))
+            .expect("call facts");
+        let shapes = call_shapes_in_file(&facts, &file, facts.nodes().len());
+        let key = |member: &str, has_receiver| ModeledProcedureKey {
+            ruby_is_static: None,
+            ruby_workspace_source_path: None,
+            language: "go".into(),
+            owner: "p".into(),
+            member: member.into(),
+            has_receiver,
+            parameter_count: 1,
+        };
+        let check_key = key("Check", true);
+        let fill_key = key("tryFill", false);
+        let model = |has_receiver| ModelAnswer::Modeled {
+            target: Arc::new(CompiledProcedureTarget {
+                parameter_count: 1,
+                has_receiver,
+                ..test_summary_target()
+            }),
+            complete: true,
+            callback_not_followed: false,
+            unknown_execution: false,
+            normal_continuation_absent: false,
+            covers_overrides: false,
+            effects: vec![],
+            result_contracts: vec![],
+            normal_return_refinements: vec![],
+            conditional_result_refinements: vec![],
+            conditional_indirect_writes: vec![CompiledConditionalIndirectWrite {
+                result_ordinal: 0,
+                outcome: true,
+                parameter_ordinal: 0,
+                target: CompiledIndirectWriteTarget::Pointee,
+            }],
+            preconditions: Some(if has_receiver {
+                vec![CompiledOperationPrecondition {
+                    input: CompiledSummaryInput::Receiver { path: None },
+                    predicate: CompiledResultPredicate::NonNull,
+                }]
+            } else {
+                vec![]
+            }),
+        };
+        let mut cache = EffectTraversalCache::default();
+        let attribution = memo_attribution(analyzer);
+        cache.answers.read_mut(&attribution, |answers| {
+            answers.insert(check_key.clone(), model(true));
+            answers.insert(fill_key.clone(), model(false));
+        });
+        let lookups = shapes
+            .iter()
+            .map(|shape| {
+                let (key, application) = match shape.outcome.callee_name.as_deref() {
+                    Some("Check") => (check_key.clone(), ModeledCallApplication::BoundReceiver),
+                    Some("tryFill") => (fill_key.clone(), ModeledCallApplication::PackageFunction),
+                    other => panic!("unexpected fixture call: {other:?}"),
+                };
+                (
+                    shape.outcome.site_id.clone(),
+                    ModeledCallTargetLookup {
+                        arms: vec![ModeledCallTargetArm {
+                            key,
+                            origin: ModeledCallTargetOrigin::WorkspaceBody,
+                        }],
+                        call_application: application,
+                        coverage: ModeledCallTargetCoverage::Exhaustive,
+                    },
+                )
+            })
+            .collect();
+        cache.replace_modeled_call_target_window(analyzer, file.clone(), lookups);
+        let mut semantic =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let mut flow = FlowStateTraversalCache::default();
+        let mut diagnostics = Vec::new();
+        let mut run = |name: &str| {
+            let handle = artifact
+                .procedures()
+                .iter()
+                .find(|p| {
+                    p.locator()
+                        .declaration()
+                        .segments()
+                        .last()
+                        .and_then(|s| s.name())
+                        == Some(name)
+                })
+                .and_then(|p| artifact.procedure_handle(p.id()))
+                .expect("fixture procedure");
+            let procedure = super::super::semantic::SemanticProcedureValue::fixture(
+                handle,
+                file.clone(),
+                source,
+            );
+            nilness_operation_expansions(
+                analyzer,
+                &workspace,
+                &mut semantic,
+                &mut cache,
+                &mut flow,
+                CodeQueryExecutionLimits::default(),
+                None,
+                &mut diagnostics,
+                &procedure,
+                Some(&facts),
+            )
+        };
+        let discarded = run("discarded");
+        let row_at = |rows: &[PipelineExpansion], line| {
+            rows.iter().find_map(|row| match &row.value {
+                PipelineValue::NilnessOperation(row)
+                    if row.range.start_line == line
+                        && row.use_kind == ResultContractUseKind::ReceiverCall =>
+                {
+                    Some(row.fact)
+                }
+                _ => None,
+            })
+        };
+        assert!(
+            row_at(&discarded, 7).is_some(),
+            "the spread receiver precondition produces a receiver-call row"
+        );
+        assert_eq!(
+            row_at(&discarded, 9),
+            Some(ScalarFact::Unknown),
+            "ignored result retains conservative address invalidation"
+        );
+        let guarded = run("guarded");
+        assert_eq!(
+            row_at(&guarded, 13),
+            Some(ScalarFact::Nil),
+            "the non-writing edge retains the nil fact"
+        );
+    }
 
     #[test]
     fn java_lambda_memo_retries_unprepared_provider_but_keeps_ordinary_provider_limit() {
@@ -17838,6 +19247,7 @@ mod modeled_call_target_window_tests {
                     answers.insert(
                         key.clone(),
                         ModelAnswer::Modeled {
+                            target: Arc::new(test_summary_target()),
                             complete: false,
                             callback_not_followed: false,
                             unknown_execution: false,
@@ -18202,6 +19612,7 @@ mod modeled_call_target_window_tests {
         };
         for (callback_not_followed, unknown_execution) in [(true, false), (false, true)] {
             let answer = ModelAnswer::Modeled {
+                target: Arc::new(test_summary_target()),
                 complete: false,
                 callback_not_followed,
                 unknown_execution,
@@ -18275,6 +19686,7 @@ mod modeled_call_target_window_tests {
             summary_id: "summary".into(),
         };
         let model = || ModelAnswer::Modeled {
+            target: Arc::new(test_summary_target()),
             callback_not_followed: false,
             unknown_execution: false,
             complete: true,
@@ -19212,6 +20624,7 @@ func inspect(input *item) (result int) {
             .unwrap();
         let key = modeled_procedure_key_for_unit(analyzer, &unit).expect("target model key");
         let partial = ModelAnswer::Modeled {
+            target: Arc::new(test_summary_target()),
             callback_not_followed: false,
             unknown_execution: false,
             complete: false,

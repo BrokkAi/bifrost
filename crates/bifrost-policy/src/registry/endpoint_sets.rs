@@ -281,6 +281,7 @@ impl PolicyRegistry {
                             ),
                         ));
                     }
+                    let pre_binding = inline_selector_query(selector).cloned();
                     resolve_selector_locators(selector, locators)?;
                     let source_path = selector_path(format!(
                         "/set/entries/{}/selector",
@@ -291,6 +292,7 @@ impl PolicyRegistry {
                         &document,
                         source_path,
                         selector,
+                        pre_binding,
                         locators,
                     )
                     .map_err(|error| {
@@ -326,6 +328,7 @@ impl PolicyRegistry {
                             else {
                                 continue;
                             };
+                            let pre_binding = inline_selector_query(authored).cloned();
                             resolve_selector_locators(authored, locators)?;
                             let source_base = format!(
                                 "/set/entries/{}/selector",
@@ -340,6 +343,7 @@ impl PolicyRegistry {
                                 &document,
                                 source_path,
                                 authored,
+                                pre_binding,
                                 locators,
                             )
                             .map_err(|error| {

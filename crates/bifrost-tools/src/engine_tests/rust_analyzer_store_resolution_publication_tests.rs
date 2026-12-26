@@ -1413,7 +1413,7 @@ mod rust_departing_root_tests {
             let tx=conn.unchecked_transaction().unwrap();
             tx.execute("UPDATE resolution_fragment_interiors SET publication_state='building' WHERE blob_id=?1",[blob_id]).unwrap();
             let before_write=tx.total_changes();
-            let mut transfers=tx.prepare("INSERT INTO resolution_type_transfers VALUES(?1,?2,?3,?4,0,0,0,0,NULL)").unwrap();
+            let mut transfers=tx.prepare("INSERT INTO resolution_type_transfers VALUES(?1,?2,?3,?4,0,0,0,0,NULL,NULL)").unwrap();
             let mut calls=tx.prepare("INSERT INTO resolution_call_obligations VALUES(?1,?2,?3,NULL,?4,0,0,jsonb('[]'),jsonb('[[],[],null,null]'),jsonb('[]'),NULL)").unwrap();
             let mut gaps=tx.prepare("INSERT INTO resolution_definition_property_gaps VALUES(?1,?2,?3,3,?4,777777,?5)").unwrap();
             for index in 0..unrelated {
@@ -1428,7 +1428,7 @@ mod rust_departing_root_tests {
             let write_steps=transfers.get_status(StatementStatus::VmStep)+calls.get_status(StatementStatus::VmStep)+gaps.get_status(StatementStatus::VmStep);
             drop((transfers,calls,gaps));
             assert_eq!(tx.total_changes()-before_write,(unrelated*3+4) as u64);
-            assert!(tx.execute("INSERT INTO resolution_type_transfers VALUES(?1,9999999,1000000,9999999,0,0,0,0,NULL)",[blob_id]).is_err(),
+            assert!(tx.execute("INSERT INTO resolution_type_transfers VALUES(?1,9999999,1000000,9999999,0,0,0,0,NULL,NULL)",[blob_id]).is_err(),
                 "same rule with a different source violates constructor uniqueness");
             assert!(tx.execute("INSERT INTO resolution_call_obligations VALUES(?1,9999999,1000000,NULL,9999999,0,0,jsonb('[]'),jsonb('[]'),NULL)",[blob_id]).is_err(),
                 "same call with a different callee violates constructor uniqueness");

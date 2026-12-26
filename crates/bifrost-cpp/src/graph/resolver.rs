@@ -12373,6 +12373,22 @@ pub(crate) fn preprocessor_conditional_family_node(node: Node<'_>) -> Option<Nod
     None
 }
 
+pub(crate) fn preprocessor_conditional_family_node_with_cache<'tree>(
+    node: Node<'tree>,
+    cache: &mut PreprocessorContextCache,
+) -> Option<Node<'tree>> {
+    let mut ancestor = Some(node);
+    while let Some(current) = ancestor {
+        if is_cpp_preprocessor_conditional(current)
+            && preprocessor_conditional_contains_descendant_with_cache(current, node, cache)
+        {
+            return Some(preprocessor_conditional_family_root(current));
+        }
+        ancestor = current.parent();
+    }
+    None
+}
+
 pub(crate) fn preprocessor_conditional_family_for_declaration_with_cache<'tree>(
     node: Node<'tree>,
     cache: &mut PreprocessorContextCache,

@@ -70,6 +70,7 @@ pub struct PreparedSemanticIr {
     exceeded_partial_flow_procedures: Option<String>,
     /// JSON array of builtin names, stored as JSONB.
     go_predeclared_builtins: String,
+    decode_census: Option<decode::DecodeCensus>,
     stored: StoredIr,
     candidate_stored: StoredIr,
     /// One (procedure, record) pair per guarded candidate row.
@@ -82,6 +83,7 @@ pub struct PreparedSemanticIr {
 /// Base rows and interning state retained until the validated artifact's flows exist.
 pub(super) struct StagedSemanticIr {
     rows: encode::StagedRows,
+    bounds: Option<Vec<decode::PartBound>>,
     content: ContentIdentity,
     procedure_count: usize,
     candidate_stored: StoredIr,
@@ -115,7 +117,17 @@ impl StagedSemanticIr {
             census.extend(self.candidate_census);
             census
         };
+        let stored = stored::store_compacted(&rows, base);
+        let builtins = builtin_names(artifact.go_predeclared_builtin_assumptions());
+        let decode_census = decode::DecodeCensus::new(
+            &rows,
+            &stored,
+            self.bounds,
+            &builtins,
+            exceeded_partial_flow_procedures.as_deref(),
+        );
         PreparedSemanticIr {
+            decode_census,
             producer_epoch: producer_epoch.to_owned(),
             content: self.content,
             source_bytes,
@@ -125,8 +137,8 @@ impl StagedSemanticIr {
             budget: None,
             procedure_count: self.procedure_count,
             exceeded_partial_flow_procedures,
-            go_predeclared_builtins: builtin_names(artifact.go_predeclared_builtin_assumptions()),
-            stored: stored::store_compacted(&rows, base),
+            go_predeclared_builtins: builtins,
+            stored,
             candidate_stored: self.candidate_stored,
             candidates: self.candidates,
             #[cfg(any(test, feature = "test-support"))]
@@ -248,7 +260,15 @@ impl PreparedSemanticIr {
         if cancellation.is_cancelled() {
             return None;
         }
+        let mut bounds = Vec::with_capacity(parts.len());
+        for part in parts {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            bounds.push(decode::PartBound::new(part));
+        }
         Some(StagedSemanticIr {
+            bounds: bounds.into_iter().collect(),
             rows,
             content,
             procedure_count: parts.len(),
@@ -327,6 +347,7 @@ impl PreparedSemanticIr {
         let mut procedure_count = 0;
         let mut go_predeclared_builtins = "[]".to_owned();
         let mut exceeded_partial_flow_procedures = None;
+        let mut decode_census = Some(decode::DecodeCensus::default());
         let mut stored = StoredIr::default();
         let mut candidate_stored = StoredIr::default();
         let mut candidates = Vec::new();
@@ -355,6 +376,13 @@ impl PreparedSemanticIr {
                     census.extend(candidate_census(&candidate_rows, &candidates));
                 }
                 stored = stored::store(&encoded.rows, &Place::PER_PROCEDURE);
+                decode_census = decode::DecodeCensus::new(
+                    &encoded.rows,
+                    &stored,
+                    parts.iter().map(decode::PartBound::new).collect(),
+                    &go_predeclared_builtins,
+                    exceeded_partial_flow_procedures.as_deref(),
+                );
                 candidate_stored = stored::store(&candidate_rows, &[Place::Body]);
             }
             SemanticIrLoweringOutcome::ExceededBudget(exceeded) => budget = Some(exceeded),
@@ -362,8 +390,7 @@ impl PreparedSemanticIr {
                 detail = Some(capability.label().to_owned());
             }
             SemanticIrLoweringOutcome::Incomplete { label } => detail = Some(label.to_owned()),
-            SemanticIrLoweringOutcome::Error(message)
-            | SemanticIrLoweringOutcome::Panicked(message) => detail = Some(message),
+            SemanticIrLoweringOutcome::Error(message) => detail = Some(message),
         }
         Self {
             producer_epoch: producer_epoch.to_owned(),
@@ -377,6 +404,7 @@ impl PreparedSemanticIr {
             exceeded_partial_flow_procedures,
             go_predeclared_builtins,
             stored,
+            decode_census,
             candidate_stored,
             candidates,
             #[cfg(any(test, feature = "test-support"))]
@@ -630,52 +658,29 @@ pub fn insert_semantic_ir_tx(
         return Ok(false);
     }
     if let Some(peak) = prepared.construction_peak {
-        // Count the writer's already-encoded JSON values without materializing
-        // them again. The byte lengths come from SQLite's final JSONB blobs;
-        // length(blob) does not need to load an overflow value into Rust.
-        let mut documents = [
-            prepared.go_predeclared_builtins.as_str(),
-            prepared.stored.texts.as_str(),
-            prepared.stored.declaration_segments.as_str(),
-            prepared.stored.locators.as_str(),
-        ]
-        .into_iter()
-        .chain(prepared.exceeded_partial_flow_procedures.as_deref())
-        .chain(
-            prepared
-                .stored
-                .procedures
-                .iter()
-                .map(|row| row.body.as_str()),
-        )
-        .chain(
-            prepared
-                .stored
-                .procedures
-                .iter()
-                .filter_map(|row| row.go_predeclared_builtins.as_deref()),
-        );
-        let nodes = documents.try_fold(0usize, |total, document| {
-            let count = stored::json_node_count(document).map_err(|error| {
-                StoreError::new(format!("invalid encoded semantic JSON: {error}"))
-            })?;
-            total
-                .checked_add(count)
-                .ok_or_else(|| StoreError::new("semantic JSON node count overflow"))
-        })?;
-        let (text_bytes, procedures): (i64, i64) = tx.query_row(
-            "SELECT length(go_predeclared_builtins) + length(texts) + length(declaration_segments) + length(locators) + coalesce(length(exceeded_partial_flow_procedures), 0) +
-                    (SELECT coalesce(sum(length(body) + coalesce(length(go_predeclared_builtins), 0)), 0) FROM semantic_ir_procedures WHERE blob_id=?1),
-                    (SELECT count(*) FROM semantic_ir_procedures WHERE blob_id=?1)
+        // The typed and JSON node census was completed before the write
+        // transaction. Only SQLite knows the final JSONB byte lengths.
+        let (head, identity, summary) = tx.query_row(
+            "SELECT length(go_predeclared_builtins),
+                    length(texts) + length(declaration_segments) + length(locators),
+                    coalesce(length(exceeded_partial_flow_procedures), 0)
                FROM semantic_ir_publications WHERE blob_id=?1",
             [blob_id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        let text_bytes = usize::try_from(text_bytes)
-            .map_err(|_| StoreError::new("invalid semantic JSONB length"))?;
-        let procedures = usize::try_from(procedures)
-            .map_err(|_| StoreError::new("invalid semantic procedure count"))?;
-        let bytes = decode::decoded_reservation_bytes(peak, nodes, text_bytes, procedures)
+        let mut statement = tx.prepare_cached(
+            "SELECT length(body) + coalesce(length(go_predeclared_builtins), 0)
+               FROM semantic_ir_procedures WHERE blob_id=?1 ORDER BY procedure",
+        )?;
+        let lengths = statement
+            .query_map([blob_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<usize>>>()?;
+        let bytes = prepared
+            .decode_census
+            .as_ref()
+            .and_then(|census| {
+                census.decoded_reservation_bytes(peak, head, identity, summary, &lengths)
+            })
             .ok_or_else(|| StoreError::new("semantic IR decoded reservation size overflow"))?;
         let bytes = i64::try_from(bytes)
             .map_err(|_| StoreError::new("semantic IR decoded reservation exceeds i64"))?;
@@ -1094,6 +1099,8 @@ fn read_semantic_ir_with_peak_admitted_in_snapshot(
             blob_id, content, ..
         } => {
             let (peak, bytes) = decode::read_construction_metadata(tx, *blob_id)?;
+            let bytes = decode::mounted_bytes(bytes, &fields.path)
+                .ok_or_else(|| decode::corrupt(*blob_id, "mounted reservation size overflow"))?;
             match admit(bytes) {
                 Err(error) => return Ok((observation, Some(Err(error)))),
                 Ok(()) => {

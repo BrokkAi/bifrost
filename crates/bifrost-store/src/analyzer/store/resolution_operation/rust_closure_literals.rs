@@ -149,7 +149,8 @@ pub fn binder_contexts(
                  FROM resolution_semantic_catalog call
                  JOIN resolution_call_obligations obligation
                    ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
-                 WHERE call.blob_id=?1 AND call.identity_digest=?2",
+                 WHERE call.blob_id=?1
+                   AND likelihood(call.identity_digest=?2,0.000001)",
                 )?
                 .query_map(
                     params![blob, call.fragment_local_digest().as_slice()],

@@ -1191,19 +1191,39 @@ fn manifest_symlink_root_authority() {
     )
     .unwrap();
     let scoped = current_scoped_service(root, &sources(&["src/lib.rs"]));
-    let error = scoped
-        .evaluate_policy_inputs(
-            root,
-            &policy_input(),
-            &options(),
-            &CancellationToken::default(),
+    let runs = evaluate(&scoped, root);
+    assert_eq!(runs[0]["completion"]["type"], "inconclusive", "{runs}");
+    let text = runs.to_string();
+    for required in [
+        "partial_discovery",
+        "source_admission_refused",
+        "Cargo.toml",
+    ] {
+        assert!(text.contains(required), "{text}");
+    }
+    assert!(!text.contains("outside"), "{text}");
+    let workspace = scoped.analyzer_snapshot().unwrap();
+    let db = rusqlite::Connection::open(workspace.persisted_store_path().unwrap()).unwrap();
+    let cause: String = db
+        .query_row(
+            "SELECT cause FROM workspace_unavailable_configuration_inputs
+         WHERE rel_path='Cargo.toml' AND lang='rust' AND valid_until IS NULL",
+            [],
+            |row| row.get(0),
         )
-        .err()
-        .expect("escaped manifest must be refused");
+        .unwrap();
+    assert_eq!(cause, "refused");
+    let lookup = scoped
+        .call_tool_value("get_symbol_locations", json!({"symbols": ["app.target"]}))
+        .unwrap();
     assert!(
-        error.to_string().contains("outside the workspace"),
-        "{error}"
+        lookup["incomplete"]
+            .as_array()
+            .is_some_and(|v| !v.is_empty()),
+        "{lookup}"
     );
+    assert!(lookup.to_string().contains("Cargo.toml"), "{lookup}");
+    assert!(!lookup.to_string().contains("outside"), "{lookup}");
 }
 
 #[test]
@@ -2001,4 +2021,132 @@ fn scoped_javascript_run_policy_preserves_the_selected_finding() {
     let run = tool_run(&service, &["src/main.js"]);
     assert_eq!(run["completion"]["type"], "inconclusive", "{run}");
     assert_eq!(finding_paths(&run), ["src/main.js"]);
+}
+
+fn check_withheld_tools(service: &SearchToolsService, name: &str, config: &str) {
+    for (tool, args) in [
+        ("get_symbol_locations", json!({"symbols": [name]})),
+        ("get_symbol_sources", json!({"symbols": [name]})),
+        ("get_summaries", json!({"targets": [name]})),
+    ] {
+        let value = service.call_tool_value(tool, args).unwrap();
+        if tool != "get_symbol_locations" {
+            assert_eq!(value["complete"], false, "{tool} {name}: {value}");
+        }
+        if tool == "get_summaries" {
+            assert_eq!(
+                value["incomplete_reason"], "semantic_evidence_gap",
+                "{name}: {value}"
+            );
+        } else {
+            assert!(
+                value["incomplete"].to_string().contains(config),
+                "{tool} {name}: {value}"
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#22691: MCP symbol and enclosing names must follow manifest-only updates")]
+fn withheld_rust_tools_follow_manifest() {
+    let fixture = fixture_with_ignore(&[], false);
+    let root = &fixture.root;
+    let manifest = root.join("Cargo.toml");
+    let original = std::fs::read(&manifest).unwrap();
+    let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+    let query = json!({
+        "schema_version": 1, "languages": ["rust"],
+        "match": {"kind": "function", "name": "target"}
+    });
+    let locations = || {
+        service
+            .call_tool_value("get_symbol_locations", json!({"symbols": ["app.target"]}))
+            .unwrap()
+    };
+    let before = locations();
+    assert!(before["incomplete"].is_null(), "{before}");
+    assert_eq!(before["locations"].as_array().unwrap().len(), 1, "{before}");
+    let healthy = service
+        .call_tool_value("query_code", query.clone())
+        .unwrap();
+    assert_eq!(healthy["results"].as_array().unwrap().len(), 1, "{healthy}");
+    let update = || {
+        service
+            .call_tool_value("update_paths", json!({"paths": ["Cargo.toml"]}))
+            .unwrap()
+    };
+    std::fs::write(&manifest, vec![b' '; 4 * 1024 * 1024 + 1]).unwrap();
+    update();
+    let check = |current: &SearchToolsService| {
+        check_withheld_tools(current, "app.target", "Cargo.toml");
+        let summary = current
+            .call_tool_value("get_summaries", json!({"targets":["app"]}))
+            .unwrap();
+        assert_eq!(summary["complete"], false, "{summary}");
+        assert_eq!(
+            summary["incomplete_reason"], "semantic_evidence_gap",
+            "{summary}"
+        );
+        let search = current
+            .call_tool_value("search_symbols", json!({"patterns":["target"]}))
+            .unwrap();
+        assert_eq!(search["truncated"], true, "{search}");
+        assert!(search.to_string().contains("Cargo.toml"), "{search}");
+        let note = search["note"].as_str().unwrap();
+        assert!(
+            !note.contains("cancelled") && !note.contains("No files matched"),
+            "{note}"
+        );
+        let result = current
+            .call_tool_value("query_code", query.clone())
+            .unwrap();
+        let rows = result["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{result}");
+        assert!(rows[0]["enclosing_symbol"].is_null(), "{result}");
+        let text = result.to_string();
+        assert!(
+            text.contains("semantic_analysis_partial") && text.contains("Cargo.toml"),
+            "{text}"
+        );
+    };
+    check(&service);
+    check(&SearchToolsService::new_manual_ephemeral(root.clone()).unwrap());
+    std::fs::write(&manifest, original).unwrap();
+    update();
+    let after = locations();
+    assert!(after["incomplete"].is_null(), "{after}");
+    assert_eq!(after["locations"], before["locations"]);
+    let restored = service.call_tool_value("query_code", query).unwrap();
+    assert_eq!(restored["results"], healthy["results"]);
+}
+
+#[test]
+#[hardwon("#22691: withheld Python modules stay visible as gaps beside a healthy twin")]
+fn withheld_python_tools_solo_and_twin() {
+    for config in ["[broken\n".to_owned(), " ".repeat(4 * 1024 * 1024 + 1)] {
+        for twin in [false, true] {
+            let mut files = vec![
+                ("bad/unique_mod.py", "class Widget: pass\n"),
+                ("bad/pyproject.toml", config.as_str()),
+            ];
+            if twin {
+                files.push(("unique_mod.py", "class Widget: pass\n"));
+            }
+            let fixture = fixture_with_ignore(&files, false);
+            let service = SearchToolsService::new_manual_ephemeral(fixture.root.clone()).unwrap();
+            for name in ["unique_mod", "unique_mod.Widget"] {
+                check_withheld_tools(&service, name, "bad/pyproject.toml");
+                let result = service
+                    .call_tool_value("get_symbol_locations", json!({"symbols":[name]}))
+                    .unwrap();
+                let rows = result["locations"].as_array().unwrap();
+                assert_eq!(rows.len(), usize::from(twin), "{result}");
+                assert!(
+                    !rows.iter().any(|row| row.to_string().contains("bad/")),
+                    "{result}"
+                );
+            }
+        }
+    }
 }

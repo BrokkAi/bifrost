@@ -189,6 +189,21 @@ pub trait GoSelectedOperation<'input>: GraphStageOperation<'input> {
         member_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<(i64, String, GoReceiverTypeAnchor)>>;
+    /// The receiver type anchor for an owner type the caller spelled at
+    /// `type_start_byte..type_end_byte`, admitted only when that spelling is
+    /// a package-scope type reference.
+    fn go_point_spelled_receiver_type_anchor(
+        &self,
+        context_id: i64,
+        caller_path: &str,
+        anchor_kind: u8,
+        owner_type_name: &str,
+        type_start_byte: usize,
+        type_end_byte: usize,
+        anchor_name: &str,
+        member_name: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(i64, String, GoReceiverTypeAnchor)>>;
     fn go_point_binding_type_anchor(
         &self,
         context_id: i64,
@@ -937,9 +952,19 @@ impl From<GoPreparedImportContextOutcome> for super::stage::GoGraphFileContext {
     }
 }
 
+/// Identity of one compilation world within a selected publication.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub struct GoWorldKey {
+    pub context_id: i64,
+    pub world: crate::resolution::go_external_authority::GoBuildWorld,
+}
+
 #[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct GoFamilyInterface {
+    pub world: GoWorldKey,
+    pub selection_witnesses: Vec<crate::resolution::answer_dto::GoMethodSelectionWitness>,
     pub owner: SemanticId,
     #[doc(hidden)]
     pub name: String,
@@ -978,6 +1003,26 @@ impl GoMethodFamily {
         self.interfaces.iter().any(|interface| {
             interface.outcome == GoMethodSatisfaction::Satisfies
                 && interface.methods.contains(&method)
+        })
+    }
+
+    /// Match one complete contract and method selection in the same world.
+    #[doc(hidden)]
+    pub fn contains_in(
+        &self,
+        world: GoWorldKey,
+        contract: SemanticId,
+        required: SemanticId,
+        selected: SemanticId,
+    ) -> bool {
+        self.interfaces.iter().any(|interface| {
+            interface.world == world
+                && interface.outcome == GoMethodSatisfaction::Satisfies
+                && interface.selection_witnesses.iter().any(|witness| {
+                    witness.contract == contract
+                        && witness.required_method == required
+                        && witness.selected_method == selected
+                })
         })
     }
 
@@ -1022,14 +1067,48 @@ impl GoMethodFamily {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub enum GoCandidateMode {
+    Saved,
+    Transient,
+    RecompiledGoOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub struct GoWorldCandidateKey {
+    pub world: GoWorldKey,
+    pub package_id: i64,
+    pub mount_ordinal: u32,
+    pub file_version_id: Option<i64>,
+    pub source_role: String,
+    pub mode: GoCandidateMode,
+    pub overlay_masked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub enum GoWorldCandidate {
+    Attested(GoWorldCandidateKey),
+    SourceInventory {
+        context_id: i64,
+        package_id: i64,
+        mount_ordinal: u32,
+        source_role: String,
+    },
+}
+
+#[derive(Clone, Debug)]
 #[doc(hidden)]
 pub struct GoReverseCandidate {
+    pub world: GoWorldCandidate,
+    pub additional_worlds: std::sync::Arc<[GoWorldKey]>,
     #[doc(hidden)]
     pub locator: SelectedSemanticLocator,
     #[doc(hidden)]
     pub source_role: String,
-    pub unit_key: [u8; 32],
+    pub unit_key: Option<[u8; 32]>,
     #[doc(hidden)]
     pub package_id: i64,
     pub summary_role: String,
@@ -1039,6 +1118,41 @@ pub struct GoReverseCandidate {
     pub overlay_masked: bool,
 }
 
+impl PartialEq for GoReverseCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.world == other.world
+            && self.locator == other.locator
+            && self.source_role == other.source_role
+            && self.unit_key == other.unit_key
+            && self.package_id == other.package_id
+            && self.summary_role == other.summary_role
+            && self.mount_ordinal == other.mount_ordinal
+            && self.blob_id == other.blob_id
+            && self.transient == other.transient
+            && self.overlay_masked == other.overlay_masked
+            && (std::sync::Arc::ptr_eq(&self.additional_worlds, &other.additional_worlds)
+                || self.additional_worlds == other.additional_worlds)
+    }
+}
+
+impl Eq for GoReverseCandidate {}
+
+impl std::hash::Hash for GoReverseCandidate {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&self.world, state);
+        std::hash::Hash::hash(&self.locator, state);
+        std::hash::Hash::hash(&self.source_role, state);
+        std::hash::Hash::hash(&self.unit_key, state);
+        std::hash::Hash::hash(&self.package_id, state);
+        std::hash::Hash::hash(&self.summary_role, state);
+        std::hash::Hash::hash(&self.mount_ordinal, state);
+        std::hash::Hash::hash(&self.blob_id, state);
+        std::hash::Hash::hash(&self.transient, state);
+        std::hash::Hash::hash(&self.overlay_masked, state);
+        std::hash::Hash::hash(&self.additional_worlds.len(), state);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[doc(hidden)]
 pub struct GoReverseTargetSurface {
@@ -1046,6 +1160,20 @@ pub struct GoReverseTargetSurface {
     pub identity_id: i64,
     #[doc(hidden)]
     pub namespace: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct GoReverseProofBudgetSnapshot {
+    pub enumeration_steps: usize,
+    pub max_enumeration_steps: usize,
+    pub enumeration_exhausted: bool,
+    pub owner_proof_attempts: usize,
+    pub max_owner_proof_attempts: usize,
+    pub owner_attempts_exhausted: bool,
+    pub retained_weight: usize,
+    pub max_retained_weight: usize,
+    pub weight_exhausted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1067,7 +1195,12 @@ pub struct GoReverseSummaryContext {
 
 #[doc(hidden)]
 pub struct GoReverseCandidateSet {
+    #[doc(hidden)]
+    pub proof_budget: Option<GoReverseProofBudgetSnapshot>,
     pub target: SemanticId,
+    /// The target is a function declared at package level, not a method.
+    #[doc(hidden)]
+    pub target_is_package_function: bool,
     #[doc(hidden)]
     pub family: GoMethodFamily,
     #[doc(hidden)]
@@ -1081,12 +1214,20 @@ pub struct GoReverseCandidateSet {
     pub candidates: Vec<GoReverseCandidate>,
     #[doc(hidden)]
     pub candidate_inventory_complete: bool,
+    /// The target is an unexported method that no interface can require, so
+    /// every call of it is a site in its own package.
+    #[doc(hidden)]
+    pub callable_only_in_package: bool,
 }
 
 #[doc(hidden)]
 pub enum GoReverseMemberConfirmation {
     /// The keyed receiver helper found the member declaration directly.
     ReceiverAnchor(SemanticId),
+    /// The selector's operand is not an identifier, so it selects a field or
+    /// method and cannot name a package-level function. Carries the member
+    /// declaration when the keyed receiver helper also found it.
+    ValueSelector(Option<SemanticId>),
     /// The receiver helper needs the caller file's shared forward demand batch.
     Unknown,
 }
@@ -1102,6 +1243,10 @@ pub struct GoReverseRenameContext {
 }
 
 #[doc(hidden)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the ready candidate set carries its bounded proof state inline"
+)]
 pub enum GoReverseCandidateOutcome {
     Ready(GoReverseCandidateSet),
     TargetUncovered(String),
@@ -1109,8 +1254,19 @@ pub enum GoReverseCandidateOutcome {
     Cancelled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum GoReverseDispatchDecision {
+    Direct,
+    WitnessedInterfaceDispatch { evidence_complete: bool },
+    NoInterfaceDispatch,
+    Unresolved,
+}
+
 #[doc(hidden)]
 pub struct GoReverseConfirmedReference {
+    pub world: GoWorldCandidate,
+    pub dispatch: GoReverseDispatchDecision,
     #[doc(hidden)]
     pub locator: SelectedSemanticLocator,
     #[doc(hidden)]
@@ -1134,7 +1290,7 @@ pub enum GoReverseBindingTarget {
 #[doc(hidden)]
 pub struct GoReverseConfirmed {
     /// Concrete members checked against the queried interface contract.
-    pub implementations: Vec<SemanticId>,
+    pub implementations: Vec<GoFamilyInterface>,
     #[doc(hidden)]
     pub family: GoMethodFamily,
     #[doc(hidden)]
@@ -1145,6 +1301,9 @@ pub struct GoReverseConfirmed {
     pub completion: ResolutionCompletion,
     #[doc(hidden)]
     pub candidate_inventory_complete: bool,
+    /// See [`GoReverseCandidateSet::callable_only_in_package`].
+    #[doc(hidden)]
+    pub callable_only_in_package: bool,
 }
 
 impl GoReverseCandidateSet {

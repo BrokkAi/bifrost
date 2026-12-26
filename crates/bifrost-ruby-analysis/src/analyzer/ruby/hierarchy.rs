@@ -20,12 +20,16 @@ impl RubyAnalyzer {
     ) -> std::sync::Arc<
         brokk_bifrost_core::retention_budget::Accounted<HashMap<String, Vec<CodeUnit>>>,
     > {
+        let active = self.active_scan_inputs();
         self.constants_by_identifier.read(
             &memo_attribution(self),
             |memo| {
-                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell(
+                brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_in_active_scan(
                     self,
                     memo,
+                    active
+                        .as_ref()
+                        .map(|bundle| &bundle.constants_by_identifier),
                     || build_ruby_constants_by_identifier(self),
                 )
             },

@@ -174,11 +174,20 @@ impl PinnedCatalogSource {
         } else {
             ShardStorage::Durable
         };
+        let certificate = if session_pack.is_none() {
+            shard_certificate(connection, manifest, &descriptor.shard_id)?
+        } else {
+            None
+        };
+        let check_formals = session_pack.is_some()
+            || !ShardVerifier::certificate_admitted(certificate, &self.decode_limits)
+            || !shard_index_marker(connection, &manifest.content_sha256, &descriptor.shard_id)?;
         self.verifier.ensure_profile_pack(
             self.instance_identity,
             stored_in,
             manifest,
             &self.decode_limits,
+            check_formals,
             || {
                 validate_stored_python_profile_pack(
                     &self.root,
@@ -187,6 +196,7 @@ impl PinnedCatalogSource {
                     manifest,
                     &self.decode_limits,
                     None,
+                    check_formals,
                 )
             },
         )?;
@@ -203,7 +213,7 @@ impl PinnedCatalogSource {
             let location = connection.query_row("SELECT o.relative_path,o.stored_size FROM main.catalog_packs p JOIN main.catalog_pack_shards s USING(manifest_digest) JOIN main.catalog_objects o ON o.stored_digest=s.stored_digest WHERE p.state='verified' AND p.manifest_digest=?1 AND s.shard_id=?2 AND s.stored_digest=?3", params![manifest.content_sha256, descriptor.shard_id, descriptor.stored_sha256], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(|e| CatalogError::sqlite("resolve snapshot shard location", e))?.ok_or(CatalogError::Unavailable)?;
             ShardVerificationSource::Durable {
                 location,
-                certificate: shard_certificate(connection, manifest, &descriptor.shard_id)?,
+                certificate,
             }
         };
         Ok(source)

@@ -405,10 +405,9 @@ impl<R: JvmHierarchyReadReceipts> JvmHierarchyQuery<'_, '_, R> {
                 if !parameters.is_empty()
                     || transfers.len() != 1
                     || nested
-                    || transfers.iter().any(|transfer| {
-                        transfer.rule().indirection_delta() != 0
-                            || transfer.rule().reference_indirection_delta() != 0
-                    })
+                    || transfers
+                        .iter()
+                        .any(|transfer| !transfer.rule().change().is_empty())
                 {
                     completion = completion.combine(&ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::UnsupportedSemantic(alias),

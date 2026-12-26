@@ -29,7 +29,7 @@ use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
 use brokk_bifrost_analysis::analyzer::store::go_package_context::go_provider_root;
 use brokk_bifrost_core::contained_read::{self, ContainedRoot, NonRegularFile};
 use brokk_bifrost_core::path_normalization::NormalizePath;
-use brokk_bifrost_go::build_files::{BuildFileLimits, GoDirective, parse_go_mod};
+use brokk_bifrost_go::build_files::{BuildFileLimits, GoDirective, parse_go_local_paths};
 use brokk_bifrost_go::package_discovery::GoLocalPathDirective;
 use brokk_bifrost_resolution::store_rust_go_types::GoSelectedProviderPackage;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -352,13 +352,11 @@ impl ProviderAccess {
         }
         let source = String::from_utf8(bytes)
             .map_err(|error| unavailable(format!("{manifest_path:?}: {error}")))?;
-        let document = parse_go_mod(&source, &limits, || false);
-        if !document.issues.is_empty() {
-            return Err(unavailable(format!(
-                "invalid Go build file {manifest_path:?}: {:?}",
-                document.issues
-            )));
-        }
+        let entries = parse_go_local_paths(&source, &limits, || false).map_err(|issues| {
+            unavailable(format!(
+                "invalid Go build file {manifest_path:?}: {issues:?}"
+            ))
+        })?;
         let resolved = checkout
             .resolve_contained_path(rel)
             .map_err(|error| classify_io(&directive.target, error))?;
@@ -366,7 +364,7 @@ impl ProviderAccess {
         if resolved != rel {
             bases.push(checkout_root.join(&resolved));
         }
-        for entry in &document.entries {
+        for entry in &entries {
             let GoDirective::Replace {
                 source,
                 local: true,
@@ -467,14 +465,12 @@ pub(super) fn check_local_path_directive_in_project(
     }
     let source = std::str::from_utf8(bytes)
         .map_err(|error| unavailable(format!("{manifest_path:?}: {error}")))?;
-    let document = parse_go_mod(source, &limits, || false);
-    if !document.issues.is_empty() {
-        return Err(unavailable(format!(
-            "invalid Go build file {manifest_path:?}: {:?}",
-            document.issues
-        )));
-    }
-    for entry in &document.entries {
+    let entries = parse_go_local_paths(source, &limits, || false).map_err(|issues| {
+        unavailable(format!(
+            "invalid Go build file {manifest_path:?}: {issues:?}"
+        ))
+    })?;
+    for entry in &entries {
         let GoDirective::Replace {
             source,
             local: true,

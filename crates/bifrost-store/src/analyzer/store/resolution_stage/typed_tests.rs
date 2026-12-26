@@ -312,7 +312,7 @@ pub fn observation_fragment(
                 TypeTransferRule::new(
                     SemanticId::operation_local(50000 + index),
                     frontier.slot(),
-                    0,
+                    brokk_bifrost_core::analyzer::type_layers::LayerChange::NONE,
                     TypeTransferValueTransform::Preserve,
                     ResolutionCompletion::Complete,
                 ),

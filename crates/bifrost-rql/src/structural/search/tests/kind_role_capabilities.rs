@@ -2,6 +2,383 @@ use super::*;
 use brokk_bifrost_test_macros::hardwon;
 
 #[test]
+fn group_a_broad_decorator_queries_are_admitted() {
+    for (language, file, source) in [
+        (Language::Rust, "a.rs", "#[tag] struct A;"),
+        (Language::JavaScript, "a.js", "@dec export class A {}"),
+        (Language::TypeScript, "a.ts", "@dec export class A {}"),
+        (Language::Python, "a.py", "@dec\ndef f(): pass\n"),
+        (Language::Java, "A.java", "@Dec class A {}"),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let analyzer = language_analyzer(language, project.project().clone());
+        let query = CodeQuery::from_json(&json!({"languages":[language.config_label()],"match":{"kind":"declaration","decorators":[{"kind":"decorator"}]}})).unwrap();
+        let result = execute_code_query_with_access_mode(
+            analyzer.as_ref(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !result
+                .result
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == CodeQueryDiagnosticCode::UnsupportedStructuralFeature),
+            "{language:?}: {:?}",
+            result.result
+        );
+        assert!(
+            !result.result.results.is_empty(),
+            "{language:?}: {:?}",
+            result.result
+        );
+    }
+}
+
+#[test]
+fn rust_parenthesized_field_call_does_not_gain_method_receiver() {
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("a.rs", "fn f() { (value.field)(); value.field(); }")
+        .build();
+    let analyzer = language_analyzer(Language::Rust, project.project().clone());
+    let query = CodeQuery::from_json(
+        &json!({"languages":["rust"],"match":{"kind":"call","receiver":{"name":"value"}}}),
+    )
+    .unwrap();
+    let result = execute_code_query_with_access_mode(
+        analyzer.as_ref(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::ScanOnly,
+        true,
+    )
+    .unwrap();
+    assert_eq!(result.result.results.len(), 1, "{:?}", result.result);
+}
+
+#[test]
+fn group_a_list_and_exact_operator_admission() {
+    for (language, file, source, pattern, supported) in [
+        (
+            Language::Python,
+            "a.py",
+            "x = [1]\n",
+            json!({"kind":"list_literal","elements":[{"kind":"numeric_literal"}]}),
+            true,
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "class A { int[] x = {1}; }",
+            json!({"kind":"collection_literal","elements":[{"kind":"numeric_literal"}]}),
+            true,
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "x = 1\n",
+            json!({"kind":"assignment","operator":{"name":"="}}),
+            true,
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "x += 1\n",
+            json!({"kind":"assignment","operator":{"name":"+="}}),
+            false,
+        ),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let analyzer = language_analyzer(language, project.project().clone());
+        let query =
+            CodeQuery::from_json(&json!({"languages":[language.config_label()],"match":pattern}))
+                .unwrap();
+        let result = execute_code_query_with_access_mode(
+            analyzer.as_ref(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            true,
+        )
+        .unwrap();
+        let unsupported = result
+            .result
+            .diagnostics
+            .iter()
+            .any(|d| d.code() == CodeQueryDiagnosticCode::UnsupportedStructuralFeature);
+        assert_eq!(unsupported, !supported, "{language:?}: {:?}", result.result);
+        if supported {
+            assert!(
+                !result.result.results.is_empty(),
+                "{language:?}: {:?}",
+                result.result
+            );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21741: grammar wrappers and comment extras must not hide supported role edges")]
+fn group_a_role_producers_keep_wrapped_operands() {
+    for (language, file, source, pattern) in [
+        (
+            Language::Go,
+            "a.go",
+            "package p\nfunc f() { go /* comment */ sink(x); return /* comment */ x }",
+            json!({"kind":"concurrent_spawn","callee":{"name":"sink"}}),
+        ),
+        (
+            Language::Go,
+            "a.go",
+            "package p\nfunc f() { return /* comment */ x }",
+            json!({"kind":"return","value":{"name":"x"}}),
+        ),
+        (
+            Language::Go,
+            "a.go",
+            "package p\nvar a = []int{ /* comment */ value }",
+            json!({"kind":"collection_literal","elements":[{"name":"value"}]}),
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f(#[tag] x: i32) { (module::callee)(); }",
+            json!({"kind":"parameter","decorators":[{"kind":"decorator"}]}),
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { (module::callee)(); }",
+            json!({"kind":"call","callee":{"name":"callee"}}),
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "mod m { #![allow(dead_code)] fn f() {} }",
+            json!({"kind":"module","decorators":[{"kind":"decorator"}]}),
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { #![allow(unused)] }",
+            json!({"kind":"function","decorators":[{"kind":"decorator"}]}),
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "trait T { #![allow(unused)] fn f(); }",
+            json!({"kind":"class","decorators":[{"kind":"decorator"}]}),
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { (module::callee::<T>)(); }",
+            json!({"kind":"call","callee":{"name":"callee"}}),
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { let g = #[tag] || {}; }",
+            json!({"kind":"lambda","decorators":[{"kind":"decorator"}]}),
+        ),
+        (
+            Language::JavaScript,
+            "a.js",
+            "@dec export class A {}",
+            json!({"kind":"class","decorators":[{"kind":"decorator"}]}),
+        ),
+        (
+            Language::JavaScript,
+            "a.jsx",
+            "const v = <X {... /* comment */ props} />;",
+            json!({"kind":"jsx_spread_attribute","value":{"name":"props"}}),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "obj.method!(x);",
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "new (obj.Ctor)!(x);",
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "@((f(x))!) class A {}",
+            json!({"kind":"decorator","args":[{"name":"x"}]}),
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "(obj.m)()\nf(x for x in xs)\n",
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "( # comment\n obj.m)()\n",
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "f(x for x in xs)\n",
+            json!({"kind":"call","args":[{"text":{"regex":"x for x in xs"}}]}),
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "@dec(x for x in xs)\ndef f(): pass\n",
+            json!({"kind":"decorator","args":[{"text":{"regex":"x for x in xs"}}]}),
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "class A { void f() { Runnable x = A::<String>new; } }",
+            json!({"kind":"call","callee":{"name":"new"}}),
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "class A { void f() { Runnable x = A:: /* comment */ new; } }",
+            json!({"kind":"call","callee":{"name":"new"}}),
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "record R(int x) {} class A { boolean f(Object x) { return x instanceof R(int y); } }",
+            json!({"kind":"instance_of","type":{"name":"R"}}),
+        ),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let analyzer = language_analyzer(language, project.project().clone());
+        let query =
+            CodeQuery::from_json(&json!({"languages":[language.config_label()],"match":pattern}))
+                .unwrap();
+        let result = execute_code_query_with_access_mode(
+            analyzer.as_ref(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !result.result.results.is_empty(),
+            "{language:?} {source}: {:?}",
+            result.result
+        );
+        assert!(
+            !result
+                .result
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == CodeQueryDiagnosticCode::UnsupportedStructuralFeature),
+            "{language:?}: {:?}",
+            result.result
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21741: unsupported kind-role demands must not silently match nothing")]
+fn group_a_capability_admission() {
+    let fixtures = [
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { return; }",
+            json!({"kind":"return","value":{"kind":"identifier"}}),
+            "return:value",
+        ),
+        (
+            Language::JavaScript,
+            "a.js",
+            "const a = 1;",
+            json!({"kind":"cast","value":{"kind":"identifier"}}),
+            "cast:value",
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "if ok:\n  f()\n",
+            json!({"kind":"if","consequence":{"kind":"call"}}),
+            "if:consequence",
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "class A { int x = 1; }",
+            json!({"kind":"assignment","initializer_of":{"kind":"call"}}),
+            "assignment:initializer_of",
+        ),
+    ];
+    for (language, file, source, pattern, expected) in fixtures {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let analyzer = language_analyzer(language, project.project().clone());
+        let query =
+            CodeQuery::from_json(&json!({"languages":[language.config_label()],"match":pattern}))
+                .unwrap();
+        let result = execute_code_query_with_access_mode(
+            analyzer.as_ref(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            true,
+        )
+        .unwrap();
+        assert!(
+            result.result.diagnostics.iter().any(|d| d.code()
+                == CodeQueryDiagnosticCode::UnsupportedStructuralFeature
+                && d.message().contains(expected)),
+            "{language:?}: {:?}",
+            result.result
+        );
+    }
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("a.ts", "const a = x as T;")
+        .build();
+    let analyzer = language_analyzer(Language::TypeScript, project.project().clone());
+    let query = CodeQuery::from_json(
+        &json!({"languages":["typescript"],"match":{"kind":"cast","value":{"kind":"identifier"}}}),
+    )
+    .unwrap();
+    let result = execute_code_query_with_access_mode(
+        analyzer.as_ref(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::ScanOnly,
+        true,
+    )
+    .unwrap();
+    assert!(
+        !result
+            .result
+            .diagnostics
+            .iter()
+            .any(|d| d.code() == CodeQueryDiagnosticCode::UnsupportedStructuralFeature),
+        "{:?}",
+        result.result
+    );
+    assert!(!result.result.results.is_empty(), "{:?}", result.result);
+}
+
+#[test]
 #[hardwon("#21741: unsupported keyword arguments under negation must not prove absence")]
 fn legacy_keyword_negation_withholds_calls() {
     for (language, file, source) in [
@@ -1326,6 +1703,1695 @@ fn secondary_declaration_members_coverage_proves_empty() {
                 "{mode:?}: {:?}",
                 answer.result
             );
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21741: supported call, import and decorator roles were lost behind grammar wrappers")]
+fn group_a_comment_and_wrapped_role_absence_is_sound() {
+    fn count(language: Language, file: &str, source: &str, pattern: serde_json::Value) -> usize {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let analyzer = language_analyzer(language, project.project().clone());
+        let query =
+            CodeQuery::from_json(&json!({"languages":[language.config_label()], "match":pattern}))
+                .unwrap();
+        let result = execute_code_query_with_access_mode(
+            analyzer.as_ref(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            result.result.completion(),
+            CodeQueryCompletion::Complete,
+            "{language:?} {source}: {:?}",
+            result.result
+        );
+        result.result.results.len()
+    }
+    fn role(
+        language: Language,
+        file: &str,
+        source: &str,
+        kind: &str,
+        field: &str,
+        nested: serde_json::Value,
+    ) {
+        let mut positive = json!({"kind":kind});
+        positive[field] = nested.clone();
+        let mut negative = json!({"kind":kind,"not":positive});
+        if source == "new (obj.Ctor)!();" {
+            positive["text"] = json!({"regex": r"^new \(obj\.Ctor\)$"});
+            negative["text"] = json!({"regex": r"^new \(obj\.Ctor\)$"});
+        }
+        assert_eq!(
+            count(language, file, source, positive),
+            1,
+            "{language:?} {source} {field}"
+        );
+        assert_eq!(
+            count(language, file, source, negative),
+            0,
+            "{language:?} {source} {field}"
+        );
+    }
+    role(
+        Language::TypeScript,
+        "a.ts",
+        "import fs = require(\"fs\");",
+        "import",
+        "module",
+        json!({"kind":"string_literal","name":"fs"}),
+    );
+    for (language, file, source) in [
+        (Language::JavaScript, "a.js", "obj[\"method\"]();"),
+        (Language::JavaScript, "a.js", "obj?.[\"method\"]();"),
+        (Language::TypeScript, "a.ts", "(obj[\"method\"])!();"),
+        (Language::JavaScript, "a.js", "new obj[\"Ctor\"]();"),
+    ] {
+        role(
+            language,
+            file,
+            source,
+            "call",
+            "receiver",
+            json!({"name":"obj"}),
+        );
+    }
+    for (source, name) in [
+        ("obj.method!();", "method"),
+        ("(obj.method)!();", "method"),
+        ("obj.method!<T>();", "method"),
+        ("fn!();", "fn"),
+        ("new (obj.Ctor)!();", "Ctor"),
+    ] {
+        role(
+            Language::TypeScript,
+            "a.ts",
+            source,
+            "call",
+            "callee",
+            json!({"name":name}),
+        );
+    }
+    for (language, file) in [
+        (Language::JavaScript, "a.js"),
+        (Language::TypeScript, "a.ts"),
+    ] {
+        role(
+            language,
+            file,
+            "@dec export default class {}",
+            "class",
+            "decorators",
+            json!([{"name":"dec"}]),
+        );
+        role(
+            language,
+            file,
+            "@/* comment */dec class A {}",
+            "decorator",
+            "name",
+            json!("dec"),
+        );
+    }
+    for (language, file, empty, two) in [
+        (
+            Language::JavaScript,
+            "a.js",
+            "f(/* comment */);",
+            "f(a, /* comment */ b);",
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "f(/* comment */);",
+            "f(a, /* comment */ b);",
+        ),
+        (
+            Language::Go,
+            "a.go",
+            "package p\nfunc f(){ sink(/* comment */) }",
+            "package p\nfunc f(){ sink(a, /* comment */ b) }",
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "class A { void f(){ sink(/* comment */); } }",
+            "class A { void f(){ sink(a, /* comment */ b); } }",
+        ),
+    ] {
+        assert_eq!(
+            count(language, file, empty, json!({"kind":"call"})),
+            1,
+            "{empty}"
+        );
+        assert_eq!(
+            count(
+                language,
+                file,
+                empty,
+                json!({"kind":"call","not":{"kind":"call","args":[{"text":{"regex":".+"}}]}})
+            ),
+            1,
+            "{empty}"
+        );
+        assert_eq!(
+            count(
+                language,
+                file,
+                two,
+                json!({"kind":"call","args":[{"name":"a"},{"name":"b"}]})
+            ),
+            1,
+            "{two}"
+        );
+        assert_eq!(
+            count(
+                language,
+                file,
+                two,
+                json!({"kind":"call","args":[{"name":"a"},{"name":"b"},{"text":{"regex":".+"}}]})
+            ),
+            0,
+            "{two}"
+        );
+    }
+    for (language, file) in [
+        (Language::JavaScript, "a.js"),
+        (Language::TypeScript, "a.ts"),
+    ] {
+        let source = "@dec(/* comment */) class A {}";
+        assert_eq!(
+            count(language, file, source, json!({"kind":"decorator"})),
+            1
+        );
+        assert_eq!(
+            count(
+                language,
+                file,
+                source,
+                json!({"kind":"decorator","not":{"kind":"decorator","args":[{"text":{"regex":".+"}}]}})
+            ),
+            1
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21741: total structural roles lost grouped annotations and wrapped producers")]
+fn group_a_r3_role_producers_and_absence() {
+    for (language, file, source, kind, field, nested) in [
+        (
+            Language::TypeScript,
+            "a.ts",
+            "(obj.method<string>)();",
+            "call",
+            "callee",
+            json!({"name":"method"}),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "obj.method<string>();",
+            "call",
+            "receiver",
+            json!({"name":"obj"}),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "((obj.method<string>)!)();",
+            "call",
+            "callee",
+            json!({"name":"method"}),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "class C { @A /*c*/ @B m(){} }",
+            "method",
+            "decorators",
+            json!([{"name":"A"},{"name":"B"}]),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "class C { @A /*c*/ m(){} }",
+            "method",
+            "decorators",
+            json!([{"name":"A"}]),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "@(/*c*/ dec(x)) class D {}",
+            "class",
+            "decorators",
+            json!([{"name":"dec"}]),
+        ),
+        (
+            Language::JavaScript,
+            "a.js",
+            "({m(){}});",
+            "object_property",
+            "key",
+            json!({"name":"m"}),
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "({m(){}});",
+            "object_property",
+            "key",
+            json!({"name":"m"}),
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "class A { void f(@A String... xs) {} }",
+            "parameter",
+            "decorators",
+            json!([{"name":"A"}]),
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "class A { void f(@A String... xs) {} }",
+            "declaration",
+            "decorators",
+            json!([{"name":"A"}]),
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { (/*c*/ module::make::<T>)(); }",
+            "call",
+            "callee",
+            json!({"name":"make"}),
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "( # comment\n obj.m)()\n",
+            "call",
+            "callee",
+            json!({"name":"m"}),
+        ),
+        (
+            Language::Python,
+            "a.py",
+            "( # comment\n obj.m)()\n",
+            "call",
+            "receiver",
+            json!({"name":"obj"}),
+        ),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let analyzer = language_analyzer(language, project.project().clone());
+        let mut positive = json!({"kind":kind});
+        positive[field] = nested;
+        let mut negative = json!({"kind":kind,"not":positive.clone()});
+        if language == Language::Java && kind == "declaration" {
+            positive["name"] = json!("xs");
+            negative["name"] = json!("xs");
+        }
+        let run = |pattern| {
+            let q = CodeQuery::from_json(
+                &json!({"languages":[language.config_label()],"match":pattern}),
+            )
+            .unwrap();
+            let result = execute_code_query_with_access_mode(
+                analyzer.as_ref(),
+                &q,
+                CodeQueryExecutionLimits::default(),
+                StructuralAccessMode::ScanOnly,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                result.result.completion(),
+                CodeQueryCompletion::Complete,
+                "{language:?} {source}: {:?}",
+                result.result
+            );
+            result.result.results.len()
+        };
+        let expected = if language == Language::Java && kind == "declaration" {
+            2
+        } else {
+            1
+        };
+        assert_eq!(run(positive), expected, "{language:?} {source} {field}");
+        assert_eq!(run(negative), 0, "{language:?} {source} {field}");
+    }
+}
+
+#[test]
+#[hardwon("#21741: grouped annotations pooled sibling arguments and source-order role edges")]
+fn group_a_r3_grouped_decorators_and_ordered_type_arguments() {
+    use brokk_bifrost_core::analyzer::structural::kinds::Role;
+    let source = "fn f() { Wrapper::<Outer>::make::<Inner>(); }";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("a.rs", source)
+        .build();
+    let analyzer = language_analyzer(Language::Rust, project.project().clone());
+    let file = project.file("a.rs");
+    let facts = analyzer.structural_fact_providers()[0]
+        .structural_facts(&file)
+        .unwrap();
+    let call = facts
+        .nodes()
+        .iter()
+        .position(|node| node.kind == crate::structural::NormalizedKind::Call)
+        .unwrap() as u32;
+    let args = facts
+        .role_targets(call, Role::TypeArguments)
+        .map(|target| target.span.text(source).to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(args, ["Outer", "Inner"]);
+}
+
+#[test]
+#[hardwon("#21741: comments appeared as Go list operands and C++ call arguments")]
+fn group_a_r3_ordered_go_operands_and_cpp_empty_args() {
+    use brokk_bifrost_core::analyzer::structural::kinds::Role;
+    let source = "package p\nfunc f(){ a, /*c*/ b := x, y; return a, /*c*/ b }";
+    let project = InlineTestProject::with_language(Language::Go)
+        .file("a.go", source)
+        .build();
+    let analyzer = language_analyzer(Language::Go, project.project().clone());
+    let facts = analyzer.structural_fact_providers()[0]
+        .structural_facts(&project.file("a.go"))
+        .unwrap();
+    for (kind, role, expected) in [
+        (
+            crate::structural::NormalizedKind::Return,
+            Role::Value,
+            vec!["a", "b"],
+        ),
+        (
+            crate::structural::NormalizedKind::Assignment,
+            Role::Left,
+            vec!["a", "b"],
+        ),
+    ] {
+        let id = facts
+            .nodes()
+            .iter()
+            .position(|node| node.kind == kind)
+            .unwrap() as u32;
+        let actual = facts
+            .role_targets(id, role)
+            .map(|target| target.span.text(source))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+    }
+    let source = "void f() { g(/*c*/); }";
+    let project = InlineTestProject::with_language(Language::Cpp)
+        .file("a.cpp", source)
+        .build();
+    let analyzer = language_analyzer(Language::Cpp, project.project().clone());
+    let facts = analyzer.structural_fact_providers()[0]
+        .structural_facts(&project.file("a.cpp"))
+        .unwrap();
+    let id = facts
+        .nodes()
+        .iter()
+        .position(|node| node.kind == crate::structural::NormalizedKind::Call)
+        .unwrap() as u32;
+    assert_eq!(facts.role_targets(id, Role::Arg).count(), 0);
+    let query=CodeQuery::from_json(&json!({"languages":["cpp"],"match":{"kind":"call","not":{"kind":"call","args":[{"text":{"regex":".+"}}]}}})).unwrap();
+    let answer = execute_code_query_with_access_mode(
+        analyzer.as_ref(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::ScanOnly,
+        true,
+    )
+    .unwrap();
+    assert_eq!(answer.result.results.len(), 1, "{:?}", answer.result);
+    assert_eq!(answer.result.completion(), CodeQueryCompletion::Complete);
+}
+
+#[test]
+#[hardwon("#21741: generic instantiation over a call result fabricated a receiver or callee")]
+fn group_a_r3_instantiation_stops_at_call_result() {
+    let source = "(factory()<T>)();";
+    let project = InlineTestProject::with_language(Language::TypeScript)
+        .file("a.ts", source)
+        .build();
+    let analyzer = language_analyzer(Language::TypeScript, project.project().clone());
+    for (pattern, expected) in [
+        (
+            json!({"kind":"call","text":{"regex":r"^\(factory\(\)<T>\)\(\)$"}}),
+            1,
+        ),
+        (
+            json!({"kind":"call","text":{"regex":r"^\(factory\(\)<T>\)\(\)$"},"callee":{"name":"factory"}}),
+            0,
+        ),
+        (
+            json!({"kind":"call","text":{"regex":r"^\(factory\(\)<T>\)\(\)$"},"receiver":{"name":"factory"}}),
+            0,
+        ),
+    ] {
+        let query =
+            CodeQuery::from_json(&json!({"languages":["typescript"],"match":pattern})).unwrap();
+        let answer = execute_code_query_with_access_mode(
+            analyzer.as_ref(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::ScanOnly,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            answer.result.completion(),
+            CodeQueryCompletion::Complete,
+            "{:?}",
+            answer.result
+        );
+        assert_eq!(answer.result.results.len(), expected, "{:?}", answer.result);
+    }
+}
+
+#[test]
+#[hardwon("#21741: comment extras and grammar wrappers hid structural roles")]
+fn group_a_r4_roles_and_complements() {
+    for (language, file, source, positive, total, expected) in [
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { <Vec<u8>>::new(); <Vec<u8> as Trait<u16>>::make::<u32>(); }",
+            json!({"kind":"call","type-arguments":[{"text":{"regex":"^u8$"}}]}),
+            "call",
+            2,
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "const x = value as const;",
+            json!({"kind":"cast","type":{"name":"const"}}),
+            "cast",
+            0,
+        ),
+        (
+            Language::JavaScript,
+            "a.js",
+            "const o = { constructor() {}, get constructor() { return 1; } }; class C { constructor() {} }",
+            json!({"kind":"constructor","name":"constructor","not":{"kind":"object_property"}}),
+            "constructor",
+            1,
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { (value.field)(); value.field(); }",
+            json!({"kind":"call","receiver":{"name":"value"}}),
+            "call",
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "sink((/*c*/ v)); (/*c*/ obj).m();",
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            "call",
+            1,
+        ),
+        (
+            Language::JavaScript,
+            "a.js",
+            "sink((/*c*/ v)); (/*c*/ obj).m();",
+            json!({"kind":"call","args":[{"name":"v"}]}),
+            "call",
+            1,
+        ),
+        (
+            Language::JavaScript,
+            "a.js",
+            "sink((/*c*/ v)); (/*c*/ obj).m();",
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            "call",
+            1,
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { sink((/*c*/ v)); (/*c*/ obj).m(); (value.field)(); value.field(); }",
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            "call",
+            1,
+        ),
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { sink((/*c*/ v)); (/*c*/ obj).m(); (value.field)(); value.field(); }",
+            json!({"kind":"call","args":[{"name":"v"}]}),
+            "call",
+            1,
+        ),
+        (
+            Language::JavaScript,
+            "a.js",
+            "const o = { constructor() {}, get constructor() { return 1; } }; class C { constructor() {} }",
+            json!({"kind":"object_property","key":{"name":"constructor"}}),
+            "object_property",
+            2,
+        ),
+        (
+            Language::Java,
+            "A.java",
+            "class A { void f() { here: ; while (true) { break; continue; } } }",
+            json!({"kind":"label","body":{"text":{"regex":";"}}}),
+            "label",
+            1,
+        ),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let analyzer = language_analyzer(language, project.project().clone());
+        let run = |pattern| {
+            let query = CodeQuery::from_json(
+                &json!({"languages":[language.config_label()],"match":pattern}),
+            )
+            .unwrap();
+            let result = execute_code_query_with_access_mode(
+                analyzer.as_ref(),
+                &query,
+                CodeQueryExecutionLimits::default(),
+                StructuralAccessMode::ScanOnly,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                result.result.completion(),
+                CodeQueryCompletion::Complete,
+                "{language:?}: {:?}",
+                result.result
+            );
+            result.result.results.len()
+        };
+        let all = run(json!({"kind":total}));
+        let hits = run(positive.clone());
+        assert_eq!(hits, expected, "{language:?} {positive}");
+        assert_eq!(
+            run(json!({"kind":total,"not":positive})),
+            all - hits,
+            "{language:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21741: Rust qualified callee paths lost inner generic arguments")]
+fn group_a_r4_qualified_call_type_arguments() {
+    use brokk_bifrost_core::analyzer::structural::kinds::Role;
+    let source = "fn f() { <Vec<u8>>::new(); <Vec<u8> as Trait<u16>>::make::<u32>(); }";
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file("a.rs", source)
+        .build();
+    let analyzer = language_analyzer(Language::Rust, project.project().clone());
+    let facts = analyzer.structural_fact_providers()[0]
+        .structural_facts(&project.file("a.rs"))
+        .unwrap();
+    let groups = facts
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.kind == crate::structural::NormalizedKind::Call)
+        .map(|(index, _)| {
+            facts
+                .role_targets(index as u32, Role::TypeArguments)
+                .map(|target| target.span.text(source).to_owned())
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(groups, [vec!["u8"], vec!["u8", "u16", "u32"]]);
+}
+
+#[test]
+#[hardwon("#21741: empty Java label bodies must not create jump bodies")]
+fn group_a_r4_java_unlabeled_jumps_have_no_body() {
+    use brokk_bifrost_core::analyzer::structural::kinds::{NormalizedKind, Role};
+    let project = InlineTestProject::with_language(Language::Java)
+        .file(
+            "A.java",
+            "class A { void f() { while (true) { break; continue; } } }",
+        )
+        .build();
+    let analyzer = language_analyzer(Language::Java, project.project().clone());
+    let facts = analyzer.structural_fact_providers()[0]
+        .structural_facts(&project.file("A.java"))
+        .unwrap();
+    let jumps = facts
+        .nodes()
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| matches!(node.kind, NormalizedKind::Break | NormalizedKind::Continue))
+        .collect::<Vec<_>>();
+    assert_eq!(jumps.len(), 2);
+    for (index, _) in jumps {
+        assert_eq!(facts.role_targets(index as u32, Role::Body).count(), 0);
+    }
+}
+
+#[test]
+#[hardwon("#21741: comment extras hid signed numeric argument roles")]
+fn group_a_r6_transparent_prefix_roles() {
+    for (language, file, source, positive, kind, expected) in [
+        (
+            Language::Rust,
+            "a.rs",
+            "fn f() { sink(- /*c*/ 3); }",
+            json!({"kind":"call","args":[{"kind":"numeric_literal"}]}),
+            "call",
+            1,
+        ),
+        (
+            Language::JavaScript,
+            "a.js",
+            "sink(-(/*c*/ 3));",
+            json!({"kind":"call","args":[{"kind":"numeric_literal"}]}),
+            "call",
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "a.ts",
+            "sink(-(/*c*/ 3));",
+            json!({"kind":"call","args":[{"kind":"numeric_literal"}]}),
+            "call",
+            1,
+        ),
+    ] {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let analyzer = language_analyzer(language, project.project().clone());
+        let run = |pattern| {
+            let query = CodeQuery::from_json(
+                &json!({"languages":[language.config_label()],"match":pattern}),
+            )
+            .unwrap();
+            let result = execute_code_query_with_access_mode(
+                analyzer.as_ref(),
+                &query,
+                CodeQueryExecutionLimits::default(),
+                StructuralAccessMode::ScanOnly,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                result.result.completion(),
+                CodeQueryCompletion::Complete,
+                "{source}: {:?}",
+                result.result
+            );
+            result.result.results.len()
+        };
+        let total = run(json!({"kind":kind}));
+        assert_eq!(run(positive.clone()), expected, "{source}");
+        assert_eq!(
+            run(json!({"kind":kind,"not":positive})),
+            total - expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn go_deferred_and_kotlin_opted_in() {
+    use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
+    assert!(
+        brokk_bifrost_go::structural::GO_STRUCTURAL_SPEC
+            .kind_role_capabilities()
+            .is_none()
+    );
+    assert!(
+        brokk_bifrost_jvm::kotlin::structural::KOTLIN_STRUCTURAL_SPEC
+            .kind_role_capabilities()
+            .is_some()
+    );
+}
+
+#[test]
+#[hardwon("#21741: comments inside Rust parenthesized field calls hid the callee name")]
+fn rust_commented_parenthesized_field_callee_survives_reload() {
+    for expression in [
+        "(/* comment */ value.field)()",
+        "((/* comment */ value.field))()",
+    ] {
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(".gitignore", ".bifrost/cache/\n")
+            .file("src/lib.rs", format!("fn f() {{ {expression}; }}"))
+            .with_git()
+            .build();
+        let project = fixture.project_dyn();
+        for round in 0..2 {
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                std::sync::Arc::clone(&project),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            for mode in [
+                StructuralAccessMode::ScanOnly,
+                StructuralAccessMode::IndexedRequired,
+            ] {
+                for (pattern, expected) in [
+                    (json!({"kind":"call","callee":{"name":"field"}}), 1),
+                    (
+                        json!({"kind":"call","not":{"kind":"call","callee":{"name":"field"}}}),
+                        0,
+                    ),
+                    (json!({"kind":"call","receiver":{"name":"value"}}), 0),
+                    (
+                        json!({"kind":"call","not":{"kind":"call","receiver":{"name":"value"}}}),
+                        1,
+                    ),
+                ] {
+                    let query =
+                        CodeQuery::from_json(&json!({"languages":["rust"],"match":pattern}))
+                            .unwrap();
+                    let result = execute_code_query_with_access_mode(
+                        workspace.analyzer(),
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        mode,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        result.result.completion(),
+                        CodeQueryCompletion::Complete,
+                        "{expression} round {round} {mode:?}: {:?}",
+                        result.result
+                    );
+                    assert_eq!(
+                        result.result.results.len(),
+                        expected,
+                        "{expression} round {round} {mode:?}: {:?}",
+                        result.result
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21741: expression wrappers hid receiver and object names under Total capabilities")]
+fn group_a_r10_wrapper_names_and_contracts_survive_reload() {
+    for (language, file, source, base, positive, hits, total) in [
+        (
+            Language::Python,
+            "src/a.py",
+            "(a, b).m()\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"b"}}),
+            0,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            r"f(**{'fl\x61g': x})",
+            json!({"kind":"call"}),
+            json!({"kind":"call","args":[{}]}),
+            1,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "f(**{'flag': x, **d})\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","args":[{}]}),
+            1,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "f(**d)\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","args":[{}]}),
+            1,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(obj as T).m();",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(<T>obj).m();",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(obj satisfies T).m();",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(obj!).m();",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(obj<T>).m();",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(obj as T).field;",
+            json!({"kind":"field_access"}),
+            json!({"kind":"field_access","object":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(a, b).m();",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"a"}}),
+            0,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(a, b).m();",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"b"}}),
+            0,
+            1,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "(factory()<T>)();",
+            json!({"kind":"call","text":{"regex":"^\\(factory\\(\\)<T>\\)\\(\\)$"}}),
+            json!({"kind":"call","text":{"regex":"^\\(factory\\(\\)<T>\\)\\(\\)$"},"callee":{"name":"factory"}}),
+            0,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "(obj).m()\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "((# c\n obj)).m()\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "(obj).field\n",
+            json!({"kind":"field_access"}),
+            json!({"kind":"field_access","object":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "(a, b).m()\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"a"}}),
+            0,
+            1,
+        ),
+        (
+            Language::Java,
+            "src/A.java",
+            "class A { void f() { (obj).m(); } }",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::Java,
+            "src/A.java",
+            "class A { void f() { ((/* c */ obj)).m(); } }",
+            json!({"kind":"call"}),
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::Java,
+            "src/A.java",
+            "class A { void f() { var x = (obj).field; } }",
+            json!({"kind":"field_access"}),
+            json!({"kind":"field_access","object":{"name":"obj"}}),
+            1,
+            1,
+        ),
+        (
+            Language::JavaScript,
+            "src/a.js",
+            "const o = { x: 1, [\"y\"]: 2, [k]: 3 };",
+            json!({"kind":"object_property"}),
+            json!({"kind":"object_property","key":{"name":"x"}}),
+            1,
+            3,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "const o = { x: 1, [\"y\"]: 2, [k]: 3 };",
+            json!({"kind":"object_property"}),
+            json!({"kind":"object_property","key":{"name":"x"}}),
+            1,
+            3,
+        ),
+        (
+            Language::JavaScript,
+            "src/a.js",
+            "const o = { x: 1, [\"y\"]: 2, [k]: 3 };",
+            json!({"kind":"computed_property"}),
+            json!({"kind":"computed_property"}),
+            2,
+            2,
+        ),
+        (
+            Language::TypeScript,
+            "src/a.ts",
+            "const o = { x: 1, [\"y\"]: 2, [k]: 3 };",
+            json!({"kind":"computed_property"}),
+            json!({"kind":"computed_property"}),
+            2,
+            2,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "f(**{'flag': x})\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","kwargs":{"flag":{"name":"x"}}}),
+            1,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            r"f(**{'fl\x61g': x})",
+            json!({"kind":"call"}),
+            json!({"kind":"call","kwargs":{"flag":{"name":"x"}}}),
+            0,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "f(**{'flag': x, **d})\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","kwargs":{"flag":{"name":"x"}}}),
+            0,
+            1,
+        ),
+        (
+            Language::Python,
+            "src/a.py",
+            "f(**d)\n",
+            json!({"kind":"call"}),
+            json!({"kind":"call","kwargs":{"flag":{"name":"x"}}}),
+            0,
+            1,
+        ),
+    ] {
+        let fixture = InlineTestProject::with_language(language)
+            .file(".gitignore", ".bifrost/cache/\n")
+            .file(file, source)
+            .with_git()
+            .build();
+        let project = fixture.project_dyn();
+        for round in 0..2 {
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                std::sync::Arc::clone(&project),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            for mode in [
+                StructuralAccessMode::ScanOnly,
+                StructuralAccessMode::IndexedRequired,
+            ] {
+                let mut negative = base.clone();
+                negative["not"] = positive.clone();
+                for (query_value, expected) in [
+                    (
+                        json!({"languages":[language.config_label()],"match":positive.clone()}),
+                        hits,
+                    ),
+                    (
+                        json!({"languages":[language.config_label()],"match":negative}),
+                        total - hits,
+                    ),
+                    (
+                        json!({"except":[{"languages":[language.config_label()],"match":base.clone()},{"languages":[language.config_label()],"match":positive.clone()}]}),
+                        total - hits,
+                    ),
+                ] {
+                    let query = CodeQuery::from_json(&query_value).unwrap();
+                    let answer = execute_code_query_with_access_mode(
+                        workspace.analyzer(),
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        mode,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        answer.result.completion(),
+                        CodeQueryCompletion::Complete,
+                        "{language:?} {source} {round} {mode:?} {query_value}: {:?}",
+                        answer.result
+                    );
+                    assert_eq!(
+                        answer.result.results.len(),
+                        expected,
+                        "{language:?} {source} {round} {mode:?} {query_value}: {:?}",
+                        answer.result
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21741: Kotlin transparent wrappers and comment extras hid structural role targets")]
+fn kotlin_pr2b_wrapper_roles_survive_reload() {
+    for (source, kind, positive, hits, total) in [
+        (
+            "val n = @A -1",
+            "assignment",
+            json!({"kind":"assignment","right":{"kind":"numeric_literal"}}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(@A() ({ 1 })) }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(@A work@ ({ 1 })) }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "val f = @A() ({ 1 })",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(@A() (object : Foo {})) }",
+            "class",
+            json!({"kind":"class","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(@A object : Foo {}) }",
+            "class",
+            json!({"kind":"class","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(@A() (fun(): Int = 1)) }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "val f = @A() (fun(): Int = 1)",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "val f = @A() (work@ { 1 } + 2)",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            0,
+            1,
+        ),
+        (
+            "val f = @A work@ ({ 1 })",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "val f = (@A { 1 })",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(block = @A work@ ({ 1 })) }",
+            "call",
+            json!({"kind":"call","kwargs":{"block":{"kind":"lambda"}}}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(@A { 1 }) }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use @A { 1 } }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { @A work@ ({ 1 }) }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+            1,
+        ),
+        (
+            "@A val f = { 1 }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            0,
+            1,
+        ),
+        (
+            "fun f() { @B use({ 1 }) }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"B"}]}),
+            0,
+            1,
+        ),
+        (
+            "val b = @A !flag",
+            "assignment",
+            json!({"kind":"assignment","right":{"name":"flag"}}),
+            0,
+            1,
+        ),
+        (
+            "val c = @A ++x",
+            "assignment",
+            json!({"kind":"assignment","right":{"name":"x"}}),
+            0,
+            1,
+        ),
+        (
+            "fun f() { use(/* c */ a, /* c */ k = /* c */ b) }",
+            "call",
+            json!({"kind":"call","callee":{"name":"use"},"kwargs":{"k":{"name":"b"}}}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(*args) }",
+            "call",
+            json!({"kind":"call","args":[{"name":"args"}]}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { use(items = *args) }",
+            "call",
+            json!({"kind":"call","kwargs":{"items":{"text":{"regex":"^\\*args$"}}}}),
+            1,
+            1,
+        ),
+        (
+            "fun f() { /* c */ a.b.c = /* c */ 1 }",
+            "assignment",
+            json!({"kind":"assignment","left":{"name":"c"}}),
+            1,
+            1,
+        ),
+        (
+            "import a.C as /* c */ Alias",
+            "import",
+            json!({"kind":"import","module":{"name":"Alias"}}),
+            1,
+            1,
+        ),
+        (
+            "@[A(1) B(k = 2)] class C",
+            "class",
+            json!({"kind":"class","decorators":[{"name":"A"},{"name":"B"}]}),
+            1,
+            1,
+        ),
+    ] {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::kotlin::language::LANGUAGE.into())
+            .unwrap();
+        assert!(
+            !parser.parse(source, None).unwrap().root_node().has_error(),
+            "{source}"
+        );
+        let fixture = InlineTestProject::with_language(Language::Kotlin)
+            .file(".gitignore", ".bifrost/cache/\n")
+            .file("src/A.kt", source)
+            .with_git()
+            .build();
+        let project = fixture.project_dyn();
+        for round in 0..2 {
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                std::sync::Arc::clone(&project),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            for mode in [
+                StructuralAccessMode::ScanOnly,
+                StructuralAccessMode::IndexedRequired,
+            ] {
+                for (query_value, expected) in [
+                    (
+                        json!({"languages":["kotlin"],"match":positive.clone()}),
+                        hits,
+                    ),
+                    (
+                        json!({"languages":["kotlin"],"match":{"kind":kind,"not":positive.clone()}}),
+                        total - hits,
+                    ),
+                    (
+                        json!({"except":[{"languages":["kotlin"],"match":{"kind":kind}},{"languages":["kotlin"],"match":positive.clone()}]}),
+                        total - hits,
+                    ),
+                ] {
+                    let query = CodeQuery::from_json(&query_value).unwrap();
+                    let answer = execute_code_query_with_access_mode(
+                        workspace.analyzer(),
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        mode,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        answer.result.completion(),
+                        CodeQueryCompletion::Complete,
+                        "{source} {round} {mode:?}: {:?}",
+                        answer.result
+                    );
+                    assert_eq!(
+                        answer.result.results.len(),
+                        expected,
+                        "{source} {round} {mode:?}: {:?}",
+                        answer.result
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21741: Kotlin dynamic calls borrowed inner callee names")]
+fn kotlin_pr2b_dynamic_callee_parity() {
+    for (source, patterns) in [
+        (
+            "fun f() { f!!() }",
+            vec![
+                (json!({"kind":"call","name":"f"}), 0),
+                (json!({"kind":"call","not":{"kind":"call","name":"f"}}), 1),
+            ],
+        ),
+        (
+            "fun f() { make()() }",
+            vec![
+                (json!({"kind":"call","name":"make"}), 1),
+                (
+                    json!({"kind":"call","not":{"kind":"call","name":"make"}}),
+                    1,
+                ),
+                (
+                    json!({"kind":"call","callee":{"kind":"call","name":"make"}}),
+                    1,
+                ),
+                (
+                    json!({"kind":"call","callee":{"kind":"identifier","name":"make"}}),
+                    1,
+                ),
+                (
+                    json!({"kind":"call","not":{"kind":"call","callee":{"kind":"call"}}}),
+                    1,
+                ),
+            ],
+        ),
+        (
+            "fun f() { val x = ({ 1 })() }",
+            vec![
+                (json!({"kind":"call","callee":{"kind":"lambda"}}), 1),
+                (
+                    json!({"kind":"call","not":{"kind":"call","callee":{"kind":"lambda"}}}),
+                    0,
+                ),
+            ],
+        ),
+        (
+            "fun f() { arr[0]() }",
+            vec![
+                (json!({"kind":"call","name":"arr"}), 0),
+                (json!({"kind":"call","callee":{"name":"arr"}}), 0),
+                (
+                    json!({"kind":"call","not":{"kind":"call","callee":{"name":"arr"}}}),
+                    1,
+                ),
+            ],
+        ),
+    ] {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::kotlin::language::LANGUAGE.into())
+            .unwrap();
+        assert!(
+            !parser.parse(source, None).unwrap().root_node().has_error(),
+            "{source}"
+        );
+        let fixture = InlineTestProject::with_language(Language::Kotlin)
+            .file(".gitignore", ".bifrost/cache/\n")
+            .file("src/A.kt", source)
+            .with_git()
+            .build();
+        let project = fixture.project_dyn();
+        for round in 0..2 {
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                std::sync::Arc::clone(&project),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            for mode in [
+                StructuralAccessMode::ScanOnly,
+                StructuralAccessMode::IndexedRequired,
+            ] {
+                for (pattern, expected) in &patterns {
+                    let query =
+                        CodeQuery::from_json(&json!({"languages":["kotlin"],"match":pattern}))
+                            .unwrap();
+                    let answer = execute_code_query_with_access_mode(
+                        workspace.analyzer(),
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        mode,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        answer.result.completion(),
+                        CodeQueryCompletion::Complete,
+                        "{source} {round} {mode:?}: {:?}",
+                        answer.result
+                    );
+                    assert_eq!(
+                        answer.result.results.len(),
+                        *expected,
+                        "{source} {round} {mode:?}: {:?}",
+                        answer.result
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21741: Kotlin declared kind-role capabilities need complete producers")]
+fn kotlin_pr2b_capability_pair_matrix() {
+    for (source, kind, positive, expected) in [
+        (
+            "fun f() { val x = (/* c */ foo)() }",
+            "call",
+            json!({"kind":"call","callee":{"name":"foo"}}),
+            1,
+        ),
+        (
+            "class C : Base(1)",
+            "call",
+            json!({"kind":"call","callee":{"name":"Base"}}),
+            1,
+        ),
+        (
+            "fun f() { a pair b }",
+            "call",
+            json!({"kind":"call","callee":{"name":"pair"},"receiver":{"name":"a"},"args":[{"name":"b"}]}),
+            1,
+        ),
+        (
+            "val x by /* c */ lazy { 1 }",
+            "assignment",
+            json!({"kind":"assignment","right":{"name":"lazy"}}),
+            1,
+        ),
+        (
+            "@file:Suppress(\"x\")\nclass C",
+            "decorator",
+            json!({"kind":"decorator","name":"Suppress","args":[{"kind":"string_literal"}]}),
+            1,
+        ),
+        (
+            "import a.B as Alias",
+            "import",
+            json!({"kind":"import","module":{"name":"a.B"}}),
+            1,
+        ),
+        (
+            "fun f() { foo<Int>(1) }",
+            "call",
+            json!({"kind":"call","callee":{"name":"foo"}}),
+            1,
+        ),
+        (
+            "fun f() { obj.m() }",
+            "call",
+            json!({"kind":"call","receiver":{"name":"obj"}}),
+            1,
+        ),
+        (
+            "fun f() { foo<Int>(1) }",
+            "call",
+            json!({"kind":"call","args":[{"kind":"numeric_literal"}]}),
+            1,
+        ),
+        (
+            "fun f() { foo(k = 1) }",
+            "call",
+            json!({"kind":"call","kwargs":{"k":{"kind":"numeric_literal"}}}),
+            1,
+        ),
+        (
+            "@A(1) class C",
+            "decorator",
+            json!({"kind":"decorator","name":"A","args":[{"kind":"numeric_literal"}]}),
+            1,
+        ),
+        (
+            "@A(k = 1) class C",
+            "decorator",
+            json!({"kind":"decorator","name":"A","kwargs":{"k":{"kind":"numeric_literal"}}}),
+            1,
+        ),
+        (
+            "val x = 1",
+            "assignment",
+            json!({"kind":"assignment","left":{"name":"x"}}),
+            1,
+        ),
+        (
+            "val x = 1",
+            "assignment",
+            json!({"kind":"assignment","right":{"kind":"numeric_literal"}}),
+            1,
+        ),
+        (
+            "fun f() { x += 1 }",
+            "assignment",
+            json!({"kind":"assignment","operator":{"name":"+="}}),
+            1,
+        ),
+        (
+            "@A val x = 1",
+            "declaration",
+            json!({"kind":"declaration","decorators":[{"name":"A"}]}),
+            1,
+        ),
+        (
+            "@A fun top() {}",
+            "function",
+            json!({"kind":"function","decorators":[{"name":"A"}]}),
+            1,
+        ),
+        (
+            "class C { @A fun method() {} }",
+            "method",
+            json!({"kind":"method","decorators":[{"name":"A"}]}),
+            1,
+        ),
+        (
+            "class C @A constructor() {}",
+            "constructor",
+            json!({"kind":"constructor","decorators":[{"name":"A"}]}),
+            1,
+        ),
+        (
+            "@A class C",
+            "class",
+            json!({"kind":"class","decorators":[{"name":"A"}]}),
+            1,
+        ),
+        (
+            "import a.B",
+            "import",
+            json!({"kind":"import","decorators":[{"name":"A"}]}),
+            0,
+        ),
+        (
+            "val f = @A { 1 }",
+            "lambda",
+            json!({"kind":"lambda","decorators":[{"name":"A"}]}),
+            1,
+        ),
+        (
+            "import a.B as Alias",
+            "import",
+            json!({"kind":"import","module":{"name":"Alias"}}),
+            1,
+        ),
+        (
+            "val x = obj.field",
+            "field_access",
+            json!({"kind":"field_access","object":{"name":"obj"}}),
+            1,
+        ),
+        (
+            "val x = obj.field",
+            "field_access",
+            json!({"kind":"field_access","field":{"name":"field"}}),
+            1,
+        ),
+    ] {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&brokk_bifrost_jvm::kotlin::language::LANGUAGE.into())
+            .unwrap();
+        assert!(
+            !parser.parse(source, None).unwrap().root_node().has_error(),
+            "{source}"
+        );
+        let fixture = InlineTestProject::with_language(Language::Kotlin)
+            .file(".gitignore", ".bifrost/cache/\n")
+            .file("src/A.kt", source)
+            .with_git()
+            .build();
+        let project = fixture.project_dyn();
+        for round in 0..2 {
+            let workspace = WorkspaceAnalyzer::build_persisted(
+                std::sync::Arc::clone(&project),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            for mode in [
+                StructuralAccessMode::ScanOnly,
+                StructuralAccessMode::IndexedRequired,
+            ] {
+                let run = |query_value| {
+                    let query = CodeQuery::from_json(&query_value).unwrap();
+                    let answer = execute_code_query_with_access_mode(
+                        workspace.analyzer(),
+                        &query,
+                        CodeQueryExecutionLimits::default(),
+                        mode,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        answer.result.completion(),
+                        CodeQueryCompletion::Complete,
+                        "{source} {round} {mode:?}: {:?}",
+                        answer.result
+                    );
+                    answer.result.results.len()
+                };
+                let base = json!({"languages":["kotlin"],"match":{"kind":kind}});
+                let select = json!({"languages":["kotlin"],"match":positive.clone()});
+                let total = run(base.clone());
+                assert_eq!(run(select.clone()), expected, "{source} {round} {mode:?}");
+                assert_eq!(
+                    run(
+                        json!({"languages":["kotlin"],"match":{"kind":kind,"not":positive.clone()}})
+                    ),
+                    total - expected,
+                    "{source} {round} {mode:?}"
+                );
+                assert_eq!(
+                    run(json!({"except":[base,select]})),
+                    total - expected,
+                    "{source} {round} {mode:?}"
+                );
+            }
         }
     }
 }

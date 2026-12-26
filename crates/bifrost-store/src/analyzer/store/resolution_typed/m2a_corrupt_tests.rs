@@ -108,7 +108,8 @@ fn assert_corrupt(
 #[hardwon(
     "#15587: a stored type transfer value transform outside its vocabulary panicked the reader"
 )]
-fn corrupt_type_transfer_value_transform_fails_closed() {
+#[hardwon("#16378: a stored reference without mutability cannot prove a shared borrow")]
+fn corrupt_type_transfer_fails_closed() {
     let fixture = qualifier_completion_gap_fixture();
     write_ignoring_checks(
         &fixture.0,
@@ -143,6 +144,20 @@ fn corrupt_type_transfer_value_transform_fails_closed() {
         "UPDATE resolution_type_transfers SET value_transform=0, kind=9999",
     );
     assert_corrupt("kind 9999", read(&fixture), "type transfer kind");
+    write_ignoring_checks(
+        &fixture.0,
+        "UPDATE resolution_type_transfers SET kind=0, indirection_delta=1, reference_indirection_delta=1, mutable_references=1",
+    );
+    assert_one_valid_row(read(&fixture));
+    write_ignoring_checks(
+        &fixture.0,
+        "UPDATE resolution_type_transfers SET mutable_references=NULL",
+    );
+    assert_corrupt(
+        "missing reference mutability",
+        read(&fixture),
+        "invalid type layers",
+    );
 }
 
 #[test]

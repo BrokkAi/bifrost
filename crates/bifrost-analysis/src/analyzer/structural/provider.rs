@@ -280,6 +280,19 @@ pub trait StructuralFactProvider: Send + Sync {
         )
     }
 
+    /// The least-path file of this provider's language that could hold a
+    /// declaration `query` selects although the rows lost it to error recovery
+    /// (#21856). `anchor` restricts the answer to one file. A provider that
+    /// cannot answer says so, and the caller reports nothing it cannot name.
+    fn malformed_name_witness(
+        &self,
+        _query: &crate::analyzer::name_coverage::MalformedNameQuery<'_>,
+        _anchor: Option<&ProjectFile>,
+        _cancellation: &CancellationToken,
+    ) -> crate::analyzer::name_coverage::MalformedNameOutcome {
+        crate::analyzer::name_coverage::MalformedNameOutcome::Unavailable
+    }
+
     /// Enclose several ranges in one file using a provider-owned index when
     /// available. `None` means that the provider does not implement the batch
     /// capability, so callers must preserve the single-range fallback.
@@ -1575,17 +1588,23 @@ impl StructuralFactProvider for TreeSitterAnalyzerCore {
                 .filter(|file| analyzer_languages.contains(&file.language()))
                 .collect();
             let pinned_source_size = self.pinned_source_size_reader();
-            let size_for =
-                |file: &ProjectFile| source_bytes(project, file, pinned_source_size(file));
+            let size_for = |file: &ProjectFile| {
+                let size = pinned_source_size(file);
+                if self.pins_source_against_live_disk() {
+                    size
+                } else {
+                    Some(source_bytes(project, file, size))
+                }
+            };
             let carried = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
             let workspace_source_bytes = analyzable
                 .par_iter()
                 .map(|file| carried.run(|| size_for(file)))
-                .sum();
+                .sum::<Option<u64>>()?;
             let source_bytes = files
                 .par_iter()
                 .map(|file| carried.run(|| size_for(file)))
-                .sum();
+                .sum::<Option<u64>>()?;
             Some(StructuralIndexCensus {
                 files: files.len() as u64,
                 source_bytes,
@@ -1853,6 +1872,15 @@ impl StructuralFactProvider for TreeSitterAnalyzerCore {
                 Some(facts.with_parse_identity(self.adapter().language(), variant))
             },
         )
+    }
+
+    fn malformed_name_witness(
+        &self,
+        query: &crate::analyzer::name_coverage::MalformedNameQuery<'_>,
+        anchor: Option<&ProjectFile>,
+        cancellation: &CancellationToken,
+    ) -> crate::analyzer::name_coverage::MalformedNameOutcome {
+        self.malformed_name_witness_of(query, anchor, cancellation)
     }
 
     fn structural_enclosing_code_units(
@@ -2229,6 +2257,12 @@ impl StructuralFactProvider for TreeSitterAnalyzerCore {
     }
 
     fn structural_file_read_key(&self, file: &ProjectFile) -> Option<crate::analyzer::ReadKey> {
+        if self.structural_live_oid_path_denied(file) {
+            self.record_query_incomplete(
+                crate::analyzer::QueryReadIncomplete::StructureUnavailable(file.clone()),
+            );
+            return None;
+        }
         Some(match self.resolve_live_oid_for_file(file) {
             Some(oid) => self.file_read_key(file, oid, self.selected_parse_variant(file)?),
             None => crate::analyzer::ReadKey::path_absent(
@@ -2342,6 +2376,19 @@ impl<A: LanguageAdapter> StructuralFactProvider for TreeSitterAnalyzer<A> {
     ) -> Option<Vec<Option<CodeUnit>>> {
         <TreeSitterAnalyzerCore as StructuralFactProvider>::structural_enclosing_code_units(
             &**self, file, ranges,
+        )
+    }
+    fn malformed_name_witness(
+        &self,
+        query: &crate::analyzer::name_coverage::MalformedNameQuery<'_>,
+        anchor: Option<&ProjectFile>,
+        cancellation: &CancellationToken,
+    ) -> crate::analyzer::name_coverage::MalformedNameOutcome {
+        <TreeSitterAnalyzerCore as StructuralFactProvider>::malformed_name_witness(
+            &**self,
+            query,
+            anchor,
+            cancellation,
         )
     }
     fn structural_facts_limited(

@@ -154,6 +154,8 @@ impl ProjectedNativeModelMember {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct ProjectedNativeModelMemberSelection {
+    /// The one receiver type, when no selected provider declares it.
+    pub undeclared_owner: Option<crate::resolution::ExternalOwnerIdentity>,
     pub outcome: Option<NativeInvocationOutcome>,
     pub identityless_shapes: Vec<NativeInvocationShape>,
     pub native_target_count: usize,
@@ -221,7 +223,9 @@ pub struct SelectedNativeReferenceUnits {
     #[doc(hidden)]
     pub named_argument: Option<SelectedNativeNamedArgument>,
     #[doc(hidden)]
-    pub predeclared_symbol: bool,
+    /// The runtime-provided declaration that the reference binds, by the name
+    /// its language's universe gives it.
+    pub predeclared_symbol: Option<&'static str>,
     #[doc(hidden)]
     pub callable_applicability_candidates: Vec<(SemanticId, CodeUnit)>,
     #[doc(hidden)]
@@ -550,6 +554,7 @@ pub fn project_native_model_member_selection(
     Some(Box::new(ProjectedNativeModelMemberSelection {
         outcome: None,
         identityless_shapes: Vec::new(),
+        undeclared_owner: selection.undeclared_owner.clone(),
         native_target_count: selection.native_target_count,
         candidates,
         complete: selection.completion == ResolutionCompletion::Complete,

@@ -1700,6 +1700,8 @@ fn file_graph_is_advertised_in_extended_and_searchtools_but_not_slopcop() {
 fn file_graph_unix_backslash_literal_in_whole_workspace_on_wire() {
     let workspace = InlineTestProject::with_language(Language::Python)
         .file("a\\b.py", "import left_target\n")
+        .file("a/b.py", "def healthy(): pass\n")
+        .file("a\\/b.py", "def refused(): pass\n")
         .file("left_target.py", "def left(): pass\n")
         .build();
     let mut session =
@@ -1707,19 +1709,81 @@ fn file_graph_unix_backslash_literal_in_whole_workspace_on_wire() {
     session.initialize(1, json!({}));
     let response = session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/call", "params":{"name":"file_graph", "arguments":{}}}));
     let result = &response["result"]["structuredContent"];
+    // #20816 refuses non-exact paths, keeping the healthy file visible.
     assert!(
-        result["files"]
+        !result["files"]
             .as_array()
             .unwrap()
             .contains(&json!("a\\b.py")),
         "{response}"
     );
     assert!(
-        result["edges"]
+        result["files"]
             .as_array()
             .unwrap()
-            .contains(&json!({"from":"a\\b.py", "to":"left_target.py"})),
+            .contains(&json!("left_target.py")),
         "{response}"
     );
+    assert!(
+        result["files"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("a/b.py")),
+        "{response}"
+    );
+    assert_eq!(result["complete"], false, "{response}");
+    session.finish();
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22430: multi-result flow selection must agree with its advertised MCP wire schema"
+)]
+fn flow_query_result_index_wire_schema_and_execution() {
+    let source = "package m\nfunc split(a int, b error) (int, error) { return a, b }\nfunc useVal(a int) {}\nfunc useErr(b error) {}\nfunc run(a int, b error) { val, err := split(a, b); useVal(val); useErr(err) }\n";
+    let workspace = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.com/m\n\ngo 1.22\n")
+        .file("main.go", source)
+        .build();
+    let mut session =
+        WireSession::rooted_with_toolset(LEGACY_REVISION, workspace.root(), "core|extended");
+    session.initialize(1, json!({}));
+    let list =
+        session.round_trip(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list", "params":{}}));
+    let descriptor = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "flow_query")
+        .expect("flow_query advertised");
+    for side in ["from", "to"] {
+        let result_index =
+            &descriptor["inputSchema"]["properties"][side]["items"]["properties"]["result_index"];
+        assert_eq!(result_index["type"], "integer", "{descriptor}");
+        assert_eq!(result_index["minimum"], 0, "{descriptor}");
+    }
+    // round_trip retries workspace_not_ready while recording every wire message.
+    let from = source.rfind("split(a, b)").unwrap();
+    for (id, index, destination, expected) in [
+        (3, Some(0), "useVal(val)", "reached"),
+        (4, Some(1), "useVal(val)", "not_reached"),
+        (5, Some(1), "useErr(err)", "reached"),
+        (6, None, "useVal(val)", "ambiguous_operands"),
+    ] {
+        let mut point = json!({"path":"main.go", "byte_offset":from, "role":"call"});
+        if let Some(index) = index {
+            point["result_index"] = json!(index);
+        }
+        let args = json!({"question":"value_flow", "from":[point], "to":[{"path":"main.go", "byte_offset":source.rfind(destination).unwrap(), "role":"argument", "argument_index":0}]});
+        let response = session.round_trip(json!({"jsonrpc":"2.0", "id":id, "method":"tools/call", "params":{"name":"flow_query", "arguments":args}}));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let content = &response["result"]["structuredContent"];
+        if index.is_none() {
+            assert_eq!(content["reason"]["kind"], expected, "{response}");
+            assert_eq!(content["reason"]["candidates"], 2, "{response}");
+        } else {
+            assert_eq!(content["results"][0]["answer"], expected, "{response}");
+        }
+    }
     session.finish();
 }

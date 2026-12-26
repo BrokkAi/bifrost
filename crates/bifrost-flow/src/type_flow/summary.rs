@@ -61,7 +61,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::ordering::{compare_summary_entries, return_kind_ordinal};
 use crate::value_flow::{
     BindingCoverage, CallSiteCoverage, ClosureCutDecider, DispatchStatus, DurableProcedureKey,
-    HydratedProcedureSurface, ValueFlowCarrierKey, ValueFlowCarrierSummaryIdentity,
+    HydratedProcedureSurface, PlanLiveness, ValueFlowCarrierKey, ValueFlowCarrierSummaryIdentity,
     ValueFlowEventKey, ValueFlowFact, ValueFlowInput, ValueFlowPlan, ValueFlowPlanError,
     ValueFlowProvider, ValueFlowSourceBehaviorIdentity, ValueFlowUncertainty,
     solve_value_flow_entry_with_reusable_summaries,
@@ -85,7 +85,9 @@ use super::plan::ProcedureDispatchReadContract;
 // must not be restored.
 // #17327 re-checks procedure entry for replaced sources in overlays; a cached
 // summary may have treated an unentered source as observed.
-const CLASS_SET_SUMMARY_SEMANTICS: &[u8] = b"bifrost-class-set-summary-semantics-v19";
+// #3163 drops dead local values during the solve, so a procedure's exit rows no
+// longer hold them. A row that does would replay facts a fresh solve lacks.
+const CLASS_SET_SUMMARY_SEMANTICS: &[u8] = b"bifrost-class-set-summary-semantics-v20";
 const CLASS_SET_SUMMARY_CONTEXT: &[u8] = b"bifrost-class-set-summary-context-v1";
 const CLASS_SET_SUMMARY_BEHAVIOR: &[u8] = b"bifrost-class-set-summary-behavior-v3";
 const CLASS_SET_SUMMARY_ATOM: &[u8] = b"bifrost-class-set-summary-atom-v1";
@@ -3566,6 +3568,7 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
         &mut self,
         root: &ProcedureHandle,
         provider: &Provider,
+        liveness: &PlanLiveness<'_>,
         semantic_budget: &mut SemanticBudget,
         request: &mut DataflowRequest<'_>,
     ) -> bool
@@ -3836,7 +3839,7 @@ impl<'plan> PreparedClassSetSummaries<'plan> {
                     entry_fact,
                     provider,
                     self,
-                    self.plan,
+                    liveness,
                     semantic_budget,
                     request,
                 ) {
@@ -6627,16 +6630,19 @@ pub(super) fn class_set_local_structure_digest(
 
 #[cfg(test)]
 mod tests {
+    use super::super::refinement_sources::DefinitionSources;
     use super::*;
     use crate::analyzer::semantic::{
         AdapterSemanticsVersion, AllocationSite, CandidateCoverage, ClassIdentity, ClassSeed,
         DispatchHints, IcfgProvider, MemberAccessQuery, MemberLookup, OracleCallContext,
-        ProcedureHandle, SemanticBudget, SemanticCallSite, SemanticCapability, SemanticRequest,
-        SemanticValue, SemanticValueKind, SemanticWork, TypeFlowAdapter, UnknownReason,
-        WorkspaceIcfgProvider, type_flow_adapter,
+        ProcedureHandle, ProgramPointHandle, SemanticBudget, SemanticCallSite, SemanticCapability,
+        SemanticRequest, SemanticValue, SemanticValueKind, SemanticWork, TypeFlowAdapter,
+        UnknownReason, WorkspaceIcfgProvider, type_flow_adapter,
     };
     use crate::analyzer::{AnalyzerConfig, Language, WorkspaceAnalyzer};
-    use crate::dataflow::{SolverBudget, SolverWork, WitnessRetentionLimits};
+    use crate::dataflow::{
+        SolverBudget, SolverWork, WitnessReconstructionLimits, WitnessRetentionLimits,
+    };
     use crate::inline_project::{BuiltInlineTestProject, InlineTestProject};
     use crate::type_flow::{
         ClassSetStatus, FeedbackLimits, TypeFlowRootPersistenceRejection,
@@ -6644,8 +6650,9 @@ mod tests {
     };
     use crate::value_flow::{
         ClosureLimits, ValueFlowCache, ValueFlowPortKey, ValueFlowProvider, ValueFlowSummaryResult,
-        WorkspaceValueFlowProvider, solve_value_flow_with_reusable_summaries,
-        solve_value_flow_with_summaries,
+        WorkspaceValueFlowProvider, solve_live_value_flow,
+        solve_value_flow_with_reusable_summaries, solve_value_flow_with_summaries,
+        solve_value_flow_with_witnesses,
     };
     use brokk_bifrost_test_macros::hardwon;
 
@@ -8809,7 +8816,7 @@ mod tests {
             &procedures["root"],
             &provider,
             &mut prepared,
-            plan.value_flow(),
+            &plan.liveness(&cancellation),
             WitnessRetentionLimits::disabled(),
             &mut semantic_budget,
             &mut DataflowRequest::new(&mut solver_budget, &cancellation),
@@ -8849,7 +8856,7 @@ mod tests {
             &procedures["root"],
             &provider,
             &mut prepared,
-            plan.value_flow(),
+            &plan.liveness(&cancellation),
             WitnessRetentionLimits::disabled(),
             &mut SemanticBudget::default(),
             &mut DataflowRequest::new(&mut solver_budget, &cancellation),
@@ -8963,7 +8970,7 @@ mod tests {
             &procedures["root"],
             &provider,
             &mut prepared,
-            plan.value_flow(),
+            &plan.liveness(&cancellation),
             WitnessRetentionLimits::disabled(),
             &mut SemanticBudget::default(),
             &mut DataflowRequest::new(&mut solver_budget, &cancellation),
@@ -9936,6 +9943,7 @@ mod tests {
             prepared.stabilize_demanded_closure(
                 &procedures["root"],
                 &WorkspaceIcfgProvider::new(&workspace),
+                &plan.liveness(&cancellation),
                 &mut semantic_budget,
                 &mut DataflowRequest::new(&mut solver_budget, &cancellation),
             )
@@ -10036,6 +10044,7 @@ mod tests {
             !limited.stabilize_demanded_closure(
                 &procedures["root"],
                 &provider,
+                &plan.liveness(&cancellation),
                 &mut limited_semantic_budget,
                 &mut limited_request,
             ),
@@ -10067,6 +10076,7 @@ mod tests {
         assert!(prepared.stabilize_demanded_closure(
             &procedures["root"],
             &provider,
+            &plan.liveness(&cancellation),
             &mut semantic_budget,
             &mut request,
         ));
@@ -11565,7 +11575,7 @@ mod tests {
             &second_procedures["root"],
             &provider,
             &mut first_summaries,
-            first_plan.value_flow(),
+            &first_plan.liveness(&cancellation),
             WitnessRetentionLimits::disabled(),
             &mut semantic_budget,
             &mut DataflowRequest::new(&mut solver_budget, &cancellation),
@@ -11614,7 +11624,7 @@ mod tests {
                 &second_procedures["root"],
                 &provider,
                 &mut next_summaries,
-                next_plan.value_flow(),
+                &next_plan.liveness(&cancellation),
                 WitnessRetentionLimits::disabled(),
                 &mut semantic_budget,
                 &mut DataflowRequest::new(&mut solver_budget, &cancellation),
@@ -12422,6 +12432,438 @@ mod tests {
         (plan, result)
     }
 
+    type FactRow = (
+        ProcedureHandle,
+        ValueFlowFact,
+        ProgramPointHandle,
+        ValueFlowFact,
+        PathQualityFrontier,
+    );
+
+    #[test]
+    fn pruned_python_loop_and_field_solve_only_loses_dead_locals() {
+        assert_only_dead_locals_are_pruned(
+            Language::Python,
+            "app.py",
+            concat!(
+                "class A:\n",
+                "    def go(self, other=None):\n",
+                "        self.slot = other\n",
+                "        return self\n",
+                "def start(items):\n",
+                "    current = A()\n",
+                "    for item in items:\n",
+                "        previous = current\n",
+                "        current = B()\n",
+                "        previous.go()\n",
+                "    if isinstance(current, A):\n",
+                "        current.go(items)\n",
+                "    current.fill()\n",
+                "    return current.kept\n",
+                "class B:\n",
+                "    def __init__(self):\n",
+                "        self.slot = None\n",
+                "        self.kept = A()\n",
+                "    def fill(self):\n",
+                "        self.slot = A()\n",
+                "        self.kept = self.slot\n",
+                "        self.kept.absent\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn pruned_python_exception_and_closure_solve_only_loses_dead_locals() {
+        assert_only_dead_locals_are_pruned(
+            Language::Python,
+            "app.py",
+            concat!(
+                "class A:\n",
+                "    def go(self, other=None):\n",
+                "        self.slot = other\n",
+                "        return self\n",
+                "def identity(value, spare=None):\n",
+                "    unused = value\n",
+                "    return value\n",
+                "def start(flag):\n",
+                "    held = None\n",
+                "    if flag:\n",
+                "        held = A()\n",
+                "    try:\n",
+                "        temporary = identity(held)\n",
+                "        if temporary is not None:\n",
+                "            raise ValueError(temporary)\n",
+                "    except ValueError as error:\n",
+                "        error.absent\n",
+                "    finally:\n",
+                "        held.missing\n",
+                "    def inner():\n",
+                "        return held.go()\n",
+                "    return inner()\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn pruned_python_await_and_generator_solve_only_loses_dead_locals() {
+        assert_only_dead_locals_are_pruned(
+            Language::Python,
+            "app.py",
+            concat!(
+                "class A:\n",
+                "    def go(self, other=None):\n",
+                "        self.slot = other\n",
+                "        return self\n",
+                "async def later(value):\n",
+                "    return value\n",
+                "def gives():\n",
+                "    given = yield A()\n",
+                "    given.go()\n",
+                "async def start(manager):\n",
+                "    first = await later(A())\n",
+                "    second = [first, *manager.items(), {'k': first}]\n",
+                "    with manager as managed:\n",
+                "        managed.go(first)\n",
+                "    for given in gives():\n",
+                "        given.absent\n",
+                "    return (first.missing for _ in second)\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn pruned_typescript_solve_only_loses_dead_locals() {
+        assert_only_dead_locals_are_pruned(
+            Language::TypeScript,
+            "app.ts",
+            concat!(
+                "class A { run(next?: A): A { return this; } }\n",
+                "class B { held: A = new A(); fill() { this.held = new A(); return this.held.run(); } }\n",
+                "function identity(value: any) { const unused = value; return value; }\n",
+                "async function later(value: any) { return value; }\n",
+                "async function start(flag: boolean) {\n",
+                "  let target: any = new A();\n",
+                "  for (let i = 0; i < 3; i++) { const old = target; target = new B(); old.run(); }\n",
+                "  try { if (flag) { throw identity(target); } target.fill(); }\n",
+                "  catch (error) { error.missing(); } finally { target.absent(); }\n",
+                "  const inner = () => target.fill();\n",
+                "  const resolved = await later(new A());\n",
+                "  resolved.run(identity(resolved));\n",
+                "  if (target instanceof A) { target.run(); }\n",
+                "  return inner();\n",
+                "}\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn pruned_ruby_solve_only_loses_dead_locals() {
+        assert_only_dead_locals_are_pruned(
+            Language::Ruby,
+            "app.rb",
+            concat!(
+                "class A\n  def go(other = nil)\n    self\n  end\nend\n",
+                "class B\n  def fill\n    @slot = A.new\n    @slot.go\n  end\nend\n",
+                "def identity(value)\n  unused = value\n  value\nend\n",
+                "def start(flag)\n",
+                "  target = A.new\n",
+                "  while flag\n    old = target\n    target = B.new\n    old.go\n  end\n",
+                "  begin\n    identity(target).fill\n  rescue StandardError => error\n",
+                "    error.missing\n  ensure\n    target.absent\n  end\n",
+                "  [target].each { |item| item.fill }\n",
+                "  target\nend\n",
+            ),
+        );
+    }
+
+    #[test]
+    fn pruned_php_solve_only_loses_dead_locals() {
+        assert_only_dead_locals_are_pruned(
+            Language::Php,
+            "app.php",
+            concat!(
+                "<?php\n",
+                "class A { function go($other = null) { return $this; } }\n",
+                "class B { public $slot; function fill() { $this->slot = new A(); return $this->slot->go(); } }\n",
+                "function identity($value) { $unused = $value; return $value; }\n",
+                "function start($flag) {\n",
+                "  $target = new A();\n",
+                "  while ($flag) { $old = $target; $target = new B(); $old->go(); }\n",
+                "  try { identity($target)->fill(); } catch (Exception $error) { $error->missing(); }\n",
+                "  finally { $target->absent(); }\n",
+                "  if ($target instanceof B) { $target->fill(); }\n",
+                "  return $target;\n",
+                "}\n",
+            ),
+        );
+    }
+
+    /// Compare the dense solve of `start` with the solve that prunes it.
+    ///
+    /// The pruned rows are the dense rows minus the dead locals, with the same
+    /// path qualities. Meetings, published exits, coverage, refinement evidence
+    /// and witnesses therefore agree. The plan is compared again after refining
+    /// it, because refined edge kills change which facts reach a point.
+    fn assert_only_dead_locals_are_pruned(language: Language, file: &str, source: &str) {
+        let project = InlineTestProject::with_language(language)
+            .file(file, source)
+            .build();
+        let adapter = type_flow_adapter(language).expect("the language has type flow");
+        let (_project, workspace, field_slots, procedures) =
+            runtime_fixture_from_project_with_adapter(project, adapter, file);
+        let root = &procedures["start"];
+        let cancellation = CancellationToken::default();
+        let provider = WorkspaceValueFlowProvider::new(&workspace, ValueFlowCache::default());
+        let mut semantic_budget = SemanticBudget::default();
+        let mut plan = TypeFlowPlan::build(
+            &workspace,
+            adapter,
+            &field_slots,
+            root,
+            &provider,
+            ClosureLimits { max_procedures: 32 },
+            &mut semantic_budget,
+            &cancellation,
+            &mut Default::default(),
+        )
+        .expect("the differential plan builds");
+        let mut dropped = 0;
+        let mut meetings = 0;
+        for _round in 0..2 {
+            let liveness = plan.liveness(&cancellation);
+            let retention = WitnessRetentionLimits::new(1).expect("one witness is a valid limit");
+            let mut dense_budget = SolverBudget::default();
+            let dense = solve_value_flow_with_witnesses(
+                root,
+                &workspace.icfg_provider(),
+                plan.value_flow(),
+                retention,
+                &mut SemanticBudget::default(),
+                &mut DataflowRequest::new(&mut dense_budget, &cancellation),
+            )
+            .expect("the dense solve completes");
+            let mut pruned_budget = SolverBudget::default();
+            let pruned = solve_live_value_flow(
+                root,
+                &workspace.icfg_provider(),
+                &liveness,
+                retention,
+                &mut SemanticBudget::default(),
+                &mut DataflowRequest::new(&mut pruned_budget, &cancellation),
+            )
+            .expect("the pruned solve completes");
+
+            let rows = |solved: &ValueFlowSummaryResult| -> HashSet<FactRow> {
+                let result = solved.result();
+                let fact = |id| *result.fact(id).expect("a retained fact is interned");
+                result
+                    .reached()
+                    .iter()
+                    .map(|row| {
+                        (
+                            row.entry().procedure().clone(),
+                            fact(row.entry().entry_fact()),
+                            row.point().clone(),
+                            fact(row.fact()),
+                            row.path_qualities(),
+                        )
+                    })
+                    .collect()
+            };
+            let dense_rows = rows(&dense);
+            let pruned_rows = rows(&pruned);
+            let live_rows = dense_rows
+                .iter()
+                .filter(|(_, _, point, fact, _)| liveness.keeps(point, *fact))
+                .cloned()
+                .collect::<HashSet<_>>();
+            assert_eq!(
+                pruned_rows, live_rows,
+                "pruning changes nothing but the presence of dead locals"
+            );
+            dropped += dense_rows.len() - pruned_rows.len();
+
+            // Whether liveness was available must not show in what a reusable
+            // summary publishes: the rows at a procedure's exits.
+            let mut fallback_budget = SolverBudget::default();
+            let fallback = solve_live_value_flow(
+                root,
+                &workspace.icfg_provider(),
+                &plan.liveness(&cancellation).without_tables(),
+                WitnessRetentionLimits::disabled(),
+                &mut SemanticBudget::default(),
+                &mut DataflowRequest::new(&mut fallback_budget, &cancellation),
+            )
+            .expect("the solve without liveness completes");
+            let fallback_rows = rows(&fallback);
+            assert!(fallback_rows.len() > pruned_rows.len());
+            let exits = |rows: &HashSet<FactRow>| {
+                rows.iter()
+                    .filter(|(procedure, _, point, _, _)| {
+                        let semantics = procedure.semantics();
+                        point.id() == semantics.normal_exit_point()
+                            || point.id() == semantics.exceptional_exit_point()
+                    })
+                    .cloned()
+                    .collect::<HashSet<_>>()
+            };
+            assert_eq!(exits(&fallback_rows), exits(&pruned_rows));
+
+            let points = |rows: &HashSet<FactRow>| {
+                rows.iter()
+                    .map(|(procedure, _, point, _, _)| (procedure.clone(), point.clone()))
+                    .collect::<HashSet<_>>()
+            };
+            assert_eq!(points(&dense_rows), points(&pruned_rows));
+            assert_eq!(dense.discovery_status(), pruned.discovery_status());
+            assert_eq!(
+                format!(
+                    "{:?}",
+                    plan.value_flow()
+                        .remaining_incomplete_causes(dense.result())
+                ),
+                format!(
+                    "{:?}",
+                    plan.value_flow()
+                        .remaining_incomplete_causes(pruned.result())
+                ),
+            );
+
+            let witnesses = |solved: &ValueFlowSummaryResult| {
+                let result = solved.result();
+                solved
+                    .meetings()
+                    .iter()
+                    .flat_map(|meeting| {
+                        meeting.path_qualities().iter().map(move |quality| {
+                            let witness = solved
+                                .source_witness_for_meeting(
+                                    meeting,
+                                    quality,
+                                    WitnessReconstructionLimits::default(),
+                                )
+                                .expect("a retained meeting has a witness");
+                            let steps = witness
+                                .steps()
+                                .iter()
+                                .map(|step| {
+                                    (
+                                        step.kind(),
+                                        step.source().clone(),
+                                        step.target().cloned(),
+                                        *result.fact(step.input_fact()).expect("a step fact"),
+                                        *result.fact(step.output_fact()).expect("a step fact"),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            (
+                                (
+                                    *result
+                                        .fact(result.reached()[meeting.reached_index()].fact())
+                                        .expect("a meeting fact"),
+                                    *result
+                                        .fact(meeting.entry().entry_fact())
+                                        .expect("an entry fact"),
+                                    quality,
+                                ),
+                                (steps, witness.truncation_cause()),
+                            )
+                        })
+                    })
+                    .collect::<HashMap<_, _>>()
+            };
+            assert_eq!(witnesses(&dense), witnesses(&pruned));
+            meetings += pruned.meetings().len();
+
+            let evidence = |solved: &ValueFlowSummaryResult| {
+                let mut budget = SemanticBudget::default();
+                DefinitionSources::new(solved, plan.evidence_reads(), &mut budget, &cancellation)
+                    .expect("evidence fits its budget")
+            };
+            let (dense_evidence, pruned_evidence) = (evidence(&dense), evidence(&pruned));
+            for read in plan.evidence_reads() {
+                let observe = |evidence: &DefinitionSources| {
+                    evidence
+                        .observe(
+                            plan.value_flow(),
+                            &read,
+                            &mut SemanticBudget::default(),
+                            &cancellation,
+                        )
+                        .expect("evidence fits its budget")
+                };
+                assert_eq!(
+                    observe(&dense_evidence),
+                    observe(&pruned_evidence),
+                    "{read:?}"
+                );
+            }
+            drop(liveness);
+            plan.refine_sources(
+                &workspace,
+                adapter,
+                &field_slots,
+                &pruned_evidence,
+                &mut SemanticBudget::default(),
+                &cancellation,
+            )
+            .expect("the differential plan refines");
+        }
+        assert!(dropped > 0, "the fixture has dead locals");
+        assert!(meetings > 0, "the fixture reaches sinks");
+    }
+
+    /// A caller this summary does not know reuses its exits, so they cannot
+    /// depend on which root solved the callee.
+    #[test]
+    fn callee_exits_do_not_depend_on_the_root_that_solved_them() {
+        let (_project, workspace, field_slots, procedures) = runtime_fixture(concat!(
+            "class A:\n    def go(self):\n        return self\n",
+            "def leaf(value):\n",
+            "    spare = A()\n",
+            "    kept = A()\n",
+            "    try:\n",
+            "        value.go(spare)\n",
+            "    except ValueError as error:\n",
+            "        return error\n",
+            "    kept.go()\n",
+            "    return kept\n",
+            "def direct():\n    leaf(A()).missing\n",
+            "def guarded(flag):\n",
+            "    passed = None\n",
+            "    if flag:\n",
+            "        passed = A()\n",
+            "    if passed is not None:\n",
+            "        leaf(passed).missing\n",
+        ));
+        let summaries = ["direct", "guarded"].map(|root| {
+            let state = TypeFlowSummaryState::new(&workspace);
+            solve_runtime_root(
+                &workspace,
+                &field_slots,
+                &procedures[root],
+                state.clone(),
+                ValueFlowCache::default(),
+            );
+            let mut leaves = state
+                .class_set
+                .runtime_snapshot()
+                .into_iter()
+                .filter(|summary| summary_name(summary) == "leaf")
+                .map(|summary| {
+                    (
+                        class_set_lookup_fingerprint(&summary.key),
+                        summary.exits.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            leaves.sort_unstable_by_key(|(key, _)| *key);
+            leaves
+        });
+        assert!(!summaries[0].is_empty(), "the callee publishes a summary");
+        assert_eq!(summaries[0], summaries[1]);
+    }
+
     fn entry_name(entry: &SummaryEntry) -> &str {
         entry
             .procedure()
@@ -12701,7 +13143,7 @@ mod tests {
             entry_fact,
             &provider,
             &mut prepared,
-            plan.value_flow(),
+            &plan.liveness(&cancellation),
             &mut semantic_budget,
             &mut request,
         )

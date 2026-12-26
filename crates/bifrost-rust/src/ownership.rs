@@ -175,6 +175,10 @@ struct NominalDeclaration {
     evidence: TraitEvidence,
     drop_impl_method: Option<RustSyntaxRange>,
     drop_impl_ambiguous: bool,
+    /// Parser recovery left this declaration, or a trait impl that may be for
+    /// it, in an `ERROR` node that can have swallowed the enclosing module.
+    /// The module path and trait evidence are then no proof.
+    recovered: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -183,6 +187,8 @@ struct ImportBinding {
     local_name: String,
     target_path: Vec<String>,
     wildcard: bool,
+    /// The enclosing module may be lost, as for a recovered declaration.
+    recovered: bool,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -381,7 +387,9 @@ impl RustOwnershipFacts {
                 .saturating_add(allocation_size(shadowed.name.capacity()));
         }
         for module in &self.lexical_modules {
-            bytes = bytes.saturating_add(allocation_size(module.name.capacity()));
+            bytes = bytes.saturating_add(allocation_size(
+                module.name.as_ref().map_or(0, String::capacity),
+            ));
         }
         bytes
     }
@@ -513,6 +521,7 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
     {
         let mut declarations = Vec::new();
         let mut pending_impls = Vec::new();
+        let mut recovered_trait_impl = false;
         let mut imports = Vec::new();
         let mut shadowed_names = HashSet::new();
         let mut module_context_by_node = HashMap::new();
@@ -523,6 +532,7 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             module_context: None,
             under_macro: false,
             under_attribute: false,
+            recovered: false,
         }];
 
         while let Some(frame) = stack.pop() {
@@ -530,65 +540,70 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             let mut node = frame.node;
             while let Some(payload) = attribute_payload(node) {
                 module_context_by_node.insert(node.id(), frame.module_context);
+                let attributes = node.child_by_field_name("attributes");
                 for child in named_children(node).into_iter().rev() {
                     charge(1)?;
                     if child != payload {
                         // Attributes on a module belong to its enclosing module.
                         // They never enter the declaration/import collection below.
+                        // Other siblings are comments or recovered source (#22648).
                         stack.push(ScanFrame {
                             node: child,
                             module_path: frame.module_path.clone(),
                             module_context: frame.module_context,
                             under_macro: frame.under_macro,
-                            under_attribute: true,
+                            under_attribute: Some(child) == attributes,
+                            recovered: frame.recovered,
                         });
                     }
                 }
                 node = payload;
             }
-            if frame.under_attribute {
-                assert!(
-                    !matches!(
-                        node.kind(),
-                        "use_declaration"
-                            | "impl_item"
-                            | "mod_item"
-                            | "struct_item"
-                            | "enum_item"
-                            | "union_item"
-                            | "type_item"
-                            | "trait_item"
-                            | "function_item"
-                            | "const_item"
-                            | "static_item"
-                            | "foreign_mod_item"
-                    ),
-                    "attribute syntax cannot contribute declarations, imports, or impls"
-                );
-            }
+            let recovered = frame.recovered || node.is_error();
+            // An attribute value is an expression, so it can hold items, but
+            // they declare nothing outside it. Inline attributes on members,
+            // parameters, variants and patterns, and inner attributes, are not
+            // wrapped in an attribute wrapper, so recognize their containers
+            // directly. Source that recovery put inside the attribute may be
+            // the file's own items and is still scanned.
+            let under_attribute = (frame.under_attribute
+                || matches!(
+                    node.kind(),
+                    "attributes" | "attribute_item" | "attribute" | "inner_attribute_item"
+                ))
+                && !recovered;
             module_context_by_node.insert(frame.node.id(), frame.module_context);
             module_context_by_node.insert(node.id(), frame.module_context);
             let macro_context =
                 frame.under_macro || matches!(node.kind(), "macro_invocation" | "macro_definition");
 
-            if node.kind() == "use_declaration" && !macro_context && !frame.under_attribute {
+            if node.kind() == "use_declaration" && !macro_context && !under_attribute {
                 collect_imports(
                     node,
                     source,
                     &frame.module_path,
+                    recovered,
                     &mut imports,
                     &mut shadowed_names,
                     &mut charge,
                 )?;
             }
 
-            if !macro_context && !frame.under_attribute {
-                if let Some(declaration) =
-                    nominal_declaration(node, source, &frame.module_path, &mut shadowed_names)
-                {
+            if !macro_context && !under_attribute {
+                if let Some(declaration) = nominal_declaration(
+                    node,
+                    source,
+                    &frame.module_path,
+                    recovered,
+                    &mut shadowed_names,
+                ) {
                     declarations.push(declaration);
                 }
-                if node.kind() == "impl_item" {
+                if node.kind() == "impl_item" && recovered {
+                    // Without its module, neither the trait nor the target can
+                    // be resolved, and either may be an import alias.
+                    recovered_trait_impl |= node.child_by_field_name("trait").is_some();
+                } else if node.kind() == "impl_item" {
                     pending_impls.push(PendingImpl {
                         module_path: frame.module_path.clone(),
                         node,
@@ -616,7 +631,14 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
                 child_module_context = Some(lexical_modules.len());
                 lexical_modules.push(LexicalModuleContext {
                     parent: frame.module_context,
-                    name,
+                    name: Some(name),
+                });
+            }
+            if node.is_error() {
+                child_module_context = Some(lexical_modules.len());
+                lexical_modules.push(LexicalModuleContext {
+                    parent: frame.module_context,
+                    name: None,
                 });
             }
 
@@ -624,19 +646,20 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             for child in children.into_iter().rev() {
                 stack.push(ScanFrame {
                     node: child,
-                    module_path: if node.kind() == "mod_item" {
-                        child_module_path.clone()
-                    } else {
-                        frame.module_path.clone()
-                    },
-                    module_context: if node.kind() == "mod_item" {
-                        child_module_context
-                    } else {
-                        frame.module_context
-                    },
+                    module_path: child_module_path.clone(),
+                    module_context: child_module_context,
                     under_macro: macro_context,
-                    under_attribute: frame.under_attribute,
+                    under_attribute,
+                    recovered,
                 });
+            }
+        }
+
+        if recovered_trait_impl {
+            // It may give any declaration here Copy or Drop behavior.
+            for declaration in &mut declarations {
+                charge(1)?;
+                declaration.recovered = true;
             }
         }
 
@@ -1324,13 +1347,16 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
         if !module_scope {
             return Ok(None);
         }
-        let module_path = self.lexical_module_path_charged(type_node, charge)?;
+        let Some(module_path) = self.lexical_module_path_charged(type_node, charge)? else {
+            return Ok(None);
+        };
         let Some(candidates) =
             self.resolve_nominal_candidates_charged(&module_path, &path, charge)?
         else {
             return Ok(None);
         };
         if candidates.len() != 1
+            || self.declarations[candidates[0]].recovered
             || self.declarations[candidates[0]].identity.source_start != item.start_byte()
         {
             return Ok(None);
@@ -1588,7 +1614,9 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
                 {
                     return Ok(StandardPathProof::NotProven);
                 }
-                let module_path = self.lexical_module_path(declaration);
+                let Some(module_path) = self.lexical_module_path(declaration) else {
+                    return Ok(StandardPathProof::NotProven);
+                };
                 charge(module_path.len())?;
                 let mut target = resolve_standard_import_path(&module_path, &path);
                 for name in names.into_iter().skip(1) {
@@ -1635,16 +1663,18 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
         )
     }
 
-    fn lexical_module_path(&self, node: Node<'tree>) -> Vec<String> {
+    fn lexical_module_path(&self, node: Node<'tree>) -> Option<Vec<String>> {
         self.lexical_module_path_charged(node, &mut |_| Ok::<_, std::convert::Infallible>(()))
             .expect("infallible module path walk")
     }
 
+    /// The module path that encloses `node`, or `None` when parser recovery
+    /// lost it.
     fn lexical_module_path_charged<F, E>(
         &self,
         node: Node<'tree>,
         charge: &mut F,
-    ) -> Result<Vec<String>, E>
+    ) -> Result<Option<Vec<String>>, E>
     where
         F: FnMut(usize) -> Result<(), E>,
     {
@@ -1662,12 +1692,15 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
                 .lexical_modules
                 .get(context_id)
                 .expect("module context id is recorded during the ownership scan");
-            reversed.push(module.name.clone());
+            let Some(name) = &module.name else {
+                return Ok(None);
+            };
+            reversed.push(name.clone());
             context = module.parent;
         }
         reversed.reverse();
         charge(reversed.len())?;
-        Ok(reversed)
+        Ok(Some(reversed))
     }
 
     /// Classify a literal transfer only when its AST category agrees with an
@@ -2084,11 +2117,16 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
             .iter()
             .map(|segment| rust_node_text(*segment, self.source).to_string())
             .collect::<Vec<_>>();
-        let module_path = self.lexical_module_path(type_node);
+        let module_path = self
+            .lexical_module_path(type_node)
+            .ok_or(RustOwnershipIncomplete::AmbiguousIdentity)?;
         let candidates = self
             .resolve_nominal_candidates(&module_path, &path)
             .ok_or(RustOwnershipIncomplete::UnresolvedPath)?;
         if candidates.len() != 1 {
+            return Err(RustOwnershipIncomplete::AmbiguousIdentity);
+        }
+        if self.declarations[candidates[0]].recovered {
             return Err(RustOwnershipIncomplete::AmbiguousIdentity);
         }
         Ok(candidates[0])
@@ -2133,7 +2171,7 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
                 }
             }
         }
-        if aliases.len() > 1 {
+        if aliases.len() > 1 || aliases.iter().any(|alias| alias.recovered) {
             return Ok(Some(Vec::new()));
         }
         if let Some(alias) = aliases.first() {
@@ -2172,6 +2210,9 @@ impl<'tree, 'source> RustOwnershipIndex<'tree, 'source> {
 
     fn evaluate_declaration(&self, declaration_index: usize) -> NominalState {
         let declaration = &self.declarations[declaration_index];
+        if declaration.recovered {
+            return NominalState::Incomplete(RustOwnershipIncomplete::AmbiguousIdentity);
+        }
         if declaration.generic {
             return NominalState::Incomplete(RustOwnershipIncomplete::GenericObligation);
         }
@@ -2397,7 +2438,9 @@ enum BuiltinTrait {
 #[derive(Clone, Debug)]
 struct LexicalModuleContext {
     parent: Option<usize>,
-    name: String,
+    /// `None` is the unknown module of an `ERROR` node's contents: recovery
+    /// can have swallowed the `mod` items that enclosed them.
+    name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2407,12 +2450,15 @@ struct ScanFrame<'tree> {
     module_context: Option<usize>,
     under_macro: bool,
     under_attribute: bool,
+    /// An `ERROR` node encloses this one.
+    recovered: bool,
 }
 
 fn nominal_declaration<'tree>(
     node: Node<'tree>,
     source: &str,
     module_path: &[String],
+    recovered: bool,
     shadowed: &mut HashSet<ShadowedBinding>,
 ) -> Option<NominalDeclaration> {
     let node = unwrap_attributes(node);
@@ -2467,6 +2513,7 @@ fn nominal_declaration<'tree>(
         evidence,
         drop_impl_method: None,
         drop_impl_ambiguous: false,
+        recovered,
     })
 }
 
@@ -2484,9 +2531,13 @@ fn struct_drop_fields<'tree>(node: Node<'tree>) -> Option<Vec<(Option<Node<'tree
                 if field.kind() != "field_declaration" {
                     return None;
                 }
+                // `c:` has a zero-width type node, which has no syntax range to
+                // resolve again and names no type.
                 fields.push((
                     field.child_by_field_name("name"),
-                    field.child_by_field_name("type")?,
+                    field
+                        .child_by_field_name("type")
+                        .filter(|ty| !ty.is_missing())?,
                 ));
             }
             Some(fields)
@@ -2494,13 +2545,11 @@ fn struct_drop_fields<'tree>(node: Node<'tree>) -> Option<Vec<(Option<Node<'tree
         // Every remaining named child of an ordered field list is one field's
         // type, so a type the parser could not classify still keeps its
         // position instead of silently disappearing from drop order.
-        "ordered_field_declaration_list" => Some(
-            named_children(body)
-                .into_iter()
-                .filter(|child| !is_field_list_metadata(*child))
-                .map(|ty| (None, ty))
-                .collect(),
-        ),
+        "ordered_field_declaration_list" => named_children(body)
+            .into_iter()
+            .filter(|child| !is_field_list_metadata(*child))
+            .map(|ty| (!ty.is_missing()).then_some((None, ty)))
+            .collect(),
         _ => None,
     }
 }
@@ -2550,7 +2599,9 @@ fn collect_body_types<'tree>(
                     continue;
                 }
                 match field.child_by_field_name("type") {
-                    Some(type_node) if is_type_node(type_node) => result.push(type_node),
+                    Some(type_node) if is_type_node(type_node) && !type_node.is_missing() => {
+                        result.push(type_node)
+                    }
                     _ => *malformed = true,
                 }
             }
@@ -2560,7 +2611,7 @@ fn collect_body_types<'tree>(
                 if is_field_list_metadata(child) {
                     continue;
                 }
-                if is_type_node(child) {
+                if is_type_node(child) && !child.is_missing() {
                     result.push(child);
                 } else {
                     *malformed = true;
@@ -2666,6 +2717,7 @@ fn collect_imports<F, E>(
     node: Node<'_>,
     source: &str,
     module_path: &[String],
+    recovered: bool,
     imports: &mut Vec<ImportBinding>,
     shadowed: &mut HashSet<ShadowedBinding>,
     charge: &mut F,
@@ -2699,6 +2751,7 @@ where
                     local_name: String::new(),
                     target_path: import.path().to_vec(),
                     wildcard: true,
+                    recovered,
                 });
             }
             RustImportBindingName::Named(name) => {
@@ -2715,6 +2768,7 @@ where
                     local_name: name.to_string(),
                     target_path: import.path().to_vec(),
                     wildcard: false,
+                    recovered,
                 });
             }
             RustImportBindingName::Unnamed => {}
@@ -3213,7 +3267,9 @@ pub fn rust_dereference_operand(node: Node<'_>) -> Option<Node<'_>> {
     {
         return None;
     }
-    node.named_child(0)
+    // A comment can stand between the operator and its operand.
+    node.named_children(&mut node.walk())
+        .find(|child| !child.is_extra())
 }
 
 #[cfg(test)]
@@ -3873,7 +3929,7 @@ mod tests {
                 };
                 assert!(index.module_context_by_node.contains_key(&node.id()));
                 assert_eq!(
-                    index.lexical_module_path(node),
+                    index.lexical_module_path(node).unwrap(),
                     expected,
                     "{}",
                     node.to_sexp()
@@ -3883,6 +3939,124 @@ mod tests {
             stack.extend(named_children(node));
         }
         assert_eq!(macros.len(), 2, "{macros:?}");
+    }
+
+    /// `unsafe` cannot name a macro. Recovery from this call puts the module's
+    /// items in an `ERROR` beside the attribute and loses `mod m`.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22648: items recovered beside an attribute panicked the ownership scan"
+    )]
+    fn recovered_items_never_prove_the_parent_module() {
+        let with_module_body = |items: &str| {
+            format!(
+                r#"
+struct Placed(String);
+fn root(placed: Placed, lost: Lost, imported: Imported) {{}}
+mod other {{ pub struct Imported(String); }}
+#[allow(dead_code)]
+mod m {{
+    {items}
+    unsafe! {{
+        a: "a b c",
+    }}
+}}
+"#
+            )
+        };
+        // Whether the item starting at `item` is recovered, then which of the
+        // three types the valid `root` parameters name resolve, then the drop
+        // evidence for Placed.
+        let observe = |items: &str, item: &str| {
+            let source = with_module_body(items);
+            let tree = parse(&source);
+            let root = tree.root_node();
+            let start = source.find(item).unwrap();
+            let node = root.descendant_for_byte_range(start, start + 1);
+            let recovered =
+                std::iter::successors(node, |node| node.parent()).any(|node| node.is_error());
+            let index =
+                RustOwnershipIndex::build(root, &source, 100_000, |_| Ok::<_, ()>(())).unwrap();
+            let root_type = |prefix: &str, name: &str| {
+                let start = source.find(prefix).unwrap() + prefix.len();
+                let node = root
+                    .descendant_for_byte_range(start, start + name.len())
+                    .unwrap();
+                assert_eq!(rust_node_text(node, &source), name);
+                node
+            };
+            let resolved = [
+                ("placed: ", "Placed"),
+                ("lost: ", "Lost"),
+                ("imported: ", "Imported"),
+            ]
+            .map(|(prefix, name)| {
+                index
+                    .resolved_local_nominal_start(root_type(prefix, name))
+                    .is_some()
+            });
+            let drop_known = index
+                .drop_impl_method_for_type(root_type("placed: ", "Placed"))
+                .is_ok();
+            (recovered, resolved, drop_known)
+        };
+
+        let items = "use other::Imported; struct Lost(String);";
+        assert_eq!(
+            observe(items, "struct Lost"),
+            (true, [true, false, false], true)
+        );
+        // A recovered reference does not see the root's types: `m` may bind
+        // the name through a glob.
+        let source = with_module_body("fn f(inner: Placed) {}");
+        let tree = parse(&source);
+        let index =
+            RustOwnershipIndex::build(tree.root_node(), &source, 100_000, |_| Ok::<_, ()>(()))
+                .unwrap();
+        let start = source.find("inner: Placed").unwrap() + "inner: ".len();
+        let inner = tree
+            .root_node()
+            .descendant_for_byte_range(start, start + "Placed".len())
+            .unwrap();
+        assert_eq!(rust_node_text(inner, &source), "Placed");
+        assert_eq!(index.resolved_local_nominal_start(inner), None);
+        // The impl's alias, not only its spelling, can name the root's type.
+        let items = "use super::Placed as P; impl Drop for P { fn drop(&mut self) {} }";
+        assert_eq!(
+            observe(items, "impl Drop"),
+            (true, [false, false, false], false)
+        );
+    }
+
+    /// Attribute values are expressions, so a well-formed tree can hold an
+    /// item there. It declares nothing in the enclosing module.
+    #[test]
+    fn items_in_attribute_values_declare_nothing() {
+        for source in [
+            "#[doc = { struct Hidden; 1 }] fn f(value: Hidden) {}",
+            "#![doc = { struct Hidden; 1 }]\nfn f(value: Hidden) {}",
+            "struct S { #[doc = { struct Hidden; 1 }] field: u8 }\nfn f(value: Hidden) {}",
+        ] {
+            let tree = parse(source);
+            let root = tree.root_node();
+            assert!(!root.has_error(), "{source}: {}", root.to_sexp());
+            let item = source.find("struct Hidden").unwrap();
+            let node = root.descendant_for_byte_range(item, item + 1).unwrap();
+            assert!(
+                std::iter::successors(Some(node), |node| node.parent())
+                    .any(|node| node.kind() == "struct_item"),
+                "{source}: {}",
+                root.to_sexp()
+            );
+            let index =
+                RustOwnershipIndex::build(root, source, 100_000, |_| Ok::<_, ()>(())).unwrap();
+            let start = source.find("value: Hidden").unwrap() + "value: ".len();
+            let hidden = root
+                .descendant_for_byte_range(start, start + "Hidden".len())
+                .unwrap();
+            assert_eq!(rust_node_text(hidden, source), "Hidden");
+            assert_eq!(index.resolved_local_nominal_start(hidden), None, "{source}");
+        }
     }
 
     #[test]
@@ -3933,6 +4107,38 @@ mod tests {
             fields[1].0.map(|name| rust_node_text(name, source)),
             Some("second")
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22745: a field with no written type panicked ownership in debug builds and took another type in release"
+    )]
+    fn a_field_without_a_type_leaves_its_struct_unproven() {
+        for body in ["{ c: }", "(pub(crate) );"] {
+            let source =
+                format!("#[derive(Clone, Copy)] struct Q {body}\nfn f(q: Q, intact: u8) {{}}");
+            let tree = parse(&source);
+            let root = tree.root_node();
+            assert!(root.has_error(), "{source}");
+            let index =
+                RustOwnershipIndex::build(root, &source, 100_000, |_| Ok::<_, ()>(())).unwrap();
+            let ty = type_named(root, &source, "Q");
+            assert_eq!(
+                index.drop_fields_for_type(ty),
+                Err(RustOwnershipIncomplete::UnsupportedType),
+                "{source}"
+            );
+            assert_eq!(
+                index.classify_type(ty),
+                RustOwnershipClass::Incomplete(RustOwnershipIncomplete::MissingType),
+                "{source}"
+            );
+            assert_eq!(
+                index.classify_type(type_named(root, &source, "u8")),
+                RustOwnershipClass::ScalarCopy,
+                "{source}"
+            );
+        }
     }
 
     #[test]

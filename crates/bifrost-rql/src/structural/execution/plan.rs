@@ -12,9 +12,9 @@ use brokk_bifrost_rql::schema::QuerySemanticFacet;
 use brokk_bifrost_rql::{
     BindingSeed, CodeQuery, CodeQueryPlan, CodeQueryPlanSource, CodeQuerySeed,
     ConfigurationFactsSeed, CrossDomainRelation, DependencyEvidenceSeed, ExportSeed,
-    GenerationSiteSeed, JoinKind, OccurrenceSeed, PathSeed, QueryError, QueryRowPredicate,
-    QueryRowPredicateOperand, QueryRowProjectionColumn, QueryStep, QueryValueKind, ScopeSeed,
-    SetOperator,
+    GenerationSiteSeed, JoinKind, OccurrenceSeed, PathSeed, QueryError, QueryRowLiteral,
+    QueryRowPredicate, QueryRowPredicateOp, QueryRowPredicateOperand, QueryRowProjectionColumn,
+    QueryStep, QueryValueKind, ScopeSeed, SetOperator,
 };
 
 /// A dense, plan-local identifier for one logical operator.
@@ -774,11 +774,18 @@ pub(crate) struct PhysicalQueryNode {
     derived_layer_request: Option<DerivedLayerRequest>,
     semantic_request: Option<CodeQuerySemanticRequest>,
     diagnostic_relevance_predicates: Vec<QueryRowPredicate>,
+    python_call_demands: Vec<PythonCallDemand>,
 }
 
 impl PhysicalQueryNode {
     pub(crate) fn diagnostic_relevance_predicates(&self) -> &[QueryRowPredicate] {
         &self.diagnostic_relevance_predicates
+    }
+
+    /// What later filters require of the written Python calls entering this
+    /// `call-shape` step. Every demand must hold for a call to reach the end.
+    pub(crate) fn python_call_demands(&self) -> &[PythonCallDemand] {
+        &self.python_call_demands
     }
 
     pub(crate) const fn logical_node(&self) -> LogicalQueryNodeId {
@@ -802,33 +809,139 @@ impl PhysicalQueryNode {
     }
 }
 
-/// Only a unique row-local suffix can establish relevance for a producer's
-/// diagnostics. Never use outcome, proof or completeness to discharge unknowns.
-fn diagnostic_relevance_predicates(
-    logical: &LogicalQueryPlan,
-    consumers: &[Vec<LogicalQueryNodeId>],
+/// A property of a written Python call that a later mandatory filter depends
+/// on. It reads call syntax only, so a call that fails it cannot match whatever
+/// its callee resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PythonCallDemand {
+    /// `call-bindings` rows with `reason eq unknown_keyword`.
+    WrittenKeyword,
+    /// `call-result-obligations` rows with `result_use eq discarded`.
+    DiscardedResult,
+    /// `call-arguments` rows: one written argument passes every test.
+    Argument(Vec<PythonArgumentTest>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PythonArgumentTest {
+    Named(String),
+    Unnamed,
+    Index(u64),
+}
+
+/// The steps that alone consume `producer`'s rows, in order. The walk ends at
+/// `boundary`, at a shared node, and at any operator that is not a step.
+fn sole_consumer_steps<'a>(
+    logical: &'a LogicalQueryPlan,
+    consumers: &'a [Vec<LogicalQueryNodeId>],
     producer: LogicalQueryNodeId,
     boundary: Option<LogicalQueryNodeId>,
+) -> impl Iterator<Item = &'a QueryStep> {
+    let mut current = producer;
+    std::iter::from_fn(move || {
+        let [consumer] = consumers[current.index()].as_slice() else {
+            return None;
+        };
+        if Some(current) == boundary {
+            return None;
+        }
+        current = *consumer;
+        match logical.node(current).operator() {
+            LogicalQueryOperator::Step { step, .. } => Some(step),
+            _ => None,
+        }
+    })
+}
+
+/// Collect what the filters after a `call-shape` step require of call syntax.
+/// Each supported step derives its rows from one call, so a filter on them
+/// decides that call. Any other step ends the walk.
+fn python_call_demands<'a>(steps: impl Iterator<Item = &'a QueryStep>) -> Vec<PythonCallDemand> {
+    let mut demands = Vec::new();
+    let mut rows = &QueryStep::CallShape;
+    for step in steps {
+        match (rows, step) {
+            (_, QueryStep::Filter(predicates)) => demands.extend(filter_demand(rows, predicates)),
+            (QueryStep::CallShape, QueryStep::ExactExternalCallee(_)) => {}
+            (
+                QueryStep::CallShape,
+                QueryStep::CallBindings
+                | QueryStep::CallResultObligations
+                | QueryStep::CallArgumentGroups,
+            )
+            | (QueryStep::CallArgumentGroups, QueryStep::CallArguments) => rows = step,
+            _ => break,
+        }
+    }
+    demands
+}
+
+/// Read a filter's equality tests on written syntax. The authored filter still
+/// runs, so predicates that are not understood here need no handling.
+fn filter_demand(rows: &QueryStep, predicates: &[QueryRowPredicate]) -> Option<PythonCallDemand> {
+    let requires = |field: &str, label: &str| {
+        predicates.iter().any(|predicate| {
+            predicate.field == field
+                && predicate.op == QueryRowPredicateOp::Eq
+                && matches!(
+                    &predicate.operand,
+                    QueryRowPredicateOperand::Literal(QueryRowLiteral::ConstrainedEnum(value))
+                        if value == label
+                )
+        })
+    };
+    match rows {
+        QueryStep::CallBindings => {
+            requires("reason", "unknown_keyword").then_some(PythonCallDemand::WrittenKeyword)
+        }
+        QueryStep::CallResultObligations => {
+            requires("result_use", "discarded").then_some(PythonCallDemand::DiscardedResult)
+        }
+        QueryStep::CallArguments => {
+            let tests = predicates
+                .iter()
+                .filter_map(|predicate| {
+                    match (predicate.field.as_str(), predicate.op, &predicate.operand) {
+                        (
+                            "name",
+                            QueryRowPredicateOp::Eq,
+                            QueryRowPredicateOperand::Literal(QueryRowLiteral::String(name)),
+                        ) => Some(PythonArgumentTest::Named(name.clone())),
+                        ("name", QueryRowPredicateOp::IsNull, _) => {
+                            Some(PythonArgumentTest::Unnamed)
+                        }
+                        (
+                            "argument_index",
+                            QueryRowPredicateOp::Eq,
+                            QueryRowPredicateOperand::Literal(QueryRowLiteral::Integer(index)),
+                        ) => Some(PythonArgumentTest::Index(*index)),
+                        _ => None,
+                    }
+                })
+                .collect::<Vec<_>>();
+            (!tests.is_empty()).then_some(PythonCallDemand::Argument(tests))
+        }
+        _ => None,
+    }
+}
+
+/// Only a unique row-local suffix can establish relevance for a producer's
+/// diagnostics. Never use outcome, proof or completeness to discharge unknowns.
+fn diagnostic_relevance_predicates<'a>(
+    steps: impl Iterator<Item = &'a QueryStep>,
     field_name: &str,
 ) -> Vec<QueryRowPredicate> {
     let mut predicates = Vec::new();
     let mut projection: Vec<QueryRowProjectionColumn> = Vec::new();
-    let mut current = producer;
-    while let [consumer] = consumers[current.index()].as_slice() {
-        if Some(current) == boundary {
-            break;
-        }
+    for step in steps {
         let source = |field: &str| {
             projection
                 .iter()
                 .find(|column| column.name == field)
                 .map_or_else(|| field.to_string(), |column| column.source.clone())
         };
-        match logical.node(*consumer).operator() {
-            LogicalQueryOperator::Step {
-                step: QueryStep::Filter(filters),
-                ..
-            } => {
+        match step {
+            QueryStep::Filter(filters) => {
                 for predicate in filters {
                     if source(&predicate.field) != field_name {
                         continue;
@@ -844,10 +957,7 @@ fn diagnostic_relevance_predicates(
                     predicates.push(predicate);
                 }
             }
-            LogicalQueryOperator::Step {
-                step: QueryStep::Project(columns),
-                ..
-            } => {
+            QueryStep::Project(columns) => {
                 projection = columns
                     .iter()
                     .map(|column| QueryRowProjectionColumn {
@@ -858,7 +968,6 @@ fn diagnostic_relevance_predicates(
             }
             _ => break,
         }
-        current = *consumer;
     }
     predicates
 }
@@ -889,7 +998,7 @@ impl PhysicalQueryPlan {
             .validate_dependency_order()
             .expect("logical plan lowering establishes dependency order");
 
-        let diagnostic_boundary =
+        let suffix_boundary =
             (inherited_suffix_steps > 0).then(|| logical.suffix_input(inherited_suffix_steps));
         let mut consumers = vec![Vec::new(); logical.nodes.len()];
         for (index, node) in logical.nodes.iter().enumerate() {
@@ -979,22 +1088,38 @@ impl PhysicalQueryPlan {
                             step: QueryStep::PythonFormatIssues,
                             ..
                         } => diagnostic_relevance_predicates(
-                            &logical,
-                            &consumers,
-                            logical_node,
-                            diagnostic_boundary,
+                            sole_consumer_steps(
+                                &logical,
+                                &consumers,
+                                logical_node,
+                                suffix_boundary,
+                            ),
                             "relation",
                         ),
                         LogicalQueryOperator::Step {
                             step: QueryStep::PythonCallRelations,
                             ..
                         } => diagnostic_relevance_predicates(
+                            sole_consumer_steps(
+                                &logical,
+                                &consumers,
+                                logical_node,
+                                suffix_boundary,
+                            ),
+                            "fact_kind",
+                        ),
+                        _ => Vec::new(),
+                    },
+                    python_call_demands: match node.operator() {
+                        LogicalQueryOperator::Step {
+                            step: QueryStep::CallShape,
+                            ..
+                        } => python_call_demands(sole_consumer_steps(
                             &logical,
                             &consumers,
                             logical_node,
-                            diagnostic_boundary,
-                            "fact_kind",
-                        ),
+                            suffix_boundary,
+                        )),
                         _ => Vec::new(),
                     },
                 }

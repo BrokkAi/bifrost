@@ -8,8 +8,8 @@
 
 pub use brokk_bifrost_semantic::analyzer::semantic::partial_flow::*;
 pub use fixpoint::{
-    CrossedCalls, ExtendedPartialFlows, ExtraFlow, ExtraObservation, ExtraPhase, ExtraSeed,
-    ExtraTarget, ImplicitHeapRead, MAX_CROSSED_CLASSES, ObservationFilter, PartialFlow,
+    CallerMemberIndex, CrossedCalls, ExtendedPartialFlows, ExtraFlow, ExtraObservation, ExtraPhase,
+    ExtraSeed, ExtraTarget, ImplicitHeapRead, MAX_CROSSED_CLASSES, ObservationFilter, PartialFlow,
     PartialFlowOutcome, ProcedurePartialFlows, SEED_EVENT, WitnessStep, caller_exact_read_location,
     caller_location_carriers, compute_partial_flows, compute_partial_flows_filtered,
     compute_partial_flows_with, compute_partial_flows_with_implicit_reads,

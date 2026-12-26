@@ -430,22 +430,35 @@ fn collect_probe_files(
     Ok(Some(()))
 }
 
+/// Publish the missing surface set of a Rust input that has admitted facts.
+pub(super) fn materialized_fingerprint(conn: &Connection, blob: i64) -> Result<[u8; 32]> {
+    super::super::unit_summaries::member_surface_fingerprint(conn, "rust", blob)?.ok_or_else(|| {
+        StoreError::missing_required_source_facts(format!(
+            "Rust admitted input has no current surface fingerprint: blob={blob}"
+        ))
+    })
+}
+
+/// Only the writer can publish a missing surface fingerprint. Retry the summary
+/// turn there without repeating native production.
+pub(super) fn needs_writer_materialization() -> StoreError {
+    StoreError::stale_resolution(
+        "Rust worker input needs a writer-materialized surface fingerprint",
+    )
+}
+
 fn materialize_probe_files(
     conn: &Connection,
     probes: Vec<ProbeFile>,
     files: &mut Vec<UnitInputFile>,
 ) -> Result<()> {
     collect_probe_files(conn, probes, files, |conn, blob, oid| {
-        use super::super::unit_summaries::{member_input_selected, member_surface_fingerprint};
-        if let Some(input) = member_input_selected(conn, "rust", blob, oid)? {
+        if let Some(input) =
+            super::super::unit_summaries::member_input_selected(conn, "rust", blob, oid)?
+        {
             return Ok(Some(input));
         }
-        let Some(fingerprint) = member_surface_fingerprint(conn, "rust", blob)? else {
-            return Err(StoreError::missing_required_source_facts(format!(
-                "Rust admitted probe has no current surface fingerprint: blob={blob}, oid={oid}"
-            )));
-        };
-        Ok(Some(MemberInput::Surface(fingerprint)))
+        materialized_fingerprint(conn, blob).map(|value| Some(MemberInput::Surface(value)))
     })?
     .ok_or_else(|| StoreError::new("the writer failed to materialize missing member inputs"))?;
     Ok(())
@@ -736,11 +749,7 @@ pub(in crate::analyzer::store) fn selected_derivation_reads(
     })?
     .is_none()
     {
-        // Only the writer can publish a missing surface fingerprint. Retry the
-        // summary turn there without repeating native production.
-        return Err(StoreError::stale_resolution(
-            "Rust worker probe needs a writer-materialized surface fingerprint",
-        ));
+        return Err(needs_writer_materialization());
     }
     Ok(reads)
 }

@@ -816,11 +816,22 @@ fn dependency_for_unit(
             let inputs = inventory
                 .rust_configuration_inputs(&snapshot)
                 .map_err(|_| UnavailableCause::StoreFailure)?;
-            Ok(Some((selected, inputs)))
+            let unavailable = inventory
+                .rust_unavailable_configuration_inputs(&snapshot)
+                .map_err(|error| {
+                    if error.is_cancelled() || cancellation.is_cancelled() {
+                        UnavailableCause::Cancelled
+                    } else {
+                        UnavailableCause::StoreFailure
+                    }
+                })?;
+            Ok(Some((selected, inputs, unavailable)))
         },
     );
-    let (selected, inputs) = match selected {
-        Ok(Some((selected, inputs))) if !selected.is_empty() => (selected, inputs),
+    let (selected, inputs, mut unavailable) = match selected {
+        Ok(Some((selected, inputs, unavailable))) if !selected.is_empty() => {
+            (selected, inputs, unavailable)
+        }
         Err(UnavailableCause::Cancelled) => {
             return Err(failure(GraphFailureKind::Stopped(Stop::Cancelled), reads));
         }
@@ -834,6 +845,27 @@ fn dependency_for_unit(
             .map(|(path, oid, _)| (path, oid))
             .collect::<Vec<_>>()
     )));
+    if !unavailable.is_empty() {
+        unavailable.sort();
+        reads.push(Read::Graph(format!(
+            "{:?}",
+            unavailable
+                .iter()
+                .map(|entry| (&entry.rel_path, entry.cause.as_str()))
+                .collect::<Vec<_>>()
+        )));
+        if cancellation.is_cancelled() {
+            return Err(failure(GraphFailureKind::Stopped(Stop::Cancelled), reads));
+        }
+        if unavailable.iter().any(|entry| {
+            super::file_dependency_evidence::cargo_input(std::path::Path::new(&entry.rel_path))
+        }) {
+            return Err(failure(
+                GraphFailureKind::Stopped(Stop::RouteUnavailable),
+                reads,
+            ));
+        }
+    }
     let mut check = || {
         if cancellation.is_cancelled() {
             Err("cancelled".to_owned())
@@ -6947,5 +6979,184 @@ mod tests {
         println!("selected_packages={packages:?}");
         println!("selected_package_legacy_comparison={comparisons:?}");
         println!("defining_package_claim_required={proven} lexical_guard_obstructions=unavailable");
+    }
+
+    struct RustUnavailableOptIn;
+    impl brokk_bifrost_store::analyzer::store::StoreLanguageSupport for RustUnavailableOptIn {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+
+        fn is_configuration_input_path(&self, path: &std::path::Path) -> bool {
+            super::super::file_dependency_evidence::cargo_input(path)
+                || super::super::toolchain_evidence::rust_toolchain_input(path)
+        }
+    }
+
+    fn seed_unavailable_configuration(analyzer: &RustAnalyzer, path: Option<&str>) {
+        let snapshot = analyzer
+            .inner
+            .selected_workspace_snapshots()
+            .get("rust")
+            .cloned()
+            .unwrap();
+        let path = path.map(str::to_owned);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .conn
+        .execute(move |connection| {
+            connection.execute(
+                "DELETE FROM workspace_unavailable_configuration_inputs
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2",
+                rusqlite::params![snapshot.workspace_id.as_str(), snapshot.generation.get()],
+            )?;
+            if let Some(path) = path {
+                // The store records an absent configuration coordinate as a
+                // `file_present=0` row; a refused file leaves no such row.
+                connection.execute(
+                    "DELETE FROM workspace_file_versions
+                     WHERE workspace_id=?1 AND lang='rust' AND generation=?2
+                       AND input_kind='configuration' AND rel_path=?3
+                       AND file_present=0",
+                    rusqlite::params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        &path
+                    ],
+                )?;
+                let selected_rows: i64 = connection.query_row(
+                    "SELECT COUNT(*) FROM workspace_file_versions
+                     WHERE workspace_id=?1 AND lang='rust' AND generation=?2
+                       AND input_kind='configuration' AND rel_path=?3
+                       AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)",
+                    rusqlite::params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        &path,
+                        snapshot.revision
+                    ],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(
+                    selected_rows, 0,
+                    "unavailable path {path} must be disjoint from selected configuration rows"
+                );
+                connection.execute(
+                    "INSERT INTO workspace_unavailable_configuration_inputs(
+                        workspace_id,lang,generation,rel_path,cause,valid_from)
+                     VALUES(?1,'rust',?2,?3,'refused',?4)",
+                    rusqlite::params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        &path,
+                        snapshot.revision
+                    ],
+                )?;
+            }
+            Ok::<(), brokk_bifrost_analysis::analyzer::store::StoreError>(())
+        })
+        .unwrap();
+    }
+
+    fn unavailable_dependency_answer(
+        analyzer: &RustAnalyzer,
+    ) -> Result<GraphQuestion, GraphFailure> {
+        let file = super::super::test_support::exact_analyzed_file(analyzer, "src/lib.rs");
+        let units = facade_units(analyzer, &file, None).unwrap();
+        assert!(!units.is_empty());
+        super::super::native_graph::with_rust_graph_operation(
+            analyzer,
+            &brokk_bifrost_core::cancellation::CancellationToken::default(),
+            |operation| {
+                let _frame = analyzer
+                    .retained_operation_read_frame(&*operation)
+                    .expect("selected operation read frame");
+                Ok(dependency_for_unit(
+                    analyzer,
+                    &file,
+                    "alias",
+                    Some(&units[0].key),
+                ))
+            },
+        )
+        .unwrap()
+        .unwrap_or_else(|_| panic!("selected Rust graph operation unavailable"))
+    }
+
+    #[test]
+    #[hardwon("#22308: Rust external macro graph ignored unavailable configuration")]
+    fn unavailable_configuration_stops_macro_routes_and_empty_preserves_reads() {
+        let locked = lock(Some(&"ab".repeat(32)));
+        let manifest = concat!(
+            "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n",
+            "[dependencies]\nalias={package='widget',version='1'}\n"
+        );
+        let source = "use alias::bail; fn f() { bail!(); }";
+        let cases: [(&str, Vec<(&str, &str)>); 3] = [
+            (
+                "other/Cargo.toml",
+                vec![
+                    ("Cargo.toml", manifest),
+                    ("Cargo.lock", locked.as_str()),
+                    (".cargo/config.toml", "[build]\n"),
+                    ("src/lib.rs", source),
+                ],
+            ),
+            (
+                "Cargo.lock",
+                vec![
+                    ("Cargo.toml", manifest),
+                    (".cargo/config.toml", "[build]\n"),
+                    ("src/lib.rs", source),
+                ],
+            ),
+            (
+                ".cargo/config.toml",
+                vec![
+                    ("Cargo.toml", manifest),
+                    ("Cargo.lock", locked.as_str()),
+                    ("src/lib.rs", source),
+                ],
+            ),
+        ];
+
+        use brokk_bifrost_store::analyzer::store::language_support::neutral_fixture;
+        for (path, files) in cases {
+            let (_fixture, analyzer) = super::super::test_support::certified_project(&files);
+            let _scope = AnalyzerQueryScope::new(&analyzer);
+            let first = unavailable_dependency_answer(&analyzer);
+            let second = unavailable_dependency_answer(&analyzer);
+            assert_eq!(format!("{first:?}"), format!("{second:?}"), "{path}");
+
+            let _rules = neutral_fixture::demand_installer_fixture(
+                brokk_bifrost_core::analyzer::Language::Rust,
+                &RustUnavailableOptIn,
+            );
+            seed_unavailable_configuration(&analyzer, Some(path));
+            let failure = unavailable_dependency_answer(&analyzer).unwrap_err();
+            assert!(
+                matches!(
+                    failure.outcome,
+                    GraphFailureKind::Stopped(Stop::RouteUnavailable)
+                ),
+                "{path}: {failure:?}"
+            );
+            let expected_read = format!("[({path:?}, \"refused\")]");
+            assert!(
+                failure
+                    .reads
+                    .iter()
+                    .any(|read| matches!(read, Read::Graph(value) if value == &expected_read)),
+                "{path}: {:?}",
+                failure.reads
+            );
+            seed_unavailable_configuration(&analyzer, None);
+            assert_eq!(
+                format!("{first:?}"),
+                format!("{:?}", unavailable_dependency_answer(&analyzer)),
+                "{path} recovery"
+            );
+        }
     }
 }

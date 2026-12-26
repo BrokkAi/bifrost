@@ -496,6 +496,7 @@ impl SelectedResolutionTypedSource<'_, '_> {
                     token,
                 )])
             },
+            decorators: ResolutionCompletion::Complete,
         }))
     }
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]

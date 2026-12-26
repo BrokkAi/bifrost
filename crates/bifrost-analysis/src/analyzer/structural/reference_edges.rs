@@ -1726,7 +1726,18 @@ pub fn classify_owner_relation(
 /// it with the stage, so no memo outlives the stage that filled it.
 pub struct OwnerRelationMemo {
     ancestors: RelationMemo<CodeUnit, OwnerAncestors>,
+    inherits: OwnerInherits,
 }
+
+/// Whether the first type inherits from the second, or `None` when the read
+/// did not decide it.
+type OwnerInherits = fn(
+    &RelationMemo<CodeUnit, OwnerAncestors>,
+    &dyn IAnalyzer,
+    &dyn TypeHierarchyProvider,
+    &CodeUnit,
+    &CodeUnit,
+) -> Option<bool>;
 
 enum OwnerAncestors {
     Complete(Vec<CodeUnit>),
@@ -1737,11 +1748,29 @@ impl Default for OwnerRelationMemo {
     fn default() -> Self {
         Self {
             ancestors: ReplayingMemo::new(Mutex::default()),
+            inherits: |ancestors, analyzer, hierarchy, site, target| {
+                memo_owner_inherits(ancestors, analyzer, site, target, || {
+                    hierarchy.get_ancestors(site)
+                })
+            },
         }
     }
 }
 
 impl OwnerRelationMemo {
+    /// A classifier that reads no type hierarchy and states two distinct types
+    /// as `External`, even when one inherits from the other.
+    ///
+    /// Only a pass whose consumers treat `InheritedOwner` and `External` alike
+    /// may use it: usage-graph edges read the relation for recursion and for
+    /// members of one owner, and inheritance decides neither.
+    pub(crate) fn without_hierarchy() -> Self {
+        Self {
+            inherits: |_, _, _, _, _| Some(false),
+            ..Self::default()
+        }
+    }
+
     /// The relation [`classify_owner_relation`] states, from this memo's
     /// ancestors.
     pub fn classify(
@@ -1750,17 +1779,16 @@ impl OwnerRelationMemo {
         site_enclosing: Option<&CodeUnit>,
         target: &CodeUnit,
     ) -> OwnerRelation {
-        let ancestors = &mut self.ancestors;
+        let Self {
+            ancestors,
+            inherits,
+        } = self;
         match crate::analyzer::i_analyzer::complete_independent_answer(analyzer, || {
             classify_owner_relation_by(
                 analyzer,
                 site_enclosing,
                 target,
-                |hierarchy, site, target| {
-                    memo_owner_inherits(ancestors, analyzer, site, target, || {
-                        hierarchy.get_ancestors(site)
-                    })
-                },
+                |hierarchy, site, target| inherits(ancestors, analyzer, hierarchy, site, target),
             )
         }) {
             Ok(Ok(relation)) => relation,

@@ -206,6 +206,13 @@ pub(super) fn json_node_count(text: &str) -> std::result::Result<usize, serde_js
     Ok(count)
 }
 
+pub(super) fn identity_rows(
+    rows: &EncodedRows,
+    table: Table,
+) -> std::slice::ChunksExact<'_, Value> {
+    rows.cells(table).chunks_exact(table.spec().columns.len())
+}
+
 impl Default for StoredIr {
     /// No procedures and empty arenas: what a head without rows stores.
     fn default() -> Self {

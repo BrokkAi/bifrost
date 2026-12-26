@@ -1145,7 +1145,17 @@ fn go_native_point_binds_standard_package_and_external_member_identity() {
         },
         ..AnalyzerConfig::default()
     };
-    let workspace = fixture.workspace_analyzer(config.clone());
+    let workspace =
+        brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(
+                brokk_bifrost_core::analyzer::project::FilesystemProject::new(
+                    fixture.project_dyn().root(),
+                )
+                .unwrap(),
+            ),
+            config.clone(),
+        )
+        .unwrap();
     let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
     let activation = SemanticModelActivationRequest {
         release_selection: Default::default(),
@@ -1474,7 +1484,17 @@ fn go_native_point_preserves_source_import_boundary_without_go_tool_context() {
     let fixture = InlineTestProject::with_language(Language::Go)
         .file(CALLER, source)
         .build();
-    let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+    let workspace =
+        brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(
+                brokk_bifrost_core::analyzer::project::FilesystemProject::new(
+                    fixture.project_dyn().root(),
+                )
+                .unwrap(),
+            ),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
     let analyzer = workspace.analyzer();
     let prep = CancellationToken::new();
     let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
@@ -1544,7 +1564,17 @@ fn go_native_point_binds_model_backed_import_without_discovery() {
     // must not replace the session pack as the modeled import authority.
     let mut config = AnalyzerConfig::default();
     config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::Disabled;
-    let workspace = fixture.workspace_analyzer(config);
+    let workspace =
+        brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(
+                brokk_bifrost_core::analyzer::project::FilesystemProject::new(
+                    fixture.project_dyn().root(),
+                )
+                .unwrap(),
+            ),
+            config,
+        )
+        .unwrap();
     let analyzer = workspace.analyzer();
     let prep = CancellationToken::new();
     let ready = analyzer.ensure_resolution_for_tool(&prep, &prep).unwrap();
@@ -1841,7 +1871,12 @@ func useUnknown[T interface{ Release() error }](receiver T) {
         },
         ..AnalyzerConfig::default()
     };
-    let workspace = fixture.workspace_analyzer(config.clone());
+    let workspace =
+        brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(
+            fixture.certified_project_dyn(),
+            config.clone(),
+        )
+        .expect("certified Go workspace");
     let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
     let activation = SemanticModelActivationRequest {
         release_selection: Default::default(),
@@ -1899,10 +1934,10 @@ func useUnknown[T interface{ Release() error }](receiver T) {
     .unwrap() else {
         panic!("native Go request")
     };
-    let context = request
-        .file_context(CALLER, &cancellation)
-        .unwrap()
-        .expect("selected file");
+    let GoPointContextRead::Ready(context) = request.file_context(CALLER, &cancellation).unwrap()
+    else {
+        panic!("selected file");
+    };
     for import in ["image", "os", "strings"] {
         assert!(
             context
@@ -4629,6 +4664,135 @@ func use(value Result, imported vocabulary.Item) {
 }
 
 #[test]
+#[hardwon(
+    "#3794: one half-typed Go name panicked resolution lowering for every file in the workspace"
+)]
+fn go_native_missing_names_do_not_block_other_files() {
+    const BROKEN: &str = "consumer/broken.go";
+    let source = "package consumer\ntype Result struct{}\nvar use Result\n";
+    for broken in [
+        "func f(n int) { if ()(n) == 0 {} }",
+        "func f(n any) { x := (*)(n); _ = x }",
+        "func f(n any) { x, y := ()(n); _, _ = x, y }",
+        "type S struct{ a Result }\nfunc f(n S) { (n.a.)() }",
+        "type (\n\tT = \n)",
+        "func f() {\ntype T = *\n}",
+    ] {
+        let broken = format!("package consumer\nvar other Result\n{broken}\n");
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/native\n\ngo 1.22\n")
+            .file(CALLER, source)
+            .file(BROKEN, broken.as_str())
+            .build();
+        let tree = brokk_bifrost_go::parse::parse_go(&broken).expect("Go tree");
+        let parsed =
+            brokk_bifrost_go::declarations::parse_go_file(&fixture.file(BROKEN), &broken, &tree);
+        assert!(
+            parsed
+                .resolution_facts
+                .gaps
+                .iter()
+                .any(|gap| gap.kind
+                    == brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::MalformedSyntax),
+            "the missing name stays a gap: {broken}"
+        );
+        let analyzer = GoAnalyzer::new(fixture.project_dyn());
+        for (path, source, needle) in [
+            (CALLER, source, "use Result"),
+            (BROKEN, broken.as_str(), "other Result"),
+        ] {
+            let start = source.find(needle).unwrap() + needle.len() - "Result".len();
+            let outcome = resolve_at(&analyzer, &fixture, path, source, start, "Result");
+            // The half-typed file may report an incomplete binding of its own.
+            if path == CALLER {
+                assert_eq!(
+                    outcome.status,
+                    DefinitionLookupStatus::Resolved,
+                    "{path} with {broken}: {outcome:?}"
+                );
+            }
+            assert_eq!(outcome.definitions.len(), 1, "{broken}: {outcome:?}");
+            assert_eq!(outcome.definitions[0].source(), &fixture.file(CALLER));
+        }
+    }
+}
+
+#[test]
+#[hardwon(
+    "#22701: a Go variadic parameter that was not last panicked lowering for every file in the workspace"
+)]
+fn go_native_nonfinal_variadics_do_not_block_other_files() {
+    use brokk_bifrost_core::analyzer::resolution_facts::{ResolutionGapFact, ResolutionGapKind};
+    const BROKEN: &str = "consumer/broken.go";
+    let source = "package consumer\ntype Result struct{}\nvar use Result\n";
+    // `bad` names every variadic parameter that is not the last of its list.
+    // The unnamed form is from GOROOT
+    // src/internal/types/testdata/check/issues0.go.
+    let broken = r#"package consumer
+
+func one(bad ...int, z float32) {}
+func two(bad ...int, z ...int) {}
+func unnamed(... /* bad */ int, ... /* bad */ int, int)
+func generic[T any](bad ...T, z T) {}
+func callback(run func(bad ...int, z float32)) {}
+
+type Struct struct{ run func(bad ...int, z float32) }
+
+func (Struct) method(bad ...int, z float32) {}
+
+type Interface interface{ Method(bad ...int, z float32) }
+type Function func(bad ...int, z float32)
+type Alias = func(bad ...int, z float32)
+
+var anonymous interface{ Method(bad ...int, z float32) }
+var declared func(bad ...int, z float32)
+var literal = func(bad ...int, z float32) {}
+
+func local() { bound := func(bad ...int, z float32) {}; _ = bound }
+"#;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/native\n\ngo 1.22\n")
+        .file(CALLER, source)
+        .file(BROKEN, broken)
+        .build();
+    let tree = brokk_bifrost_go::parse::parse_go(broken).expect("Go tree");
+    let facts = brokk_bifrost_go::declarations::parse_go_file(&fixture.file(BROKEN), broken, &tree)
+        .resolution_facts;
+    let (last, earlier): (Vec<&_>, Vec<&_>) =
+        facts.callable_parameters.iter().partition(|parameter| {
+            facts.callable_parameters.iter().all(|other| {
+                other.callable != parameter.callable || other.ordinal <= parameter.ordinal
+            })
+        });
+    assert_eq!(earlier.len(), broken.matches("bad").count(), "{earlier:?}");
+    for parameter in earlier {
+        assert!(!parameter.repeated, "{parameter:?}");
+        assert!(
+            facts.gaps.contains(&ResolutionGapFact::new(
+                parameter.parameter,
+                ResolutionGapKind::UnsupportedCallApplicability
+            )),
+            "the withdrawn claim leaves a gap: {parameter:?}"
+        );
+    }
+    assert_eq!(
+        last.iter().filter(|parameter| parameter.repeated).count(),
+        1,
+        "only `two` ends in a variadic parameter: {last:?}"
+    );
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    let start = source.find("use Result").unwrap() + "use ".len();
+    let outcome = resolve_at(&analyzer, &fixture, CALLER, source, start, "Result");
+    assert_eq!(
+        outcome.status,
+        DefinitionLookupStatus::Resolved,
+        "{outcome:?}"
+    );
+    assert_eq!(outcome.definitions.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.definitions[0].source(), &fixture.file(CALLER));
+}
+
+#[test]
 #[hardwon("#11688: a retained Go type endpoint lost the refused import's incomplete binding")]
 #[expect(
     clippy::disallowed_methods,
@@ -6239,4 +6403,2472 @@ fn nested_elided_owner_walk_obeys_budget_and_cancellation() {
             _ => panic!("expected completed structured walk"),
         }
     }
+}
+
+#[test]
+#[hardwon("#21396: transitive test-world imports must follow the selected package instance")]
+fn go_test_world_follows_transitive_recompiled_imports() {
+    if !go_toolchain_available() {
+        eprintln!("Go test-world discovery needs the Go toolchain");
+        return;
+    }
+    let caller = "package dep_test\nimport (\"example.test/world/p\"; \"example.test/world/dep\")\ntype Witness struct { dep.T }\nfunc (Witness) Run() {}\nfunc probe() { p.Make().Seal() }\n";
+    let q_caller =
+        "package q_test\nimport \"example.test/world/p\"\nfunc probe() { _ = p.Make() }\n";
+    let provider = "package p\nimport \"example.test/world/dep\"\ntype I interface { Seal(); Run() }\nfunc Make() dep.T { return dep.T{} }\n";
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/world\n\ngo 1.22\n")
+        .file("dep/dep.go", "package dep\ntype T struct{}\n")
+        .file("dep/extra_test.go", "package dep\nfunc (T) Seal() {}\n")
+        .file(
+            "dep/extra_windows_test.go",
+            "package dep\nfunc (T) Seal() {}\n",
+        )
+        .file("p/p.go", provider)
+        .file("dep/external_test.go", caller)
+        .file("q/q.go", "package q\n")
+        .file("q/q_test.go", q_caller)
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.go.dependency_discovery.goos = Some("linux".into());
+    config.go.dependency_discovery.goarch = Some("amd64".into());
+    let analyzer = GoAnalyzer::new_with_config(fixture.project_dyn(), config);
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let make = resolve_last(&analyzer, &fixture, "dep/external_test.go", caller, "Make");
+    assert_eq!(make.status, DefinitionLookupStatus::Resolved, "{make:?}");
+    assert_eq!(make.definitions.len(), 1, "{make:?}");
+    let production = resolve_last(&analyzer, &fixture, "p/p.go", provider, "T");
+    assert_eq!(
+        production.status,
+        DefinitionLookupStatus::Resolved,
+        "{production:?}"
+    );
+    for _ in 0..2 {
+        let q = resolve_last(&analyzer, &fixture, "q/q_test.go", q_caller, "Make");
+        assert_eq!(q.status, DefinitionLookupStatus::Resolved, "{q:?}");
+        assert_eq!(q.definitions, make.definitions, "{q:?}");
+        let answer = resolve_last(&analyzer, &fixture, "dep/external_test.go", caller, "Seal");
+        assert_eq!(
+            answer.status,
+            DefinitionLookupStatus::Resolved,
+            "{answer:?}"
+        );
+        assert_eq!(answer.definitions.len(), 1, "{answer:?}");
+        assert_eq!(
+            answer.definitions[0].fq_name().to_string(),
+            "example.test/world/dep.T.Seal",
+            "{answer:?}"
+        );
+        let again = resolve_last(&analyzer, &fixture, "p/p.go", provider, "T");
+        assert_eq!(again.status, production.status, "{again:?}");
+        assert_eq!(again.definitions, production.definitions, "{again:?}");
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+    assert_eq!(
+        go_selected_type_proof(&analyzer, context_id, "Witness", "I"),
+        Some(GoMethodSatisfaction::Satisfies)
+    );
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    store.conn.execute(move |conn| {
+        let changed = conn.execute("UPDATE go_package_imports SET complete=0, target_package_id=NULL WHERE context_id=?1 AND source_spelling='example.test/world/dep' AND importer_package_id IN (SELECT package_id FROM go_package_instances WHERE context_id=?1 AND for_test='example.test/world/dep' AND package_name='p')", [context_id]).unwrap();
+        assert_eq!(changed, 1, "the selected transitive test-world edge must exist");
+    });
+    assert_eq!(
+        go_selected_type_proof(&analyzer, context_id, "Witness", "I"),
+        Some(GoMethodSatisfaction::Satisfies),
+        "the missing provider import is unrelated to this method proof"
+    );
+    {
+        use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+        let cancel = CancellationToken::new();
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let SelectedResolutionOverlayInputsOutcome::Ready {
+            masks,
+            content_mounts,
+        } = analyzer
+            .inner
+            .selected_resolution_overlay_inputs(&snapshots, &cancel)
+            .unwrap()
+        else {
+            panic!("selected overlays")
+        };
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let services =
+            brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(
+                &analyzer,
+            );
+        let input = SelectedResolutionOperationInput::new(
+            analyzer.inner.project(),
+            analyzer.inner.workspace_id(),
+            &snapshots,
+            &languages,
+            &masks,
+        )
+        .with_content_mounts(content_mounts)
+        .with_analyzer(&services);
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(input, &cancel)
+            .unwrap()
+        else {
+            panic!("selected operation")
+        };
+        operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+        let world = operation
+            .go_package_stage_unit_for_path(context_id, "dep/extra_test.go", &cancel)
+            .unwrap()
+            .unwrap()
+            .world
+            .unwrap();
+        assert_eq!(
+            operation
+                .go_world_declaration_for_test(context_id, world, "q/q.go", &cancel)
+                .unwrap(),
+            Some((GoDeclaringPackage::UnattestedTestWorld, false)),
+            "missing edge cannot prove absence"
+        );
+    }
+    let open = resolve_last(&analyzer, &fixture, "dep/external_test.go", caller, "Seal");
+    assert!(
+        matches!(
+            open.status,
+            DefinitionLookupStatus::Incomplete | DefinitionLookupStatus::Unavailable
+        ),
+        "missing selected import edge must stay open: {open:?}"
+    );
+    store.conn.execute(move |conn| {
+        let changed = conn.execute("UPDATE go_package_imports SET complete=0, target_package_id=NULL WHERE context_id=?1 AND source_spelling='example.test/world/dep' AND importer_package_id IN (SELECT package_id FROM go_package_instances WHERE context_id=?1 AND for_test='example.test/world/dep' AND package_name='dep_test')", [context_id]).unwrap();
+        assert_eq!(changed, 1, "the receiver import edge must exist");
+        // Raw fixture mutations must rotate the immutable prepared-context cache key.
+        assert_eq!(conn.execute("UPDATE go_context_publications SET publication_digest=zeroblob(32) WHERE context_id=?1", [context_id]).unwrap(), 1);
+    });
+    let proof = go_selected_type_proof(&analyzer, context_id, "Witness", "I");
+    assert!(
+        matches!(proof, Some(GoMethodSatisfaction::Inconclusive(_)) | None),
+        "the receiver's missing import must stay open: {proof:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21396: foreign private members do not shadow the declaring package's promoted methods")]
+fn go_test_world_foreign_private_shadow_and_field_collision() {
+    if !go_toolchain_available() {
+        return;
+    }
+    for private_member in ["func (T) seal() {}", ""] {
+        let fields = if private_member.is_empty() {
+            "p.B; seal int"
+        } else {
+            "p.B"
+        };
+        let source = format!(
+            "package p_test\nimport p \"example.test/private/p\"\ntype T struct {{ {fields} }}\n{private_member}\nfunc (T) Run() {{}}\ntype OnlyOwn struct {{}}\nfunc (OnlyOwn) seal() {{}}\nfunc (OnlyOwn) Run() {{}}\nvar _ p.I = T{{}}\n"
+        );
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/private\n\ngo 1.22\n")
+            .file("p/p.go", "package p\ntype I interface { seal(); Run() }\ntype B struct{}\nfunc (B) seal() {}\n")
+            .file("p/p_test.go", &source)
+            .build();
+        let analyzer = GoAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::go::prepare_go_for_test(&analyzer);
+        let context_id =
+            crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+        use brokk_bifrost_analysis::analyzer::resolution::ResolutionTypeRef;
+        use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+        use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+        use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+        let token = CancellationToken::new();
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let SelectedResolutionOverlayInputsOutcome::Ready {
+            masks,
+            content_mounts,
+        } = analyzer
+            .inner
+            .selected_resolution_overlay_inputs(&snapshots, &token)
+            .unwrap()
+        else {
+            panic!("selected Go overlay inputs")
+        };
+        let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+        let services =
+            brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(
+                &analyzer,
+            );
+        let input = SelectedResolutionOperationInput::new(
+            analyzer.inner.project(),
+            analyzer.inner.workspace_id(),
+            &snapshots,
+            &languages,
+            &masks,
+        )
+        .with_content_mounts(content_mounts)
+        .with_analyzer(&services);
+        let store = analyzer.inner.analyzer_store();
+        let store =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(input, &token)
+            .unwrap()
+        else {
+            panic!("selected Go operation")
+        };
+        operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+        let types = analyzer.get_all_declarations();
+        let unit = |name: &str| {
+            types
+                .iter()
+                .find(|unit| unit.is_class() && unit.identifier() == name)
+                .unwrap()
+        };
+        let semantic = |name: &str| match operation
+            .go_hierarchy_definition_match(unit(name), &token, &ResolutionSession::unbounded())
+            .unwrap()
+        {
+            GoHierarchyDefinitionMatch::Found(id) => id,
+            other => panic!("missing selected type {name}: {other:?}"),
+        };
+        let result = operation
+            .go_selected_type_satisfaction_for_test(
+                context_id,
+                "xtest",
+                ResolutionTypeRef::new(semantic("OnlyOwn"), 0),
+                semantic("I"),
+                &token,
+                &ResolutionSession::unbounded(),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            Some(GoMethodSatisfaction::DoesNotSatisfy),
+            "{result:?}"
+        );
+        let result = operation
+            .go_selected_type_satisfaction_for_test(
+                context_id,
+                "xtest",
+                ResolutionTypeRef::new(semantic("T"), 0),
+                semantic("I"),
+                &token,
+                &ResolutionSession::unbounded(),
+            )
+            .unwrap();
+        assert_eq!(result, Some(GoMethodSatisfaction::Satisfies), "{result:?}");
+        for (owner, expected) in [("T", true), ("OnlyOwn", false)] {
+            let target = analyzer
+                .get_all_declarations()
+                .into_iter()
+                .find(|unit| {
+                    unit.is_function()
+                        && unit.identifier() == "Run"
+                        && unit.owner_identifier() == Some(owner)
+                })
+                .expect("test receiver method");
+            let family =
+                crate::analyzer::go::native_hierarchy::member_family(&analyzer, &target, None);
+            let found = family.edges.iter().any(|edge| {
+                edge.target.identifier() == "Run" && edge.target.owner_identifier() == Some("I")
+            });
+            assert_eq!(
+                found,
+                expected,
+                "owner={owner}, field_collision={}, family={family:?}",
+                private_member.is_empty()
+            );
+        }
+    }
+}
+
+fn go_selected_type_proof(
+    analyzer: &GoAnalyzer,
+    context_id: i64,
+    receiver: &str,
+    interface: &str,
+) -> Option<
+    brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction,
+> {
+    go_selected_type_proof_with_role(analyzer, context_id, receiver, interface, "xtest")
+}
+
+fn go_selected_type_proof_with_role(
+    analyzer: &GoAnalyzer,
+    context_id: i64,
+    receiver: &str,
+    interface: &str,
+    source_role: &str,
+) -> Option<
+    brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction,
+> {
+    use brokk_bifrost_analysis::analyzer::resolution::ResolutionTypeRef;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    let token = CancellationToken::new();
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let SelectedResolutionOverlayInputsOutcome::Ready {
+        masks,
+        content_mounts,
+    } = analyzer
+        .inner
+        .selected_resolution_overlay_inputs(&snapshots, &token)
+        .unwrap()
+    else {
+        panic!("selected Go overlay inputs")
+    };
+    let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+    let services =
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(analyzer);
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts)
+    .with_analyzer(&services);
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &token)
+        .unwrap()
+    else {
+        panic!("selected Go operation")
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    let types = analyzer.get_all_declarations();
+    let unit = |name: &str| {
+        types
+            .iter()
+            .find(|unit| unit.is_class() && unit.identifier() == name)
+            .unwrap()
+    };
+    let semantic = |name: &str| match operation
+        .go_hierarchy_definition_match(unit(name), &token, &ResolutionSession::unbounded())
+        .unwrap()
+    {
+        GoHierarchyDefinitionMatch::Found(id) => id,
+        other => panic!("missing selected type {name}: {other:?}"),
+    };
+    operation
+        .go_selected_type_satisfaction_for_test(
+            context_id,
+            source_role,
+            ResolutionTypeRef::new(semantic(receiver), 0),
+            semantic(interface),
+            &token,
+            &ResolutionSession::unbounded(),
+        )
+        .unwrap()
+}
+
+#[test]
+#[hardwon("#21396: source inventory does not attest a test world for interface satisfaction")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "inspect the fixture's published Go context"
+)]
+fn go_source_inventory_test_world_satisfaction_remains_open() {
+    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/inventory\n\ngo 1.22\n")
+        .file("p/p.go", "package p\ntype I interface { Run() }\n")
+        .file(
+            "p/p_test.go",
+            "package p_test\ntype T struct{}\nfunc (T) Run() {}\n",
+        )
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::Disabled;
+    let analyzer = GoAnalyzer::new_with_config(fixture.project_dyn(), config);
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    let conn = store.read_conn().unwrap();
+    let context_id: i64 = conn.query_row("SELECT DISTINCT context_id FROM go_package_instances WHERE provider_provenance='source_inventory' AND provider_kind='workspace'", [], |row| row.get(0)).expect("source-inventory publication");
+    drop(conn);
+    let proof = go_selected_type_proof(&analyzer, context_id, "T", "I");
+    assert!(
+        matches!(proof, Some(GoMethodSatisfaction::Inconclusive(_)) | None),
+        "inventory alone cannot attest the test world: {proof:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21396: an unrelated incomplete package must not invalidate production method proofs")]
+fn go_production_world_ignores_unrelated_incomplete_package() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/locality\n\ngo 1.22\n")
+        .file("a/a.go", "package a\ntype I interface { seal(); Run() }\ntype T struct{}\nfunc (T) seal() {}\nfunc (T) Run() {}\ntype U struct{}\nfunc (U) Run() {}\n")
+        .file("z/z.go", "package z\ntype Other struct{}\n")
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    store.conn.execute(move |conn| {
+        let changed = conn.execute("UPDATE go_package_instances SET complete=0 WHERE context_id=?1 AND tool_import_path='example.test/locality/z' AND for_test=''", [context_id]).unwrap();
+        assert_eq!(changed, 1);
+    });
+    assert_eq!(
+        go_selected_type_proof_with_role(&analyzer, context_id, "T", "I", "go"),
+        Some(GoMethodSatisfaction::Satisfies)
+    );
+    assert_eq!(
+        go_selected_type_proof_with_role(&analyzer, context_id, "U", "I", "go"),
+        Some(GoMethodSatisfaction::DoesNotSatisfy)
+    );
+}
+
+#[test]
+#[hardwon(
+    "#21396: production point preparation reuses its post-guard blueprint without traversing other packages"
+)]
+fn go_production_blueprint_reuse_avoids_world_traversal() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::{
+        GoBuildWorld, GoDeclaringPackage,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/reuse\n\ngo 1.22\n")
+        .file("a/a.go", "package a\nfunc Caller() { Provider() }\n")
+        .file("a/peer.go", "package a\nfunc Provider() {}\n")
+        .file("z/z.go", "package z\ntype Broken struct{}\n")
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let caller = analyzer
+        .get_all_declarations()
+        .into_iter()
+        .find(|unit| unit.is_function() && unit.identifier() == "Caller")
+        .expect("real Caller definition");
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    store.conn.execute(move |conn| {
+        assert_eq!(conn.execute("UPDATE go_package_instances SET complete=0 WHERE context_id=?1 AND tool_import_path='example.test/reuse/z' AND for_test=''", [context_id]).unwrap(), 1);
+    });
+    let cancellation = CancellationToken::new();
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let SelectedResolutionOverlayInputsOutcome::Ready {
+        masks,
+        content_mounts,
+    } = analyzer
+        .inner
+        .selected_resolution_overlay_inputs(&snapshots, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected overlay");
+    };
+    let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+    let services =
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts.clone())
+    .with_analyzer(&services);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected operation");
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    operation.reset_go_world_traversal_reads_for_test();
+    let first = operation
+        .go_prepare_provider_for_test(context_id, "a/a.go", "a/peer.go", &cancellation)
+        .unwrap()
+        .expect("production blueprint");
+    let state = operation
+        .go_blueprint_state_for_test(context_id, "a/peer.go")
+        .unwrap();
+    assert_eq!(state.0, Some(first));
+    let second = operation
+        .go_prepare_provider_for_test(context_id, "a/a.go", "a/peer.go", &cancellation)
+        .unwrap()
+        .expect("warm production blueprint");
+    assert_eq!(first, second);
+    assert_eq!(
+        state,
+        operation
+            .go_blueprint_state_for_test(context_id, "a/peer.go")
+            .unwrap()
+    );
+    assert_eq!(operation.go_world_traversal_reads_for_test(), [0, 0, 0]);
+    let (GoDeclaringPackage::Selected(package_id), _) = operation
+        .go_world_declaration_for_test(
+            context_id,
+            GoBuildWorld::Production,
+            "a/a.go",
+            &cancellation,
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("the ordinary caller has a selected package")
+    };
+    let GoHierarchyDefinitionMatch::Found(caller_id) = operation
+        .go_hierarchy_definition_match(&caller, &cancellation, &ResolutionSession::unbounded())
+        .unwrap()
+    else {
+        panic!("selected Caller")
+    };
+    let (production, default) = operation
+        .go_production_and_default_declaration_for_test(
+            context_id,
+            package_id,
+            "a/a.go",
+            caller_id,
+            &cancellation,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(production, GoDeclaringPackage::Selected(_)),
+        "production={production:?}, default={default:?}"
+    );
+    assert_eq!(production, default);
+    drop(operation);
+
+    for conflict in [false, true] {
+        store.conn.execute(move |conn| {
+            if conflict {
+                assert_eq!(conn.execute("UPDATE go_package_instances SET complete=1 WHERE context_id=?1 AND tool_import_path IN ('example.test/reuse/a','example.test/reuse/z') AND for_test=''", [context_id]).unwrap(), 2);
+                assert_eq!(conn.execute("INSERT INTO go_package_files(package_id,source_role,rel_path) SELECT package_id,'go','a/a.go' FROM go_package_instances WHERE context_id=?1 AND tool_import_path='example.test/reuse/z' AND for_test=''", [context_id]).unwrap(), 1);
+            } else {
+                assert_eq!(conn.execute("UPDATE go_package_instances SET complete=0 WHERE context_id=?1 AND tool_import_path='example.test/reuse/a' AND for_test=''", [context_id]).unwrap(), 1);
+            }
+        });
+        let input = SelectedResolutionOperationInput::new(
+            analyzer.inner.project(),
+            analyzer.inner.workspace_id(),
+            &snapshots,
+            &languages,
+            &masks,
+        )
+        .with_content_mounts(content_mounts.clone())
+        .with_analyzer(&services);
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+            .open_selected_resolution_operation(input, &cancellation)
+            .unwrap()
+        else {
+            panic!("selected operation")
+        };
+        operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+        let GoHierarchyDefinitionMatch::Found(caller_id) = operation
+            .go_hierarchy_definition_match(&caller, &cancellation, &ResolutionSession::unbounded())
+            .unwrap()
+        else {
+            panic!("selected Caller")
+        };
+        assert_eq!(
+            operation
+                .go_production_and_default_declaration_for_test(
+                    context_id,
+                    package_id,
+                    "a/a.go",
+                    caller_id,
+                    &cancellation
+                )
+                .unwrap(),
+            Some((
+                GoDeclaringPackage::Indeterminate,
+                GoDeclaringPackage::Indeterminate
+            )),
+            "Production and no-world classification must agree for conflict={conflict}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21396: source-inventory test files stage without an invented build world")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "inspect the fixture's published Go context"
+)]
+fn go_source_inventory_test_files_stage_without_world() {
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/inventory-stage\n\ngo 1.22\n")
+        .file("p/p.go", "package p\nfunc Base() {}\n")
+        .file(
+            "p/internal_test.go",
+            "package p\nfunc internal() { Base() }\n",
+        )
+        .file(
+            "p/external_test.go",
+            "package p_test\nimport p \"example.test/inventory-stage/p\"\nfunc external() { p.Base() }\n",
+        )
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::Disabled;
+    let analyzer = GoAnalyzer::new_with_config(fixture.project_dyn(), config);
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let internal = resolve_last(
+        &analyzer,
+        &fixture,
+        "p/internal_test.go",
+        "package p\nfunc internal() { Base() }\n",
+        "Base",
+    );
+    assert_eq!(
+        internal.status,
+        DefinitionLookupStatus::Resolved,
+        "{internal:?}"
+    );
+    let external = resolve_last(
+        &analyzer,
+        &fixture,
+        "p/external_test.go",
+        "package p_test\nimport p \"example.test/inventory-stage/p\"\nfunc external() { p.Base() }\n",
+        "Base",
+    );
+    assert_eq!(
+        external.status,
+        DefinitionLookupStatus::Incomplete,
+        "{external:?}"
+    );
+    assert_eq!(external.definitions.len(), 1, "{external:?}");
+    assert_eq!(external.definitions[0].short_name(), "Base");
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    let conn = store.read_conn().unwrap();
+    let context_id: i64 = conn.query_row("SELECT DISTINCT context_id FROM go_package_instances WHERE provider_provenance='source_inventory' AND provider_kind='workspace'", [], |row| row.get(0)).unwrap();
+    drop(conn);
+    let cancellation = CancellationToken::new();
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let SelectedResolutionOverlayInputsOutcome::Ready {
+        masks,
+        content_mounts,
+    } = analyzer
+        .inner
+        .selected_resolution_overlay_inputs(&snapshots, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected overlay");
+    };
+    let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+    let services =
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts)
+    .with_analyzer(&services);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected operation");
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    let before = operation
+        .go_prepare_provider_for_test(context_id, "p/p.go", "p/p.go", &cancellation)
+        .unwrap()
+        .expect("production blueprint");
+    operation.reset_go_import_batch_reads_for_test();
+    assert!(
+        operation
+            .go_prefetch_import_inputs_for_test(
+                context_id,
+                &[
+                    ("p/internal_test.go", "test"),
+                    ("p/external_test.go", "xtest")
+                ],
+                &cancellation,
+            )
+            .unwrap()
+    );
+    assert_eq!(operation.go_import_batch_reads_for_test(), (1, 0));
+    for (path, role) in [
+        ("p/internal_test.go", "test"),
+        ("p/external_test.go", "xtest"),
+    ] {
+        let unit = operation
+            .go_package_stage_unit_for_path(context_id, path, &cancellation)
+            .unwrap()
+            .expect("inventory test stage");
+        assert_eq!(unit.source_role, role);
+        assert_eq!(unit.world, None);
+        assert!(matches!(operation.go_file_import_context_with_role(context_id, path, role, &cancellation).unwrap(), brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome::Ready(_)));
+    }
+    assert_eq!(
+        operation.go_import_batch_reads_for_test(),
+        (1, 0),
+        "partial test callers must use the prefetched inputs"
+    );
+    let after = operation
+        .go_prepare_provider_for_test(context_id, "p/p.go", "p/p.go", &cancellation)
+        .unwrap()
+        .expect("warm production blueprint");
+    assert_eq!(
+        before, after,
+        "partial inventory must not invalidate Production"
+    );
+}
+
+#[test]
+#[hardwon("#21396: ninth test world reuses its bounded world selection")]
+fn go_ninth_test_world_is_reused() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    let mut builder = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/lru\n\ngo 1.22\n");
+    for index in 0..9 {
+        builder = builder
+            .file(
+                format!("p{index}/p.go"),
+                format!("package p{index}\ntype T struct{{}}\n"),
+            )
+            .file(
+                format!("p{index}/p_test.go"),
+                format!("package p{index}\nfunc (T) TestMethod() {{}}\n"),
+            );
+    }
+    let fixture = builder
+        .file(
+            "p8/other_test.go",
+            "package p8\nfunc (T) OtherMethod() {}\n",
+        )
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let cancellation = CancellationToken::new();
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let SelectedResolutionOverlayInputsOutcome::Ready {
+        masks,
+        content_mounts,
+    } = analyzer
+        .inner
+        .selected_resolution_overlay_inputs(&snapshots, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected overlay");
+    };
+    let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+    let services =
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts.clone())
+    .with_analyzer(&services);
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected operation");
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    for index in 0..8 {
+        let path = format!("p{index}/p_test.go");
+        assert!(
+            operation
+                .go_package_stage_unit_for_path(context_id, &path, &cancellation)
+                .unwrap()
+                .expect("test stage")
+                .world
+                .is_some()
+        );
+    }
+    operation.reset_go_world_traversal_reads_for_test();
+    for path in ["p8/p_test.go", "p8/other_test.go"] {
+        assert!(
+            operation
+                .go_package_stage_unit_for_path(context_id, path, &cancellation)
+                .unwrap()
+                .expect("ninth test stage")
+                .world
+                .is_some()
+        );
+    }
+    let counts = operation.go_world_traversal_reads_for_test();
+    assert_eq!(
+        counts[0], 1,
+        "the ninth world must be built once: {counts:?}"
+    );
+    assert!(
+        counts[1] > 0 && counts[2] > 0,
+        "the test must traverse a real world: {counts:?}"
+    );
+    let world = operation
+        .go_package_stage_unit_for_path(context_id, "p8/p_test.go", &cancellation)
+        .unwrap()
+        .unwrap()
+        .world
+        .unwrap();
+    operation
+        .go_exclude_scope_mount_for_test("p8/p.go")
+        .unwrap();
+    operation.reset_go_world_traversal_reads_for_test();
+    for path in ["p8/p_test.go", "p8/other_test.go"] {
+        let (declaring, complete) = operation
+            .go_world_declaration_for_test(context_id, world, path, &cancellation)
+            .unwrap()
+            .expect("test world remains available");
+        assert!(complete, "an omitted sibling is not an unplaced overlay");
+        assert!(matches!(
+            declaring,
+            brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoDeclaringPackage::Selected(_)
+        ));
+    }
+    assert_eq!(
+        operation
+            .go_world_package_sources_for_test(context_id, world, "p8/p_test.go", &cancellation)
+            .unwrap(),
+        Some(false),
+        "an omitted scoped sibling withholds the all-members proof"
+    );
+    assert_eq!(
+        operation.go_world_traversal_reads_for_test()[0],
+        1,
+        "the changed scope must rebuild and then reuse the ninth world"
+    );
+    drop(operation);
+    store.conn.execute(move |conn| {
+        let changed = conn.execute("UPDATE go_package_instances SET for_test='example.test/lru/missing' WHERE context_id=?1 AND for_test='example.test/lru/p8' AND package_name='p8'", [context_id]).unwrap();
+        assert_eq!(changed, 1, "the test replacement must exist");
+    });
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts)
+    .with_analyzer(&services);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &cancellation)
+        .unwrap()
+    else {
+        panic!("reopened operation");
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    assert!(
+        operation
+            .go_package_stage_unit_for_path(context_id, "p8/p_test.go", &cancellation)
+            .unwrap()
+            .is_none(),
+        "a broken ForTest anchor must not become an inventory test"
+    );
+}
+
+#[test]
+#[hardwon("#21396: unplaced Go overlays must open the selected test world")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "inspect the published Go candidate"
+)]
+fn go_test_world_tracks_scoped_overlay_placement() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+    use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::{content_mount_request, parsed_operation_source_state};
+    use brokk_bifrost_analysis::analyzer::store::resolution_publication::{ResolutionContentPublicationOutcome, SelectedResolutionOverlayInputsOutcome};
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::{SelectedResolutionLanguage, SelectedResolutionOverlayMask};
+    use brokk_bifrost_analysis::analyzer::store::{AnalyzerStoreEngineExt, ConcreteAnalyzerStore};
+    use brokk_bifrost_core::gitblob::BlobKey;
+    use git2::{ObjectType, Oid};
+    let baseline = "package p\ntype Candidate struct{}\nfunc (Candidate) Run() {}\n";
+    let changed = "package p\nimport \"fmt\"\ntype Candidate struct{}\nfunc (Candidate) Run() { fmt.Println() }\n";
+    let sibling = "package p\nfunc Added() {}\n";
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/overlay-world\n\ngo 1.22\n")
+        .file("p/p.go", "package p\ntype T struct{}\n")
+        .file("p/p_test.go", baseline)
+        .file("p/peer_test.go", "package p\nfunc (T) Peer() {}\n")
+        .file(
+            "p/ignored.go",
+            "//go:build windows\n\npackage p\nfunc Ignored() {}\n",
+        )
+        .file("q/q.go", "package q\nfunc Q() {}\n")
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.go.dependency_discovery.goos = Some("linux".into());
+    config.go.dependency_discovery.goarch = Some("amd64".into());
+    let analyzer = GoAnalyzer::new_with_config(fixture.project_dyn(), config);
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let cancellation = CancellationToken::new();
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let SelectedResolutionOverlayInputsOutcome::Ready {
+        masks,
+        content_mounts,
+    } = analyzer
+        .inner
+        .selected_resolution_overlay_inputs(&snapshots, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected overlays")
+    };
+    let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+    let services =
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts.clone())
+    .with_analyzer(&services);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected operation")
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    let world = operation
+        .go_package_stage_unit_for_path(context_id, "p/peer_test.go", &cancellation)
+        .unwrap()
+        .unwrap()
+        .world
+        .unwrap();
+    let declarations = analyzer.get_all_declarations();
+    let mut candidates = Vec::new();
+    for (owner, name) in [("Candidate", "Run"), ("T", "Peer")] {
+        let unit = declarations
+            .iter()
+            .find(|unit| {
+                unit.is_function()
+                    && unit.identifier() == name
+                    && unit.owner_identifier() == Some(owner)
+            })
+            .expect("real method candidate");
+        let GoHierarchyDefinitionMatch::Found(candidate) = operation
+            .go_hierarchy_definition_match(unit, &cancellation, &ResolutionSession::unbounded())
+            .unwrap()
+        else {
+            panic!("selected method candidate")
+        };
+        candidates.push(candidate);
+    }
+    operation.reset_go_world_traversal_reads_for_test();
+    for _ in 0..2 {
+        assert_eq!(
+            operation
+                .go_world_candidate_sources_for_test(context_id, world, &candidates, &cancellation)
+                .unwrap(),
+            Some(vec![true, true])
+        );
+    }
+    assert_eq!(operation.go_world_traversal_reads_for_test(), [0, 0, 0]);
+    assert_eq!(operation.go_world_unplaced_reads_for_test(), 0);
+    assert_eq!(operation.go_world_member_reads_for_test(), 0);
+    for (path, expected) in [
+        ("p/ignored.go", GoDeclaringPackage::Excluded),
+        ("q/q.go", GoDeclaringPackage::Excluded),
+    ] {
+        let (declaring, complete) = operation
+            .go_world_declaration_for_test(context_id, world, path, &cancellation)
+            .unwrap()
+            .unwrap();
+        assert!(complete, "{path}");
+        assert_eq!(declaring, expected, "{path}");
+    }
+    drop(operation);
+    fixture.file("p/new.go").write(sibling).unwrap();
+    for (path, source, expected_complete) in [
+        ("p/p_test.go", baseline, true),
+        ("p/p_test.go", changed, false),
+        ("p/new.go", sibling, false),
+    ] {
+        let adapter = crate::analyzer::go::adapter::GoAdapter::default();
+        let (state, _) = parsed_operation_source_state(fixture.root(), path, source, &adapter);
+        let oid = Oid::hash_object(ObjectType::Blob, source.as_bytes()).unwrap();
+        let snapshot = &snapshots["go"];
+        let prepared = ConcreteAnalyzerStore::prepare_parsed_blob(
+            &BlobKey::unvaried(oid, "go"),
+            snapshot.generation,
+            &adapter,
+            state,
+        )
+        .unwrap();
+        let ResolutionContentPublicationOutcome::Ready(published) = store
+            .publish_selected_parsed_content(snapshot, path, prepared, &cancellation)
+            .unwrap()
+        else {
+            panic!("publish {path}")
+        };
+        let witness = published.into_parts().0;
+        let blob_id = witness.blob_id();
+        let content = content_mount_request(witness, path, oid)
+            .with_counterfactual_base_content_digest(
+                brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(
+                    if path == "p/new.go" {
+                        sibling
+                    } else {
+                        baseline
+                    }
+                    .as_bytes(),
+                ),
+            );
+        let mut scoped_masks: Vec<_> = masks
+            .iter()
+            .filter(|m| m.persisted_relative_path() != path)
+            .cloned()
+            .collect();
+        scoped_masks.push(SelectedResolutionOverlayMask::replacement("go", path));
+        let mut scoped_content: Vec<_> = content_mounts
+            .iter()
+            .filter(|m| m.persisted_relative_path() != path)
+            .cloned()
+            .collect();
+        scoped_content.push(content);
+        let input = SelectedResolutionOperationInput::new(
+            analyzer.inner.project(),
+            analyzer.inner.workspace_id(),
+            &snapshots,
+            &languages,
+            &scoped_masks,
+        )
+        .with_content_mounts(scoped_content)
+        .with_analyzer(&services);
+        let selected_open = CancellationToken::new();
+        let outcome = store
+            .open_selected_resolution_operation(input, &selected_open)
+            .unwrap();
+        let SelectedResolutionOperationOpenOutcome::Ready(operation) = outcome else {
+            panic!("overlay operation {path}: {outcome:?}")
+        };
+        operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+        let (peer, complete) = operation
+            .go_world_declaration_for_test(context_id, world, "p/peer_test.go", &cancellation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(complete, expected_complete, "{path}: {source}");
+        assert_eq!(
+            operation
+                .go_world_package_sources_for_test(
+                    context_id,
+                    world,
+                    "p/peer_test.go",
+                    &cancellation
+                )
+                .unwrap(),
+            Some(expected_complete),
+            "an unplaced sibling must open package-member coverage"
+        );
+        if expected_complete {
+            assert!(matches!(peer, GoDeclaringPackage::Selected(_)));
+            let (selected, _) = operation
+                .go_world_declaration_for_test(context_id, world, path, &cancellation)
+                .unwrap()
+                .unwrap();
+            assert!(matches!(selected, GoDeclaringPackage::Selected(_)));
+        } else {
+            assert_eq!(peer, GoDeclaringPackage::UnattestedTestWorld);
+            let (unplaced, _) = operation
+                .go_world_declaration_for_test(context_id, world, path, &cancellation)
+                .unwrap()
+                .unwrap();
+            assert_eq!(unplaced, GoDeclaringPackage::UnattestedTestWorld);
+            if path == "p/p_test.go" {
+                let conn = store.read_conn().unwrap();
+                let key: u32 = conn.query_row("SELECT DISTINCT s.semantic_key FROM resolution_semantic_sites s JOIN source_native_declaration_bridges b ON b.blob_id=s.blob_id AND b.source_site=s.source_site JOIN source_go_callables c ON c.blob_id=b.blob_id AND c.declaration_id=b.declaration_id WHERE s.blob_id=?1 AND s.semantic_role='definition' AND c.name='Run' AND c.is_method=1", [blob_id], |row| row.get(0)).unwrap();
+                drop(conn);
+                let mount = operation
+                    .mount_table()
+                    .mount_for_path("go", path)
+                    .unwrap()
+                    .unwrap();
+                let candidate = SemanticId::local(mount.ordinal().get(), key);
+                assert_eq!(
+                    operation
+                        .go_world_candidate_proof_for_test(
+                            context_id,
+                            world,
+                            path,
+                            candidate,
+                            &cancellation
+                        )
+                        .unwrap(),
+                    Some((true, false)),
+                    "an unplaced source keeps its deferred candidate and placement gap"
+                );
+            }
+            assert!(
+                operation
+                    .go_package_stage_unit_for_path(context_id, path, &cancellation)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        if expected_complete {
+            let mount = operation
+                .mount_table()
+                .mount_for_path("go", path)
+                .unwrap()
+                .unwrap();
+            assert!(
+                operation
+                    .go_transient_placement_for_test(mount.ordinal().get(), &cancellation)
+                    .unwrap()
+                    .is_some(),
+                "control must read placed overlay"
+            );
+            let selected = operation.go_selected_read_cancellation_for_test();
+            selected.cancel();
+            let error = operation
+                .go_transient_placement_for_test(mount.ordinal().get(), &cancellation)
+                .expect_err("cancelled selected read");
+            assert!(error.is_cancelled());
+            assert!(!cancellation.is_cancelled());
+        }
+    }
+}
+
+#[test]
+#[hardwon("#21396: import prefetch retains each caller's exact build-world authority")]
+fn go_world_import_prefetch_batches_and_isolates_clones() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoBuildWorld;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/prefetch\n\ngo 1.22\n")
+        .file("dep/dep.go", "package dep\ntype T struct{}\n")
+        .file("dep/extra_test.go", "package dep\nfunc (T) Extra() {}\n")
+        .file("dep/external_test.go", "package dep_test\nimport (\"example.test/prefetch/p\"; \"example.test/prefetch/q\")\nfunc probe() { _ = p.Make(); _ = q.Make() }\n")
+        .file("p/p.go", "package p\nimport \"example.test/prefetch/dep\"\nfunc Make() dep.T { return dep.T{} }\n")
+        .file("q/q.go", "package q\nimport \"example.test/prefetch/dep\"\nfunc Make() dep.T { return dep.T{} }\n")
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let cancellation = CancellationToken::new();
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let SelectedResolutionOverlayInputsOutcome::Ready {
+        masks,
+        content_mounts,
+    } = analyzer
+        .inner
+        .selected_resolution_overlay_inputs(&snapshots, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected overlay")
+    };
+    let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+    let services =
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts)
+    .with_analyzer(&services);
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &cancellation)
+        .unwrap()
+    else {
+        panic!("selected operation")
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    let test_world = operation
+        .go_package_stage_unit_for_path(context_id, "dep/external_test.go", &cancellation)
+        .unwrap()
+        .unwrap()
+        .world
+        .unwrap();
+    let files = [("p/p.go", "go"), ("q/q.go", "go")];
+    let mut providers = Vec::new();
+    for world in [
+        GoBuildWorld::Production,
+        test_world,
+        GoBuildWorld::Production,
+    ] {
+        operation.reset_go_import_batch_reads_for_test();
+        if providers.is_empty() {
+            assert!(
+                operation
+                    .go_prefetch_import_inputs_for_test(context_id, &files, &cancellation)
+                    .unwrap()
+            );
+        } else {
+            assert!(
+                operation
+                    .go_prefetch_import_inputs_in_world_for_test(
+                        context_id,
+                        world,
+                        &files,
+                        &cancellation
+                    )
+                    .unwrap()
+            );
+        }
+        let expected = if providers.len() == 2 { (0, 0) } else { (1, 0) };
+        assert_eq!(operation.go_import_batch_reads_for_test(), expected);
+        let mut world_providers = Vec::new();
+        for (path, role) in files {
+            let GoPreparedImportContextOutcome::Ready(prepared) = operation
+                .go_file_import_context_in_world_for_test(
+                    context_id,
+                    world,
+                    path,
+                    role,
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("prepared {path}")
+            };
+            assert!(
+                !prepared.demand.import_packages.is_empty(),
+                "{path}: the import path must be exercised"
+            );
+            world_providers.push(*prepared.demand.import_packages.values().next().unwrap());
+        }
+        assert_eq!(
+            operation.go_import_batch_reads_for_test(),
+            expected,
+            "per-file preparation must not reload singleton batches"
+        );
+        providers.push(world_providers);
+    }
+    assert_ne!(
+        providers[0], providers[1],
+        "ForTest clone must use its own import provider"
+    );
+    assert_eq!(
+        providers[0], providers[2],
+        "Production authority must survive test-world use"
+    );
+}
+
+#[test]
+#[hardwon("#21396: ignored Go callers lost their production package context")]
+fn go_ignored_caller_resolves_without_entering_production_world() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoBuildWorld;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome;
+    let ignored = "//go:build windows\n\npackage p\nfunc Ignored() {}\nfunc check() { Active() }\n";
+    let production = "package p\nfunc Active() {}\nfunc prod() { Active(); Ignored() }\n";
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/ignored\n\ngo 1.22\n")
+        .file("p/active.go", production)
+        .file("p/ignored.go", ignored)
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.go.dependency_discovery.goos = Some("linux".into());
+    config.go.dependency_discovery.goarch = Some("amd64".into());
+    let analyzer = GoAnalyzer::new_with_config(fixture.project_dyn(), config);
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let cancellation = CancellationToken::new();
+    let GoNativePointRequestOpen::Ready(mut request) =
+        GoNativePointRequest::open(&analyzer, None, &cancellation).unwrap()
+    else {
+        panic!("selected point operation");
+    };
+    let (operation, context_id) = request.oracle_for_test("p/active.go");
+    let unit = operation
+        .go_package_stage_unit_for_path(context_id, "p/ignored.go", &cancellation)
+        .unwrap()
+        .expect("ignored caller has a package");
+    assert_eq!(unit.source_role, "ignored");
+    assert_eq!(unit.world, None);
+    operation.reset_go_import_batch_reads_for_test();
+    assert!(
+        operation
+            .go_prefetch_import_inputs_for_test(
+                context_id,
+                &[("p/ignored.go", "ignored")],
+                &cancellation
+            )
+            .unwrap()
+    );
+    assert_eq!(operation.go_import_batch_reads_for_test(), (1, 1));
+    assert!(matches!(
+        operation
+            .go_file_import_context(context_id, "p/ignored.go", &cancellation)
+            .unwrap(),
+        GoPreparedImportContextOutcome::Ready(_)
+    ));
+    assert_eq!(
+        operation.go_import_batch_reads_for_test(),
+        (1, 1),
+        "ignored caller must not reload a singleton"
+    );
+    let start = ignored.rfind("Active").unwrap();
+    let targets = operation
+        .go_resolve_reference_in_caller_for_test(
+            context_id,
+            "p/ignored.go",
+            start,
+            start + "Active".len(),
+            &cancellation,
+        )
+        .unwrap()
+        .expect("forward reference");
+    let active_mount = operation
+        .mount_table()
+        .mount_for_path("go", "p/active.go")
+        .unwrap()
+        .expect("active source")
+        .ordinal();
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.ordinal() == Some(active_mount.get())),
+        "active peer must resolve from ignored caller: {targets:?}"
+    );
+    assert!(matches!(
+        operation
+            .go_file_import_context_in_world_for_test(
+                context_id,
+                GoBuildWorld::Production,
+                "p/ignored.go",
+                "ignored",
+                &cancellation
+            )
+            .unwrap(),
+        GoPreparedImportContextOutcome::Unavailable
+    ));
+    let ignored_mount = operation
+        .mount_table()
+        .mount_for_path("go", "p/ignored.go")
+        .unwrap()
+        .unwrap()
+        .ordinal();
+    let position = production.rfind("Ignored").unwrap();
+    let production_targets = operation
+        .go_resolve_reference_in_caller_for_test(
+            context_id,
+            "p/active.go",
+            position,
+            position + "Ignored".len(),
+            &cancellation,
+        )
+        .unwrap()
+        .expect("production forward reference");
+    assert!(
+        production_targets
+            .iter()
+            .all(|target| target.ordinal() != Some(ignored_mount.get())),
+        "production forward resolution leaked ignored declaration: {production_targets:?}"
+    );
+    drop(request);
+    let active = analyzer
+        .get_all_declarations()
+        .into_iter()
+        .find(|unit| unit.identifier() == "Active" && unit.is_function())
+        .expect("active declaration");
+    let crate::analyzer::go::selected_reverse::GoSelectedReverseOutcome::Ready(reverse) =
+        crate::analyzer::go::selected_reverse::go_selected_inverse_for(
+            &analyzer,
+            &active,
+            &cancellation,
+        )
+    else {
+        panic!("selected reverse query must run");
+    };
+    assert!(
+        !reverse.edges.iter().any(|edge| edge
+            .site
+            .file
+            .rel_path()
+            .to_string_lossy()
+            .ends_with("ignored.go")),
+        "ignored caller cannot enter production reverse candidates: {reverse:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21396: unrelated test import failures must not poison a complete package method set")]
+fn go_test_world_unrelated_import_failure_preserves_package_proof() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+    use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/locality\n\ngo 1.22\n")
+        .file("p/p.go", "package p\ntype Runner interface { Run() }\ntype Another struct{}\nfunc (Another) Run() {}\n")
+        .file("p/p_test.go", "package p\ntype Impl struct{}\ntype Other struct{}\nfunc (Impl) Run() {}\n")
+        .file("p/ext_test.go", "package p_test\nimport \"example.test/missing\"\ntype BrokenEmbed struct { missing.Base }\n")
+        .file("q/q.go", "package q\nfunc Q() {}\n")
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let cancel = CancellationToken::new();
+    let GoNativePointRequestOpen::Ready(mut request) =
+        GoNativePointRequest::open(&analyzer, None, &cancel).unwrap()
+    else {
+        panic!("selected point operation")
+    };
+    let (operation, _) = request.oracle_for_test("p/p.go");
+    let world = operation
+        .go_package_stage_unit_for_path(context_id, "p/p_test.go", &cancel)
+        .unwrap()
+        .unwrap()
+        .world
+        .unwrap();
+    let (selected, complete) = operation
+        .go_world_declaration_for_test(context_id, world, "p/p.go", &cancel)
+        .unwrap()
+        .unwrap();
+    assert!(!complete);
+    assert!(
+        matches!(selected, GoDeclaringPackage::Selected(_)),
+        "{selected:?}"
+    );
+    assert_eq!(
+        operation
+            .go_world_declaration_for_test(context_id, world, "p/p_test.go", &cancel)
+            .unwrap(),
+        Some((selected, false))
+    );
+    assert_eq!(
+        operation
+            .go_world_declaration_for_test(context_id, world, "q/q.go", &cancel)
+            .unwrap(),
+        Some((GoDeclaringPackage::UnattestedTestWorld, false))
+    );
+    assert_eq!(
+        operation
+            .go_world_package_sources_for_test(context_id, world, "p/p.go", &cancel)
+            .unwrap(),
+        Some(true)
+    );
+    let method = analyzer
+        .get_all_declarations()
+        .into_iter()
+        .find(|u| u.identifier() == "Run" && u.owner_identifier() == Some("Another"))
+        .unwrap();
+    let GoHierarchyDefinitionMatch::Found(candidate) = operation
+        .go_hierarchy_definition_match(&method, &cancel, &ResolutionSession::unbounded())
+        .unwrap()
+    else {
+        panic!("method candidate")
+    };
+    assert_eq!(
+        operation
+            .go_world_candidate_proof_for_test(context_id, world, "p/p.go", candidate, &cancel)
+            .unwrap(),
+        Some((true, true))
+    );
+    drop(request);
+    assert_eq!(
+        go_selected_type_proof_with_role(&analyzer, context_id, "Impl", "Runner", "test"),
+        Some(GoMethodSatisfaction::Satisfies)
+    );
+    assert_eq!(
+        go_selected_type_proof_with_role(&analyzer, context_id, "Other", "Runner", "test"),
+        Some(GoMethodSatisfaction::DoesNotSatisfy)
+    );
+    assert!(matches!(
+        go_selected_type_proof_with_role(&analyzer, context_id, "BrokenEmbed", "Runner", "xtest"),
+        Some(GoMethodSatisfaction::Inconclusive(_))
+    ));
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    store.conn.execute(move |conn| {
+        assert_eq!(conn.execute("UPDATE go_package_instances SET complete=0 WHERE context_id=?1 AND for_test='example.test/locality/p' AND package_name='p'", [context_id]).unwrap(), 1);
+    });
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let SelectedResolutionOverlayInputsOutcome::Ready {
+        masks,
+        content_mounts,
+    } = analyzer
+        .inner
+        .selected_resolution_overlay_inputs(&snapshots, &cancel)
+        .unwrap()
+    else {
+        panic!("selected overlays")
+    };
+    let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+    let services =
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts)
+    .with_analyzer(&services);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &cancel)
+        .unwrap()
+    else {
+        panic!("selected operation")
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    assert_eq!(
+        operation
+            .go_world_declaration_for_test(context_id, world, "p/p.go", &cancel)
+            .unwrap(),
+        Some((GoDeclaringPackage::UnattestedTestWorld, false))
+    );
+    drop(operation);
+    assert!(matches!(
+        go_selected_type_proof_with_role(&analyzer, context_id, "Impl", "Runner", "test"),
+        Some(GoMethodSatisfaction::Inconclusive(_))
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#21396: production declarations in another Go discovery domain lost their owning context"
+)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "inspect published context IDs in the test fixture"
+)]
+fn go_production_world_uses_owning_module_context() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+    use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::GoHierarchyDefinitionMatch;
+    use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("mod_a/go.mod", "module example.test/a\n\ngo 1.22\n")
+        .file("mod_a/a.go", "package a\ntype Anchor struct{}\ntype Empty interface{}\n")
+        .file("mod_b/go.mod", "module example.test/b\n\ngo 1.22\n")
+        .file("mod_b/b.go", "package b\ntype Runner interface { Run() }\ntype Impl struct{}\ntype Other struct{}\nfunc (Impl) Run() {}\n")
+        .file("mod_b/b_test.go", "package b\ntype TestOnly struct{}\n")
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let cancel = CancellationToken::new();
+    let store = analyzer.inner.analyzer_store();
+    let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+    let snapshot = analyzer.selected_snapshot_for_test().unwrap();
+    let modules = [
+        (
+            std::path::PathBuf::from("mod_a/go.mod"),
+            "module example.test/a\n\ngo 1.22\n".to_owned(),
+        ),
+        (
+            std::path::PathBuf::from("mod_b/go.mod"),
+            "module example.test/b\n\ngo 1.22\n".to_owned(),
+        ),
+    ];
+    let domains =
+        brokk_bifrost_go::package_discovery::go_discovery_domains(fixture.root(), &modules)
+            .unwrap();
+    assert_eq!(domains.len(), 2);
+    for domain in &domains {
+        use brokk_bifrost_analysis::analyzer::store::go_package_context::{
+            GoInputObservationOutcome, profile_digest,
+        };
+        let GoInputObservationOutcome::Ready(before) = store
+            .observe_go_context_inputs(&snapshot, analyzer.project(), &cancel)
+            .unwrap()
+        else {
+            panic!("selected inputs")
+        };
+        let config = &analyzer.inner.analyzer_config().go;
+        let environment = crate::analyzer::go::dependency_discovery::domain_environment(
+            config,
+            analyzer.project(),
+            domain,
+            &cancel,
+        )
+        .unwrap();
+        let discovery = crate::analyzer::go::dependency_discovery::discover_domain(
+            config,
+            analyzer.project(),
+            &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+            &cancel,
+            domain,
+            environment,
+            None,
+            None,
+        )
+        .canonical
+        .expect("Go domain discovery");
+        let profile = profile_digest(&discovery);
+        let context = crate::test_support::publish_go_discovery_tail_for_test(
+            &analyzer,
+            store,
+            analyzer.project(),
+            fixture.root(),
+            &snapshot,
+            &before,
+            profile,
+            discovery,
+            &cancel,
+            "selected inputs",
+            "Go publication",
+        );
+        let report = crate::test_support::reconcile_go_summaries_for_test(
+            store, &snapshot, profile, context, &cancel,
+        )
+        .unwrap();
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+    }
+    let (context_a, package_a, context_b, package_b) = {
+        let conn = store.read_conn().unwrap();
+        let context = |path: &str| {
+            conn.query_row("SELECT context_id, package_id FROM go_package_instances WHERE tool_import_path=?1 AND for_test='' AND complete=1 ORDER BY context_id DESC LIMIT 1", [path], |row| Ok((row.get::<_, i64>(0)?,row.get::<_, i64>(1)?))).unwrap()
+        };
+        let (a, a_package) = context("example.test/a");
+        let (b, b_package) = context("example.test/b");
+        (a, a_package, b, b_package)
+    };
+    assert_ne!(context_a, context_b);
+    let GoNativePointRequestOpen::Ready(mut request) =
+        GoNativePointRequest::open(&analyzer, None, &cancel).unwrap()
+    else {
+        panic!("selected point operation")
+    };
+    let (operation, _) = request.oracle_for_test("mod_a/a.go");
+    let declarations = analyzer.get_all_declarations();
+    let id = |name: &str| {
+        let unit = declarations
+            .iter()
+            .find(|u| u.is_class() && u.identifier() == name)
+            .unwrap();
+        let GoHierarchyDefinitionMatch::Found(id) = operation
+            .go_hierarchy_definition_match(unit, &cancel, &ResolutionSession::unbounded())
+            .unwrap()
+        else {
+            panic!("selected {name}")
+        };
+        id
+    };
+    let impl_id = id("Impl");
+    let other_id = id("Other");
+    let runner_id = id("Runner");
+    let empty_id = id("Empty");
+    let test_id = id("TestOnly");
+    let (actual, _) = operation
+        .go_production_and_default_declaration_for_test(
+            context_a,
+            package_a,
+            "mod_b/b.go",
+            impl_id,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual, GoDeclaringPackage::Selected(package_b));
+    let (test, _) = operation
+        .go_production_and_default_declaration_for_test(
+            context_a,
+            package_a,
+            "mod_b/b_test.go",
+            test_id,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(test, GoDeclaringPackage::Excluded);
+    assert_eq!(
+        operation
+            .go_production_type_satisfaction_for_test(
+                context_b,
+                "mod_b/b.go",
+                impl_id,
+                runner_id,
+                &cancel
+            )
+            .unwrap(),
+        Some(GoMethodSatisfaction::Satisfies),
+        "owning domain control"
+    );
+    assert_eq!(
+        operation
+            .go_production_type_satisfaction_for_test(
+                context_a,
+                "mod_a/a.go",
+                impl_id,
+                runner_id,
+                &cancel
+            )
+            .unwrap(),
+        Some(GoMethodSatisfaction::Satisfies),
+        "nonempty interface proof uses the owning module"
+    );
+    assert_eq!(
+        operation
+            .go_production_type_satisfaction_for_test(
+                context_a,
+                "mod_a/a.go",
+                other_id,
+                runner_id,
+                &cancel
+            )
+            .unwrap(),
+        Some(GoMethodSatisfaction::DoesNotSatisfy),
+        "a different type in the owning module lacks Run"
+    );
+    assert_eq!(
+        operation
+            .go_production_type_satisfaction_for_test(
+                context_a,
+                "mod_a/a.go",
+                impl_id,
+                empty_id,
+                &cancel
+            )
+            .unwrap(),
+        Some(GoMethodSatisfaction::Satisfies)
+    );
+    assert!(matches!(
+        operation
+            .go_production_type_satisfaction_for_test(
+                context_a,
+                "mod_a/a.go",
+                test_id,
+                empty_id,
+                &cancel
+            )
+            .unwrap(),
+        Some(GoMethodSatisfaction::Inconclusive(_))
+    ));
+    let members = operation
+        .go_production_package_member_sources_for_test(context_a, impl_id, &cancel)
+        .unwrap()
+        .expect("complete owner package sources");
+    assert!(
+        members
+            .iter()
+            .any(|member| member.ordinal() == impl_id.ordinal())
+    );
+    drop(request);
+    store.conn.execute(move |conn| { assert_eq!(conn.execute("UPDATE go_package_instances SET complete=0 WHERE context_id=?1 AND tool_import_path='example.test/b' AND for_test=''", [context_b]).unwrap(), 1); });
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::{
+        SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::store::resolution_publication::SelectedResolutionOverlayInputsOutcome;
+    use brokk_bifrost_analysis::analyzer::store::resolution_selection::SelectedResolutionLanguage;
+    let snapshots = analyzer.inner.selected_workspace_snapshots();
+    let SelectedResolutionOverlayInputsOutcome::Ready {
+        masks,
+        content_mounts,
+    } = analyzer
+        .inner
+        .selected_resolution_overlay_inputs(&snapshots, &cancel)
+        .unwrap()
+    else {
+        panic!("selected overlays")
+    };
+    let languages = [SelectedResolutionLanguage::new("go", Language::Go)];
+    let services =
+        brokk_bifrost_analysis::analyzer::selected_services::AnalyzerSelectedServices(&analyzer);
+    let input = SelectedResolutionOperationInput::new(
+        analyzer.inner.project(),
+        analyzer.inner.workspace_id(),
+        &snapshots,
+        &languages,
+        &masks,
+    )
+    .with_content_mounts(content_mounts)
+    .with_analyzer(&services);
+    let SelectedResolutionOperationOpenOutcome::Ready(operation) = store
+        .open_selected_resolution_operation(input, &cancel)
+        .unwrap()
+    else {
+        panic!("selected operation")
+    };
+    operation.initialize_go_base_profile(&analyzer.context_profile_for_test().unwrap());
+    let (actual, _) = operation
+        .go_production_and_default_declaration_for_test(
+            context_a,
+            package_a,
+            "mod_b/b.go",
+            impl_id,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual, GoDeclaringPackage::Indeterminate);
+    assert!(matches!(
+        operation
+            .go_production_type_satisfaction_for_test(
+                context_a,
+                "mod_a/a.go",
+                impl_id,
+                empty_id,
+                &cancel
+            )
+            .unwrap(),
+        Some(GoMethodSatisfaction::Inconclusive(_))
+    ));
+}
+
+#[test]
+#[hardwon("#21396: dot imports in a test world must use the selected caller package instance")]
+fn go_test_world_dot_import_selects_recompiled_provider() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoBuildWorld;
+    let dep = "package dep\nimport . \"example.test/dotworld/p\"\nfunc Use() { Extra() }\n";
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/dotworld\n\ngo 1.22\n")
+        .file("p/p.go", "package p\nfunc Common() {}\n")
+        .file("p/export_test.go", "package p\nfunc Extra() {}\n")
+        .file(
+            "p/external_test.go",
+            "package p_test\nimport \"example.test/dotworld/dep\"\nfunc probe() { dep.Use() }\n",
+        )
+        .file("dep/dep.go", dep)
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    let cancel = CancellationToken::new();
+    let GoNativePointRequestOpen::Ready(mut request) =
+        GoNativePointRequest::open(&analyzer, None, &cancel).unwrap()
+    else {
+        panic!("selected operation")
+    };
+    let (operation, _) = request.oracle_for_test("p/external_test.go");
+    let world = operation
+        .go_package_stage_unit_for_path(context_id, "p/external_test.go", &cancel)
+        .unwrap()
+        .unwrap()
+        .world
+        .unwrap();
+    let start = dep.rfind("Extra").unwrap();
+    let span = start..start + "Extra".len();
+    let test_mount = operation
+        .mount_table()
+        .mount_for_path("go", "p/export_test.go")
+        .unwrap()
+        .unwrap()
+        .ordinal()
+        .get();
+    let targets = operation
+        .go_resolve_reference_in_world_for_test(
+            context_id,
+            world,
+            "dep/dep.go",
+            span.clone(),
+            &cancel,
+        )
+        .unwrap()
+        .expect("test-world reference");
+    assert!(
+        targets.iter().any(|id| id.ordinal() == Some(test_mount)),
+        "test declaration must resolve: {targets:?}"
+    );
+    let targets = operation
+        .go_resolve_reference_in_world_for_test(
+            context_id,
+            GoBuildWorld::Production,
+            "dep/dep.go",
+            span,
+            &cancel,
+        )
+        .unwrap()
+        .expect("production reference");
+    assert!(
+        targets.iter().all(|id| id.ordinal() != Some(test_mount)),
+        "test declaration leaked into production: {targets:?}"
+    );
+}
+
+#[test]
+#[hardwon("#21396: source-less module dependencies cannot certify test-world exclusions")]
+fn go_test_world_sourceless_module_keeps_exclusions_open() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+    for source_less_module in [false, true] {
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/closure\n\ngo 1.22\n")
+            .file("p/p.go", "package p\nfunc P() {}\n")
+            .file("p/p_test.go", "package p\nfunc helper() {}\n")
+            .file(
+                "p/external_test.go",
+                "package p_test\nimport \"fmt\"\nfunc probe() { _ = fmt.Sprint(1) }\n",
+            )
+            .file("q/q.go", "package q\nfunc Q() {}\n")
+            .build();
+        let analyzer = GoAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::go::prepare_go_for_test(&analyzer);
+        let context_id =
+            crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+        let store = analyzer.inner.analyzer_store();
+        let store =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        store.conn.execute(move |conn| {
+            let (package_id, role, complete): (i64, String, bool) = conn.query_row("SELECT package_id, provider_kind, complete FROM go_package_instances WHERE context_id=?1 AND tool_import_path='fmt' AND for_test=''", [context_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+            assert_eq!(role, "standard");
+            assert!(complete);
+            let imports: i64 = conn.query_row("SELECT count(*) FROM go_package_imports WHERE context_id=?1 AND importer_package_id=?2", [context_id,package_id], |r| r.get(0)).unwrap();
+            assert_eq!(imports, 0);
+            if source_less_module { assert_eq!(conn.execute("UPDATE go_package_instances SET provider_kind='module' WHERE package_id=?1", [package_id]).unwrap(),1); }
+        });
+        let cancel = CancellationToken::new();
+        let GoNativePointRequestOpen::Ready(mut request) =
+            GoNativePointRequest::open(&analyzer, None, &cancel).unwrap()
+        else {
+            panic!("selected operation")
+        };
+        let (operation, _) = request.oracle_for_test("p/external_test.go");
+        let world = operation
+            .go_package_stage_unit_for_path(context_id, "p/external_test.go", &cancel)
+            .unwrap()
+            .unwrap()
+            .world
+            .unwrap();
+        let (selected, complete) = operation
+            .go_world_declaration_for_test(context_id, world, "p/p.go", &cancel)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(selected, GoDeclaringPackage::Selected(_)),
+            "{selected:?}"
+        );
+        assert_eq!(complete, !source_less_module);
+        let (other, other_complete) = operation
+            .go_world_declaration_for_test(context_id, world, "q/q.go", &cancel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(other_complete, !source_less_module);
+        assert_eq!(
+            other,
+            if source_less_module {
+                GoDeclaringPackage::UnattestedTestWorld
+            } else {
+                GoDeclaringPackage::Excluded
+            }
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21396: an embedded predeclared scalar has no promoted error method")]
+fn go_embedded_scalar_has_no_error_method_but_unknown_stays_open() {
+    if !go_toolchain_available() {
+        return;
+    }
+    use brokk_bifrost_analysis::analyzer::resolution::fact_resolution::go_methods::GoMethodSatisfaction;
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/embed\n\ngo 1.22\n")
+        .file("p/p.go", "package p\nimport \"example.test/missing\"\ntype ErrorInterface interface { Error() string }\ntype EmbeddedBasic struct { int }\ntype EmbeddedUnknown struct { missing.Base }\n")
+        .build();
+    let analyzer = GoAnalyzer::new(fixture.project_dyn());
+    crate::analyzer::go::prepare_go_for_test(&analyzer);
+    let context_id = crate::analyzer::go::activate_go_tool_context_for_test(&fixture, &analyzer);
+    assert_eq!(
+        go_selected_type_proof_with_role(
+            &analyzer,
+            context_id,
+            "EmbeddedBasic",
+            "ErrorInterface",
+            "go"
+        ),
+        Some(GoMethodSatisfaction::DoesNotSatisfy)
+    );
+    assert!(matches!(
+        go_selected_type_proof_with_role(
+            &analyzer,
+            context_id,
+            "EmbeddedUnknown",
+            "ErrorInterface",
+            "go"
+        ),
+        Some(GoMethodSatisfaction::Inconclusive(_))
+    ));
+}
+
+#[test]
+#[hardwon(
+    "#21396: a selected Go point request must not replay file contexts after its opening token is cancelled"
+)]
+fn go_point_file_context_observes_opening_and_call_tokens() {
+    let source = "package consumer\n\nvar Item = 1\n";
+    let (_fixture, analyzer) = fixture(source);
+    let opening = CancellationToken::new();
+    let call = CancellationToken::new();
+    let GoNativePointRequestOpen::Ready(mut request) =
+        GoNativePointRequest::open(&analyzer, None, &opening).unwrap()
+    else {
+        panic!("Go point request must open");
+    };
+    let GoPointContextRead::Ready(context) = request.file_context(CALLER, &call).unwrap() else {
+        panic!("empty-import file must have a selected context");
+    };
+    assert!(context.selected_imports.is_empty());
+    assert_eq!(request.files.len(), 1);
+    assert_eq!(request.file_context_reads.len(), 1);
+    let stopped_call = CancellationToken::new();
+    stopped_call.cancel();
+    assert!(matches!(
+        request.file_context(CALLER, &stopped_call).unwrap(),
+        GoPointContextRead::Cancelled
+    ));
+    assert!(!opening.is_cancelled());
+    assert!(matches!(
+        request.file_context(CALLER, &call).unwrap(),
+        GoPointContextRead::Ready(_)
+    ));
+    opening.cancel();
+    assert!(matches!(
+        request.file_context(CALLER, &call).unwrap(),
+        GoPointContextRead::Cancelled
+    ));
+    assert!(!call.is_cancelled());
+
+    let second_opening = CancellationToken::new();
+    let GoNativePointRequestOpen::Ready(mut cold) =
+        GoNativePointRequest::open(&analyzer, None, &second_opening).unwrap()
+    else {
+        panic!("second Go point request must open");
+    };
+    second_opening.cancel();
+    assert!(matches!(
+        cold.file_context(CALLER, &call).unwrap(),
+        GoPointContextRead::Cancelled
+    ));
+    assert!(cold.files.is_empty());
+    assert!(cold.file_context_reads.is_empty());
+    assert!(!call.is_cancelled());
+}
+
+#[test]
+#[hardwon(
+    "#21396: selected Go import cancellation must not admit a partial context or run the model fallback"
+)]
+fn go_point_selected_import_cancellation_before_witness_and_nested_pass() {
+    use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::{
+        arm_go_import_cancel_for_test, go_import_cancel_hits_for_test,
+        go_import_model_hits_for_test,
+    };
+    assert!(
+        go_toolchain_available(),
+        "the Go discovery fixture requires Go"
+    );
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/imports\n\ngo 1.22\n")
+        .file(
+            CALLER,
+            "package consumer\nimport \"strings\"\nvar _ = strings.TrimSpace\n",
+        )
+        .build();
+    let config = AnalyzerConfig {
+        go: GoAnalyzerConfig {
+            dependency_discovery: GoDependencyDiscoveryConfig {
+                mode: GoDependencyDiscoveryMode::FullProduction,
+                ..GoDependencyDiscoveryConfig::default()
+            },
+        },
+        ..AnalyzerConfig::default()
+    };
+    let workspace = fixture.workspace_analyzer(config.clone());
+    let catalog = SemanticPackCatalog::open_ephemeral(Default::default()).unwrap();
+    let activation = SemanticModelActivationRequest {
+        release_selection: Default::default(),
+        host_activation:
+            brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext::library_none(),
+        approximate_standard_libraries: Vec::new(),
+        bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+        evidence: Vec::new(),
+        controls: Vec::new(),
+        limits: SemanticModelRuntimeLimits::default(),
+    };
+    let discovery_token = CancellationToken::new();
+    let discovery = workspace.activate_dependency_packs(
+        &config,
+        &[DependencyPackEcosystem::Go],
+        DependencyPackWorkspaceContext {
+            catalog: &catalog,
+            persistence: None,
+            activation: &activation,
+            limits: DependencyPackLimits::default(),
+            cancellation: &discovery_token,
+        },
+    );
+    assert_go_discovery_completed(&discovery);
+    let prep = CancellationToken::new();
+    assert!(matches!(
+        workspace
+            .ensure_resolution_for_languages(&[Language::Go], &prep, &prep)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::Ready(_)
+    ));
+    let analyzer = workspace.analyzer();
+    let _catalog = activate_receiver_models_for_test(analyzer);
+    let go = resolve_analyzer::<GoAnalyzer>(analyzer).expect("Go analyzer");
+    let overlay = analyzer.semantic_model_overlay_read().published();
+    assert!(
+        overlay.is_some(),
+        "the nested model pass needs an active overlay"
+    );
+    let live = CancellationToken::new();
+    let open = CancellationToken::new();
+    let GoNativePointRequestOpen::Ready(mut control) =
+        GoNativePointRequest::open(go, overlay.clone(), &open).unwrap()
+    else {
+        panic!("control must open")
+    };
+    let GoPointContextRead::Ready(context) = control.file_context(CALLER, &live).unwrap() else {
+        panic!("control context must load")
+    };
+    assert!(
+        !context.selected_imports.is_empty(),
+        "the fixture must actually read a source-less Go import"
+    );
+    drop(control);
+    for stage in [1, 2] {
+        let opening = CancellationToken::new();
+        let GoNativePointRequestOpen::Ready(mut request) =
+            GoNativePointRequest::open(go, overlay.clone(), &opening).unwrap()
+        else {
+            panic!("request must open")
+        };
+        arm_go_import_cancel_for_test(stage, opening.clone());
+        assert!(
+            matches!(
+                request.file_context(CALLER, &live).unwrap(),
+                GoPointContextRead::Cancelled
+            ),
+            "stage {stage}"
+        );
+        assert_eq!(
+            go_import_cancel_hits_for_test(),
+            1,
+            "stage {stage} must hit its actual import boundary"
+        );
+        assert_eq!(
+            go_import_model_hits_for_test(),
+            0,
+            "cancellation must precede model fallback"
+        );
+        assert!(opening.is_cancelled());
+        assert!(!live.is_cancelled());
+        assert!(request.files.is_empty());
+        assert!(request.file_context_reads.is_empty());
+    }
+}
+
+/// A workspace with published interiors and no Go unit summary, and the call
+/// target of `helper()` before and after that preparation. The batch that
+/// answers it is the one the selected-lines graph asks.
+fn interiors_only_workspace() -> (
+    BuiltInlineTestProject,
+    brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+    [DefinitionLookupOutcome; 2],
+) {
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupRequest;
+    use brokk_bifrost_analysis::analyzer::{QueryScope, ResolutionEnsureOutcome};
+
+    let source = "package consumer\n\nfunc F() { helper() }\n";
+    let fixture = InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/native\n\ngo 1.22\n")
+        .file(CALLER, source)
+        .file(
+            "consumer/helper.go",
+            "package consumer\n\nfunc helper() {}\n",
+        )
+        .build();
+    let mut config = AnalyzerConfig::default();
+    config.go.dependency_discovery.mode = GoDependencyDiscoveryMode::Disabled;
+    let workspace = fixture.workspace_analyzer(config);
+    let analyzer = workspace.analyzer();
+    let lookup = || {
+        let start = source.find("helper").unwrap();
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let mut outcomes =
+            crate::analyzer::usages::get_definition::go::resolve_definition_call_target_batch(
+                analyzer,
+                scope.token(),
+                vec![DefinitionLookupRequest {
+                    file: fixture.file(CALLER),
+                    line: None,
+                    column: None,
+                    start_byte: Some(start),
+                    end_byte: Some(start + "helper".len()),
+                }],
+                fixture.file(CALLER),
+                Arc::from(source),
+                None,
+                &mut Default::default(),
+            );
+        assert_eq!(outcomes.len(), 1);
+        outcomes.remove(0).outcome
+    };
+    let unprepared = lookup();
+    let token = CancellationToken::new();
+    let go = resolve_analyzer::<GoAnalyzer>(analyzer).unwrap();
+    let outcome = GoNativePointRequest::ensure_forward(go, &token, &token).unwrap();
+    assert!(
+        matches!(outcome, ResolutionEnsureOutcome::Ready(_)),
+        "{outcome:?}"
+    );
+    let prepared = lookup();
+    assert!(
+        matches!(
+            GoNativePointRequest::open(go, None, &token).unwrap(),
+            GoNativePointRequestOpen::Unavailable {
+                kind: "resolution_not_prepared",
+                ..
+            }
+        ),
+        "neither the preparation nor the lookup may build unit summaries"
+    );
+    (fixture, workspace, [unprepared, prepared])
+}
+
+#[test]
+fn forward_call_target_needs_interiors_and_no_unit_summary() {
+    let (_fixture, _workspace, [unprepared, prepared]) = interiors_only_workspace();
+    assert_eq!(unprepared.status, DefinitionLookupStatus::Unavailable);
+    assert!(unprepared.definitions.is_empty(), "{unprepared:?}");
+    assert_eq!(
+        unprepared.diagnostics[0].kind, "native_unavailable",
+        "{unprepared:?}"
+    );
+    assert_eq!(
+        prepared.status,
+        DefinitionLookupStatus::Resolved,
+        "{prepared:?}"
+    );
+    assert_eq!(prepared.definitions.len(), 1, "{prepared:?}");
+    assert_eq!(
+        prepared.definitions[0].fq_name(),
+        "example.test/native/consumer.helper"
+    );
+}
+
+#[test]
+#[should_panic(expected = "runtime Go summary read without established readiness")]
+fn forward_request_refuses_a_reverse_read() {
+    let (fixture, workspace, _) = interiors_only_workspace();
+    let go = resolve_analyzer::<GoAnalyzer>(workspace.analyzer()).unwrap();
+    let file = fixture.file("consumer/helper.go");
+    let token = CancellationToken::new();
+    let GoNativePointRequestOpen::Ready(request) =
+        GoNativePointRequest::open_forward_for_file(go, &file, None, &token).unwrap()
+    else {
+        panic!("a forward request needs only interiors");
+    };
+    let target = go.declarations(&file).into_iter().next().unwrap();
+    let _candidates = request.reverse_candidates_for_test(&target, &token);
+}
+
+#[test]
+fn local_binding_follows_go_implicit_block_scopes() {
+    // `/*Uk*/` marks a use and `/*Bk*/` the binder it must resolve to; a use
+    // whose key has no binder must resolve to no local binding at all.
+    let cases = [
+        // A receive `:=` binds in its clause body; a receive `=` does not bind.
+        "select { case /*B1*/x := <-ch: _ = /*U1*/x }",
+        "var /*B1*/x int; select { case x = <-ch: _ = /*U1*/x }",
+        // The type-switch alias binds in each case body, not in its own value.
+        "switch /*B1*/q := v.(type) { case int: _ = /*U1*/q; default: _ = /*U1*/q }",
+        "switch q := /*U1*/q.(type) { case int: }",
+        "var /*B1*/q any; switch q := /*U1*/q.(type) { case int: }",
+        // A right-hand side never sees the binder it initializes.
+        "/*B1*/x := 1; if /*B2*/x := /*U1*/x; c { _ = /*U2*/x }",
+        "/*B1*/x := ch; select { case x := <-/*U1*/x: }",
+        // Each if header is a block that reaches its else-if and else branches
+        // and nothing after the chain.
+        "/*B0*/x := 0; if /*B1*/x := 1; c { _ = /*U1*/x } else if /*B2*/y := 2; c { \
+         _ = /*U1*/x; _ = /*U2*/y } else { _ = /*U1*/x; _ = /*U2*/y }; \
+         _ = /*U0*/x; _ = /*U9*/y",
+        // For, switch and if headers do not outlive their statement.
+        "/*B0*/i := 5; for i := 0; i < 3; i++ { _ = i }; _ = /*U0*/i",
+        "for i := 0; i < 3; i++ { }; _ = /*U9*/i",
+        "/*B0*/z := 1; switch z := 2; { case c: _ = z }; _ = /*U0*/z",
+        "if h := 1; c { }; _ = /*U9*/h",
+        // A range `=` assigns and a range `:=` binds in the for statement.
+        "var /*B0*/r int; for r = range s { _ = /*U0*/r }",
+        "for _, /*B1*/r := range s { _ = /*U1*/r }; _ = /*U9*/r",
+        // Clause bodies are blocks: a sibling clause and the code after the
+        // switch or select see the outer variable only.
+        "/*B0*/w := 1; switch n { case 1: /*B1*/w := 2; _ = /*U1*/w; case 2: _ = /*U0*/w }; \
+         _ = /*U0*/w",
+        "/*B0*/w := 1; select { case <-ch: /*B1*/w := 2; _ = /*U1*/w; default: _ = /*U0*/w }; \
+         _ = /*U0*/w",
+        "select { case <-ch: t := 2; _ = t; default: _ = /*U9*/t }",
+        // A function literal parameter, variadic parameter or named result
+        // shadows every binder outside the literal's body; locals declared in
+        // the body still outrank it.
+        "switch x := v.(type) { case int: _ = func(/*B1*/x int) { _ = /*U1*/x }; _ = x }",
+        "select { case x := <-ch: _ = func(/*B1*/x int) { _ = /*U1*/x }; _ = x }",
+        "x := 1; _ = func(/*B1*/x int) { _ = /*U1*/x }; _ = x",
+        "x := 1; _ = func(/*B1*/x ...int) { _ = /*U1*/x }",
+        "x := 1; _ = func() (/*B1*/x int) { _ = /*U1*/x; return }",
+        "x := 1; _ = func(x int) { { /*B1*/x := 2; _ = /*U1*/x } }",
+        "/*B0*/x := 1; _ = func(x int) { }; _ = /*U0*/x",
+        "_ = func(x Outer) { _ = func() (/*B1*/x Inner) { _ = /*U1*/x.Tag; return } }",
+        "_ = func(a, /*B1*/x int) { _ = /*U1*/x }",
+        "_ = func(cb func(x Wrong)) { _ = /*U9*/x }",
+        "/*B1*/x := 1; _ = func() { _ = /*U1*/x }",
+    ];
+    for body in cases {
+        let marked =
+            format!("package p\nfunc f(ch chan int, v any, c bool, s []int, n int) {{ {body} }}\n");
+        let mut source = String::new();
+        let mut uses = Vec::new();
+        let mut binders = std::collections::HashMap::new();
+        let mut rest = marked.as_str();
+        while let Some(at) = rest.find("/*") {
+            let marker = &rest[at..];
+            let kind = marker.as_bytes().get(2).copied();
+            let key = marker.as_bytes().get(3).copied();
+            if let (Some(kind @ (b'U' | b'B')), Some(key), true) =
+                (kind, key, marker[4..].starts_with("*/"))
+            {
+                source.push_str(&rest[..at]);
+                if kind == b'U' {
+                    uses.push((key, source.len()));
+                } else {
+                    binders.insert(key, source.len());
+                }
+                rest = &marker[6..];
+            } else {
+                source.push_str(&rest[..at + 2]);
+                rest = &marker[2..];
+            }
+        }
+        source.push_str(rest);
+        let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(&source).unwrap();
+        for (key, start) in uses {
+            let length = source[start..]
+                .find(|character: char| !character.is_alphanumeric())
+                .unwrap();
+            let identifier = tree
+                .root_node()
+                .descendant_for_byte_range(start, start + length)
+                .unwrap();
+            assert_eq!(identifier.kind(), "identifier", "{source}");
+            let found = go_point_binding_for_identifier(identifier, identifier, &source)
+                .map(|(binder, _)| binder.start_byte());
+            assert_eq!(
+                found,
+                binders.get(&key).copied(),
+                "use {} at byte {start} in {source}",
+                key as char
+            );
+        }
+    }
+}
+
+#[test]
+fn receiver_anchor_uses_the_scope_of_the_initializer() {
+    for ty in ["interface{ Make() R }", "Outer"] {
+        let source = format!(
+            "package p\nfunc f(x {ty}) {{ r := x.Make(); select {{ case x := <-ch: _ = x; _ = r.M() }} }}"
+        );
+        let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(&source).unwrap();
+        let site = member_site(&source, "r", "M");
+        let anchor = go_point_receiver_anchor(&site, &tree, &source).unwrap();
+        if ty == "Outer" {
+            assert_eq!(anchor.owner_type_name.as_deref(), Some("Outer"));
+        } else {
+            assert_eq!(
+                anchor.binding.unwrap().declaration_start_byte,
+                source.find("x interface").unwrap()
+            );
+        }
+    }
+}
+
+#[test]
+fn named_result_binds_without_a_declared_type() {
+    let source =
+        "package p\nfunc f() (out T) { type T struct{ Field int }; _ = out.Field; return }";
+    let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(source).unwrap();
+    let start = source.find("out.Field").unwrap();
+    let identifier = tree
+        .root_node()
+        .descendant_for_byte_range(start, start + "out".len())
+        .unwrap();
+    let (binder, ty) =
+        go_point_parameter_binding_for_identifier(identifier, identifier, source).unwrap();
+    assert_eq!(binder.start_byte(), source.find("out T").unwrap());
+    assert!(ty.is_none(), "{ty:?}");
+    assert_eq!(
+        go_point_expression_type_name(identifier, identifier, source),
+        None
+    );
 }

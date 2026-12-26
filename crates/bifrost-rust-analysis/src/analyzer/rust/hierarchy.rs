@@ -514,20 +514,9 @@ impl RustAnalyzer {
 /// name with a trait method is not a member of the family and neither is a
 /// different trait's same-named method.
 ///
-/// `proven` means "exhaustive over the indexed workspace": every Rust file
-/// read and parsed, the pair cap unfired, and the trait at the far end has no
-/// implementation this pass could not attribute. A blanket impl
-/// (`impl<T: Bound> Trait for T`), an impl for a type the resolver cannot
-/// name, an impl whose trait reference does not resolve, a macro that can
-/// contribute members to the trait or its impls -- each one makes that trait's
-/// family `incomplete`. Established edges remain available, while dispatch
-/// must preserve the unknown remainder.
-///
-/// One boundary is stated rather than detected. A trait impl produced by
-/// expanding a macro whose token tree does not itself contain the `impl` item
-/// is in no index Bifrost builds -- not the declaration index, not the type
-/// relation -- so no member family can see it. "Exhaustive over the indexed
-/// workspace" is exactly that scope, the same scope Go's family states.
+/// A macro can emit an impl without mentioning the trait at its call site.
+/// Keep every established pair in both directions, but leave the family
+/// open so dispatch accounts for implementations outside the index.
 impl MemberFamilyProvider for RustAnalyzer {
     fn with_member_owner_selection_batch(
         &self,
@@ -890,13 +879,15 @@ fn rust_member_family_in<'a>(
                 .into_iter()
                 .map(|edge| (edge.member, edge.owner)),
         );
-    if let Some(reason) = reason
-        .or_else(|| {
-            (!scope.captured_read_incompleteness().is_empty())
-                .then_some(MemberFamilyReason::HierarchyTruncated)
-        })
-        .map(open_reason)
-    {
+    let reason = match reason {
+        None | Some(MemberFamilyReason::CoverageIncomplete)
+            if !scope.captured_read_incompleteness().is_empty() =>
+        {
+            Some(MemberFamilyReason::HierarchyTruncated)
+        }
+        other => other,
+    };
+    if let Some(reason) = reason.map(open_reason) {
         MemberFamilyAnswer::incomplete_with_edges(capability, reason, answer.edges, Vec::new())
     } else {
         answer
@@ -1312,7 +1303,7 @@ mod tests {
         assert!(!matches!(usage.completion, RustProofCompletion::Complete));
         assert_eq!(usage.implementations.len(), 1);
         let family = analyzer.member_family(&member, None);
-        assert!(!family.is_proven());
+        assert_eq!(family.reason, Some(MemberFamilyReason::HierarchyTruncated));
         assert!(!established_family_edges(&family, MethodFamilyRelation::ImplementedBy).is_empty());
     }
 
@@ -1744,7 +1735,7 @@ mod tests {
         let member = definition(&analyzer, "Contract.run");
         brokk_bifrost_rust::graph_support::take_mount_computes_for_test();
         let answer = analyzer.member_family(&member, None);
-        assert!(answer.is_proven(), "{answer:?}");
+        assert_open_family(&answer);
         assert_eq!(
             established_family_edges(&answer, MethodFamilyRelation::ImplementedBy).len(),
             6,
@@ -3538,6 +3529,20 @@ mod tests {
         (fixture, analyzer)
     }
 
+    pub(super) fn assert_open_family(answer: &MemberFamilyAnswer) {
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.reason,
+            Some(MemberFamilyReason::CoverageIncomplete),
+            "{answer:?}"
+        );
+        assert!(answer.roots.is_empty(), "{answer:?}");
+    }
+
     /// The trait-family edges of one relation, rendered as the declaration
     /// signatures that name each member's impl block -- which is what tells
     /// `impl Greeter for Person::fn greet` apart from the inherent
@@ -3548,13 +3553,7 @@ mod tests {
         relation: MethodFamilyRelation,
     ) -> Vec<String> {
         let answer = analyzer.member_family(member, None);
-        assert!(
-            answer.is_proven(),
-            "expected a proven family for {}, got {:?} ({:?})",
-            member.fq_name(),
-            answer.outcome,
-            answer.reason
-        );
+        assert_open_family(&answer);
         established_family_edges(&answer, relation)
     }
 
@@ -3988,38 +3987,44 @@ impl Contract for Item {
     }
     #[test]
     fn canonical_trait_queries_do_not_reopen_frozen_source() {
-        let (_fixture, analyzer) = analyzer_with_files(&[(
+        let (_fixture, mut analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
             "trait Contract { fn run(&self); } struct Item; impl Contract for Item { fn run(&self) {} }",
         )]);
         let member = definition(&analyzer, "Contract.run");
         let implementation = definition(&analyzer, "Item.run");
-        let scope = AnalyzerQueryScope::new(&analyzer);
-        assert!(analyzer.declarations(member.source()).contains(&member));
-        std::fs::remove_file(member.source().abs_path()).unwrap();
+        let original = analyzer.inner.file_source(member.source()).unwrap();
+        let indexed = analyzer
+            .inner
+            .live_snapshot()
+            .oid_for_path(member.source())
+            .unwrap();
         assert_eq!(
+            git2::Oid::hash_object(git2::ObjectType::Blob, original.as_bytes()).unwrap(),
+            indexed
+        );
+        let before = trait_member_implementations_for_test(&analyzer, &member, &|owner| {
+            Ok(SpellingSet::complete(vec![owner.identifier().to_owned()]))
+        })
+        .unwrap()
+        .unwrap();
+        assert!(before.implementations.contains(&implementation));
+        // #22364: evict retained generation text to exercise the failure path.
+        analyzer.inner.clear_retained_file_states_for_test();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        std::fs::remove_file(member.source().abs_path()).unwrap();
+        // #22364: with retained state evicted, even the trait header is
+        // unavailable, so the operation fails closed before building gaps.
+        assert!(
             trait_member_implementations_for_test(&analyzer, &member, &|owner| {
                 Ok(SpellingSet::complete(vec![owner.identifier().to_owned()]))
             })
-            .unwrap(),
-            Some(
-                brokk_bifrost_rust::graph_support::RustTraitMemberImplementations {
-                    implementations: vec![],
-                    gaps: vec![],
-                    completion: brokk_bifrost_rust::graph_support::RustProofCompletion::Complete,
-                    header_gaps: vec![brokk_bifrost_rust::graph_support::RustImplHeaderGap {
-                        file: member.source().clone(),
-                        start_byte: 47,
-                        end_byte: 90,
-                        cause: brokk_bifrost_rust::graph_support::RustImplHeaderOpen::Unavailable,
-                    }],
-                    census: None,
-                }
-            )
+            .unwrap()
+            .is_none()
         );
-        // The deleted source cannot be read: the bound impl's row is not
-        // trusted without its cfg, so the impl is a typed Unavailable gap.
-        assert!(scope.store_error().is_some());
+        // The missing source is reported as the operational read failure,
+        // before an impl-header proof can be constructed.
+        assert!(matches!(scope.read_completion(), Err(brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::StoreFailure(_))));
         let _ = implementation;
     }
     #[test]
@@ -4111,14 +4116,30 @@ mod surrounding {
         use brokk_bifrost_rust::graph_support::RustImplHeaderOpen;
         use brokk_bifrost_rust::hierarchy::{RustImplMemberTrait as T, rust_impl_member_trait};
         for mutation in ["delete", "edit"] {
-            let (_fixture, analyzer) = analyzer_with_files(&[(
+            let (_fixture, mut analyzer) = analyzer_with_files(&[(
                 "src/lib.rs",
                 "trait Contract { fn run(&self); } trait Other { fn run(&self); } struct Item; impl Contract for Item { fn run(&self) {} }",
             )]);
             let member = definition(&analyzer, "Item.run");
             let contract = definition(&analyzer, "Contract");
+            let original = analyzer.inner.file_source(member.source()).unwrap();
+            let indexed = analyzer
+                .inner
+                .live_snapshot()
+                .oid_for_path(member.source())
+                .unwrap();
+            assert_eq!(
+                git2::Oid::hash_object(git2::ObjectType::Blob, original.as_bytes()).unwrap(),
+                indexed
+            );
+            assert_eq!(
+                rust_impl_member_trait(&analyzer, &member).unwrap(),
+                T::Workspace(contract.clone())
+            );
+            // #22364: evict exact generation text so this test still exercises
+            // an unavailable source instead of the correctly retained bytes.
+            analyzer.inner.clear_retained_file_states_for_test();
             let scope = AnalyzerQueryScope::new(&analyzer);
-            assert!(analyzer.declarations(member.source()).contains(&member));
             match mutation {
                 "delete" => std::fs::remove_file(member.source().abs_path()).unwrap(),
                 // The impl now names the other trait: bytes the facts do not describe.
@@ -4131,15 +4152,27 @@ mod surrounding {
             let answer = rust_impl_member_trait(&analyzer, &member).unwrap();
             // Never a different trait and never an absence: a deleted file is
             // an operational Open that records the failed source read; an
-            // edited file is typed stale (the tree is not the selected blob).
+            // #22364: edited bytes cannot serve this immutable generation either.
             match mutation {
                 "delete" => {
                     assert_eq!(answer, T::Open(RustImplHeaderOpen::Unavailable));
-                    assert!(scope.store_error().is_some());
+                    assert_eq!(
+                        scope.read_completion(),
+                        Err(brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable),
+                scope: brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::GLOBAL_STOP,
+            })
+                    );
                 }
                 _ => {
-                    assert_eq!(answer, T::Open(RustImplHeaderOpen::StaleSource));
-                    assert!(scope.store_error().is_none());
+                    assert_eq!(answer, T::Open(RustImplHeaderOpen::Unavailable));
+                    assert_eq!(
+                        scope.read_completion(),
+                        Err(brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable),
+                scope: brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::GLOBAL_STOP,
+            })
+                    );
                 }
             }
             assert_ne!(answer, T::Workspace(contract));
@@ -4454,8 +4487,7 @@ mod local {
                 key,
                 ReadKey::Lookup {
                     kind: LookupKind::RustBoundTraitImplInventory
-                        | LookupKind::RustUnresolvedTraitImplInventory
-                        | LookupKind::RustMacroExpansionInventory,
+                        | LookupKind::RustUnresolvedTraitImplInventory,
                     ..
                 }
             )),
@@ -4594,8 +4626,7 @@ mod local {
                 key,
                 ReadKey::Lookup {
                     kind: LookupKind::RustBoundTraitImplInventory
-                        | LookupKind::RustUnresolvedTraitImplInventory
-                        | LookupKind::RustMacroExpansionInventory,
+                        | LookupKind::RustUnresolvedTraitImplInventory,
                     ..
                 }
             )),
@@ -5023,7 +5054,7 @@ impl Counted for Thing {
         let mark = definition(&analyzer, "Marker.mark");
         let family = analyzer.member_family(&mark, None);
         assert!(
-            !family.is_proven(),
+            family.reason == Some(MemberFamilyReason::HierarchyTruncated),
             "the blanket impl must still make its trait family unenumerable"
         );
         assert!(family.edges.is_empty());
@@ -5037,7 +5068,9 @@ mod member_family_tests {
 
     use crate::analyzer::rust::hierarchy::tests::definition;
 
-    use crate::analyzer::rust::hierarchy::tests::{established_family_edges, family_edges};
+    use crate::analyzer::rust::hierarchy::tests::{
+        assert_open_family, established_family_edges, family_edges,
+    };
 
     use crate::analyzer::rust::hierarchy::tests::member_in_impl;
 
@@ -5870,7 +5903,7 @@ impl<T> Contract for T { fn run(&self) {} }
         let mark = definition(&analyzer, "marker.Marker.mark");
         let answer = analyzer.member_family(&mark, None);
         assert!(
-            !answer.is_proven(),
+            answer.reason == Some(MemberFamilyReason::HierarchyTruncated),
             "a blanket impl outside the trait's file still covers types no \
              workspace scan enumerates"
         );
@@ -6035,11 +6068,25 @@ impl<T> Contract for T { fn run(&self) {} }
         let first = "impl Contract for First::fn run(&self) { ... }".to_string();
         let last = "impl Contract for Last::fn run(&self) { ... }".to_string();
         let baseline = analyzer.member_family(&member, None);
-        assert!(baseline.is_proven(), "{baseline:?}");
-        // The bound-impl inventory is what places `later.rs` in the plan, so
-        // only the trait's own file contributes. The macro inventory failing,
-        // or the unresolved-impl read failing after the bound rows read,
-        // leaves every row-named file readable.
+        assert_open_family(&baseline);
+        // Record a read failure inside the request without failing a census
+        // operation. The index still finds both pairs and only coverage is open.
+        {
+            use brokk_bifrost_rust::graph_support::RustFactSource;
+            let reported = std::cell::Cell::new(false);
+            let keep_going = || {
+                if !reported.replace(true) {
+                    analyzer.record_hierarchy_error(RustCargoRouteError::Unavailable);
+                }
+                true
+            };
+            let mut headers = analyzer.hierarchy_read_context(&keep_going);
+            let answer = rust_member_family_in(&analyzer, &member, None, &mut *headers);
+            assert!(reported.get());
+            assert_eq!(answer.reason, Some(MemberFamilyReason::HierarchyTruncated));
+            assert_eq!(answer.edges, baseline.edges);
+        }
+        // A failed unresolved-impl read still leaves all bound files readable.
         for (kind, expected, reason) in [
             // The injected store fault also reaches the native header read of
             // the trait's own file, so that impl is open rather than resolved:
@@ -6050,13 +6097,8 @@ impl<T> Contract for T { fn run(&self) {} }
                 MemberFamilyReason::ProviderUnavailable,
             ),
             (
-                LookupKind::RustMacroExpansionInventory,
-                vec![first.clone(), last.clone()],
-                MemberFamilyReason::HierarchyTruncated,
-            ),
-            (
                 LookupKind::RustUnresolvedTraitImplInventory,
-                vec![first.clone(), last.clone()],
+                vec![first, last],
                 MemberFamilyReason::HierarchyTruncated,
             ),
         ] {
@@ -6098,95 +6140,8 @@ impl<T> Contract for T { fn run(&self) {} }
             );
             drop(scope);
             let healthy = analyzer.member_family(&member, None);
-            assert!(healthy.is_proven(), "{kind:?} must not poison: {healthy:?}");
+            assert_open_family(&healthy);
         }
-    }
-
-    /// The macro inventory is read one spelling at a time: rows from the
-    /// spellings that read survive a later spelling that is unavailable
-    /// (#17938).
-    #[test]
-    fn partial_macro_inventory_keeps_rows_of_earlier_spellings() {
-        use crate::analyzer::rust::test_support::{InventoryFault, with_inventory_faults};
-        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
-        use brokk_bifrost_analysis::analyzer::read_ledger::LookupKind;
-        // `Op` and `MiniOp` are the trait's spellings, read in that order. Only
-        // `far.rs`, which writes `MiniOp` inside a macro, is reachable through
-        // the macro inventory once the bound-impl inventory is unavailable.
-        let (_fixture, analyzer) = analyzer_with_files(&[
-            ("src/lib.rs", "pub mod ops;\npub mod far;\npub mod alias;\n"),
-            (
-                "src/ops.rs",
-                "pub trait MiniOp { fn name(&self) -> u32; }\n\
-                 pub struct Near;\n\
-                 impl MiniOp for Near { fn name(&self) -> u32 { 0 } }\n",
-            ),
-            (
-                "src/far.rs",
-                "use crate::ops::MiniOp;\n\
-                 pub struct Far;\n\
-                 impl MiniOp for Far { fn name(&self) -> u32 { 1 } }\n\
-                 other!(MiniOp);\n",
-            ),
-            (
-                "src/alias.rs",
-                "use crate::ops::MiniOp as Op;\n\
-                 pub struct Aliased;\n\
-                 impl Op for Aliased { fn name(&self) -> u32 { 2 } }\n",
-            ),
-        ]);
-        let member = definition(&analyzer, "ops.MiniOp.name");
-        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
-        let (answer, hits) = with_inventory_faults(
-            &[
-                (
-                    LookupKind::RustBoundTraitImplInventory.into(),
-                    InventoryFault::Store,
-                    0,
-                ),
-                (
-                    LookupKind::RustMacroExpansionInventory.into(),
-                    InventoryFault::Store,
-                    1,
-                ),
-            ],
-            || analyzer.member_family(&member, None),
-        );
-        assert!(
-            hits[0] > 0 && hits[1] > 1,
-            "both injected reads must run, and the macro inventory must read two spellings: {hits:?}"
-        );
-        assert_eq!(
-            answer.outcome,
-            MemberFamilyOutcome::Incomplete,
-            "{answer:?}"
-        );
-        // The injected store fault reaches the native header reads too, so the
-        // residual impls are open and no edge is established from them; the
-        // fault stays recorded beside the empty list.
-        assert_eq!(
-            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
-            Vec::<String>::new()
-        );
-        // The fault reaches the header reads as an operational gap.
-        assert_eq!(answer.reason, Some(MemberFamilyReason::ProviderUnavailable));
-        assert!(
-            scope.store_error().is_some(),
-            "the injected fault is recorded"
-        );
-        assert!(
-            scope.captured_read_incompleteness().iter().any(|cause| matches!(
-                cause,
-                brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::ProofStopped {
-                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(
-                        brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable
-                    ),
-                    ..
-                }
-            )),
-            "{:?}",
-            scope.captured_read_incompleteness()
-        );
     }
 
     /// Trait spellings are read per declaration site: the aliases of the sites
@@ -6222,13 +6177,13 @@ impl<T> Contract for T { fn run(&self) {} }
         let member = definition(&analyzer, "ops.MiniOp.name");
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         // A trait declared twice has two spelling sites, and its members
-        // cannot be paired, so the observable is which spellings the macro
-        // inventory is then asked about: `Op` comes from the first site only.
+        // cannot be paired. Count unresolved-impl probes instead.
+        // Only the first site supplies the alias `Op`.
         let (answer, hits) = with_inventory_faults(
             &[
                 (FaultSite::TraitSpellings, InventoryFault::Store, 1),
                 (
-                    LookupKind::RustMacroExpansionInventory.into(),
+                    LookupKind::RustUnresolvedTraitImplInventory.into(),
                     InventoryFault::Store,
                     usize::MAX,
                 ),
@@ -6238,7 +6193,7 @@ impl<T> Contract for T { fn run(&self) {} }
         assert!(hits[0] > 1, "both spelling sites must be read: {hits:?}");
         assert_eq!(
             hits[1], 2,
-            "the macro inventory must be asked about `MiniOp` and the alias `Op`: {hits:?}"
+            "the unresolved inventory must be asked about `MiniOp` and the alias `Op`: {hits:?}"
         );
         assert_eq!(
             answer.outcome,
@@ -6272,7 +6227,7 @@ impl<T> Contract for T { fn run(&self) {} }
         let member = definition(&analyzer, "Contract.run");
         for kind in [
             LookupKind::RustBoundTraitImplInventory,
-            LookupKind::RustMacroExpansionInventory,
+            LookupKind::RustUnresolvedTraitImplInventory,
         ] {
             let scope = AnalyzerQueryScope::new(&analyzer);
             let (result, hits) = with_inventory_fault(kind, InventoryFault::Cancelled, || {
@@ -6315,7 +6270,7 @@ impl<T> Contract for T { fn run(&self) {} }
         ]);
         let member = definition(&analyzer, "Contract.run");
         let baseline = analyzer.member_family(&member, None);
-        assert!(baseline.is_proven(), "{baseline:?}");
+        assert_open_family(&baseline);
         assert_eq!(
             established_family_edges(&baseline, MethodFamilyRelation::ImplementedBy).len(),
             2
@@ -6894,7 +6849,7 @@ impl<T> Contract for T { fn run(&self) {} }
         )]);
         let member = definition(&analyzer, "Contract.run");
         let baseline = analyzer.member_family(&member, None);
-        assert!(baseline.is_proven(), "{baseline:?}");
+        assert_open_family(&baseline);
         assert_eq!(baseline.edges.len(), 1);
         let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
             fixture.project_root(),
@@ -6951,8 +6906,8 @@ impl<T> Contract for T { fn run(&self) {} }
 
     #[test]
     #[hardwon("#13148: unavailable later macro decisions discarded known family edges")]
-    fn unavailable_macro_decisions_retain_family_edges() {
-        let (fixture, analyzer) = analyzer_with_files(&[
+    fn unknown_macro_beside_a_later_impl_retains_both_family_edges() {
+        let (_fixture, analyzer) = analyzer_with_files(&[
             (
                 "src/lib.rs",
                 "pub mod later; pub trait Contract { fn run(&self); } pub struct First; impl Contract for First { fn run(&self) {} }",
@@ -6963,25 +6918,8 @@ impl<T> Contract for T { fn run(&self) {} }
             ),
         ]);
         let member = definition(&analyzer, "Contract.run");
-        let baseline = analyzer.member_family(&member, None);
-        assert_eq!(
-            established_family_edges(&baseline, MethodFamilyRelation::ImplementedBy).len(),
-            2
-        );
-        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
-            fixture.project_root(),
-            "src/later.rs",
-        );
-        let (answer, hits) =
-            crate::analyzer::rust::test_support::with_unavailable_macro_decisions(file, || {
-                analyzer.member_family(&member, None)
-            });
-        assert!(hits > 0, "the unavailable macro decision path must run");
-        assert_eq!(
-            answer.outcome,
-            MemberFamilyOutcome::Incomplete,
-            "{answer:?}"
-        );
+        let answer = analyzer.member_family(&member, None);
+        assert_open_family(&answer);
         assert_eq!(
             established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
             vec![
@@ -7191,7 +7129,8 @@ impl<T> Contract for T { fn run(&self) {} }
         )]);
         for name in ["Contract.run", "Item.run"] {
             let answer = analyzer.member_family(&definition(&analyzer, name), None);
-            assert!(answer.is_proven(), "{name}: {answer:?}");
+            assert_open_family(&answer);
+            assert_eq!(answer.edges.len(), 1);
         }
         let trait_member = definition(&analyzer, "Contract.run");
         assert!(matches!(
@@ -7204,8 +7143,7 @@ impl<T> Contract for T { fn run(&self) {} }
             Ok(true)
         ));
         let answer = analyzer.member_family(&trait_member, None);
-        assert_eq!(answer.outcome, MemberFamilyOutcome::Proven);
-        assert_eq!(answer.reason, None);
+        assert_open_family(&answer);
         assert_eq!(
             established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
             vec!["impl Contract for Item::fn run(&self) { ... }".to_string()]
@@ -7270,7 +7208,7 @@ impl<T> Contract for T { fn run(&self) {} }
         let after = resolve_analyzer::<RustAnalyzer>(updated.analyzer()).unwrap();
         crate::analyzer::rust::test_support::prepare_rust_for_test(after);
         let answer = after.member_family(&definition(after, "member_edit.Item.run"), None);
-        assert!(answer.is_proven(), "{answer:?}");
+        assert_open_family(&answer);
         assert!(
             answer
                 .edges
@@ -7394,7 +7332,7 @@ impl Contract for Item {
         let member = member_in_impl(&analyzer, "robot.Robot.greet", "impl Shouter for Robot::");
 
         let answer = analyzer.member_family(&member, None);
-        assert!(answer.is_proven(), "{:?}", answer.reason);
+        assert_open_family(&answer);
         let forward: Vec<String> = answer
             .edges
             .iter()
@@ -7532,7 +7470,7 @@ impl Counted for Thing {
         let mark = definition(&analyzer, "Marker.mark");
         let answer = analyzer.member_family(&mark, None);
         assert!(
-            !answer.is_proven(),
+            answer.reason == Some(MemberFamilyReason::HierarchyTruncated),
             "a blanket impl covers types no workspace scan enumerates, so the \
              trait's implementor set cannot be stated"
         );
@@ -7542,8 +7480,7 @@ impl Counted for Thing {
         assert_eq!(
             family_edges(&analyzer, &count, MethodFamilyRelation::ImplementedBy),
             vec!["impl Counted for Thing::fn count(&self) -> u32 { ... }".to_string()],
-            "the blanket impl makes its own trait unenumerable, not every trait \
-             in the workspace"
+            "the blanket impl must not hide the unrelated Counted implementation"
         );
     }
     #[test]
@@ -7583,27 +7520,18 @@ impl Counted for Thing {
     }
     #[test]
     fn canonical_macro_hierarchy_does_not_promote_other_positions_or_nested_replays() {
-        for (source, proven) in [
-            (
-                "trait Contract { fn run(&self); } struct Item;\n\
+        for source in [
+            "trait Contract { fn run(&self); } struct Item;\n\
                  generate!(impl Contract for Item { fn run(&self) {} });",
-                false,
-            ),
-            (
-                "trait Contract { fn run(&self); } struct Item;\n\
+            "trait Contract { fn run(&self); } struct Item;\n\
                  fn local() { generate! { impl Contract for Item { fn run(&self) {} } } }",
-                true,
-            ),
-            (
-                "trait Contract { fn run(&self); } struct Item;\n\
+            "trait Contract { fn run(&self); } struct Item;\n\
                  outer! { inner! { impl Contract for Item { fn run(&self) {} } } }",
-                false,
-            ),
         ] {
             let (_fixture, analyzer) = analyzer_with_files(&[("src/lib.rs", source)]);
             let method = definition(&analyzer, "Contract.run");
             let answer = analyzer.member_family(&method, None);
-            assert_eq!(answer.is_proven(), proven, "{source}: {answer:?}");
+            assert_open_family(&answer);
             assert!(answer.edges.is_empty());
         }
     }
@@ -7651,13 +7579,13 @@ mini_op!(Abs);
 
         let name = definition(&analyzer, "ops.MiniOp.name");
         let answer = analyzer.member_family(&name, None);
-        assert!(!answer.is_proven(), "{answer:?}");
+        assert_open_family(&answer);
         assert_eq!(
             established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
             vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()]
         );
         let member = member_in_impl(&analyzer, "math.Real.name", "impl MiniOp for Real");
-        assert!(!analyzer.member_family(&member, None).is_proven());
+        assert_open_family(&analyzer.member_family(&member, None));
     }
     fn assert_generated_type_ancestors(attribute: &str, expected_generated: bool) {
         use brokk_bifrost_rust::graph_support::{
@@ -8058,81 +7986,14 @@ macro_rules! mini_op {
             ]);
             let name = definition(&analyzer, "ops.MiniOp.name");
             let answer = analyzer.member_family(&name, None);
-            assert!(!answer.is_proven(), "{invocation}: {answer:?}");
+            assert_open_family(&answer);
             assert!(answer.edges.is_empty());
-        }
-    }
-    #[test]
-    #[hardwon("22d50c49f717: only an item macro whose input names the trait counts")]
-    fn only_an_item_macro_whose_input_names_the_trait_counts() {
-        for (item_macro, proven) in [
-            ("other!(pub struct Unrelated;);", true),
-            ("other!(pub struct Unrelated; MiniOp);", false),
-        ] {
-            let math = format!(
-                "use crate::ops::MiniOp;\n\
-                 pub struct Real;\n\
-                 impl MiniOp for Real {{ fn name(&self) -> u32 {{ 1 }} }}\n\
-                 pub fn size() -> usize {{ std::convert::identity(format!(\"{{}}\", 1).len()) + \
-                 vec![0usize; std::mem::size_of::<&dyn MiniOp>()].len() }}\n\
-                 {item_macro}\n"
-            );
-            let (_fixture, analyzer) = analyzer_with_files(&[
-                ("src/lib.rs", "pub mod ops;\npub mod math;\n"),
-                (
-                    "src/ops.rs",
-                    "pub trait MiniOp {\n    fn name(&self) -> u32;\n}\n",
-                ),
-                ("src/math.rs", &math),
-            ]);
-            let name = definition(&analyzer, "ops.MiniOp.name");
-            let answer = analyzer.member_family(&name, None);
-            assert_eq!(answer.is_proven(), proven, "{item_macro}: {answer:?}");
-        }
-    }
-    #[test]
-    #[hardwon("22d50c49f717: an invoking file counts only invocations that could be the macro")]
-    fn an_invoking_file_counts_only_invocations_that_could_be_the_macro() {
-        for (other, proven) in [("other!(Abs);", true), ("crate::other!(Abs);", false)] {
-            let tool = format!("pub fn mini_op() {{}}\n{other}\n");
-            let (_fixture, analyzer) = analyzer_with_files(&[
-                ("src/lib.rs", "pub mod ops;\npub mod math;\npub mod tool;\n"),
-                (
-                    "src/ops.rs",
-                    r#"
-pub trait MiniOp {
-    fn name(&self) -> u32;
-}
-
-#[macro_export]
-macro_rules! mini_op {
-    ($op:ident) => {
-        impl $crate::ops::MiniOp for $op {
-            fn name(&self) -> u32 {
-                0
-            }
-        }
-    };
-}
-"#,
-                ),
-                (
-                    "src/math.rs",
-                    "use crate::ops::MiniOp;\n\
-                     pub struct Real;\n\
-                     impl MiniOp for Real { fn name(&self) -> u32 { 1 } }\n",
-                ),
-                ("src/tool.rs", &tool),
-            ]);
-            let name = definition(&analyzer, "ops.MiniOp.name");
-            let answer = analyzer.member_family(&name, None);
-            assert_eq!(answer.is_proven(), proven, "{other}: {answer:?}");
         }
     }
     #[test]
     #[hardwon("04d101bf5cef: a statement position passthrough under an inactive cfg adds no impl")]
     fn a_statement_position_passthrough_under_an_inactive_cfg_adds_no_impl() {
-        for (decoration, proven) in [("any()", true), ("all()", false)] {
+        for decoration in ["any()", "all()"] {
             let lib = format!(
                 "macro_rules! keep {{ ($($item:item)*) => {{ $( #[cfg({decoration})] $item )* }}; }}\n\
                  pub mod ops;\npub mod math;\n"
@@ -8157,28 +8018,18 @@ macro_rules! mini_op {
                 ),
             ]);
             let name = definition(&analyzer, "keep.ops.MiniOp.name");
-            let answer = analyzer.member_family(&name, None);
-            assert_eq!(answer.is_proven(), proven, "cfg({decoration}): {answer:?}");
-            if proven {
-                assert_eq!(
-                    family_edges(&analyzer, &name, MethodFamilyRelation::ImplementedBy),
-                    vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()],
-                );
-            }
+            assert_eq!(
+                family_edges(&analyzer, &name, MethodFamilyRelation::ImplementedBy),
+                vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()],
+            );
         }
     }
     #[test]
     #[hardwon("22d50c49f717: a statement position passthrough adds nothing beyond its arguments")]
     fn a_statement_position_passthrough_adds_nothing_beyond_its_arguments() {
-        for (arguments, proven) in [
-            (
-                "pub struct Other; pub fn other() -> Option<&'static dyn MiniOp> { None }",
-                true,
-            ),
-            (
-                "pub struct Other; impl MiniOp for Other { fn name(&self) -> u32 { 2 } }",
-                false,
-            ),
+        for arguments in [
+            "pub struct Other; pub fn other() -> Option<&'static dyn MiniOp> { None }",
+            "pub struct Other; impl MiniOp for Other { fn name(&self) -> u32 { 2 } }",
         ] {
             let math = format!(
                 "use crate::ops::MiniOp;\n\
@@ -8205,26 +8056,14 @@ macro_rules! mini_op {
                 ("src/math.rs", &math),
             ]);
             let name = definition(&analyzer, "keep.ops.MiniOp.name");
-            let answer = analyzer.member_family(&name, None);
-            assert_eq!(answer.is_proven(), proven, "{arguments}: {answer:?}");
-            if proven {
-                assert_eq!(
-                    family_edges(&analyzer, &name, MethodFamilyRelation::ImplementedBy),
-                    vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()],
-                );
-            } else {
-                assert_eq!(
-                    established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
-                    vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()]
-                );
-            }
+            assert_eq!(
+                family_edges(&analyzer, &name, MethodFamilyRelation::ImplementedBy),
+                vec!["impl MiniOp for Real::fn name(&self) -> u32 { ... }".to_string()],
+            );
         }
     }
     #[test]
-    fn canonical_macro_hierarchy_retains_primary_import_scope() {
-        // `generate!` expands to its arguments and nothing else, so its
-        // replayed interior is all it adds, and only where that interior's
-        // impl resolves decides which trait loses enumerability.
+    fn replayed_impl_is_not_promoted_in_either_import_scope() {
         let (_fixture, analyzer) = analyzer_with_files(&[
             ("src/a.rs", "pub trait Contract { fn run(&self); }"),
             ("src/b.rs", "pub trait Contract { fn run(&self); }"),
@@ -8237,16 +8076,14 @@ macro_rules! mini_op {
         ]);
         let primary = analyzer.member_family(&definition(&analyzer, "a.Contract.run"), None);
         let embedded = analyzer.member_family(&definition(&analyzer, "b.Contract.run"), None);
-        assert_eq!(
-            primary.outcome,
-            MemberFamilyOutcome::Incomplete,
-            "{primary:?}"
-        );
-        assert!(embedded.is_proven(), "{embedded:?}");
+        for answer in [primary, embedded] {
+            assert_eq!(answer.outcome, MemberFamilyOutcome::Incomplete);
+            assert!(answer.edges.is_empty(), "{answer:?}");
+        }
     }
     #[test]
     fn canonical_macro_hierarchy_survives_a_mid_query_delete() {
-        let (_fixture, analyzer) = analyzer_with_files(&[(
+        let (_fixture, mut analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
             "trait Contract { fn run(&self); } struct Item;\n\
              impl Contract for Item { fn run(&self) {} }\n\
@@ -8254,8 +8091,30 @@ macro_rules! mini_op {
         )]);
         let trait_unit = definition(&analyzer, "Contract");
         let target = definition(&analyzer, "Item");
+        let original = analyzer.inner.file_source(target.source()).unwrap();
+        let indexed = analyzer
+            .inner
+            .live_snapshot()
+            .oid_for_path(target.source())
+            .unwrap();
+        assert_eq!(
+            git2::Oid::hash_object(git2::ObjectType::Blob, original.as_bytes()).unwrap(),
+            indexed
+        );
+        {
+            let before_scope = AnalyzerQueryScope::new(&analyzer);
+            let files: Vec<_> = analyzer.get_analyzed_files().into_iter().collect();
+            let before = brokk_bifrost_rust::hierarchy::RustHierarchyIndex::read_over(
+                &analyzer,
+                before_scope.token(),
+                &files,
+            )
+            .unwrap();
+            assert!(before.direct_ancestors.contains_key(&target));
+        }
+        // #22364: evict retained generation text to exercise the failure path.
+        analyzer.inner.clear_retained_file_states_for_test();
         let scope = AnalyzerQueryScope::new(&analyzer);
-        assert!(analyzer.declarations(target.source()).contains(&target));
         std::fs::remove_file(target.source().abs_path()).unwrap();
         let files: Vec<_> = analyzer.get_analyzed_files().into_iter().collect();
         let index = brokk_bifrost_rust::hierarchy::RustHierarchyIndex::read_over(
@@ -8267,7 +8126,14 @@ macro_rules! mini_op {
         // The deleted file's impl header is open (unavailable syntax): no
         // edge is claimed for it, and the failed source read is recorded.
         assert_eq!(index.direct_ancestors.get(&target), None);
-        assert!(scope.store_error().is_some());
+        // #22364 records missing generation bytes as a provider proof stop.
+        assert_eq!(
+            scope.read_completion(),
+            Err(brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::ProofStopped {
+                stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::RustHierarchyEvidenceUnavailable),
+                scope: brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::GLOBAL_STOP,
+            })
+        );
         assert_ne!(trait_unit, target);
     }
     #[test]
@@ -8302,11 +8168,10 @@ generate! {
 
         let mark = definition(&analyzer, "Marker.mark");
         let answer = analyzer.member_family(&mark, None);
-        assert!(
-            !answer.is_proven(),
-            "the declaration walk indexes items inside a macro token tree, so a \
-             trait implemented there has an implementor this pass cannot read; \
-             the family must not claim to be exhaustive"
+        assert_eq!(answer.outcome, MemberFamilyOutcome::Incomplete);
+        assert_eq!(
+            established_family_edges(&answer, MethodFamilyRelation::ImplementedBy),
+            ["impl Marker for Thing::fn mark(&self) -> u32 { ... }"]
         );
     }
     #[test]
@@ -8492,12 +8357,7 @@ impl Op for Gather {
         );
         let member = member_in_impl(&analyzer, "gather.Gather.name", "impl Op for Gather");
         let answer = analyzer.member_family(&member, None);
-        assert!(
-            answer.is_proven(),
-            "{:?} ({:?})",
-            answer.outcome,
-            answer.reason
-        );
+        assert_open_family(&answer);
         let implements: Vec<_> = answer
             .edges
             .iter()
@@ -8599,14 +8459,7 @@ impl crate::contracts::Source for RubyAnalyzer {
             .unwrap_or_else(|| panic!("imports.rs declares all_files: {declared:?}"))
             .clone();
         let answer = analyzer.member_family(&member, None);
-        assert!(
-            answer.is_proven(),
-            "{} (parent {:?}): {:?} ({:?})",
-            member.fq_name(),
-            analyzer.parent_of(&member),
-            answer.outcome,
-            answer.reason
-        );
+        assert_open_family(&answer);
         let implements: Vec<_> = answer
             .edges
             .iter()
@@ -8616,8 +8469,8 @@ impl crate::contracts::Source for RubyAnalyzer {
         assert_eq!(implements, ["contracts.Source.all_files"]);
     }
     #[test]
-    #[hardwon("30fd8a5b0c4e: a trait with no implementations has a complete empty family")]
-    fn a_trait_with_no_implementations_has_a_complete_empty_family() {
+    #[hardwon("30fd8a5b0c4e: a trait with no indexed implementations still has a family")]
+    fn a_trait_with_no_indexed_implementations_has_an_open_empty_family() {
         let (_fixture, analyzer) = analyzer_with_files(&[(
             "src/lib.rs",
             r#"
@@ -8631,8 +8484,7 @@ pub trait Unused {
         assert_eq!(
             family_edges(&analyzer, &run, MethodFamilyRelation::ImplementedBy),
             Vec::<String>::new(),
-            "no implementor in the workspace is a complete answer, not an \
-             unproven one"
+            "no authored implementation was found"
         );
     }
 }
@@ -8750,7 +8602,7 @@ impl Tool for Add {
         );
         let name = definition(&analyzer, "core_crate.tool.Tool.name");
         let answer = analyzer.member_family(&name, None);
-        assert!(answer.is_proven(), "{:?}", answer.reason);
+        tests::assert_open_family(&answer);
     }
 
     /// A crate that is not a workspace member stays unresolved: naming a
@@ -8813,10 +8665,6 @@ mod inline_module_tests {
     use crate::analyzer::rust::hierarchy::*;
     use brokk_bifrost_test_macros::hardwon;
 
-    /// One unresolved impl inside `mod tests` is enough to make the trait
-    /// unenumerable, so the trait's whole family stays unproven until the
-    /// inline module's `use super::*` resolves against the module the impl is
-    /// actually written in.
     #[test]
     #[hardwon("#2775: an inline module glob import failed to resolve its parent trait")]
     fn an_impl_in_an_inline_module_resolves_the_trait_its_parent_declares() {
@@ -8858,7 +8706,7 @@ mod tests {
                 "impl Tool for Probe::fn name(&self) -> String { ... }".to_string(),
             ],
             "the impl inside `mod tests` names the same trait as the one \
-             beside it, so both are members of one proven family"
+             beside it, so both edges must be retained"
         );
     }
 

@@ -158,25 +158,19 @@ mod tests {
     #[test]
     fn reprojected_views_keep_mutation_proofs_separate() {
         let root = tempfile::tempdir().expect("project root");
-        let other = tempfile::tempdir().expect("other root");
-        ProjectFile::new(root.path(), "module.py")
-            .write("class Widget: pass\n")
-            .expect("first branch");
-        ProjectFile::new(other.path(), "module.py")
-            .write("class Widget:\n    run = 1\n")
-            .expect("other branch");
+        let file = ProjectFile::new(root.path(), "module.py");
+        file.write("class Widget: pass\n").expect("first branch");
         let analyzer = PythonAnalyzer::new(Arc::new(TestProject::new(
             root.path().to_path_buf(),
             Language::Python,
         )));
-        let view = analyzer.clone_with_project(Arc::new(TestProject::new(
-            other.path().to_path_buf(),
-            Language::Python,
-        )));
         let groups = vec![vec!["module.Widget"]];
         assert!(analyzer.cached_class_member_mutation_free(&groups, "run", || Some(true)));
-        assert!(!view.cached_class_member_mutation_free(&groups, "run", || Some(false)));
         assert!(analyzer.cached_module_member_mutation_free("module", "value", || Some(true)));
+        file.write("class Widget:\n    run = 1\n")
+            .expect("changed branch");
+        let view = analyzer.update(&std::collections::BTreeSet::from([file]));
+        assert!(!view.cached_class_member_mutation_free(&groups, "run", || Some(false)));
         assert!(!view.cached_module_member_mutation_free("module", "value", || Some(false)));
     }
 

@@ -661,6 +661,31 @@ pub(crate) fn is_test_like_file(
     }
 }
 
+/// Whether `unit`, declared in the file at `path`, is test code: declared under
+/// a test path or in a structurally-evidenced test region (#1102). `None` when
+/// the analyzer cannot decide, as in a diff endpoint image that omits the
+/// module file declaring this one. A caller whose answer depends on the verdict
+/// sets `report_unknown` to record why it is missing.
+pub(crate) fn declaration_test_status(
+    analyzer: &dyn IAnalyzer,
+    unit: &CodeUnit,
+    path: &str,
+    report_unknown: bool,
+) -> Option<bool> {
+    if test_paths::is_test_like_path(path, language_for_file(unit.source())) {
+        return Some(true);
+    }
+    match analyzer.in_test_region(unit) {
+        Ok(is_test) => Some(is_test),
+        Err(reason) => {
+            if report_unknown {
+                analyzer.record_query_incomplete(reason);
+            }
+            None
+        }
+    }
+}
+
 /// Build a [`UsageFinder`] whose file filter drops the excluded test files and
 /// applies the optional path filter — the workspace scoping that both
 /// `scan_usages` and `usage_graph` run before querying call sites.
@@ -2664,7 +2689,15 @@ fn scan_usages_backend_on_pool(
     // reuse hydrated file states and prepared syntax from earlier targets. The
     // finder's nested query scopes remain useful for standalone callers; nested
     // scopes do not clear the cache while this outer scope is active.
-    let _analyzer_query = AnalyzerQueryScope::new(analyzer);
+    // The scope carries the request's token, so name coverage under both
+    // symbol routes stops with it (#21856); the context observes the same
+    // signal, which the dropped `Cancelled` read gaps below rely on.
+    let context = &ScanUsagesExecutionContext {
+        cancellation: observing_inherited_cancellation(analyzer, Some(&context.cancellation))
+            .expect("the execution context supplies its cancellation token"),
+        ..context.clone()
+    };
+    let _analyzer_query = AnalyzerQueryScope::with_cancellation(analyzer, &context.cancellation);
 
     let query_scope = ScanUsagesQueryScope::new(analyzer, paths, include_tests);
     if context.cancellation.is_cancelled() {
@@ -2672,6 +2705,8 @@ fn scan_usages_backend_on_pool(
         entries.sort_by_key(ScanUsagesWorkEntry::index);
         return (entries, query_scope.result_scope());
     }
+    let _active_scan_inputs =
+        brokk_bifrost_core::analyzer::carried_context::ActiveScanInputsGuard::enter();
 
     // When the caller scopes the query to `paths`, the answer can only live in those files, so
     // resolve the candidate set straight from them instead of enumerating references across the
@@ -2922,28 +2957,43 @@ fn scan_usages_backend_on_pool(
             let resolution = {
                 let _scope = profiling::scope("searchtools::scan_usages_symbol_resolution");
                 match anchor.as_deref() {
-                    Some(anchor) => match resolve_codeunit_fuzzy_bounded_with(
-                        analyzer,
-                        bare_lookup,
-                        |unit| {
-                            rel_path_string(unit.source()) == anchor
-                                && kind.is_none_or(|kind| unit.kind() == kind)
-                        },
-                        resolution_budget,
-                    ) {
-                        Ok(CodeUnitResolution::NotFound) => {
-                            resolve_codeunit_fuzzy_bounded(analyzer, bare_lookup, resolution_budget)
+                    Some(anchor) => {
+                        brokk_bifrost_analysis::analyzer::name_coverage::record_anchored_name_coverage(
+                            analyzer,
+                            bare_lookup,
+                            anchor,
+                        );
+                        match resolve_codeunit_fuzzy_bounded_with(
+                            analyzer,
+                            bare_lookup,
+                            |unit| {
+                                rel_path_string(unit.source()) == anchor
+                                    && kind.is_none_or(|kind| unit.kind() == kind)
+                            },
+                            resolution_budget,
+                        ) {
+                            // The global lookup only feeds the "defined elsewhere"
+                            // diagnostic, so it records no malformed-file coverage.
+                            Ok(CodeUnitResolution::NotFound) => {
+                                resolve_codeunit_fuzzy_bounded_with(
+                                    analyzer,
+                                    bare_lookup,
+                                    |_| true,
+                                    resolution_budget,
+                                )
                                 .map(|global| match global {
                                     CodeUnitResolution::Ambiguous(candidates) => {
                                         CodeUnitResolution::Resolved(candidates)
                                     }
                                     other => other,
                                 })
+                            }
+                            scoped => scoped,
                         }
-                        scoped => scoped,
-                    },
+                    }
                     None => {
                         resolve_codeunit_fuzzy_bounded(analyzer, bare_lookup, resolution_budget)
+                            .map(|lookup| lookup.answer(analyzer))
                     }
                 }
             };
@@ -4439,19 +4489,136 @@ fn usage_graph_resolution_stop(
     analyzer: &dyn IAnalyzer,
     cancellation: &CancellationToken,
 ) -> Option<UsageGraphResult> {
-    let stop =
-        crate::result_incomplete::ensure_resolution_outcome(analyzer, Some(cancellation)).err()?;
-    let kind = match &stop {
+    crate::result_incomplete::ensure_resolution_outcome(analyzer, Some(cancellation))
+        .err()
+        .map(|stop| stopped_usage_graph(analyzer, &stop))
+}
+
+fn stopped_usage_graph(
+    analyzer: &dyn IAnalyzer,
+    stop: &crate::result_incomplete::ResolutionPrepStop,
+) -> UsageGraphResult {
+    let kind = match stop {
         crate::result_incomplete::ResolutionPrepStop::TimeBudget => "time_budget",
         crate::result_incomplete::ResolutionPrepStop::Cancelled => "cancelled",
         crate::result_incomplete::ResolutionPrepStop::Unavailable(_) => "analysis_incomplete",
     };
-    Some(unavailable_usage_graph_result(
+    unavailable_graph(analyzer, kind, stop.to_string())
+}
+
+/// The graph of a request that read nothing, for the reason `code` names.
+pub(crate) fn unavailable_graph(
+    analyzer: &dyn IAnalyzer,
+    code: &str,
+    message: String,
+) -> UsageGraphResult {
+    unavailable_usage_graph_result(
         analyzer,
         &UsageGraphPathDiagnostics::default(),
-        kind,
-        stop.to_string(),
-    ))
+        code,
+        message,
+    )
+}
+
+/// Prepare `languages` and no other language of the workspace.
+pub(crate) fn ensure_resolution_of_languages(
+    analyzer: &dyn IAnalyzer,
+    languages: &[Language],
+    cancellation: &CancellationToken,
+) -> Result<(), crate::result_incomplete::ResolutionPrepStop> {
+    require_live(cancellation)?;
+    if languages.is_empty() {
+        return Ok(());
+    }
+    let build = CancellationToken::new();
+    let outcome =
+        analyzer.ensure_resolution_for_languages_for_tool(languages, &build, cancellation);
+    require_ready(outcome, cancellation)
+}
+
+fn require_live(
+    cancellation: &CancellationToken,
+) -> Result<(), crate::result_incomplete::ResolutionPrepStop> {
+    use crate::result_incomplete::ResolutionPrepStop;
+
+    // Polling notices an expired deadline, so it comes before the reason.
+    if !cancellation.is_cancelled() {
+        Ok(())
+    } else if cancellation.is_timed_out() {
+        Err(ResolutionPrepStop::TimeBudget)
+    } else {
+        Err(ResolutionPrepStop::Cancelled)
+    }
+}
+
+fn require_ready(
+    outcome: Result<
+        brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome,
+        brokk_bifrost_analysis::analyzer::store::StoreError,
+    >,
+    cancellation: &CancellationToken,
+) -> Result<(), crate::result_incomplete::ResolutionPrepStop> {
+    use crate::result_incomplete::ResolutionPrepStop;
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome as Outcome;
+
+    require_live(cancellation)?;
+    Err(ResolutionPrepStop::Unavailable(match outcome {
+        Ok(Outcome::Ready(_)) => return Ok(()),
+        Ok(Outcome::Cancelled) => return Err(ResolutionPrepStop::Cancelled),
+        Ok(Outcome::StillPreparing { completed, total }) => {
+            format!("resolution is still being prepared ({completed}/{total})")
+        }
+        Ok(Outcome::NotPrepared { missing_count }) => {
+            format!("resolution is not prepared for {missing_count} file(s)")
+        }
+        Err(error) => format!("resolution preparation failed: {error}"),
+    }))
+}
+
+/// Prepare what [`usage_graph_at_lines`] reads for `demanded`. A language whose
+/// projection publishes its own smaller input needs no full preparation. Any
+/// other needs its whole ecosystem, because its references can resolve into a
+/// sibling language.
+fn ensure_selected_line_resolution(
+    analyzer: &dyn IAnalyzer,
+    demanded: &BTreeMap<String, BTreeSet<usize>>,
+    cancellation: &CancellationToken,
+) -> Result<(), crate::result_incomplete::ResolutionPrepStop> {
+    let root = analyzer.project().root();
+    let selected = demanded
+        .iter()
+        .filter(|(_, lines)| !lines.is_empty())
+        .map(|(path, _)| ProjectFile::new(root, path).declaration_language())
+        .collect::<HashSet<_>>();
+    let build = CancellationToken::new();
+    let passes = brokk_bifrost_analysis::analyzer::languages::edge_passes();
+    let mut ecosystems = Vec::new();
+    for entry in &passes {
+        if !entry
+            .languages
+            .iter()
+            .any(|language| selected.contains(language))
+        {
+            continue;
+        }
+        let projected = match entry.backend {
+            LanguageGraphBackend::Native(provider) => {
+                require_live(cancellation)?;
+                provider.ensure_selected_lines(analyzer, &build, cancellation)
+            }
+            LanguageGraphBackend::Legacy(_) => None,
+        };
+        match projected {
+            Some(outcome) => require_ready(outcome, cancellation)?,
+            None => ecosystems.push(entry.ecosystem),
+        }
+    }
+    let languages = passes
+        .iter()
+        .filter(|entry| ecosystems.contains(&entry.ecosystem))
+        .flat_map(|entry| entry.languages.iter().copied())
+        .collect::<Vec<_>>();
+    ensure_resolution_of_languages(analyzer, &languages, cancellation)
 }
 
 type UsageGraphSiteKey = (String, usize, String, String);
@@ -4466,11 +4633,37 @@ type UsageGraphExactSites = HashMap<UsageGraphSiteKey, BTreeSet<UsageGraphEndpoi
 pub(crate) fn usage_graph_at_lines(
     analyzer: &dyn IAnalyzer,
     demanded: &BTreeMap<String, BTreeSet<usize>>,
-    include_tests: bool,
     cancellation: &CancellationToken,
 ) -> UsageGraphResult {
-    if let Some(result) = usage_graph_resolution_stop(analyzer, cancellation) {
-        return result;
+    if cancellation.is_cancelled() {
+        return unavailable_usage_graph_result(
+            analyzer,
+            &UsageGraphPathDiagnostics::default(),
+            "cancelled",
+            "selected-line graph was cancelled".to_string(),
+        );
+    }
+    if demanded.values().all(BTreeSet::is_empty) {
+        // No line is selected, so an empty graph is the complete answer.
+        let catalog = WorkspaceUsageCatalog::from_declarations(
+            Vec::new(),
+            brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(
+            ),
+            &CancellationToken::default(),
+        )
+        .expect("uncancelled empty graph catalog construction");
+        return finalize_usage_graph_result(
+            analyzer,
+            &UsageGraphPathDiagnostics::default(),
+            catalog,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeSet::new(),
+            &BTreeMap::new(),
+        );
+    }
+    if let Err(stop) = ensure_selected_line_resolution(analyzer, demanded, cancellation) {
+        return stopped_usage_graph(analyzer, &stop);
     }
     use brokk_bifrost_analysis::analyzer::structural::occurrence_rows::occurrences_for_file_at_lines;
 
@@ -4485,7 +4678,6 @@ pub(crate) fn usage_graph_at_lines(
     let _timing = profiling::scope("usage_graph::selected_lines");
     let _query = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
     let generation = analyzer.project().analysis_generation();
-    let excluded = test_file_exclusion(analyzer, include_tests);
     let files = analyzer
         .analyzed_files()
         .into_iter()
@@ -4497,11 +4689,44 @@ pub(crate) fn usage_graph_at_lines(
     let mut unresolved_sites: BTreeMap<(String, String, String), SelectedSiteGroup> =
         BTreeMap::new();
     let mut unproven_sites: BTreeMap<String, SelectedSiteGroup> = BTreeMap::new();
-    let mut classification_failures = Vec::new();
     let mut rows = Vec::new();
     let mut selected_references = 0usize;
+    let native = match native_selected_line_graphs(analyzer, demanded, &files, cancellation) {
+        Ok(native) => native,
+        Err((code, reason)) => {
+            return unavailable_usage_graph_result(
+                analyzer,
+                &UsageGraphPathDiagnostics::default(),
+                code,
+                reason,
+            );
+        }
+    };
+    incomplete.extend(native.incomplete);
+    let mut native_open_sites: BTreeMap<
+        (
+            String,
+            brokk_bifrost_analysis::analyzer::languages::SelectedLineOpenReason,
+        ),
+        SelectedSiteGroup,
+    > = BTreeMap::new();
+    let mut native_projections = Vec::new();
+    for edges in native.graphs {
+        selected_references += edges.graph.reference_count;
+        rows.extend(edges.rows);
+        for site in edges.open_sites {
+            let (spans, site_lines) = native_open_sites
+                .entry((rel_path_string(&site.file), site.reason))
+                .or_default();
+            if let Some(range) = site.range {
+                spans.insert((range.start_byte, range.end_byte));
+                site_lines.insert(range.start_line);
+            }
+        }
+        native_projections.push(edges.graph);
+    }
     for (path, lines) in demanded {
-        if lines.is_empty() {
+        if lines.is_empty() || native.paths.contains(path) {
             continue;
         }
         let Some(file) = files.get(path) else {
@@ -4511,17 +4736,6 @@ pub(crate) fn usage_graph_at_lines(
             ));
             continue;
         };
-        if let Some(filter) = excluded.as_ref() {
-            match filter.excludes(file) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(reason) => {
-                    analyzer.record_query_incomplete(reason.clone());
-                    classification_failures.push((path.clone(), reason));
-                    continue;
-                }
-            }
-        }
         if let Some(unsupported) = forward_axis_gate(analyzer, file, generation) {
             incomplete.insert((
                 "forward_reference_unsupported".into(),
@@ -4604,20 +4818,7 @@ pub(crate) fn usage_graph_at_lines(
         .collect::<HashMap<_, _>>();
     let declarations = units_by_id
         .values()
-        .filter(|unit| {
-            is_graph_declaration(unit)
-                && excluded
-                    .as_ref()
-                    .is_none_or(|filter| match filter.excludes(unit.source()) {
-                        Ok(true) => false,
-                        Ok(false) => true,
-                        Err(reason) => {
-                            analyzer.record_query_incomplete(reason.clone());
-                            classification_failures.push((rel_path_string(unit.source()), reason));
-                            false
-                        }
-                    })
-        })
+        .filter(|unit| is_graph_declaration(unit))
         .map(|unit| (unit.clone(), primary_range(analyzer, unit)))
         .collect();
     let Some(catalog) = WorkspaceUsageCatalog::from_declarations(
@@ -4667,13 +4868,15 @@ pub(crate) fn usage_graph_at_lines(
             continue;
         }
         if row.proof != UsageProof::Proven {
-            // The edge itself carries `proven: false` and its sites; this
-            // reason only says which files hold unproven selected sites.
+            // A candidate is no edge: it would read as a call the diff added or
+            // removed, and would demote the proven sites of its pair. The
+            // reason names its file and lines and keeps the graph incomplete.
             let (spans, site_lines) = unproven_sites
                 .entry(rel_path_string(&row.site.file))
                 .or_default();
             spans.insert((row.site.range.start_byte, row.site.range.end_byte));
             site_lines.insert(row.site.range.start_line);
+            continue;
         }
         let entry = edge_sites
             .entry((source.key.id.clone(), target.key.id.clone()))
@@ -4685,9 +4888,6 @@ pub(crate) fn usage_graph_at_lines(
                     UsageProof::Proven,
                 )
             });
-        if row.proof != UsageProof::Proven {
-            entry.3 = UsageProof::Unproven;
-        }
         entry.2.push(UsageGraphCallSite {
             path: rel_path_string(&row.site.file),
             line: row.site.range.start_line,
@@ -4717,9 +4917,6 @@ pub(crate) fn usage_graph_at_lines(
             error.to_string(),
         );
     }
-    for (path, reason) in classification_failures {
-        incomplete.insert((reason.label().to_string(), format!("{path}: {reason:?}")));
-    }
     for ((code, path, status), (spans, site_lines)) in &unresolved_sites {
         incomplete.insert((
             code.clone(),
@@ -4732,7 +4929,27 @@ pub(crate) fn usage_graph_at_lines(
             selected_site_gap_message(path, "unproven reference targets", spans.len(), site_lines),
         ));
     }
-    let result = finalize_usage_graph_result(
+    for ((path, reason), (spans, site_lines)) in &native_open_sites {
+        use brokk_bifrost_analysis::analyzer::languages::SelectedLineOpenReason;
+        let (code, label) = match reason {
+            SelectedLineOpenReason::UnprovenCallTarget => {
+                ("unproven_call_targets", "calls without a proven target")
+            }
+            SelectedLineOpenReason::UnresolvedReference => {
+                ("forward_reference_incomplete", "unresolved references")
+            }
+            SelectedLineOpenReason::SyntaxError => ("syntax_error", "unreadable syntax"),
+        };
+        incomplete.insert((
+            code.to_string(),
+            if spans.is_empty() {
+                format!("{path}: {label} without a source position")
+            } else {
+                selected_site_gap_message(path, label, spans.len(), site_lines)
+            },
+        ));
+    }
+    let mut result = finalize_usage_graph_result(
         analyzer,
         &UsageGraphPathDiagnostics::default(),
         catalog,
@@ -4741,6 +4958,13 @@ pub(crate) fn usage_graph_at_lines(
         incomplete,
         &BTreeMap::new(),
     );
+    for graph in native_projections {
+        record_graph_domain_failures(&mut result, graph.domain_discovery_failures);
+        record_graph_build_selection_unavailable(&mut result, graph.build_selection_unavailable);
+        // This also settles `complete` after the reasons above. It stops only
+        // when the request is cancelled, which the check below reports.
+        record_graph_skipped_callers(&mut result, graph.skipped_callers, cancellation);
+    }
     if let Some(error) = _query.store_error() {
         return unavailable_usage_graph_result(
             analyzer,
@@ -4767,6 +4991,133 @@ pub(crate) fn usage_graph_at_lines(
     }
 
     result
+}
+
+/// The selected lines that native providers answered.
+#[derive(Default)]
+struct NativeSelectedLineGraphs {
+    /// Every path whose language has a selected-line projection, including the
+    /// paths that an unavailable one leaves to an incomplete reason.
+    paths: HashSet<String>,
+    graphs: Vec<brokk_bifrost_analysis::analyzer::languages::SelectedLineCallEdges>,
+    incomplete: BTreeSet<(String, String)>,
+}
+
+/// Ask each native provider for the selected lines of its languages. An `Err`
+/// is the reason code and message that end the whole request.
+fn native_selected_line_graphs(
+    analyzer: &dyn IAnalyzer,
+    demanded: &BTreeMap<String, BTreeSet<usize>>,
+    files: &HashMap<String, ProjectFile>,
+    cancellation: &CancellationToken,
+) -> Result<NativeSelectedLineGraphs, (&'static str, String)> {
+    use brokk_bifrost_analysis::analyzer::languages::{SelectedLineCallEdgesOutcome, edge_passes};
+    use brokk_bifrost_analysis::analyzer::structural::reference_edges::{
+        EdgeCompleteness, EdgeIncompleteReason,
+    };
+
+    let generation = analyzer.project().analysis_generation();
+    let selected = demanded
+        .iter()
+        .filter(|(_, lines)| !lines.is_empty())
+        .filter_map(|(path, lines)| Some((files.get(path)?.clone(), lines.clone())))
+        .collect::<BTreeMap<_, _>>();
+    let mut native = NativeSelectedLineGraphs::default();
+    for entry in edge_passes() {
+        let LanguageGraphBackend::Native(provider) = entry.backend else {
+            continue;
+        };
+        let selected = selected
+            .iter()
+            .filter(|(file, _)| entry.languages.contains(&file.declaration_language()))
+            .map(|(file, lines)| (file.clone(), lines.clone()))
+            .collect::<BTreeMap<_, _>>();
+        if selected.is_empty() {
+            continue;
+        }
+        let Some(outcome) = provider.selected_line_call_edges(analyzer, &selected, cancellation)
+        else {
+            continue;
+        };
+        native.paths.extend(selected.keys().map(rel_path_string));
+        let pass = entry.id.as_str();
+        let selected_files = selected.into_keys().collect::<Vec<_>>();
+        if let Some(failure) = provider.input_failure(analyzer, &selected_files) {
+            native.incomplete.insert((
+                "unavailable_canonical_facts".into(),
+                format!("{pass}: {}; files: {:?}", failure.reason, failure.files),
+            ));
+            continue;
+        }
+        let edges = match outcome {
+            Ok(SelectedLineCallEdgesOutcome::Projected(edges)) => *edges,
+            Ok(SelectedLineCallEdgesOutcome::Cancelled) => {
+                return Err(("cancelled", "selected-line graph was cancelled".into()));
+            }
+            Ok(SelectedLineCallEdgesOutcome::Stale) => {
+                return Err((
+                    "stale_generation",
+                    "selected-line projection lost selected generation authority".into(),
+                ));
+            }
+            Ok(SelectedLineCallEdgesOutcome::Unavailable(reason)) => {
+                native.incomplete.insert((
+                    "unavailable_canonical_facts".into(),
+                    format!("{pass}: {reason}; files: {selected_files:?}"),
+                ));
+                continue;
+            }
+            Err(error) => {
+                analyzer.record_query_failure(error.clone());
+                return Err(("native_graph_failed", error.to_string()));
+            }
+        };
+        let graph = &edges.graph;
+        if graph.generation != generation {
+            return Err((
+                "stale_generation",
+                "workspace changed during selected-line projection".into(),
+            ));
+        }
+        if !graph.completeness.partial_files.is_empty() {
+            native.incomplete.insert((
+                "read_incomplete".into(),
+                crate::searchtools::summaries::read_incomplete_notice(Some(
+                    crate::searchtools::summaries::SummaryIncompleteReason::SemanticEvidenceGap,
+                )),
+            ));
+        }
+        if let EdgeCompleteness::Incomplete { reasons } = &graph.forward_completeness
+            && reasons.contains(&EdgeIncompleteReason::ReferenceEnumerationIncomplete)
+        {
+            native.incomplete.insert((
+                "forward_reference_incomplete".into(),
+                format!("{pass}: the stored references of the selected files are incomplete"),
+            ));
+        }
+        if !edges.source_listing_complete {
+            native.incomplete.insert((
+                "selected_reference_graph_incomplete".into(),
+                format!(
+                    "{pass}: the workspace listing omits sources: {:?}",
+                    graph.incomplete_inventory
+                ),
+            ));
+        }
+        for (file, reason) in &graph.skipped_callers {
+            if *reason == GraphFileSkipReason::ExcludedBuildSelection {
+                native.incomplete.insert((
+                    "excluded_build_selection".into(),
+                    format!(
+                        "{}: the selected build excludes this file, so its calls are not resolved",
+                        rel_path_string(file)
+                    ),
+                ));
+            }
+        }
+        native.graphs.push(edges);
+    }
+    Ok(native)
 }
 
 /// Build the whole-workspace resolved usage graph: classes and functions as
@@ -5275,6 +5626,11 @@ fn usage_graph_in_request(
                     }
                     let expected_callers = files.into_iter().collect::<HashSet<_>>();
                     projection.certify_callers(&expected_callers);
+                    if let Some(reasons) = &projection.incomplete_inventory {
+                        pass_inventory_incomplete
+                            .get_or_insert_default()
+                            .extend(reasons.iter().cloned());
+                    }
                     if !projection.completeness.partial_files.is_empty() {
                         incomplete.insert((
                             "read_incomplete".to_owned(),
@@ -8387,9 +8743,64 @@ fn attach_model_relations_to_entries(
     scope: &ScanUsagesScope,
     entries: &mut [ScanUsagesEntry],
 ) {
+    let tests = test_file_exclusion(analyzer, scope.include_tests);
     for entry in entries {
         let entry_scope = AnalyzerQueryScope::new(analyzer);
-        attach_model_relations_to_entry(analyzer, overlay, scope, entry);
+        let mut undecided = UndecidedModelReferences::default();
+        attach_model_relations_to_entry(
+            analyzer,
+            overlay,
+            scope,
+            entry,
+            &mut undecided,
+            tests.as_deref(),
+        );
+        if !undecided.sites.is_empty() || !undecided.sources.is_empty() {
+            let cancelled =
+                brokk_bifrost_analysis::analyzer::semantic_model::overlay::search_cancelled(None)
+                    || undecided.sites.iter().any(|site| match &site.reason {
+                        UndecidedModelSiteReason::Lookup(reason) => {
+                            *reason
+                                == Some(
+                                    crate::searchtools::DefinitionLookupIncompleteReason::Cancelled,
+                                )
+                        }
+                        UndecidedModelSiteReason::TestClassification(reason) => matches!(
+                            reason.base_cause(),
+                            brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled
+                        ),
+                    });
+            if cancelled {
+                entry.completion = crate::searchtools::Completion::incomplete(
+                    ScanUsagesIncompleteReason::Cancelled,
+                );
+            } else {
+                entry
+                    .completion
+                    .mark_incomplete(ScanUsagesIncompleteReason::SemanticAnalysis);
+            }
+            withdraw_absence(entry);
+            undecided
+                .sites
+                .sort_by(|a, b| (&a.path, a.line, a.column).cmp(&(&b.path, b.line, b.column)));
+            undecided
+                .sites
+                .dedup_by(|a, b| (&a.path, a.line, a.column) == (&b.path, b.line, b.column));
+            if !undecided.sites.is_empty() {
+                entry.notes.push(format!(
+                    "Model reference lookups were undecided at {} candidate sites; absence could not be verified.",
+                    undecided.sites.len()
+                ));
+            }
+            undecided.sources.sort();
+            undecided.sources.dedup();
+            if !undecided.sources.is_empty() {
+                entry.notes.push(format!(
+                    "{} model relation sources were undecided.",
+                    undecided.sources.len()
+                ));
+            }
+        }
         if let Err(reason) = entry_scope.read_completion()
             && !matches!(
                 reason,
@@ -8406,6 +8817,8 @@ fn attach_model_relations_to_entry(
     overlay: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
     scope: &ScanUsagesScope,
     entry: &mut ScanUsagesEntry,
+    undecided: &mut UndecidedModelReferences,
+    tests: Option<&TestFileExclusion<'_>>,
 ) {
     const MAX_MODEL_RELATIONS_PER_SYMBOL: usize = 256;
     let whole_workspace = scope.whole_workspace;
@@ -8487,9 +8900,12 @@ fn attach_model_relations_to_entry(
                     if source.disposition
                         != brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Unique
                     {
+                        if !matches!(source.disposition, brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayDisposition::Empty) {
+                            undecided.sources.push(relation.from.clone());
+                        }
                         continue;
                     }
-                    for file in authored_model_references(analyzer, overlay, &source.records[0]) {
+                    for file in authored_model_references(analyzer, overlay, &source.records[0], undecided, tests) {
                         modeled_references
                             .entry(file.path)
                             .or_default()
@@ -8583,7 +8999,8 @@ fn attach_model_relations_to_entry(
     }
     let model_symbol = &symbol.records[0];
     if whole_workspace {
-        let authored_references = authored_model_references(analyzer, overlay, model_symbol);
+        let authored_references =
+            authored_model_references(analyzer, overlay, model_symbol, undecided, tests);
         let authored_hits = authored_references
             .iter()
             .map(|file| file.hits.len())
@@ -8680,10 +9097,30 @@ fn attach_model_relations_to_entry(
     }
 }
 
+#[derive(Default)]
+struct UndecidedModelReferences {
+    sites: Vec<UndecidedModelSite>,
+    sources: Vec<String>,
+}
+
+struct UndecidedModelSite {
+    path: String,
+    line: usize,
+    column: usize,
+    reason: UndecidedModelSiteReason,
+}
+
+enum UndecidedModelSiteReason {
+    Lookup(Option<crate::searchtools::DefinitionLookupIncompleteReason>),
+    TestClassification(brokk_bifrost_analysis::analyzer::QueryReadIncomplete),
+}
+
 fn authored_model_references(
     analyzer: &dyn IAnalyzer,
     overlay: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
     symbol: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelSymbol,
+    undecided: &mut UndecidedModelReferences,
+    tests: Option<&TestFileExclusion<'_>>,
 ) -> Vec<UsageFileGroup> {
     use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 
@@ -8696,6 +9133,7 @@ fn authored_model_references(
     use crate::searchtools::navigation::get_definitions_by_location;
 
     if symbol.language == "go" {
+        // Go sites are unclassified and include_tests is not applied there; see #22367.
         return go_authored_model_references(analyzer, overlay, symbol);
     }
     if !symbol.externally_visible() {
@@ -8729,12 +9167,12 @@ fn authored_model_references(
                 {
                     continue;
                 }
+                let node_id = u32::try_from(index).expect("structural fact IDs fit u32");
                 if let Some(name) = node.name
                     && (symbol_is_generated_function || name.text(facts.source()) == symbol.name)
                 {
                     spans.push(name);
                 }
-                let node_id = u32::try_from(index).expect("structural fact IDs fit u32");
                 spans.extend(
                     facts
                         .roles(node_id)
@@ -8746,6 +9184,30 @@ fn authored_model_references(
             }
             spans.sort_by_key(|span| (span.start_byte, span.end_byte));
             spans.dedup();
+            if spans.is_empty() {
+                continue;
+            }
+            if let Some(tests) = tests {
+                match tests.excludes(&file) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(reason) => {
+                        analyzer.record_query_incomplete(reason.clone());
+                        for span in &spans {
+                            let (line, column) = facts.line_column_of_byte(span.start_byte);
+                            undecided.sites.push(UndecidedModelSite {
+                                path: brokk_bifrost_core::path_utils::rel_path_string(&file),
+                                line,
+                                column,
+                                reason: UndecidedModelSiteReason::TestClassification(
+                                    reason.clone(),
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+                }
+            }
             let lines = facts.source().lines().collect::<Vec<_>>();
             for span in spans {
                 let (line, column) = facts.line_column_of_byte(span.start_byte);
@@ -8767,6 +9229,25 @@ fn authored_model_references(
                             .is_some_and(|provenance| provenance.record_id == symbol.id)
                     })
                 });
+                let site_result = result.results.first();
+                // Generated-function site decisions are resolver-owned; tracked in #22354.
+                if !symbol_is_generated_function
+                    && !site_result.is_some_and(|result| {
+                        result.completion.is_complete()
+                            && crate::searchtools::definitions::definition_status_proves_targets(
+                                &result.status,
+                            )
+                    })
+                {
+                    undecided.sites.push(UndecidedModelSite {
+                        path: brokk_bifrost_core::path_utils::rel_path_string(&file),
+                        line,
+                        column,
+                        reason: UndecidedModelSiteReason::Lookup(
+                            site_result.and_then(|result| result.completion.incomplete_reason()),
+                        ),
+                    });
+                }
                 if !resolves_to_symbol {
                     continue;
                 }
@@ -9964,6 +10445,7 @@ shards:
         let mut raw_proven_inbound = vec![0; nodes.len()];
         raw_proven_inbound[target_index] = raw_truncated_inbound.unwrap_or(sites.len());
         SelectedWorkspaceUsageGraphProjection {
+            incomplete_inventory: None,
             completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             relative_import_routes: Vec::new(),
             scope_obligations: Vec::new(),
@@ -10831,6 +11313,7 @@ shards:
                 let edge_count = edges.len();
                 Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Complete(
                     SelectedWorkspaceUsageGraphProjection {
+                        incomplete_inventory: None,
                         completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                         relative_import_routes: Vec::new(),
                         scope_obligations: Vec::new(),
@@ -11525,5 +12008,440 @@ shards:
         assert_eq!(unmatched_messages.len(), 2, "{unmatched_messages:?}");
         assert!(unmatched_messages[0].contains("missing.rs"));
         assert!(unmatched_messages[1].contains("\"\", ["));
+    }
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22312: rooted Go graphs carry hiding listing omissions into public reasons")]
+    fn rooted_go_usage_graph_reports_live_listing_omission() {
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project};
+        use std::sync::Arc;
+        for (name, hides) in [("hidden.go", true), ("README.md", false)] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            std::fs::create_dir(root.join("real")).unwrap();
+            std::fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+            std::fs::write(
+                root.join("main.go"),
+                "package app\nfunc Main() { Helper() }\nfunc Helper() {}\n",
+            )
+            .unwrap();
+            std::fs::write(
+                root.join("real").join(name),
+                if hides { "package hidden\n" } else { "docs\n" },
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("real", root.join("linked")).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "--quiet"])
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
+            let go = brokk_bifrost_go_analysis::analyzer::go::GoAnalyzer::new(Arc::clone(&project));
+            brokk_bifrost_go_analysis::analyzer::persist_live_go_sources_for_test(&go);
+            let discovery = brokk_bifrost_go_analysis::analyzer::go::dependency_discovery::discover_go_packages(
+                &brokk_bifrost_core::analyzer::config::AnalyzerConfig::default().go,
+                project.as_ref(),
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                None,
+            );
+            go.record_build_selection(&discovery).unwrap();
+            let graph = usage_graph(
+                &go,
+                UsageGraphParams {
+                    include_same_owner: false,
+                    include_tests: true,
+                    paths: Some(vec!["main.go".into()]),
+                    depth: 1,
+                },
+            );
+            assert!(!graph.edges.is_empty(), "{graph:#?}");
+            let reason = graph
+                .incomplete_reasons
+                .iter()
+                .find(|reason| reason.code == "source_inventory_incomplete");
+            if hides {
+                assert!(!graph.complete, "{graph:#?}");
+                assert!(
+                    reason.is_some_and(|reason| reason.message.contains("linked")),
+                    "{graph:#?}"
+                );
+            } else {
+                assert!(graph.complete, "{graph:#?}");
+                assert!(reason.is_none(), "{graph:#?}");
+            }
+        }
+    }
+    #[test]
+    #[hardwon("#22312: bounded Go listings do not invent a live inventory omission reason")]
+    fn rooted_go_usage_graph_bounded_listing_has_no_opaque_reason() {
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_core::analyzer::project::{
+            BoundedTreeOmission, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+        std::fs::write(
+            root.join("main.go"),
+            "package app\nfunc Main() { Helper() }\nfunc Helper() {}\n",
+        )
+        .unwrap();
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let manifest = db
+            .write_blob(b"module example.com/app\n\ngo 1.22\n")
+            .unwrap();
+        let main = db
+            .write_blob(b"package app\nfunc Main() { Helper() }\nfunc Helper() {}\n")
+            .unwrap();
+        let omitted = db.write_blob(b"package extra\n").unwrap();
+        let mut tree = Vec::new();
+        for (name, oid) in [
+            ("extra.go", omitted),
+            ("go.mod", manifest),
+            ("main.go", main),
+        ] {
+            tree.extend_from_slice(format!("100644 {name}\0").as_bytes());
+            tree.extend_from_slice(oid.as_bytes());
+        }
+        let tree_oid = db.write_object(git2::ObjectType::Tree, &tree).unwrap();
+        let project: Arc<dyn Project> = Arc::new(
+            RevisionImageProject::from_bounded_tree(
+                db,
+                tree_oid.into(),
+                root.to_path_buf(),
+                vec![("go.mod".into(), manifest), ("main.go".into(), main)],
+                vec![WorkspaceFileOmission {
+                    path: Default::default(),
+                    reason: WorkspaceFileOmissionReason::BoundedTree,
+                    link_target: None,
+                    bounded: Some(Arc::new(BoundedTreeOmission::new(
+                        tree_oid,
+                        ["go.mod".to_owned(), "main.go".to_owned()],
+                    ))),
+                    directory_entries: None,
+                }],
+                HostExternalContext::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        let go = brokk_bifrost_go_analysis::analyzer::go::GoAnalyzer::new(Arc::clone(&project));
+        brokk_bifrost_go_analysis::analyzer::persist_live_go_sources_for_test(&go);
+        let discovery =
+            brokk_bifrost_go_analysis::analyzer::go::dependency_discovery::discover_go_packages(
+                &brokk_bifrost_core::analyzer::config::AnalyzerConfig::default().go,
+                project.as_ref(),
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                None,
+            );
+        go.record_build_selection(&discovery).unwrap();
+        let graph = usage_graph(
+            &go,
+            UsageGraphParams {
+                include_same_owner: false,
+                include_tests: true,
+                paths: Some(vec!["main.go".into()]),
+                depth: 1,
+            },
+        );
+        assert!(!graph.edges.is_empty(), "{graph:#?}");
+        assert!(
+            graph
+                .incomplete_reasons
+                .iter()
+                .all(|reason| reason.code != "source_inventory_incomplete"),
+            "{graph:#?}"
+        );
+    }
+
+    /// One Go workspace for the selected-line tests. `use.go` holds one probe
+    /// per line, so a test selects a probe by the text on its line.
+    fn selected_go_lines_fixture() -> AnalyzerFixture {
+        let fixture = AnalyzerFixture::new_for_language(
+            Language::Go,
+            &[
+                ("go.mod", "module example.test/calls\n\ngo 1.22\n"),
+                ("lib/lib.go", SELECTED_GO_LIB),
+                (
+                    "app/helper.go",
+                    "package app\n\nfunc helper() int { return 1 }\n",
+                ),
+                ("app/use.go", SELECTED_GO_USE),
+            ],
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let go = selected_go(analyzer);
+        brokk_bifrost_go_analysis::analyzer::persist_live_go_sources_for_test(go);
+        let discovery =
+            brokk_bifrost_go_analysis::analyzer::go::dependency_discovery::discover_go_packages(
+                &AnalyzerConfig::default().go,
+                analyzer.project(),
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                None,
+            );
+        go.record_build_selection(&discovery).unwrap();
+        fixture
+    }
+
+    fn selected_go(
+        analyzer: &dyn IAnalyzer,
+    ) -> &brokk_bifrost_go_analysis::analyzer::go::GoAnalyzer {
+        brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer(analyzer)
+            .expect("Go delegate")
+    }
+
+    const SELECTED_GO_LIB: &str = r#"package lib
+
+type Inner struct{}
+
+func (Inner) Promoted() {}
+
+type Widget struct {
+	Inner
+	Fn func()
+}
+
+func (Widget) Method()     {}
+func (w Widget) Self() Widget { return w }
+
+type Doer interface{ Do() }
+type MyType int
+
+var Fn = func() {}
+var Fns []func(int)
+
+func Target()             {}
+func Make() func()        { return nil }
+func Gen[T any](value T)  {}
+"#;
+
+    const SELECTED_GO_USE: &str = r#"package app
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"sync"
+
+	"example.test/calls/lib"
+)
+
+type Alias = lib.Widget
+
+type Holder struct {
+	lib.Doer
+	once sync.Once
+}
+
+type Runner struct{}
+
+func (Runner) Caller(w lib.Widget, d lib.Doer, h *Holder, fns []func(), idx []func(int), i int, f *os.File, c io.Closer, cb func(), err error) {
+	helper()
+	lib.Target()
+	w.Method()
+	w.Promoted()
+	w.Self().Method()
+	lib.Gen[int](1)
+	(/* note */ lib.Target)()
+	_ = len(append([]int{}, i))
+	func() { helper() }()
+	defer func() { lib.Target() }()
+	go func() { w.Method() }()
+	_ = lib.MyType(i)
+	_ = (*lib.Widget)(nil)
+	_ = []byte("text")
+	_ = int64(i)
+	_ = Alias(w)
+	h.once.Do(helperOnce)
+	f.Close()
+	lib.Fn()
+	cb()
+	w.Fn()
+	d.Do()
+	h.Do()
+	lib.Doer.Do(d)
+	(/* note */ fns[1])()
+	(*&cb)()
+	idx[i](1)
+	lib.Fns[i](1)
+	lib.Make()()
+	fmt.Println("text")
+	fmt.NoSuchMethod()
+	w.NoSuchMethod()
+	lib.NoSuchFunction()
+	_ = err.Error()
+	c.Close()
+	func() { fmt.Print() }()
+	defer func() { cb() }()
+}
+
+func helperOnce() {}
+"#;
+
+    /// The graph of the one `use.go` line that contains `text`.
+    fn selected_go_line(analyzer: &dyn IAnalyzer, text: &str) -> UsageGraphResult {
+        let lines = SELECTED_GO_USE
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.trim() == text)
+            .map(|(index, _)| index + 1)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(lines.len(), 1, "one probe line reads {text:?}");
+        let demanded = BTreeMap::from([("app/use.go".to_owned(), lines.clone())]);
+        let graph = usage_graph_at_lines(analyzer, &demanded, &CancellationToken::default());
+        for edge in &graph.edges {
+            assert!(edge.proven, "{text}: {edge:?}");
+            for site in &edge.sites {
+                assert!(
+                    site.path == "app/use.go" && lines.contains(&site.line),
+                    "{text}: an edge outside the selected line: {edge:?}"
+                );
+            }
+        }
+        graph
+    }
+
+    fn selected_go_edges(graph: &UsageGraphResult) -> Vec<&str> {
+        let mut targets = graph
+            .edges
+            .iter()
+            .map(|edge| {
+                assert!(edge.from.ends_with(".Caller"), "{edge:?}");
+                edge.to
+                    .strip_prefix("example.test/calls/")
+                    .expect("workspace target")
+            })
+            .collect::<Vec<_>>();
+        targets.sort();
+        targets
+    }
+
+    #[test]
+    fn selected_go_lines_are_complete_only_when_every_call_target_is_proven() {
+        let fixture = selected_go_lines_fixture();
+        let analyzer = fixture.analyzer.analyzer();
+        let go = selected_go(analyzer);
+        let hierarchy_reads = (
+            go.workspace_indexes_build_count_for_test(),
+            go.workspace_source_fact_load_count_for_test(),
+        );
+        for (text, expected) in [
+            ("helper()", vec!["app.helper"]),
+            ("lib.Target()", vec!["lib.Target"]),
+            ("w.Method()", vec!["lib.Widget.Method"]),
+            ("w.Promoted()", vec!["lib.Inner.Promoted"]),
+            (
+                "w.Self().Method()",
+                vec!["lib.Widget.Method", "lib.Widget.Self"],
+            ),
+            ("lib.Gen[int](1)", vec!["lib.Gen"]),
+            ("(/* note */ lib.Target)()", vec!["lib.Target"]),
+            ("_ = len(append([]int{}, i))", vec![]),
+            ("func() { helper() }()", vec!["app.helper"]),
+            ("defer func() { lib.Target() }()", vec!["lib.Target"]),
+            ("go func() { w.Method() }()", vec!["lib.Widget.Method"]),
+            ("_ = lib.MyType(i)", vec!["lib.MyType"]),
+            ("_ = (*lib.Widget)(nil)", vec!["lib.Widget"]),
+            ("_ = []byte(\"text\")", vec![]),
+            ("_ = int64(i)", vec![]),
+            ("_ = Alias(w)", vec![]),
+        ] {
+            let graph = selected_go_line(analyzer, text);
+            assert!(graph.complete, "{text}: {:#?}", graph.incomplete_reasons);
+            assert_eq!(selected_go_edges(&graph), expected, "{text}");
+        }
+        // An edge may still name the declared target, such as an interface
+        // method; the open call keeps the graph incomplete.
+        for (text, expected) in [
+            ("h.once.Do(helperOnce)", vec!["app.helperOnce"]),
+            ("f.Close()", vec![]),
+            ("lib.Fn()", vec![]),
+            ("cb()", vec![]),
+            ("w.Fn()", vec![]),
+            ("d.Do()", vec!["lib.Doer.Do"]),
+            ("h.Do()", vec!["lib.Doer.Do"]),
+            ("lib.Doer.Do(d)", vec!["lib.Doer", "lib.Doer.Do"]),
+            ("(/* note */ fns[1])()", vec![]),
+            ("(*&cb)()", vec![]),
+            ("idx[i](1)", vec![]),
+            ("lib.Fns[i](1)", vec![]),
+            ("lib.Make()()", vec!["lib.Make"]),
+            ("fmt.Println(\"text\")", vec![]),
+            ("fmt.NoSuchMethod()", vec![]),
+            ("w.NoSuchMethod()", vec![]),
+            ("lib.NoSuchFunction()", vec![]),
+            ("_ = err.Error()", vec![]),
+            ("c.Close()", vec![]),
+            ("func() { fmt.Print() }()", vec![]),
+            ("defer func() { cb() }()", vec![]),
+        ] {
+            let graph = selected_go_line(analyzer, text);
+            assert!(!graph.complete, "{text}: {graph:#?}");
+            let codes = graph
+                .incomplete_reasons
+                .iter()
+                .map(|reason| reason.code.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(codes, ["unproven_call_targets"], "{text}: {graph:#?}");
+            assert_eq!(selected_go_edges(&graph), expected, "{text}");
+        }
+        assert_eq!(
+            (
+                go.workspace_indexes_build_count_for_test(),
+                go.workspace_source_fact_load_count_for_test(),
+            ),
+            hierarchy_reads,
+            "selected lines read no workspace type hierarchy"
+        );
+        // The same calls do read it when the whole file is projected.
+        let whole = usage_graph(
+            analyzer,
+            UsageGraphParams {
+                include_same_owner: false,
+                include_tests: true,
+                paths: Some(vec!["app/use.go".into()]),
+                depth: 1,
+            },
+        );
+        assert!(!whole.edges.is_empty(), "{whole:#?}");
+        assert!(go.workspace_indexes_build_count_for_test() > hierarchy_reads.0);
+
+        let none = BTreeMap::from([("app/use.go".to_owned(), BTreeSet::new())]);
+        let empty = usage_graph_at_lines(analyzer, &none, &CancellationToken::default());
+        assert!(empty.complete && empty.nodes.is_empty(), "{empty:#?}");
+        let cancelled = CancellationToken::default();
+        cancelled.cancel();
+        let stopped = usage_graph_at_lines(analyzer, &none, &cancelled);
+        assert!(!stopped.complete, "{stopped:#?}");
+        assert_eq!(stopped.incomplete_reasons[0].code, "cancelled");
+    }
+
+    #[test]
+    fn selected_go_lines_close_a_modeled_external_call() {
+        let fixture = selected_go_lines_fixture();
+        let analyzer = fixture.analyzer.analyzer();
+        let _catalog =
+            brokk_bifrost_go_analysis::analyzer::go::native_points::activate_receiver_models_for_test(
+                analyzer,
+            );
+        for (text, expected) in [
+            ("h.once.Do(helperOnce)", vec!["app.helperOnce"]),
+            ("f.Close()", vec![]),
+        ] {
+            let graph = selected_go_line(analyzer, text);
+            assert!(graph.complete, "{text}: {:#?}", graph.incomplete_reasons);
+            assert_eq!(selected_go_edges(&graph), expected, "{text}");
+        }
+        for text in ["c.Close()", "cb()", "fmt.Println(\"text\")"] {
+            assert!(!selected_go_line(analyzer, text).complete, "{text}");
+        }
     }
 }

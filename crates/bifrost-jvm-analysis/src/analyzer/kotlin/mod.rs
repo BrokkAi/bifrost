@@ -428,28 +428,6 @@ impl KotlinAnalyzer {
         )
     }
 
-    pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        // A different project root means different files and a different
-        // classpath, so nothing derived from either survives the move.
-        Self::from_inner(
-            self.inner.clone_with_project(project),
-            self.memo_budget,
-            self.jvm_config.clone(),
-        )
-    }
-
-    pub(crate) fn clone_for_index_warm(&self, project: Arc<dyn Project>) -> Self {
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        clone.selection_authority =
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
-                clone.jvm_config.clone(),
-                clone.inner.shared_project(),
-                clone.inner.analyzer_store(),
-            );
-        clone
-    }
-
     /// Kotlin's view of the shared JVM dependency realm.
     ///
     /// Kotlin's tiers are not stated per lookup, so every read of the index
@@ -1049,6 +1027,12 @@ impl CodeUnitIndex for KotlinAnalyzer {
 }
 
 impl IAnalyzer for KotlinAnalyzer {
+    delegate_inner_methods! {
+        fn indexed_source_files_of(&self, language: Language) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn selected_generation_ignore_rules(&self, language: Language) -> Option<[u8; 32]>;
+        fn selected_generation_source(&self, file: &ProjectFile, max_source_bytes: Option<usize>) -> Result<Option<(git2::Oid, brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot)>, brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSourceFailure>;
+    }
+
     fn ensure_resolution_for_tool(
         &self,
         build: &brokk_bifrost_analysis::CancellationToken,
@@ -1478,20 +1462,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for Kotl
         &self,
     ) -> &dyn brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider {
         self
-    }
-
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(KotlinAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(KotlinAnalyzer::clone_for_index_warm(self, project))
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
@@ -2183,6 +2153,7 @@ impl LanguageSupport for KotlinSupport {
         &self,
         analyzer: &dyn IAnalyzer,
         candidates: &[CodeUnit],
+        file_cap: usize,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage,
     > {
@@ -2193,7 +2164,7 @@ impl LanguageSupport for KotlinSupport {
                 "resolved Kotlin analyzer unavailable for dead-code vetoes",
             )
         })?;
-        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates)
+        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates, file_cap)
     }
 
     fn structural_receiver(&self) -> Option<&'static dyn StructuralReceiverResolver> {
@@ -2234,6 +2205,36 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for KotlinSup
         Ok(())
     }
 
+    fn captures_unavailable_configuration_inputs(&self) -> bool {
+        true
+    }
+
+    fn configuration_input_max_bytes(&self, rel_path: &std::path::Path) -> Option<usize> {
+        crate::analyzer::jvm::jvm_configuration_input_max_bytes(rel_path)
+    }
+
+    fn include_native_metadata_paths_capturing_unavailable(
+        &self,
+        project: &dyn brokk_bifrost_analysis::analyzer::Project,
+        _files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+        unavailable: &mut std::collections::BTreeMap<
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+        >,
+    ) -> std::io::Result<()> {
+        crate::analyzer::jvm::dependency_evidence::include_runtime_pins_capturing_unavailable(
+            project,
+            inputs,
+            unavailable,
+        );
+        Ok(())
+    }
+
+    fn tracks_dependency_evidence_unavailable_path(&self, path: &std::path::Path) -> bool {
+        crate::analyzer::jvm::dependency_evidence::is_dependency_evidence_input(path)
+    }
+
     fn selected_dependency_file_evidence(
         &self,
         _root: &std::path::Path,
@@ -2248,8 +2249,34 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for KotlinSup
             .iter()
             .map(|(file, source, _)| (file.clone(), source.clone()))
             .collect::<Vec<_>>();
-        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence(
-            &selected, limits,
+        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence_with_unavailable(
+            &selected,
+            Default::default(),
+            limits,
+        )
+    }
+
+    fn selected_dependency_file_evidence_with_unavailable(
+        &self,
+        _root: &std::path::Path,
+        selected: &[(
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::ProjectSourceSnapshot,
+            Option<bool>,
+        )],
+        unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<
+            '_,
+        >,
+        limits: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidenceLimits,
+    ) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence {
+        let selected = selected
+            .iter()
+            .map(|(file, source, _)| (file.clone(), source.clone()))
+            .collect::<Vec<_>>();
+        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence_with_unavailable(
+            &selected,
+            unavailable,
+            limits,
         )
     }
     fn type_in_call_position(
@@ -2347,7 +2374,6 @@ mod dead_code_cache_tests {
             |analyzer| &analyzer.dead_code_usage_edges,
             |analyzer| analyzer.update(&std::collections::BTreeSet::new()),
             |analyzer| analyzer.update_all(),
-            |analyzer| analyzer.clone_with_project(fixture.project_dyn()),
         );
     }
 }

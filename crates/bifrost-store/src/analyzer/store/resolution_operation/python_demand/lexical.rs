@@ -102,6 +102,17 @@ pub(crate) struct PythonLexical {
 }
 
 impl PythonLexical {
+    pub(super) fn open_module_scope(
+        &mut self,
+        scope: u32,
+        reason: &crate::analyzer::resolution::ResolutionCompletion,
+    ) {
+        if !self.proofs.open_scopes.contains(&scope) {
+            self.proofs.open_scopes.push(scope);
+        }
+        self.selection.completion = self.selection.completion.combine(reason);
+    }
+
     pub(crate) fn conditional_import_identity(&self, site: u32) -> bool {
         self.proofs.conditional_imports.contains(&site)
     }

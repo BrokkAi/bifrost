@@ -25,3 +25,4 @@
 19036-constructor-preserves-allocation
 19087-ruby-operator-result-values
 19133-ruby-yield-super-result-values
+21739-ruby-operator-operand-flows

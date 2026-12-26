@@ -174,6 +174,7 @@ fn comment_density_for_code_unit_report(
             incomplete_reason: None,
         };
     }
+    brokk_bifrost_analysis::analyzer::name_coverage::record_name_coverage(analyzer, key, None);
     let defs = analyzer.get_definitions(key);
     if defs.is_empty() {
         return ReportCommentDensityForCodeUnitResult {

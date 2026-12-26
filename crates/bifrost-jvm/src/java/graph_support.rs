@@ -344,7 +344,9 @@ pub fn java_switch_selector_expression<'tree>(label: Node<'tree>) -> Option<Node
     };
     let mut selector = switch.child_by_field_name("condition")?;
     while selector.kind() == "parenthesized_expression" {
-        selector = selector.named_child(0)?;
+        // A comment is a named child here and is never the selector.
+        selector = brokk_bifrost_core::analyzer::tree_walk::named_children_iter(selector)
+            .find(|child| !child.is_extra())?;
     }
     Some(selector)
 }

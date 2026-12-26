@@ -90,6 +90,7 @@ pub(crate) const VALID_UNTIL_TABLES: &[(&str, bool)] = &[
     ("rust_workspace_manifest_versions", true),
     ("workspace_file_versions", true),
     ("workspace_source_refusals", true),
+    ("workspace_unavailable_configuration_inputs", true),
 ];
 
 /// Every table in the cache schema with a foreign key referencing
@@ -123,6 +124,7 @@ pub(crate) const WORKSPACE_REVISIONS_FK_TABLES: &[(&str, bool)] = &[
     ("workspace_revision_incarnations", true),
     ("workspace_selected_set_completeness", true),
     ("workspace_source_refusals", true),
+    ("workspace_unavailable_configuration_inputs", true),
 ];
 
 /// Tables holding a non-cascading foreign key to `workspace_file_versions`
@@ -886,6 +888,13 @@ fn rollback_language_to_predecessor_in_tx(
     //    deleting the candidate's replacement rows so partial unique indexes
     //    (`WHERE valid_until IS NULL`) never collide.
     for &(table, has_lang) in VALID_UNTIL_TABLES {
+        // Only a language that opts in ever holds rows here, so no other
+        // language runs a statement against the relation.
+        if table == "workspace_unavailable_configuration_inputs"
+            && !super::workspace_inputs::tracks_unavailable_configuration(lang)
+        {
+            continue;
+        }
         if table == "rust_placement_root_route_selections" {
             let _scope = Scope::new(tx, Owner::UnitSummary);
             tx.execute(

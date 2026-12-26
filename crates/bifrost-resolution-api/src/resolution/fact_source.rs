@@ -6,6 +6,7 @@
 //! the same normalized rows from immutable in-memory artifacts.
 
 use brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition;
+use brokk_bifrost_core::analyzer::type_layers::TypeLayers;
 pub use brokk_bifrost_store_api::resolution::FrozenLabel;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::Hash;
@@ -238,6 +239,9 @@ pub struct FactModelMember {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FactModelMemberSelection {
     pub native_target_count: usize,
+    /// The receiver's own type, when no selected provider declares it. The
+    /// name is known; its member inventory is not.
+    pub undeclared_owner: Option<super::ExternalOwnerIdentity>,
     pub candidates: Vec<FactModelMember>,
     pub completion: ResolutionCompletion,
 }
@@ -2161,7 +2165,12 @@ pub struct ImplicitBaseInputs {
     pub creation: ClassCreationKind,
     pub root_object: Option<ImplicitRootObject>,
     pub authority: ImplicitBaseAuthority,
+    /// Evidence of the class statement itself, apart from its decorators.
     pub completion: ResolutionCompletion,
+    /// Decorators not proven to keep the declared class and its authored
+    /// members. Until they are proven, the class name may be bound to
+    /// something else.
+    pub decorators: ResolutionCompletion,
 }
 
 /// Selected declaration facts for a constrained public-instance method view.
@@ -2624,8 +2633,7 @@ pub struct ClosureBinderContext {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormalFunctionShapeType {
     pub slot: SemanticId,
-    pub indirection: u8,
-    pub reference_indirection: u8,
+    pub layers: TypeLayers,
 }
 
 /// The written function-family bound of one type slot (`F: FnMut(A) -> B`,
@@ -3305,6 +3313,19 @@ pub trait SelectedTypedFactSource {
         cancellation: &CancellationToken,
     ) -> StoreResult<Option<Vec<Option<Vec<SemanticId>>>>> {
         Ok((!cancellation.is_cancelled()).then(|| vec![None; definitions.len()]))
+    }
+
+    /// Exact declaring packages in the selected Go build world. Unsupported
+    /// sources may use their legacy in-memory identity callback; an
+    /// indeterminate selected world must not be replaced by that callback.
+    fn go_declaring_packages(
+        &self,
+        definitions: &[SemanticId],
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<Vec<super::go_external_authority::GoDeclaringPackage>>> {
+        Ok((!cancellation.is_cancelled()).then(|| {
+            vec![super::go_external_authority::GoDeclaringPackage::Unsupported; definitions.len()]
+        }))
     }
 
     /// Whether each source has selected Go placement or authoritative exclusion.

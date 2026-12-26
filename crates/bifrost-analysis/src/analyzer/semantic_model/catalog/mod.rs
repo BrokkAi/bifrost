@@ -287,11 +287,29 @@ pub fn open_default_semantic_pack_catalog(
     options: CatalogOptions,
 ) -> Result<SemanticPackCatalog, CatalogError> {
     let catalog_root = default_semantic_pack_catalog_root(workspace_root);
-    let cache_dir = crate::cache_db::prepare_cache_dir(
-        catalog_root
-            .parent()
-            .expect("the default semantic-pack catalog has a cache parent"),
-    );
+    // A forbidden cache location is a configuration error, not an environment
+    // failure to degrade past, so it must not reach the temporary fallback.
+    let cache_parent = catalog_root
+        .parent()
+        .expect("the default semantic-pack catalog has a cache parent");
+    // Only a confirmed match or an uninspectable forbidden root is refused here.
+    // A target that cannot be inspected (for example `.bifrost` is a regular
+    // file) still fails closed inside `prepare_cache_dir` and degrades below.
+    for path in [cache_parent, catalog_root.as_path()] {
+        match crate::gitblob::check_cache_dir_guard(path) {
+            Err(
+                error @ (crate::gitblob::CacheDirGuardError::Forbidden(_)
+                | crate::gitblob::CacheDirGuardError::InspectForbiddenRoot(_)),
+            ) => {
+                return Err(CatalogError::io(
+                    "check catalog cache root",
+                    error.into_io_error(),
+                ));
+            }
+            Ok(()) | Err(crate::gitblob::CacheDirGuardError::InspectTarget(_)) => {}
+        }
+    }
+    let cache_dir = crate::cache_db::prepare_cache_dir(cache_parent);
     let cache_dir = match cache_dir {
         Ok(root) => root,
         Err(error) => {
@@ -547,30 +565,72 @@ fn validate_stored_python_profile_pack(
     manifest: &CompiledPackManifest,
     limits: &DecodeLimits,
     counters: Option<(&AtomicU64, &AtomicU64, &AtomicU64)>,
+    check_formals: bool,
 ) -> Result<(), CatalogError> {
-    if manifest.language != "python"
-        || !manifest.shards.iter().any(|descriptor| {
+    use crate::analyzer::semantic_model::artifact::{CompiledPayload, PayloadKind};
+    let needs_python_profile = manifest.language == "python"
+        && manifest.shards.iter().any(|descriptor| {
             descriptor
                 .routing_keys
                 .iter()
                 .any(|key| key.starts_with("package:pkg:pypi/"))
-        })
-    {
+        });
+    let needs_summary_formals = check_formals
+        && manifest.schema_version
+            >= crate::analyzer::semantic_model::model::PROCEDURE_FORMALS_MIN_SCHEMA_VERSION
+        && manifest
+            .shards
+            .iter()
+            .any(|descriptor| descriptor.payload_kind == PayloadKind::DeclarationFacts)
+        && manifest
+            .shards
+            .iter()
+            .any(|descriptor| descriptor.payload_kind == PayloadKind::ProcedureSummaries);
+    if !needs_python_profile && !needs_summary_formals {
         return Ok(());
     }
+    validate_manifest_inventory(manifest).map_err(CatalogError::artifact)?;
+    let descriptors: Vec<_> = if needs_python_profile {
+        manifest.shards.iter().collect()
+    } else {
+        manifest
+            .shards
+            .iter()
+            .filter(|descriptor| descriptor.payload_kind == PayloadKind::ProcedureSummaries)
+            .chain(
+                manifest
+                    .shards
+                    .iter()
+                    .filter(|descriptor| descriptor.payload_kind == PayloadKind::DeclarationFacts),
+            )
+            .collect()
+    };
+    let session_shards: HashMap<_, _> = session_pack
+        .into_iter()
+        .flat_map(|pack| &pack.shards)
+        .map(|shard| (shard.descriptor.shard_id.as_str(), shard))
+        .collect();
     let mut decoded = Vec::with_capacity(manifest.shards.len());
-    for descriptor in &manifest.shards {
+    let mut has_eligible_summary = None;
+    for descriptor in descriptors {
+        if !needs_python_profile && descriptor.payload_kind == PayloadKind::DeclarationFacts {
+            let eligible = *has_eligible_summary.get_or_insert_with(|| decoded.iter().any(|shard: &crate::analyzer::semantic_model::artifact::CompiledShard| {
+                matches!(shard.payload(), CompiledPayload::ProcedureSummaries { summaries } if summaries.iter().any(|summary| summary.target.formals.len() == summary.target.parameter_count as usize))
+            }));
+            if !eligible {
+                break;
+            }
+        }
         if let Some((_, _, validations)) = counters {
             validations.fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(pack) = session_pack {
-            let shard = pack
-                .shards
-                .iter()
-                .find(|shard| &shard.descriptor == descriptor)
+        if session_pack.is_some() {
+            let shard = session_shards
+                .get(descriptor.shard_id.as_str())
+                .filter(|shard| &shard.descriptor == descriptor)
                 .ok_or(CatalogError::Unavailable)?;
             decoded.push(
-                crate::analyzer::semantic_model::artifact::decode_shard_for_manifest(
+                crate::analyzer::semantic_model::artifact::decode_validated_shard_for_manifest(
                     manifest,
                     descriptor,
                     &shard.bytes,
@@ -611,24 +671,43 @@ fn validate_stored_python_profile_pack(
         }
         let bytes = storage::read(root, &relative_path, &descriptor.stored_sha256, stored_size)?;
         decoded.push(
-            crate::analyzer::semantic_model::artifact::decode_shard_for_manifest(
+            crate::analyzer::semantic_model::artifact::decode_validated_shard_for_manifest(
                 manifest, descriptor, &bytes, limits,
             )
             .map_err(CatalogError::artifact)?,
         );
     }
-    let authored = crate::analyzer::semantic_model::artifact::authored_pack_from_decoded_shards(
-        manifest, &decoded,
-    );
-    let diagnostics =
-        crate::analyzer::semantic_model::validate::validate_csmi_profile_evidence(&authored);
-    if !diagnostics.is_empty() {
-        return Err(CatalogError::artifact(
-            crate::analyzer::semantic_model::artifact::ArtifactError::SemanticValidation(
-                diagnostics,
-            ),
-        ));
+    if needs_python_profile {
+        let authored = crate::analyzer::semantic_model::artifact::authored_pack_from_decoded_shards(
+            manifest, &decoded,
+        );
+        let diagnostics =
+            crate::analyzer::semantic_model::validate::validate_csmi_profile_evidence(&authored);
+        if !diagnostics.is_empty() {
+            return Err(CatalogError::artifact(
+                crate::analyzer::semantic_model::artifact::ArtifactError::SemanticValidation(
+                    diagnostics,
+                ),
+            ));
+        }
     }
+    if needs_summary_formals {
+        let shards = decoded.iter().collect::<Vec<_>>();
+        let diagnostics =
+            crate::analyzer::semantic_model::validate::validate_compiled_summary_formals(
+                &manifest.language,
+                manifest.schema_version,
+                &shards,
+            );
+        if !diagnostics.is_empty() {
+            return Err(CatalogError::artifact(
+                crate::analyzer::semantic_model::artifact::ArtifactError::SemanticValidation(
+                    diagnostics,
+                ),
+            ));
+        }
+    }
+
     Ok(())
 }
 
@@ -653,6 +732,7 @@ impl ShardVerifier {
         stored_in: ShardStorage,
         manifest: &CompiledPackManifest,
         limits: &DecodeLimits,
+        check_formals: bool,
         check: impl FnOnce() -> Result<(), CatalogError>,
     ) -> Result<(), CatalogError> {
         let mut binding = CanonicalHasher::new(b"catalog-python-profile-pack-v1");
@@ -664,9 +744,39 @@ impl ShardVerifier {
         binding.value(manifest.content_sha256.as_bytes());
         binding.value(decode_limits_digest(limits).as_bytes());
         binding.value(&SHARD_VALIDATION_VERSION.to_be_bytes());
+        binding.value(&[u8::from(check_formals)]);
         self.0
             .verify_immutable_once(binding.finish(), check)
             .map(|_| ())
+    }
+
+    fn ensure_upgraded_v48_publication(
+        &self,
+        instance: u64,
+        manifest: &CompiledPackManifest,
+        limits: &DecodeLimits,
+        check: impl FnOnce() -> Result<(), CatalogError>,
+    ) -> Result<(), CatalogError> {
+        let mut binding = CanonicalHasher::new(b"catalog-v48-publication-upgrade-v1");
+        binding.value(&instance.to_be_bytes());
+        binding.value(b"durable");
+        binding.value(manifest.content_sha256.as_bytes());
+        binding.value(decode_limits_digest(limits).as_bytes());
+        binding.value(&SHARD_VALIDATION_VERSION.to_be_bytes());
+        self.0
+            .verify_immutable_once(binding.finish(), check)
+            .map(|_| ())
+    }
+
+    fn upgraded_metadata_shard(
+        input: &ShardVerificationInput<'_>,
+    ) -> Result<VerifiedShard, CatalogError> {
+        Self::check_descriptor_in_manifest(input.manifest, input.descriptor)?;
+        Ok(VerifiedShard {
+            _binding: Self::verification_binding(b"catalog-shard-metadata-verification-v1", input),
+            manifest_digest: input.manifest.content_sha256.clone(),
+            descriptor: input.descriptor.clone(),
+        })
     }
 
     /// Whole-manifest inventory validation, once per manifest in this catalog
@@ -984,6 +1094,17 @@ fn stored_shard_selectors_on(
         .map(|descriptor| by_shard.remove(&descriptor.shard_id))
         .collect::<Option<Vec<_>>>();
     Ok(selectors)
+}
+
+fn shard_has_prior_certificate(
+    connection: &Connection,
+    manifest: &CompiledPackManifest,
+    shard: &str,
+) -> Result<bool, CatalogError> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM catalog_shard_validations WHERE manifest_digest = ?1 AND shard_id = ?2 AND validation_version < ?3)",
+        params![manifest.content_sha256, shard, SHARD_VALIDATION_VERSION], |row| row.get(0),
+    ).map_err(|error| CatalogError::sqlite("lookup prior shard validation", error))
 }
 
 fn shard_certificate(
@@ -2365,7 +2486,9 @@ impl SemanticPackCatalog {
     /// cannot prevent independent repairs. Repair must retain its per-object
     /// path/symlink checks, full validation and publication CAS.
     pub fn open_for_repair(root: &Path, options: CatalogOptions) -> Result<Self, CatalogError> {
+        storage::check_cache_allowed(root)?;
         let root = Self::prepare_open_root(root, CatalogOpenMode::ReadOnly)?;
+        storage::check_cache_allowed(&root)?;
         let initialization_lock = Self::initialization_lock(&root, CatalogOpenMode::ReadWrite)?;
         let before_open = Self::database_object_identity(&root)?;
         let connection = db::open_for_repair(&root)?;
@@ -9864,11 +9987,23 @@ impl SemanticPackCatalog {
         candidate: &CatalogCandidate,
         manifest: &Arc<CompiledPackManifest>,
     ) -> Result<ShardVerificationSource<'static>, CatalogError> {
+        let location = self.valid_shard_location(candidate, manifest)?;
+        let connection = self.connection.lock().expect("catalog mutex poisoned");
+        let certificate = shard_certificate(&connection, manifest, &candidate.shard_id)?;
+        let check_formals =
+            !ShardVerifier::certificate_admitted(certificate, &self.options.decode_limits)
+                || !shard_index_marker(
+                    &connection,
+                    &candidate.manifest_digest,
+                    &candidate.shard_id,
+                )?;
+        drop(connection);
         self.verifier.ensure_profile_pack(
             self.instance_identity,
             ShardStorage::Durable,
             manifest,
             &self.options.decode_limits,
+            check_formals,
             || {
                 validate_stored_python_profile_pack(
                     &self.root,
@@ -9881,19 +10016,69 @@ impl SemanticPackCatalog {
                         &self.object_reads,
                         &self.shard_validations,
                     )),
+                    check_formals,
                 )
             },
-        )?;
-        let location = self.valid_shard_location(candidate, manifest)?;
-        let certificate = shard_certificate(
-            &self.connection.lock().expect("catalog mutex poisoned"),
-            manifest,
-            &candidate.shard_id,
         )?;
         Ok(ShardVerificationSource::Durable {
             location,
             certificate,
         })
+    }
+
+    fn revalidate_upgraded_v48_publication(
+        &self,
+        candidate: &CatalogCandidate,
+        manifest: &Arc<CompiledPackManifest>,
+    ) -> Result<VerifiedShard, CatalogError> {
+        let input = self.durable_verification_input(candidate, manifest);
+        let verified = ShardVerifier::upgraded_metadata_shard(&input)?;
+        self.verifier.ensure_upgraded_v48_publication(
+            self.instance_identity,
+            manifest,
+            &self.options.decode_limits,
+            || {
+                let validated = self.read_privacy_publication(manifest)?;
+                self.shard_validations
+                    .fetch_add(validated.shards.len() as u64, Ordering::Relaxed);
+                if crate::analyzer::i_analyzer::current_query_cancellation()
+                    .is_some_and(|r| r.is_cancelled())
+                {
+                    return Err(CatalogError::Cancelled);
+                }
+                let mut connection = self.connection.lock().expect("catalog mutex poisoned");
+                self.check_install_origin(&connection, &validated)?;
+                if self.mode == CatalogOpenMode::ReadWrite {
+                    let tx = connection
+                        .transaction_with_behavior(TransactionBehavior::Immediate)
+                        .map_err(|e| CatalogError::sqlite("begin publication upgrade", e))?;
+                    self.metadata_only_presence(&tx, candidate)?;
+                    quarantine_repair::require_exact_shard_publication_on(&tx, manifest)?;
+                    if crate::analyzer::i_analyzer::current_query_cancellation()
+                        .is_some_and(|r| r.is_cancelled())
+                    {
+                        return Err(CatalogError::Cancelled);
+                    }
+                    for shard in &validated.shards {
+                        let id = &shard.descriptor.shard_id;
+                        if shard_has_prior_certificate(&tx, manifest, id)?
+                            && shard_certificate(&tx, manifest, id)?.is_none()
+                        {
+                            record_shard_validation(
+                                &tx,
+                                &manifest.content_sha256,
+                                id,
+                                shard.census,
+                            )?;
+                        }
+                    }
+                    tx.commit()
+                        .map_err(|e| CatalogError::sqlite("commit publication upgrade", e))?;
+                }
+                Ok(())
+            },
+        )?;
+        Ok(verified)
     }
 
     /// Verify a candidate whose decoded form the caller discards. See
@@ -9919,6 +10104,16 @@ impl SemanticPackCatalog {
                         certificate,
                         &self.options.decode_limits,
                     ) {
+                        let eligible_upgrade = certificate.is_none()
+                            && shard_has_prior_certificate(
+                                &connection,
+                                manifest,
+                                &candidate.shard_id,
+                            )?;
+                        drop(connection);
+                        if eligible_upgrade {
+                            return self.revalidate_upgraded_v48_publication(candidate, manifest);
+                        }
                         return Err(CatalogError::Integrity(
                             "row-backed schema 48 shard lacks an admissible validation certificate"
                                 .into(),
@@ -10016,6 +10211,7 @@ impl SemanticPackCatalog {
                             ShardStorage::Session,
                             manifest,
                             &self.options.decode_limits,
+                            true,
                             || {
                                 validate_stored_python_profile_pack(
                                     &self.root,
@@ -10028,6 +10224,7 @@ impl SemanticPackCatalog {
                                         &self.object_reads,
                                         &self.shard_validations,
                                     )),
+                                    true,
                                 )
                             },
                         )?;
@@ -21622,5 +21819,677 @@ mod concurrent_receipt_tests {
                 ));
             })
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod summary_formals_catalog_tests {
+    use super::*;
+    use crate::analyzer::semantic_model::SourceFormat;
+    use crate::analyzer::semantic_model::artifact::{
+        ArtifactEncoding, CompiledPayload, canonical_json, content_digest, decode_shard,
+        manifest_content_digest, manifest_semantic_digest, semantic_digest,
+    };
+    use crate::analyzer::semantic_model::compiler::{CompilerOptions, compile_source};
+    use crate::analyzer::semantic_model::model::MemberKind;
+    use brokk_bifrost_test_macros::hardwon;
+    use serde_json::json;
+
+    fn pack_language(
+        zero: Option<bool>,
+        disjoint: bool,
+        language: &str,
+    ) -> CompiledSemanticModelPack {
+        let mut source = json!({"schema_version":52, "pack_id":"test.formals", "version":"1.0.0",
+            "producer":{"name":"test","version":"1.0.0"}, "language":"python", "ecosystem":"python",
+            "compatibility":{"toolchains":[]}, "provenance":{"source":"test"}, "license":"MIT",
+            "completeness":"complete", "safety":{"generated_code_only":false,"review_required":false},
+            "shards":[{"id":"decl", "activation":[{"targets":[],"configurations":[]}],
+                "payload":{"kind":"declaration_facts", "types":[{"id":"type.test","name":"pkg.C","type_kind":"class","visibility":"public","locator":{"kind":"artifact","path":"pkg.pyi","symbol":"pkg.C"}}],
+                    "members":[{"id":"member.test","owner":"type.test","name":"f","member_kind":"method","visibility":"public","signature":{"parameters":[{"name":"a","type":{"kind":"unknown"}}]},"locator":{"kind":"artifact","path":"pkg.pyi","symbol":"pkg.C.f"}}], "relations":[]}},
+                {"id":"summary", "activation":[{"targets":[],"configurations":[]}], "payload":{"kind":"procedure_summaries","summaries":[{"id":"summary.test","target":{"path":"pkg.pyi","symbol":"pkg.C.f","has_receiver":true,"parameter_count":1,"formals":[{"name":"a"}]},"completeness":"complete","transfers":[],"effects":[]}]}}]});
+        source["language"] = language.into();
+        if disjoint {
+            source["compatibility"]["toolchains"] =
+                json!([{"name":"python","requirement":">=3.0"}]);
+            source["shards"][0]["activation"] = json!([{"targets":["linux"],"configurations":["debug"],"artifact_sha256":"a".repeat(64),"toolchain":{"name":"python","version":"<3.12"}}]);
+            source["shards"][1]["activation"] = json!([{"targets":["windows"],"configurations":["release"],"artifact_sha256":"b".repeat(64),"toolchain":{"name":"python","version":">=3.12"}}]);
+        }
+        if let Some(method) = zero {
+            source["shards"][0]["payload"]["members"][0]["signature"]["parameters"] = json!([]);
+            source["shards"][0]["payload"]["members"][0]["member_kind"] =
+                if method { "method" } else { "function" }.into();
+            let target = &mut source["shards"][1]["payload"]["summaries"][0]["target"];
+            target["parameter_count"] = 0.into();
+            target["formals"] = json!([]);
+            target["has_receiver"] = method.into();
+        }
+        compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn hidden_declaration_only_pack() -> CompiledSemanticModelPack {
+        let mut source: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../../../testdata/semantic-model-packs/declarations-v1.json"
+        ))
+        .unwrap();
+        source["schema_version"] = json!(48);
+        source["compatibility"]
+            .as_object_mut()
+            .unwrap()
+            .remove("bifrost");
+        source["pack_id"] = json!("test.prior-hidden");
+        let mut hidden = source["shards"][0].clone();
+        hidden["id"] = json!("summary");
+        hidden["payload"]["types"][0]["name"] = json!("com.acme.Visible.Hidden");
+        hidden["activation"][0]["package"]["name"] = json!("com.acme:hidden");
+        hidden["payload"]["types"][0]["jvm_hierarchy_only"] = json!({"module":"java.base", "package":"com.acme", "enclosing":["Visible"], "declaration":"type.widget"});
+        let visible = &mut source["shards"][0];
+        visible["id"] = json!("decl");
+        visible["payload"]["types"][0]["id"] = json!("type.visible");
+        visible["payload"]["types"][0]["name"] = json!("com.acme.Visible");
+        visible["payload"]["types"][0]["aliases"] = json!([]);
+        visible["payload"]["types"][0]["hierarchy"] = json!([]);
+        visible["payload"]["members"] = json!([]);
+        visible["payload"]["relations"] = json!([]);
+        source["shards"].as_array_mut().unwrap().push(hidden);
+        compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap()
+    }
+
+    fn as_session(pack: &CompiledSemanticModelPack) -> SessionPack {
+        SessionPack {
+            manifest: Arc::new(pack.manifest.clone()),
+            shards: pack
+                .shards
+                .iter()
+                .map(|shard| SessionShard {
+                    descriptor: shard.descriptor.clone(),
+                    bytes: shard.bytes.clone(),
+                    selectors: vec![],
+                })
+                .collect(),
+            source: SessionPackSource {
+                kind: SessionPackSourceKind::Embedded,
+                source_id: "test".into(),
+            },
+        }
+    }
+
+    #[test]
+    #[hardwon("#22294: certified mixed packs must not reread unrelated shard objects on reopen")]
+    fn certified_mixed_pack_reads_only_selected_shard() {
+        let pack = pack_language(None, false, "javascript");
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = SemanticPackCatalog::open(
+            dir.path(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        catalog
+            .install(
+                &pack,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "mixed".into(),
+                },
+            )
+            .unwrap();
+        drop(catalog);
+        let reopened = SemanticPackCatalog::open(
+            dir.path(),
+            CatalogOpenMode::ReadOnly,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let descriptor = pack
+            .manifest
+            .shards
+            .iter()
+            .find(|d| d.shard_id == "summary")
+            .unwrap()
+            .clone();
+        let candidate = CatalogCandidate {
+            origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+            manifest_digest: pack.manifest.content_sha256.clone(),
+            shard_id: descriptor.shard_id.clone(),
+            descriptor: descriptor.clone(),
+            completeness: pack.manifest.completeness,
+            source_kind: CatalogPackSourceKind::Installed,
+            source_id: "mixed".into(),
+            location: CatalogCandidateLocation::Durable,
+        };
+        let before = reopened.object_reads.load(Ordering::Relaxed);
+        let validations = reopened.shard_validations.load(Ordering::Relaxed);
+        reopened.load_metadata_only_for_test(&candidate).unwrap();
+        assert_eq!(reopened.object_reads.load(Ordering::Relaxed) - before, 1);
+        assert_eq!(
+            reopened.shard_validations.load(Ordering::Relaxed) - validations,
+            0
+        );
+        drop(reopened);
+        let reopened = SemanticPackCatalog::open(
+            dir.path(),
+            CatalogOpenMode::ReadOnly,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let unrelated = pack
+            .manifest
+            .shards
+            .iter()
+            .find(|d| d.shard_id == "decl")
+            .unwrap();
+        std::fs::remove_file(
+            dir.path()
+                .join(storage::relative_object_path(&unrelated.stored_sha256)),
+        )
+        .unwrap();
+        let source = reopened.unpooled_catalog_source();
+        let connection = reopened.connection.lock().unwrap();
+        source
+            .verify_on(&connection, &pack.manifest, &descriptor, None)
+            .unwrap();
+        assert_eq!(source.verifier.1.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[hardwon(
+        "#22294: summary-first catalog loads must validate declaration formals once per pack"
+    )]
+    fn stored_summary_first_validates_the_entire_pack() {
+        exercise(None, false, "python");
+        exercise(None, true, "python");
+        exercise(Some(true), false, "python");
+        exercise(Some(false), false, "python");
+        exercise(None, false, "java");
+    }
+
+    #[test]
+    #[hardwon(
+        "#22294: prior-epoch row-backed publications upgrade without losing metadata activation"
+    )]
+    fn v48_prior_certificates_upgrade_once_and_preserve_missing_receipts() {
+        for pack in [
+            pack_language(None, false, "java"),
+            hidden_declaration_only_pack(),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let writer = SemanticPackCatalog::open(
+                directory.path(),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            writer
+                .install(
+                    &pack,
+                    &DurablePackSource {
+                        kind: DurablePackSourceKind::Installed,
+                        source_id: "prior".into(),
+                    },
+                )
+                .unwrap();
+            writer
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE catalog_shard_validations SET validation_version=?1",
+                    [SHARD_VALIDATION_VERSION - 1],
+                )
+                .unwrap();
+            let candidate = |id: &str| {
+                let descriptor = pack
+                    .manifest
+                    .shards
+                    .iter()
+                    .find(|d| d.shard_id == id)
+                    .unwrap()
+                    .clone();
+                CatalogCandidate {
+                    origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+                    manifest_digest: pack.manifest.content_sha256.clone(),
+                    shard_id: id.into(),
+                    descriptor,
+                    completeness: pack.manifest.completeness,
+                    source_kind: CatalogPackSourceKind::Installed,
+                    source_id: "prior".into(),
+                    location: CatalogCandidateLocation::Durable,
+                }
+            };
+            let ro = SemanticPackCatalog::open(
+                directory.path(),
+                CatalogOpenMode::ReadOnly,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            let before = ro.shard_validations.load(Ordering::Relaxed);
+            ro.load_row_metadata(&candidate("summary")).unwrap();
+            ro.load_row_metadata(&candidate("decl")).unwrap();
+            assert_eq!(ro.shard_validations.load(Ordering::Relaxed) - before, 2);
+            let current_count = |catalog: &SemanticPackCatalog| -> i64 {
+                catalog
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM catalog_shard_validations WHERE validation_version=?1",
+                    [SHARD_VALIDATION_VERSION],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(current_count(&writer), 0);
+            writer
+                .connection
+                .lock()
+                .unwrap()
+                .execute(
+                    "DELETE FROM catalog_shard_validations WHERE shard_id='decl'",
+                    [],
+                )
+                .unwrap();
+            assert!(ro.load_row_metadata(&candidate("decl")).is_err());
+            drop(ro);
+            let rw = SemanticPackCatalog::open(
+                directory.path(),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            rw.load_row_metadata(&candidate("summary")).unwrap();
+            assert_eq!(current_count(&rw), 1);
+            assert!(rw.load_row_metadata(&candidate("decl")).is_err());
+            drop(rw);
+            let cold = SemanticPackCatalog::open(
+                directory.path(),
+                CatalogOpenMode::ReadOnly,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            let reads = cold.object_reads.load(Ordering::Relaxed);
+            cold.load_row_metadata(&candidate("summary")).unwrap();
+            assert_eq!(cold.object_reads.load(Ordering::Relaxed) - reads, 1);
+            assert_eq!(cold.shard_validations.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22294: prior-epoch upgrades refuse missing objects and future or inadmissible certificates"
+    )]
+    fn v48_upgrade_rejects_invalid_receipts_and_missing_shards() {
+        for mode in ["missing", "missing_hidden", "future", "too_large", "tight"] {
+            let pack = if mode == "missing_hidden" {
+                hidden_declaration_only_pack()
+            } else {
+                pack_language(None, false, "java")
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let catalog = SemanticPackCatalog::open(
+                directory.path(),
+                CatalogOpenMode::ReadWrite,
+                CatalogOptions::default(),
+            )
+            .unwrap();
+            catalog
+                .install(
+                    &pack,
+                    &DurablePackSource {
+                        kind: DurablePackSourceKind::Installed,
+                        source_id: "prior".into(),
+                    },
+                )
+                .unwrap();
+            {
+                let connection = catalog.connection.lock().unwrap();
+                if mode == "too_large" {
+                    connection
+                        .execute(
+                            "UPDATE catalog_shard_validations SET max_text_bytes=1 << 40",
+                            [],
+                        )
+                        .unwrap();
+                } else {
+                    let version = if mode == "future" {
+                        SHARD_VALIDATION_VERSION + 1
+                    } else {
+                        SHARD_VALIDATION_VERSION - 1
+                    };
+                    connection
+                        .execute(
+                            "UPDATE catalog_shard_validations SET validation_version=?1",
+                            [version],
+                        )
+                        .unwrap();
+                }
+            }
+            if mode == "missing" || mode == "missing_hidden" {
+                let shard = pack
+                    .manifest
+                    .shards
+                    .iter()
+                    .find(|d| {
+                        d.shard_id
+                            == if mode == "missing_hidden" {
+                                "summary"
+                            } else {
+                                "decl"
+                            }
+                    })
+                    .unwrap();
+                std::fs::remove_file(
+                    directory
+                        .path()
+                        .join(storage::relative_object_path(&shard.stored_sha256)),
+                )
+                .unwrap();
+            }
+            drop(catalog);
+            let mut options = CatalogOptions::default();
+            if mode == "tight" {
+                options.decode_limits.max_total_raw_bytes = pack
+                    .manifest
+                    .shards
+                    .iter()
+                    .map(|shard| shard.raw_size)
+                    .max()
+                    .unwrap();
+            }
+            let catalog =
+                SemanticPackCatalog::open(directory.path(), CatalogOpenMode::ReadWrite, options)
+                    .unwrap();
+            let descriptor = pack
+                .manifest
+                .shards
+                .iter()
+                .find(|d| {
+                    d.shard_id
+                        == if mode == "missing_hidden" {
+                            "decl"
+                        } else {
+                            "summary"
+                        }
+                })
+                .unwrap()
+                .clone();
+            let candidate = CatalogCandidate {
+                origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+                manifest_digest: pack.manifest.content_sha256.clone(),
+                shard_id: descriptor.shard_id.clone(),
+                descriptor,
+                completeness: pack.manifest.completeness,
+                source_kind: CatalogPackSourceKind::Installed,
+                source_id: "prior".into(),
+                location: CatalogCandidateLocation::Durable,
+            };
+            assert!(catalog.load_row_metadata(&candidate).is_err(), "{mode}");
+            let count: i64 = catalog
+                .connection
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM catalog_shard_validations WHERE validation_version=?1",
+                    [SHARD_VALIDATION_VERSION],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, if mode == "too_large" { 2 } else { 0 }, "{mode}");
+        }
+    }
+
+    fn exercise(zero: Option<bool>, disjoint: bool, language: &str) {
+        let valid = pack_language(zero, disjoint, language);
+        let session = as_session(&valid);
+        let catalog = SemanticPackCatalog::open_ephemeral(CatalogOptions::default()).unwrap();
+        let (sql, reads, validations) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+        for _ in 0..3 {
+            catalog
+                .verifier
+                .ensure_profile_pack(
+                    42,
+                    ShardStorage::Session,
+                    &valid.manifest,
+                    &DecodeLimits::default(),
+                    true,
+                    || {
+                        validate_stored_python_profile_pack(
+                            Path::new(""),
+                            None,
+                            Some(&session),
+                            &valid.manifest,
+                            &DecodeLimits::default(),
+                            Some((&sql, &reads, &validations)),
+                            true,
+                        )
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(validations.load(Ordering::Relaxed), 2);
+        let mut bad = valid.clone();
+        let shard = bad
+            .shards
+            .iter_mut()
+            .find(|s| s.descriptor.shard_id == "decl")
+            .unwrap();
+        let mut decoded =
+            decode_shard(&shard.descriptor, &shard.bytes, &DecodeLimits::default()).unwrap();
+        let CompiledPayload::DeclarationFacts { members, .. } = &mut decoded.payload else {
+            unreachable!()
+        };
+        let changed = Arc::make_mut(&mut members[0]);
+        if let Some(method) = zero {
+            changed.member_kind = if method {
+                MemberKind::Function
+            } else {
+                MemberKind::Method
+            };
+        } else {
+            changed.signature.as_mut().unwrap().parameters[0].name = Some("wrong".into());
+        }
+        let bytes = canonical_json(&decoded).unwrap();
+        shard.descriptor.encoding = ArtifactEncoding::Raw;
+        shard.descriptor.raw_size = bytes.len() as u64;
+        shard.descriptor.stored_size = bytes.len() as u64;
+        shard.descriptor.content_sha256 = content_digest(&bytes);
+        shard.descriptor.stored_sha256 = content_digest(&bytes);
+        shard.descriptor.semantic_sha256 = semantic_digest(&decoded).unwrap();
+        shard.bytes = bytes;
+        *bad.manifest
+            .shards
+            .iter_mut()
+            .find(|d| d.shard_id == shard.descriptor.shard_id)
+            .unwrap() = shard.descriptor.clone();
+        bad.manifest.semantic_sha256 = manifest_semantic_digest(&bad.manifest).unwrap();
+        bad.manifest.content_sha256 = manifest_content_digest(&bad.manifest).unwrap();
+        let bad_session = as_session(&bad);
+        let error = validate_stored_python_profile_pack(
+            Path::new(""),
+            None,
+            Some(&bad_session),
+            &bad.manifest,
+            &DecodeLimits::default(),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("summary.formals_declaration_mismatch"),
+            "{error:?}"
+        );
+        let source = catalog.unpooled_catalog_source();
+        let connection = catalog.connection.lock().unwrap();
+        let descriptor = bad
+            .manifest
+            .shards
+            .iter()
+            .find(|d| d.shard_id == "summary")
+            .unwrap();
+        let error = source
+            .verify_on(&connection, &bad.manifest, descriptor, Some(&bad_session))
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("summary.formals_declaration_mismatch"),
+            "{error:?}"
+        );
+        // Seed the catalog as an older release would have, with individually valid
+        // shard certificates but a contradiction only visible across the shards.
+        bad.manifest_bytes = canonical_json(&bad.manifest).unwrap();
+        let mut old_validated = crate::analyzer::semantic_model::catalog::validate_pack(
+            &valid,
+            &DecodeLimits::default(),
+        )
+        .unwrap();
+        old_validated.manifest = bad.manifest.clone();
+        for validated_shard in &mut old_validated.shards {
+            let artifact = bad
+                .shards
+                .iter()
+                .find(|s| s.descriptor.shard_id == validated_shard.descriptor.shard_id)
+                .unwrap();
+            validated_shard.descriptor = artifact.descriptor.clone();
+            validated_shard.bytes = artifact.bytes.clone();
+            validated_shard.decoded = decode_shard(
+                &artifact.descriptor,
+                &artifact.bytes,
+                &DecodeLimits::default(),
+            )
+            .unwrap();
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let old_catalog = SemanticPackCatalog::open(
+            directory.path(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let install_id = uuid::Uuid::new_v4().to_string();
+        let manifest_digest = content_digest(&bad.manifest_bytes);
+        old_catalog
+            .reserve_install_objects(&install_id, &old_validated.shards, &manifest_digest)
+            .unwrap();
+        let paths = old_validated
+            .shards
+            .iter()
+            .map(|shard| {
+                storage::publish(
+                    directory.path(),
+                    &shard.descriptor.stored_sha256,
+                    &shard.bytes,
+                )
+                .unwrap()
+                .0
+            })
+            .collect::<Vec<_>>();
+        let manifest_path =
+            storage::publish(directory.path(), &manifest_digest, &bad.manifest_bytes)
+                .unwrap()
+                .0;
+        old_catalog
+            .commit_install(
+                &bad,
+                &DurablePackSource {
+                    kind: DurablePackSourceKind::Installed,
+                    source_id: "test-v24".into(),
+                },
+                None,
+                &old_validated,
+                &paths,
+                &manifest_path,
+                &install_id,
+                crate::cache_db::now_unix_seconds(),
+                |_, _, _| Ok(()),
+            )
+            .unwrap();
+        old_catalog
+            .connection
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE catalog_shard_validations SET validation_version = ?1",
+                [SHARD_VALIDATION_VERSION - 1],
+            )
+            .unwrap();
+        drop(old_catalog);
+        let reopened = SemanticPackCatalog::open(
+            directory.path(),
+            CatalogOpenMode::ReadWrite,
+            CatalogOptions::default(),
+        )
+        .unwrap();
+        let descriptor = bad
+            .manifest
+            .shards
+            .iter()
+            .find(|d| d.shard_id == "summary")
+            .unwrap()
+            .clone();
+        let candidate = CatalogCandidate {
+            origin: crate::analyzer::semantic_model::model::SemanticPackOrigin::Authored,
+            manifest_digest: bad.manifest.content_sha256.clone(),
+            shard_id: descriptor.shard_id.clone(),
+            descriptor: descriptor.clone(),
+            completeness: bad.manifest.completeness,
+            source_kind: CatalogPackSourceKind::Installed,
+            source_id: "test-v24".into(),
+            location: CatalogCandidateLocation::Durable,
+        };
+        if language == "java" {
+            let error = match reopened.load_row_metadata(&candidate) {
+                Err(error) => error,
+                Ok(_) => panic!("contradictory prior publication must fail"),
+            };
+            assert!(
+                format!("{error:?}").contains("summary.formals_declaration_mismatch"),
+                "{error:?}"
+            );
+        }
+        let error = reopened
+            .durable_verification_source(&candidate, &Arc::new(bad.manifest.clone()))
+            .err()
+            .expect("old certificate cannot bypass whole-pack validation");
+        assert!(
+            format!("{error:?}").contains("summary.formals_declaration_mismatch"),
+            "{error:?}"
+        );
+        let old_count: i64 = reopened
+            .connection
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM catalog_shard_validations WHERE validation_version = ?1",
+                [SHARD_VALIDATION_VERSION - 1],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(old_count > 0);
+        let source = reopened.unpooled_catalog_source();
+        let connection = reopened.connection.lock().unwrap();
+        let error = source
+            .verify_on(&connection, &bad.manifest, &descriptor, None)
+            .unwrap_err();
+        assert!(
+            format!("{error:?}").contains("summary.formals_declaration_mismatch"),
+            "{error:?}"
+        );
+        let v25: i64 = connection
+            .query_row(
+                "SELECT count(*) FROM catalog_shard_validations WHERE validation_version = ?1",
+                [SHARD_VALIDATION_VERSION],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(v25, 0);
     }
 }

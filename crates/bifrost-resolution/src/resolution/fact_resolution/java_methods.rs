@@ -778,8 +778,7 @@ impl FactEvaluation<'_, '_> {
             let transfer = transfer.get(self.session).row();
             if transfer.kind() != ResolutionTypeTransferKind::DeclaredType
                 || transfer.rule().completion() != &ResolutionCompletion::Complete
-                || transfer.rule().indirection_delta() != 0
-                || transfer.rule().reference_indirection_delta() != 0
+                || !transfer.rule().change().is_empty()
                 || !matches!(
                     transfer.rule().value_transform(),
                     TypeTransferValueTransform::ToRuntime { .. }

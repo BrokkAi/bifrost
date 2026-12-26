@@ -230,6 +230,10 @@ forward_api! { RustSelectedReads for SelectedResolutionMountInventory<'_> {
         &self,
         snapshot: &WorkspaceSnapshotId,
     ) -> Result<Vec<(String, String, Vec<u8>)>>;
+    fn rust_unavailable_configuration_inputs(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<Vec<crate::analyzer::store::UnavailableConfigurationInput>>;
     fn rust_file_compilation_targets_for_selection(
         &self,
         path: &std::path::Path,
@@ -265,6 +269,12 @@ macro_rules! forward_inventory_methods {
 }
 
 impl SelectedMountInventory for SelectedResolutionMountInventory<'_> {
+    fn pinned_selection_reads(
+        &self,
+    ) -> Option<&dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads> {
+        Some(&self.conn)
+    }
+
     fn selected_read_memo_identity(
         &self,
     ) -> Result<Option<brokk_bifrost_resolution::inventory::SelectedReadMemoIdentity>> {
@@ -620,6 +630,10 @@ mod tests {
             ) -> Result<Option<(RustCargoConfiguration, brokk_bifrost_store_api::read_ledger::ReadKey)>>;
             fn rust_root_has_parse_error(&self, oid: Oid) -> Result<Option<bool>>;
             fn rust_configuration_inputs( &self, snapshot: &WorkspaceSnapshotId, ) -> Result<Vec<(String, String, Vec<u8>)>>;
+            fn rust_unavailable_configuration_inputs(
+                &self,
+                snapshot: &WorkspaceSnapshotId,
+            ) -> Result<Vec<crate::analyzer::store::UnavailableConfigurationInput>>;
             fn require_publication_nonce(&self) -> std::result::Result<[u8; 16], PublicationLineageError>;
             fn live_unit_summary( &self, snapshot: &WorkspaceSnapshotId, unit_key: &[u8; 32], producer_epoch: &str, derivation_identity: [u8; 32], ) -> Result<UnitLive>;
             fn read_rust_usage_facts(&self, key: &BlobKey) -> Result<RustUsageFacts>;
@@ -823,5 +837,124 @@ mod tests {
         assert!(read.require_epoch("python", old).is_err());
         assert!(read.had_failure());
         assert!(handle.had_failure());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: selected unavailable Rust scan dropped non-cancellation failure accounting"
+    )]
+    fn rust_unavailable_configuration_inputs_counts_only_non_cancellation_errors() {
+        use super::super::language_support::{StoreLanguageSupport, neutral_fixture};
+        use super::super::{UnavailableConfigurationCause, UnavailableConfigurationInput};
+
+        struct OptIn;
+        impl StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+        }
+
+        let (store, workspace, snapshots) = selection::qualifier_completion_gap_fixture();
+        let generation = store
+            .ensure_language_epoch_value("rust", "r4-counter-test")
+            .unwrap();
+        let rules = neutral_fixture::demand_installer_fixture(Language::Rust, &OptIn);
+        let rust_snapshot = store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &workspace,
+                "rust",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[UnavailableConfigurationInput {
+                    rel_path: "Cargo.toml".to_owned(),
+                    cause: UnavailableConfigurationCause::Refused,
+                }],
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+
+        let token = CancellationToken::new();
+        let SelectedResolutionMountInventoryOutcome::Ready(concrete) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &[SelectedResolutionLanguage::new("go", Language::Go)],
+                &[],
+                &token,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must have a selected inventory");
+        };
+        let inventory: &dyn SelectedMountInventory = &*concrete;
+        let baseline = store.selected_failure_counter.current();
+
+        let rows = inventory
+            .rust_unavailable_configuration_inputs(&rust_snapshot)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].rel_path, "Cargo.toml");
+        assert_eq!(rows[0].cause, UnavailableConfigurationCause::Refused);
+        assert_eq!(store.selected_failure_counter.current(), baseline);
+
+        token.cancel();
+        let cancelled = inventory
+            .rust_unavailable_configuration_inputs(&rust_snapshot)
+            .unwrap_err();
+        assert!(cancelled.is_cancelled(), "{cancelled}");
+        assert_eq!(store.selected_failure_counter.current(), baseline);
+        drop(concrete);
+
+        let workspace_id = workspace.as_str().to_owned();
+        let generation_id = generation.get();
+        store
+            .conn
+            .execute(move |connection| {
+                connection.execute(
+                    "UPDATE workspace_unavailable_configuration_inputs
+                     SET cause = 'bogus_cause'
+                     WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2",
+                    rusqlite::params![workspace_id, generation_id],
+                )?;
+                Ok::<(), super::super::StoreError>(())
+            })
+            .unwrap();
+        let fresh_token = CancellationToken::new();
+        let SelectedResolutionMountInventoryOutcome::Ready(concrete) = store
+            .open_selected_resolution_mount_inventory(
+                &workspace,
+                &snapshots,
+                &[SelectedResolutionLanguage::new("go", Language::Go)],
+                &[],
+                &fresh_token,
+            )
+            .unwrap()
+        else {
+            panic!("fixture must have a selected inventory");
+        };
+        let inventory: &dyn SelectedMountInventory = &*concrete;
+        let corrupt = inventory
+            .rust_unavailable_configuration_inputs(&rust_snapshot)
+            .unwrap_err();
+        assert!(!corrupt.is_cancelled(), "{corrupt}");
+        assert_eq!(store.selected_failure_counter.current(), baseline + 1);
+
+        drop(rules);
+        assert!(
+            inventory
+                .rust_unavailable_configuration_inputs(&rust_snapshot)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(store.selected_failure_counter.current(), baseline + 1);
     }
 }

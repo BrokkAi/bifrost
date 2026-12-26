@@ -85,7 +85,6 @@ pub(crate) struct BindingEvent {
     pub(crate) target: u32,
     pub(crate) kind: ResolutionBindingEventKind,
     pub(crate) authored: Option<u32>,
-    pub(crate) value_slot: Option<u32>,
     pub(crate) execution_scope: u32,
     pub(crate) entry_byte: usize,
     pub(crate) commit_byte: usize,
@@ -1478,12 +1477,11 @@ impl PythonBindingRows {
             }};
         }
         read!(
-            "SELECT scopes.scope,scopes.parent_scope,EXISTS(
-                SELECT 1 FROM resolution_member_scope_properties properties
+            "SELECT scopes.scope,scopes.parent_scope,coalesce(scopes.scope IN (
+                SELECT nodes.source_scope FROM resolution_member_scope_properties properties
                 JOIN resolution_node_catalog nodes ON nodes.blob_id=properties.blob_id
                     AND nodes.local_key=properties.scope_head_node_key
-                WHERE properties.blob_id=?1 AND properties.scope_kind='type_body'
-                    AND nodes.source_scope=scopes.scope)
+                WHERE properties.blob_id=?1 AND properties.scope_kind='type_body'),0)
              FROM resolution_binding_scopes scopes WHERE scopes.blob_id=?1 ORDER BY scopes.scope",
             scopes,
             |r| Ok(BindingScope {
@@ -1503,7 +1501,7 @@ impl PythonBindingRows {
             })
         );
         read!(
-            "SELECT event,slot,target,kind,authored,value_slot,execution_scope,entry_byte,commit_byte,phase,source_reference FROM resolution_binding_events WHERE blob_id=?1 ORDER BY commit_byte DESC,phase DESC,event DESC",
+            "SELECT event,slot,target,kind,authored,execution_scope,entry_byte,commit_byte,phase,source_reference FROM resolution_binding_events WHERE blob_id=?1 ORDER BY commit_byte DESC,phase DESC,event DESC",
             events,
             |r| Ok(BindingEvent {
                 event: r.get(0)?,
@@ -1511,12 +1509,11 @@ impl PythonBindingRows {
                 target: r.get(2)?,
                 kind: variant(&EVENT_KINDS, r.get(3)?)?,
                 authored: r.get(4)?,
-                value_slot: r.get(5)?,
-                execution_scope: r.get(6)?,
-                entry_byte: r.get(7)?,
-                commit_byte: r.get(8)?,
-                phase: r.get(9)?,
-                source_reference: r.get(10)?
+                execution_scope: r.get(5)?,
+                entry_byte: r.get(6)?,
+                commit_byte: r.get(7)?,
+                phase: r.get(8)?,
+                source_reference: r.get(9)?
             })
         );
         read!(
@@ -1631,7 +1628,7 @@ impl PythonBindingRows {
                  FROM source_structural_facts facts
                  JOIN resolution_binding_scopes root ON root.blob_id=facts.blob_id
                      AND root.parent_scope IS NULL
-                 CROSS JOIN json_each(facts.nodes) node
+                 CROSS JOIN jsonb_each(facts.nodes) node
                  WHERE facts.blob_id=?1 AND node.value->>0 IN (?2,?3)",
             )?;
             let loops = statement.query_map(
@@ -1657,7 +1654,7 @@ impl PythonBindingRows {
             use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
             let mut statement = conn.prepare_cached(
                 "SELECT node.value->>0,node.value->>3,node.value->>4,node.value->>7
-                 FROM source_structural_facts facts CROSS JOIN json_each(facts.nodes) node
+                 FROM source_structural_facts facts CROSS JOIN jsonb_each(facts.nodes) node
                  WHERE facts.blob_id=?1",
             )?;
             let nodes = statement.query_map([blob], |row| {
@@ -1793,7 +1790,7 @@ impl super::python_unit_summaries::PythonEnvironmentPublication {
                     .unwrap();
                 }
                 for row in &rows.events {
-                    writeln!(output,"event {} slot={} target={} kind={:?} authored={:?} value={:?} execution={} entry={} commit={}:{}",row.event,row.slot,row.target,row.kind,row.authored,row.value_slot,row.execution_scope,row.entry_byte,row.commit_byte,row.phase).unwrap();
+                    writeln!(output,"event {} slot={} target={} kind={:?} authored={:?} execution={} entry={} commit={}:{}",row.event,row.slot,row.target,row.kind,row.authored,row.execution_scope,row.entry_byte,row.commit_byte,row.phase).unwrap();
                 }
                 for row in &rows.observations {
                     writeln!(

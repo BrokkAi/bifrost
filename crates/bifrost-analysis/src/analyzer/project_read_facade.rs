@@ -1,18 +1,19 @@
 //! Legacy/custom Projects without a recorder slot enter analysis through this facade.
 use super::{Language, Project, ProjectFile, ProjectSourceSnapshot};
+use crate::analyzer::i_analyzer::is_scoped_selection_boundary;
 use crate::analyzer::store::Oid;
 use crate::analyzer::store::liveness::LiveSnapshot;
 use crate::analyzer::tree_sitter_analyzer::{
-    GenerationListingUnavailable, GenerationWorkspaceMembership, PinnedSourceBytes,
-    PinnedSourceRecord, pinned_source_size,
+    GenerationListingUnavailable, GenerationWorkspaceMembership, PinnedResolve, PinnedSourceBytes,
+    PinnedSourceRecord, pinned_sources_oid, pinned_sources_size,
 };
 use brokk_bifrost_core::allocation_size::allocation_size;
 use brokk_bifrost_core::analyzer::project::{
     AsProject, BinarySourceRejection, ProjectFileSnapshot, is_nul_binary_source,
 };
 use brokk_bifrost_core::analyzer::project::{
-    ObservedWorkspaceFileListing, ProjectCoverage, ProjectViewStamp, SelectedPathAbsence,
-    SharedWorkspaceFileListing, WorkspaceFileOmissionReason,
+    DirectoryEntryKind, ObservedWorkspaceFileListing, ProjectCoverage, ProjectViewStamp,
+    SelectedPathAbsence, SharedWorkspaceFileListing, WorkspaceFileOmissionReason,
 };
 use brokk_bifrost_core::analyzer::project_reads::{
     PathObservation, ProjectReadSlot, ReadCapability, WorkspacePathKind, listing_read,
@@ -22,6 +23,8 @@ use brokk_bifrost_core::retention_budget::{AllocationCharge, RetentionBudget};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::{Acquire, Release};
 use std::sync::{Arc, Mutex};
 
 pub(super) fn with_project_read_slot(project: Arc<dyn Project>) -> Arc<dyn Project> {
@@ -44,9 +47,8 @@ pub(super) fn with_project_read_slot(project: Arc<dyn Project>) -> Arc<dyn Proje
 ///
 /// The returned project answers every source-byte read from the pinned
 /// generation: the generation's frozen listing, its indexed identities, the
-/// exact bytes the view retained for files the object database cannot
-/// reproduce, and immutable Git blobs by OID. The workspace's empty view does
-/// not read the delegate's working tree.
+/// captured overlay bytes, immutable Git blobs, and verified lazy fills from
+/// the live project. A live edit cannot replace the selected identity.
 ///
 /// `sources` carries one entry per pinned language delegate. A composite
 /// workspace installs one facade over all of them, so a source identity from
@@ -81,28 +83,69 @@ pub(super) fn with_live_empty_pinned_sources(
     listing: Result<SharedWorkspaceFileListing, GenerationListingUnavailable>,
     budget: &RetentionBudget,
 ) -> Arc<dyn Project> {
-    with_live_empty_pinned_sources_with_contract(project, listing, budget, false)
+    with_live_empty_pinned_sources_with_contract(project, listing, budget, false).0
 }
 
+#[cfg(test)]
 pub(super) fn with_live_empty_pinned_sources_with_contract(
     project: Arc<dyn Project>,
     listing: Result<SharedWorkspaceFileListing, GenerationListingUnavailable>,
     budget: &RetentionBudget,
     configuration_omissions_complete: bool,
-) -> Arc<dyn Project> {
+) -> (Arc<dyn Project>, Arc<PinnedPathIndex>) {
     let paths = PinnedPathIndex::new(project.root(), &listing, budget);
+    with_live_empty_pinned_sources_with_paths(
+        project,
+        listing,
+        paths,
+        configuration_omissions_complete,
+    )
+}
+
+pub(super) fn with_live_empty_pinned_sources_with_membership(
+    project: Arc<dyn Project>,
+    membership: &GenerationWorkspaceMembership,
+    budget: &RetentionBudget,
+    configuration_omissions_complete: bool,
+) -> (Arc<dyn Project>, Arc<PinnedPathIndex>) {
+    let listing = membership.listing().cloned();
+    let paths = PinnedPathIndex::from_frozen(
+        listing
+            .as_ref()
+            .ok()
+            .map(|listing| FrozenPinnedPaths::new_charged(project.root(), listing, budget)),
+        listing
+            .as_ref()
+            .ok()
+            .map(|listing| (listing, membership.listing_backing_charges())),
+        budget,
+    );
+    with_live_empty_pinned_sources_with_paths(
+        project,
+        listing,
+        paths,
+        configuration_omissions_complete,
+    )
+}
+
+fn with_live_empty_pinned_sources_with_paths(
+    project: Arc<dyn Project>,
+    listing: Result<SharedWorkspaceFileListing, GenerationListingUnavailable>,
+    paths: Arc<PinnedPathIndex>,
+    configuration_omissions_complete: bool,
+) -> (Arc<dyn Project>, Arc<PinnedPathIndex>) {
     let owned_paths = project.analyzer_owned_paths();
     paths.register_source_claims(Language::ANALYZABLE.to_vec(), BTreeSet::new());
     let pinned = PinnedSourceView::new(
         project.root(),
-        paths,
+        Arc::clone(&paths),
         Vec::new(),
         None,
         Some(Arc::clone(&project)),
         owned_paths,
     );
     let listing_covered_prefixes = project.listing_covered_prefixes();
-    Arc::new(ProjectReadFacade {
+    let facade = Arc::new(ProjectReadFacade {
         delegate: ProjectDelegate::Owned(project),
         project_reads: ProjectReadSlot::default(),
         listing: Some(listing),
@@ -110,7 +153,8 @@ pub(super) fn with_live_empty_pinned_sources_with_contract(
         configuration_omissions_complete,
         listing_covered_prefixes,
         listing_membership: None,
-    })
+    });
+    (facade, paths)
 }
 
 /// Install selected configuration identities alongside pinned source identities.
@@ -141,7 +185,11 @@ pub(super) fn with_pinned_sources_and_configuration_with_contract(
     let cache = store
         .retention_budget()
         .region("analysis.pinned_configuration_inputs", None);
-    let snapshots: Vec<_> = snapshots.into_iter().collect();
+    let mut seen = std::collections::HashSet::new();
+    let snapshots: Vec<_> = snapshots
+        .into_iter()
+        .filter(|snapshot| seen.insert(snapshot.clone()))
+        .collect();
     let registration_bytes = 512usize
         .saturating_add(sources.len().saturating_mul(64))
         .saturating_add(
@@ -161,6 +209,7 @@ pub(super) fn with_pinned_sources_and_configuration_with_contract(
             registration_bytes,
         ));
     paths.register_sources(&sources);
+    paths.register_configuration_paths(Arc::clone(&store), &snapshots);
     let mut configurations = paths.configurations.lock().expect("pinned index poisoned");
     assert!(
         configurations
@@ -201,6 +250,8 @@ pub(super) fn with_pinned_sources_and_configuration_with_contract(
 
 #[cfg(test)]
 thread_local! {
+    static CONFIGURATION_INVENTORY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONFIGURATION_INVENTORY_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CONFIGURATION_PRESENCE_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CONFIGURATION_PRESENCE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Raw reads of an unindexed live file, which a bounded snapshot must
@@ -236,8 +287,46 @@ struct PinnedConfigurationInputs {
     >,
     presence_cache: brokk_bifrost_core::retention_budget::BudgetRegion<
         PinnedConfigurationCacheKey,
-        Option<bool>,
+        PinnedConfigurationPresence,
     >,
+}
+
+/// What the selected revision holds for one configuration path. `Unavailable`
+/// is neither present nor absent and is cached like any other answer, so a
+/// repeated probe of an unavailable path reads the store once.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinnedConfigurationPresence {
+    Present,
+    Absent,
+    Unselected,
+    Unavailable(brokk_bifrost_core::analyzer::configuration::UnavailableConfigurationCause),
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for PinnedConfigurationPresence {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
+impl PinnedConfigurationPresence {
+    fn from_option(presence: Option<bool>) -> Self {
+        match presence {
+            Some(true) => Self::Present,
+            Some(false) => Self::Absent,
+            None => Self::Unselected,
+        }
+    }
+
+    /// The presence answer, with an unavailable path refused: no live read
+    /// may answer for it.
+    fn into_option(self, refused_path: &Path) -> io::Result<Option<bool>> {
+        match self {
+            Self::Present => Ok(Some(true)),
+            Self::Absent => Ok(Some(false)),
+            Self::Unselected => Ok(None),
+            Self::Unavailable(_) => Err(pinned_refusal(refused_path)),
+        }
+    }
 }
 
 fn selected_configuration_presence(
@@ -245,10 +334,38 @@ fn selected_configuration_presence(
     path: &str,
     refused_path: &Path,
 ) -> io::Result<Option<bool>> {
+    selected_configuration_presence_state(configurations, path, refused_path)?
+        .into_option(refused_path)
+}
+
+fn selected_configuration_presence_state(
+    configurations: &[PinnedConfigurationSelection],
+    path: &str,
+    refused_path: &Path,
+) -> io::Result<PinnedConfigurationPresence> {
     let mut presence = None;
+    let mut unavailable = None;
     let requested_path = [path.to_owned()];
     for (store, snapshots) in configurations {
         for snapshot in snapshots {
+            // A path selected as unavailable is neither present nor absent,
+            // and no live read may answer for it. The probe is a point seek
+            // for this path, never a scan of the snapshot's unavailable rows.
+            // Sibling snapshots must agree on the cause, in any order.
+            if let Some(cause) = store
+                .selected_unavailable_configuration_input_at_path(
+                    snapshot,
+                    path,
+                    &crate::CancellationToken::new(),
+                )
+                .map_err(super::workspace::selected_store_failure)?
+            {
+                if presence.is_some() || unavailable.is_some_and(|previous| previous != cause) {
+                    return Err(pinned_refusal(refused_path));
+                }
+                unavailable = Some(cause);
+                continue;
+            }
             for row in store
                 .selected_configuration_inputs_at_paths(
                     snapshot,
@@ -257,6 +374,9 @@ fn selected_configuration_presence(
                 )
                 .map_err(super::workspace::selected_store_failure)?
             {
+                if unavailable.is_some() {
+                    return Err(pinned_refusal(refused_path));
+                }
                 let value = row
                     .file_present
                     .ok_or_else(|| pinned_refusal(refused_path))?;
@@ -267,7 +387,10 @@ fn selected_configuration_presence(
             }
         }
     }
-    Ok(presence)
+    Ok(match unavailable {
+        Some(cause) => PinnedConfigurationPresence::Unavailable(cause),
+        None => PinnedConfigurationPresence::from_option(presence),
+    })
 }
 
 fn selected_configuration_bytes(
@@ -377,6 +500,8 @@ struct PinnedSourceView {
     /// Analyzer-owned namespace as it existed when this generation was pinned.
     owned_paths: Arc<brokk_bifrost_core::analyzer::project::AnalyzerOwnedPaths>,
     root: PathBuf,
+    /// Captured from the project's held root, not from a reopened path.
+    parent_lookup_policy: brokk_bifrost_core::contained_read::ParentLookupPolicy,
     /// The frozen listing's path index, or `None` when the generation never
     /// observed a listing. A missing listing fails every path query closed;
     /// it is never replaced with a live disk probe.
@@ -426,17 +551,296 @@ type PinnedLiveFile = (LiveObservation, AllocationCharge);
 /// One charged path index shared by all facades of a pinned generation.
 #[doc(hidden)]
 pub struct PinnedPathIndex {
-    paths: Option<FrozenPinnedPaths>,
+    paths: Option<PinnedListingPaths>,
+    read_live_unindexed: AtomicBool,
+    configuration_paths: Mutex<
+        std::collections::HashMap<
+            brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+            PinnedConfigurationPathInventory,
+        >,
+    >,
     budget: RetentionBudget,
     live_files: Mutex<BTreeMap<PathBuf, PinnedLiveFile>>,
     indexed: Mutex<Vec<(Arc<LiveSnapshot>, Arc<PinnedSourceBytes>)>>,
     source_claims: Mutex<(Vec<Language>, BTreeSet<PathBuf>)>,
     registrations: Mutex<Vec<AllocationCharge>>,
     configurations: Mutex<Arc<Vec<PinnedConfigurationSelection>>>,
+    #[cfg(test)]
+    disk_open_attempts: std::sync::atomic::AtomicUsize,
+    _charge: AllocationCharge,
+}
+
+type ListingAndCharges<'a> = (
+    &'a SharedWorkspaceFileListing,
+    (&'a Arc<AllocationCharge>, &'a Arc<AllocationCharge>),
+);
+
+struct PinnedListingPaths {
+    frozen: Arc<FrozenPinnedPaths>,
+    raw_files: Arc<BTreeSet<ProjectFile>>,
+    raw_omissions: Arc<Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>>,
+    _files_charge: Arc<AllocationCharge>,
+    _omissions_charge: Arc<AllocationCharge>,
+}
+
+impl PinnedListingPaths {
+    fn new(
+        frozen: Arc<FrozenPinnedPaths>,
+        listing: &SharedWorkspaceFileListing,
+        charges: (&Arc<AllocationCharge>, &Arc<AllocationCharge>),
+    ) -> Self {
+        assert!(std::sync::Weak::ptr_eq(
+            &frozen.listing_files,
+            &Arc::downgrade(listing.files())
+        ));
+        assert!(std::sync::Weak::ptr_eq(
+            &frozen.listing_omissions,
+            &Arc::downgrade(listing.omissions())
+        ));
+        let (files_charge, omissions_charge) = charges;
+        Self {
+            frozen,
+            raw_files: Arc::clone(listing.files()),
+            raw_omissions: Arc::clone(listing.omissions()),
+            _files_charge: Arc::clone(files_charge),
+            _omissions_charge: Arc::clone(omissions_charge),
+        }
+    }
+
+    fn kind(&self, rel: &Path) -> WorkspacePathKind {
+        self.frozen.kind(rel, &self.raw_files, &self.raw_omissions)
+    }
+
+    fn negative_path_may_alias(&self, path: &Path) -> bool {
+        self.frozen
+            .negative_path_may_alias(path, &self.raw_files, &self.raw_omissions)
+    }
+}
+
+impl std::ops::Deref for PinnedListingPaths {
+    type Target = FrozenPinnedPaths;
+    fn deref(&self) -> &Self::Target {
+        &self.frozen
+    }
+}
+
+enum PinnedConfigurationPathInventory {
+    Pending {
+        store: Arc<crate::analyzer::store::AnalyzerStore>,
+        loading: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    },
+    Loaded(PinnedConfigurationPaths),
+    Opaque,
+}
+
+struct PinnedConfigurationPaths {
+    equivalence: brokk_bifrost_core::analyzer::project::ListingComponentEquivalenceIndex,
+    exact: std::collections::HashSet<PathBuf>,
+    unvalidated: std::collections::HashSet<PathBuf>,
     _charge: AllocationCharge,
 }
 
 impl PinnedPathIndex {
+    pub fn has_read_live_unindexed(&self) -> bool {
+        self.read_live_unindexed.load(Acquire)
+    }
+
+    fn build_configuration_paths(
+        &self,
+        store: &crate::analyzer::store::AnalyzerStore,
+        snapshots: &[brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId],
+    ) -> Result<Option<PinnedConfigurationPaths>, ()> {
+        #[cfg(test)]
+        CONFIGURATION_INVENTORY_CALLS.with(|calls| calls.set(calls.get() + 1));
+        #[cfg(test)]
+        if CONFIGURATION_INVENTORY_FAIL.with(|fail| fail.get()) {
+            return Err(());
+        }
+        let mut exact = std::collections::HashSet::new();
+        let mut unvalidated = std::collections::HashSet::new();
+        for snapshot in snapshots {
+            let rows = store
+                .selected_configuration_input_paths(snapshot, &crate::CancellationToken::new())
+                .map_err(|_| ())?;
+            for (path, present) in rows {
+                if present == Some(false) {
+                    continue;
+                }
+                let path = PathBuf::from(path);
+                if !validate_pinned_relative(&path) || path.as_os_str().is_empty() {
+                    return Ok(None);
+                }
+                for ancestor in path.ancestors() {
+                    if !ancestor.as_os_str().is_empty() {
+                        exact.insert(ancestor.to_path_buf());
+                        if present.is_none() {
+                            unvalidated.insert(ancestor.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        let equivalence =
+            brokk_bifrost_core::analyzer::project::ListingComponentEquivalenceIndex::new(
+                exact.iter().map(PathBuf::as_path),
+            );
+        let bytes = equivalence
+            .retained_bytes()
+            .saturating_add(exact.capacity().saturating_mul(128))
+            .saturating_add(unvalidated.capacity().saturating_mul(128))
+            .saturating_add(
+                exact
+                    .iter()
+                    .chain(unvalidated.iter())
+                    .map(|p| p.as_os_str().len() * 4)
+                    .sum::<usize>(),
+            );
+        let charge = AllocationCharge::acquire_required(&self.budget, bytes);
+        Ok(Some(PinnedConfigurationPaths {
+            equivalence,
+            exact,
+            unvalidated,
+            _charge: charge,
+        }))
+    }
+
+    fn register_configuration_paths(
+        &self,
+        store: Arc<crate::analyzer::store::AnalyzerStore>,
+        snapshots: &[brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId],
+    ) {
+        let mut registrations = self
+            .configuration_paths
+            .lock()
+            .expect("pinned index poisoned");
+        for snapshot in snapshots {
+            registrations.entry(snapshot.clone()).or_insert_with(|| {
+                PinnedConfigurationPathInventory::Pending {
+                    store: Arc::clone(&store),
+                    loading: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                }
+            });
+        }
+    }
+
+    fn configuration_path_may_alias(&self, path: &Path) -> bool {
+        struct LoadingGuard<F: Fn()>(F);
+        impl<F: Fn()> Drop for LoadingGuard<F> {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+        let aliases = |paths: &PinnedConfigurationPaths| {
+            paths.unvalidated.contains(path)
+                || paths.equivalence.negative_path_may_alias(path, |prefix| {
+                    paths.exact.contains(prefix) && !paths.unvalidated.contains(prefix)
+                })
+        };
+        let pending = {
+            let registrations = self
+                .configuration_paths
+                .lock()
+                .expect("pinned index poisoned");
+            let mut pending = Vec::new();
+            for (snapshot, registration) in registrations.iter() {
+                match registration {
+                    PinnedConfigurationPathInventory::Opaque => return true,
+                    PinnedConfigurationPathInventory::Loaded(paths) if aliases(paths) => {
+                        return true;
+                    }
+                    PinnedConfigurationPathInventory::Loaded(_) => {}
+                    PinnedConfigurationPathInventory::Pending { .. } => {
+                        pending.push(snapshot.clone())
+                    }
+                }
+            }
+            pending
+        };
+        for snapshot in pending {
+            loop {
+                let (store, loading) = {
+                    let registrations = self
+                        .configuration_paths
+                        .lock()
+                        .expect("pinned index poisoned");
+                    match registrations
+                        .get(&snapshot)
+                        .expect("configuration registration remains present")
+                    {
+                        PinnedConfigurationPathInventory::Loaded(paths) => {
+                            if aliases(paths) {
+                                return true;
+                            }
+                            break;
+                        }
+                        PinnedConfigurationPathInventory::Opaque => return true,
+                        PinnedConfigurationPathInventory::Pending { store, loading } => {
+                            (Arc::clone(store), Arc::clone(loading))
+                        }
+                    }
+                };
+                let mut in_flight = loading.0.lock().expect("configuration loading poisoned");
+                if *in_flight {
+                    drop(
+                        loading
+                            .1
+                            .wait_while(in_flight, |in_flight| *in_flight)
+                            .expect("configuration loading poisoned"),
+                    );
+                    continue;
+                }
+                *in_flight = true;
+                drop(in_flight);
+                let _loading = LoadingGuard(|| {
+                    let mut in_flight = loading.0.lock().expect("configuration loading poisoned");
+                    *in_flight = false;
+                    loading.1.notify_all();
+                });
+                // Another loader can publish after our first map read and before
+                // we claim the loading slot. Recheck before performing I/O.
+                {
+                    let registrations = self
+                        .configuration_paths
+                        .lock()
+                        .expect("pinned index poisoned");
+                    if !matches!(
+                        registrations.get(&snapshot),
+                        Some(PinnedConfigurationPathInventory::Pending { .. })
+                    ) {
+                        continue;
+                    }
+                }
+                let built =
+                    self.build_configuration_paths(store.as_ref(), std::slice::from_ref(&snapshot));
+                let mut registrations = self
+                    .configuration_paths
+                    .lock()
+                    .expect("pinned index poisoned");
+                let registration = registrations
+                    .get_mut(&snapshot)
+                    .expect("configuration registration remains present");
+                match built {
+                    Ok(Some(paths)) => {
+                        *registration = PinnedConfigurationPathInventory::Loaded(paths)
+                    }
+                    Ok(None) => *registration = PinnedConfigurationPathInventory::Opaque,
+                    Err(()) => return true,
+                }
+                match registration {
+                    PinnedConfigurationPathInventory::Loaded(paths) if !aliases(paths) => break,
+                    _ => return true,
+                }
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(super) fn disk_open_attempts_for_test(&self) -> usize {
+        self.disk_open_attempts
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn register_sources(&self, sources: &[(Arc<LiveSnapshot>, Arc<PinnedSourceBytes>)]) {
         let mut indexed = self.indexed.lock().expect("pinned index poisoned");
         for (snapshot, bytes) in sources {
@@ -452,17 +856,6 @@ impl PinnedPathIndex {
     /// structural census, rather than locking once per file.
     pub(super) fn registered_sources(&self) -> Vec<(Arc<LiveSnapshot>, Arc<PinnedSourceBytes>)> {
         self.indexed.lock().expect("pinned index poisoned").clone()
-    }
-
-    pub(super) fn registered_source_size_reader(
-        &self,
-    ) -> impl Fn(&ProjectFile) -> Option<u64> + Send + Sync + 'static {
-        let sources = self.registered_sources();
-        move |file| {
-            sources
-                .iter()
-                .find_map(|(snapshot, pinned)| pinned_source_size(snapshot, pinned, file))
-        }
     }
 
     pub(super) fn register_source_claims(
@@ -489,20 +882,55 @@ impl PinnedPathIndex {
         listing: &Result<SharedWorkspaceFileListing, GenerationListingUnavailable>,
         budget: &RetentionBudget,
     ) -> Arc<Self> {
-        let paths = listing
+        match listing {
+            Ok(listing) => {
+                let charges =
+                    super::tree_sitter_analyzer::standalone_listing_charges(listing, budget);
+                let frozen = FrozenPinnedPaths::new_charged(root, listing, budget);
+                Self::from_frozen(
+                    Some(frozen),
+                    Some((listing, (&charges.0, &charges.1))),
+                    budget,
+                )
+            }
+            Err(_) => Self::from_frozen(None, None, budget),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn kind_for_test(&self, rel: &Path) -> WorkspacePathKind {
+        self.paths
             .as_ref()
-            .ok()
-            .map(|listing| FrozenPinnedPaths::new(root, listing));
-        let bytes = allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>())
-            .saturating_add(paths.as_ref().map_or(0, FrozenPinnedPaths::retained_bytes));
+            .expect("test requires frozen paths")
+            .kind(rel)
+    }
+
+    pub(super) fn from_frozen(
+        paths: Option<Arc<FrozenPinnedPaths>>,
+        listing: Option<ListingAndCharges<'_>>,
+        budget: &RetentionBudget,
+    ) -> Arc<Self> {
+        assert_eq!(
+            paths.is_some(),
+            listing.is_some(),
+            "frozen paths and listing must be paired"
+        );
+        let paths = paths
+            .zip(listing)
+            .map(|(frozen, (listing, charges))| PinnedListingPaths::new(frozen, listing, charges));
+        let bytes = allocation_size(std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>());
         Arc::new(Self {
             paths,
+            read_live_unindexed: AtomicBool::new(false),
+            configuration_paths: Mutex::new(std::collections::HashMap::new()),
             budget: budget.clone(),
             live_files: Mutex::new(BTreeMap::new()),
             indexed: Mutex::new(Vec::new()),
             source_claims: Mutex::new((Vec::new(), BTreeSet::new())),
             registrations: Mutex::new(Vec::new()),
             configurations: Mutex::new(Arc::new(Vec::new())),
+            #[cfg(test)]
+            disk_open_attempts: std::sync::atomic::AtomicUsize::new(0),
             _charge: AllocationCharge::acquire_required(budget, bytes),
         })
     }
@@ -510,7 +938,15 @@ impl PinnedPathIndex {
 
 /// The path answers a pinned generation can give from its frozen listing
 /// alone, without touching the delegate's working tree.
-struct FrozenPinnedPaths {
+pub(super) struct FrozenPinnedPaths {
+    _charge: AllocationCharge,
+    pub(super) root: PathBuf,
+    equivalence: brokk_bifrost_core::analyzer::project::BudgetedEquivalenceSlot,
+    _equivalence_lease: Option<Arc<dyn Send + Sync>>,
+    /// Weak identities do not retain raw listing storage in the cache.
+    pub(super) listing_files: std::sync::Weak<BTreeSet<ProjectFile>>,
+    pub(super) listing_omissions:
+        std::sync::Weak<Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>>,
     /// Normalized workspace-relative path to its listed file.
     files_by_rel: BTreeMap<PathBuf, ProjectFile>,
     /// Every proper ancestor directory of a listed file, plus the empty root.
@@ -525,10 +961,46 @@ struct FrozenPinnedPaths {
     omissions: Vec<(PathBuf, WorkspaceFileOmissionReason)>,
 }
 
+impl brokk_bifrost_core::retention_budget::SelfCharged for FrozenPinnedPaths {
+    fn allocation_charge(&self) -> &AllocationCharge {
+        &self._charge
+    }
+}
+
 impl FrozenPinnedPaths {
-    fn new(root: &Path, listing: &SharedWorkspaceFileListing) -> Self {
+    pub(super) fn new_charged(
+        root: &Path,
+        listing: &SharedWorkspaceFileListing,
+        budget: &RetentionBudget,
+    ) -> Arc<Self> {
+        let frozen = Self::new(root, listing, budget);
+        let retained_bytes = frozen.retained_bytes();
+        frozen.charge(budget, retained_bytes)
+    }
+
+    /// Takes the required charge for `retained_bytes`, which the caller sizes
+    /// with `retained_bytes()` first so it can check cancellation between the
+    /// walk and a charge that may evict other entries.
+    pub(super) fn charge(mut self, budget: &RetentionBudget, retained_bytes: usize) -> Arc<Self> {
+        self._charge = AllocationCharge::acquire_required(budget, retained_bytes);
+        Arc::new(self)
+    }
+
+    pub(super) fn new(
+        root: &Path,
+        listing: &SharedWorkspaceFileListing,
+        budget: &RetentionBudget,
+    ) -> Self {
         let (files, omissions, _) = listing.parts();
+        let equivalence = brokk_bifrost_core::analyzer::project::BudgetedEquivalenceSlot::default();
+        let lease = equivalence.adopt_retention_budget(budget, "analysis.pinned_path_equivalence");
         let mut frozen = Self {
+            _charge: AllocationCharge::default(),
+            root: root.to_path_buf(),
+            equivalence,
+            _equivalence_lease: lease,
+            listing_files: Arc::downgrade(files),
+            listing_omissions: Arc::downgrade(omissions),
             files_by_rel: BTreeMap::new(),
             directories: BTreeSet::new(),
             entries_by_parent: BTreeMap::new(),
@@ -581,7 +1053,7 @@ impl FrozenPinnedPaths {
         frozen
     }
 
-    fn retained_bytes(&self) -> usize {
+    pub(super) fn retained_bytes(&self) -> usize {
         // These trees only receive inserts. Rust's B-tree nodes contain at
         // least five entries apart from the root. Bound each node as an
         // internal node, with eleven key/value slots, twelve child pointers,
@@ -635,6 +1107,19 @@ impl FrozenPinnedPaths {
                 .map(|key| allocation_size(key.capacity()))
                 .sum::<usize>();
         files
+            .saturating_add(allocation_size(
+                std::mem::size_of::<Self>() + 2 * std::mem::size_of::<usize>(),
+            ))
+            .saturating_add(allocation_size(self.root.capacity()))
+            // Weak identities keep the Arc control allocations alive after their values drop.
+            .saturating_add(allocation_size(
+                std::mem::size_of::<BTreeSet<ProjectFile>>() + 2 * std::mem::size_of::<usize>(),
+            ))
+            .saturating_add(allocation_size(
+                std::mem::size_of::<
+                    Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>,
+                >() + 2 * std::mem::size_of::<usize>(),
+            ))
             .saturating_add(directories)
             .saturating_add(entries)
             .saturating_add(omissions)
@@ -663,21 +1148,68 @@ impl FrozenPinnedPaths {
                 .any(|(omitted, _)| omitted.starts_with(parent))
     }
 
+    /// Whether a real omission hides `rel` for a point probe. A recorded
+    /// scoped selection's workspace-root `NotSelected` row is the caller's
+    /// declared domain, so a path outside the selection is absent here,
+    /// matching the live `FileSetProject`. The row still keeps directory
+    /// enumeration and whole-workspace inventories incomplete.
+    fn hides_path_kind(&self, rel: &Path) -> bool {
+        self.omissions.iter().any(|(omitted, reason)| {
+            !is_scoped_selection_boundary(omitted, *reason)
+                && (omitted.as_os_str().is_empty() || rel.starts_with(omitted))
+        })
+    }
+
     /// The frozen kind of an already validated relative path.
-    fn kind(&self, rel: &Path) -> WorkspacePathKind {
+    pub(super) fn kind(
+        &self,
+        rel: &Path,
+        files: &BTreeSet<ProjectFile>,
+        omissions: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
+    ) -> WorkspacePathKind {
         if rel.as_os_str().is_empty() {
             return WorkspacePathKind::Directory;
         }
         if self.files_by_rel.contains_key(rel) {
             return WorkspacePathKind::File;
         }
-        if self.is_omitted(rel) {
+        if self.hides_path_kind(rel) {
             return WorkspacePathKind::Indeterminate;
         }
         if self.directories.contains(rel) {
             return WorkspacePathKind::Directory;
         }
-        WorkspacePathKind::Absent
+        if self.negative_path_may_alias(rel, files, omissions) {
+            WorkspacePathKind::Indeterminate
+        } else {
+            WorkspacePathKind::Absent
+        }
+    }
+
+    fn negative_path_may_alias(
+        &self,
+        path: &Path,
+        files: &BTreeSet<ProjectFile>,
+        omissions: &[brokk_bifrost_core::analyzer::project::WorkspaceFileOmission],
+    ) -> bool {
+        use brokk_bifrost_core::analyzer::project::{
+            ListingComponentEquivalenceIndex, direct_negative_path_may_alias,
+        };
+        let exact = |prefix: &Path| {
+            self.files_by_rel.contains_key(prefix) || self.directories.contains(prefix)
+        };
+        let paths = || {
+            files
+                .iter()
+                .map(|file| file.rel_path())
+                .chain(omissions.iter().map(|omission| omission.path.as_path()))
+        };
+        self.equivalence.negative_path_may_alias(
+            path,
+            exact,
+            || ListingComponentEquivalenceIndex::new(paths()),
+            || direct_negative_path_may_alias(paths(), path, exact),
+        )
     }
 }
 
@@ -712,6 +1244,13 @@ fn relative_path_under_root(abs_path: &Path, root: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+enum ConfigurationPresenceOutcome {
+    Present,
+    Absent,
+    UncertainAlias,
+    Unregistered,
+}
+
 impl PinnedSourceView {
     fn new(
         root: &Path,
@@ -721,25 +1260,34 @@ impl PinnedSourceView {
         live_project: Option<Arc<dyn Project>>,
         owned_paths: Arc<brokk_bifrost_core::analyzer::project::AnalyzerOwnedPaths>,
     ) -> Self {
+        let parent_lookup_policy = live_project.as_deref().map_or(
+            brokk_bifrost_core::contained_read::ParentLookupPolicy::Uncertain,
+            Project::parent_lookup_policy,
+        );
         Self {
             sources,
             configuration,
             live_project,
             owned_paths,
             root: root.to_path_buf(),
+            parent_lookup_policy,
             paths,
         }
     }
 
     fn oid_for(&self, file: &ProjectFile) -> Option<Oid> {
+        pinned_sources_oid(self.source_pairs(), file).or_else(|| {
+            self.paths
+                .registered_sources()
+                .iter()
+                .find_map(|(snapshot, _)| snapshot.oid_for_path(file))
+        })
+    }
+
+    fn source_pairs(&self) -> impl Iterator<Item = (&LiveSnapshot, &PinnedSourceBytes)> + Clone {
         self.sources
             .iter()
-            .find_map(|(snapshot, _)| snapshot.oid_for_path(file))
-            .or_else(|| {
-                self.sources
-                    .iter()
-                    .find_map(|(_, pinned)| pinned.oid_for(file))
-            })
+            .map(|(snapshot, pinned)| (&**snapshot, &**pinned))
     }
 
     /// The retained record, preferring an exact `(file, oid)` match in any
@@ -755,14 +1303,131 @@ impl PinnedSourceView {
             })
     }
 
+    fn resolved(
+        &self,
+        file: &ProjectFile,
+        oid: Oid,
+        limit: Option<usize>,
+    ) -> io::Result<PinnedResolve> {
+        // A sibling delegate may own captured overlay bytes for the same OID.
+        // Check every capture before trying a live fill from the file's owner.
+        for (_, pinned) in &self.sources {
+            if pinned.pinned(file, oid).is_some() {
+                return pinned.resolve(file, oid, limit);
+            }
+        }
+        for (snapshot, pinned) in &self.sources {
+            if snapshot.oid_for_path(file) != Some(oid) {
+                continue;
+            }
+            match pinned.resolve(file, oid, limit) {
+                Ok(PinnedResolve::Unavailable) => continue,
+                Ok(
+                    result @ (PinnedResolve::Loaded(_)
+                    | PinnedResolve::Binary(_)
+                    | PinnedResolve::Exceeded),
+                ) => {
+                    return Ok(result);
+                }
+                Err(_) => {
+                    return Err(io::Error::other(
+                        brokk_bifrost_core::analyzer::project_reads::PinnedBytesUnavailable::new(
+                            format!(
+                                "pinned source for {} at {oid} is unavailable",
+                                file.rel_path().display()
+                            ),
+                            WorkspacePathKind::File,
+                        ),
+                    ));
+                }
+            }
+        }
+        // A local selection remains authoritative even if its bytes cannot
+        // be resolved; another registration must not fill that failure.
+        if self
+            .sources
+            .iter()
+            .any(|(snapshot, _)| snapshot.oid_for_path(file) == Some(oid))
+        {
+            return Ok(PinnedResolve::Unavailable);
+        }
+        for (snapshot, pinned) in self.paths.registered_sources() {
+            if snapshot.oid_for_path(file) == Some(oid) {
+                match pinned.resolve(file, oid, limit)? {
+                    PinnedResolve::Unavailable => continue,
+                    result => return Ok(result),
+                }
+            }
+        }
+        Ok(PinnedResolve::Unavailable)
+    }
+
     fn kind(&self, rel: &Path) -> WorkspacePathKind {
         if !validate_pinned_relative(rel) {
             return WorkspacePathKind::Refused;
         }
         match &self.paths.paths {
-            Some(paths) => paths.kind(rel),
+            Some(paths) => match paths.kind(rel) {
+                WorkspacePathKind::Absent if self.paths.configuration_path_may_alias(rel) => {
+                    WorkspacePathKind::Indeterminate
+                }
+                WorkspacePathKind::Indeterminate
+                    if !paths.hides_path_kind(rel)
+                        && !self.negative_path_may_alias(rel)
+                        && !self.paths.configuration_path_may_alias(rel) =>
+                {
+                    WorkspacePathKind::Absent
+                }
+                kind => kind,
+            },
             None => WorkspacePathKind::Indeterminate,
         }
+    }
+
+    /// Ignore only pure ASCII case variants at the root when the held root
+    /// proves exact sensitivity. All other alias risks remain conservative.
+    fn negative_path_may_alias(&self, rel: &Path) -> bool {
+        use brokk_bifrost_core::analyzer::project::direct_negative_path_may_alias;
+        use brokk_bifrost_core::contained_read::ParentLookupPolicy;
+        let Some(paths) = &self.paths.paths else {
+            return true;
+        };
+        let mut components = rel.components();
+        let Some(Component::Normal(name)) = components.next() else {
+            return paths.negative_path_may_alias(rel);
+        };
+        let Some(query) = name.to_str().filter(|s| {
+            s.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        }) else {
+            return paths.negative_path_may_alias(rel);
+        };
+        if components.next().is_some()
+            || self.parent_lookup_policy != ParentLookupPolicy::ExactSensitive
+        {
+            return paths.negative_path_may_alias(rel);
+        }
+        let entries = paths
+            .raw_files
+            .iter()
+            .map(|file| file.rel_path())
+            .chain(
+                paths
+                    .raw_omissions
+                    .iter()
+                    .map(|omission| omission.path.as_path()),
+            )
+            .filter(|path| {
+                let Some(Component::Normal(first)) = path.components().next() else {
+                    return true;
+                };
+                !first
+                    .to_str()
+                    .is_some_and(|s| s.is_ascii() && s != query && s.eq_ignore_ascii_case(query))
+            });
+        direct_negative_path_may_alias(entries, rel, |prefix| {
+            paths.files_by_rel.contains_key(prefix) || paths.directories.contains(prefix)
+        })
     }
 
     fn observation(&self, rel: &Path) -> PathObservation {
@@ -791,7 +1456,10 @@ impl PinnedSourceView {
         self.paths.paths.as_ref()?.files_by_rel.get(rel).cloned()
     }
 
-    fn directory_entries(&self, parent: &Path) -> io::Result<BTreeSet<ProjectFile>> {
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
         let Some(paths) = &self.paths.paths else {
             return Err(io::Error::other(GenerationListingUnavailable));
         };
@@ -805,11 +1473,22 @@ impl PinnedSourceView {
                 parent.display()
             )));
         }
+        // The frozen listing holds listed files and the ancestor directories
+        // of listed files; an omitted link made the enumeration refuse above.
         Ok(paths
             .entries_by_parent
             .get(parent)
-            .cloned()
-            .unwrap_or_default())
+            .into_iter()
+            .flatten()
+            .map(|entry| {
+                let kind = if paths.directories.contains(entry.rel_path()) {
+                    DirectoryEntryKind::Directory
+                } else {
+                    DirectoryEntryKind::File
+                };
+                (entry.clone(), kind)
+            })
+            .collect())
     }
 
     fn selected_path_absence(&self, rel: &Path) -> SelectedPathAbsence {
@@ -817,11 +1496,14 @@ impl PinnedSourceView {
             return SelectedPathAbsence::Unavailable;
         }
         let file = ProjectFile::new(self.root.clone(), rel);
-        match self.configuration_presence(&file) {
-            Ok(Some(true)) => return SelectedPathAbsence::Present,
-            Ok(Some(false)) => return SelectedPathAbsence::Absent,
+        match self.configuration_presence_checked(&file) {
+            Ok(ConfigurationPresenceOutcome::Present) => return SelectedPathAbsence::Present,
+            Ok(ConfigurationPresenceOutcome::Absent) => return SelectedPathAbsence::Absent,
+            Ok(ConfigurationPresenceOutcome::UncertainAlias) => {
+                return SelectedPathAbsence::Unknown;
+            }
             Err(_) => return SelectedPathAbsence::Unavailable,
-            Ok(None) => {}
+            Ok(ConfigurationPresenceOutcome::Unregistered) => {}
         }
         let Some(paths) = &self.paths.paths else {
             return SelectedPathAbsence::Unknown;
@@ -833,7 +1515,10 @@ impl PinnedSourceView {
         if paths.files_by_rel.contains_key(rel) {
             return SelectedPathAbsence::Present;
         }
-        if paths.is_omitted(rel) {
+        if paths.hides_path_kind(rel)
+            || self.negative_path_may_alias(rel)
+            || self.paths.configuration_path_may_alias(rel)
+        {
             return SelectedPathAbsence::Unknown;
         }
         SelectedPathAbsence::Absent
@@ -885,7 +1570,74 @@ impl PinnedSourceView {
         }
     }
 
+    fn configuration_negative_path_may_alias(&self, rel: &Path) -> bool {
+        self.paths.configuration_path_may_alias(rel)
+            || self
+                .paths
+                .paths
+                .as_ref()
+                .is_none_or(|_| self.negative_path_may_alias(rel))
+    }
+
+    /// The selected presence state for `key`, from the presence cache or one
+    /// store read. A path selected as unavailable is cached on first sight and
+    /// refused from then on without another store query, for every reader.
+    fn configuration_presence_state(
+        configuration: &PinnedConfigurationInputs,
+        key: &PinnedConfigurationCacheKey,
+        registrations: &[PinnedConfigurationSelection],
+        path: &str,
+        refused_path: &Path,
+    ) -> io::Result<PinnedConfigurationPresence> {
+        if let Some(cached) = configuration.presence_cache.get(key) {
+            if matches!(*cached, PinnedConfigurationPresence::Unavailable(_)) {
+                return Err(pinned_refusal(refused_path));
+            }
+            return Ok(*cached);
+        }
+        let state = selected_configuration_presence_state(registrations, path, refused_path)?;
+        if matches!(state, PinnedConfigurationPresence::Unavailable(_)) {
+            configuration.presence_cache.insert(key.clone(), state);
+            return Err(pinned_refusal(refused_path));
+        }
+        Ok(state)
+    }
+
     fn configuration_presence(&self, file: &ProjectFile) -> io::Result<Option<bool>> {
+        match self.configuration_presence_checked(file)? {
+            ConfigurationPresenceOutcome::Present => Ok(Some(true)),
+            ConfigurationPresenceOutcome::Absent => Ok(Some(false)),
+            ConfigurationPresenceOutcome::Unregistered => Ok(None),
+            ConfigurationPresenceOutcome::UncertainAlias => Err(io::Error::other(
+                "configuration path equivalence is uncertain",
+            )),
+        }
+    }
+
+    fn configuration_presence_checked(
+        &self,
+        file: &ProjectFile,
+    ) -> io::Result<ConfigurationPresenceOutcome> {
+        Ok(match self.configuration_presence_checked_state(file)? {
+            None => ConfigurationPresenceOutcome::UncertainAlias,
+            Some(PinnedConfigurationPresence::Present) => ConfigurationPresenceOutcome::Present,
+            Some(PinnedConfigurationPresence::Absent) => ConfigurationPresenceOutcome::Absent,
+            Some(PinnedConfigurationPresence::Unselected) => {
+                ConfigurationPresenceOutcome::Unregistered
+            }
+            Some(PinnedConfigurationPresence::Unavailable(_)) => {
+                return Err(pinned_refusal(file.rel_path()));
+            }
+        })
+    }
+
+    /// The selected state of `file`'s configuration coordinate. `None` means
+    /// a negative answer cannot be told from a differently spelled path.
+    /// An unavailable path is cached on first sight, for every reader.
+    fn configuration_presence_checked_state(
+        &self,
+        file: &ProjectFile,
+    ) -> io::Result<Option<PinnedConfigurationPresence>> {
         #[cfg(test)]
         CONFIGURATION_PRESENCE_CALLS.with(|count| count.set(count.get() + 1));
         #[cfg(test)]
@@ -893,12 +1645,12 @@ impl PinnedSourceView {
             return Err(io::Error::other("injected configuration store failure"));
         }
         let Some(configuration) = &self.configuration else {
-            return Ok(None);
+            return Ok(Some(PinnedConfigurationPresence::Unselected));
         };
-        if has_literal_unix_backslash(file.rel_path()) {
-            return Err(pinned_refusal(file.rel_path()));
+        if file.rel_path().as_os_str().is_empty() {
+            return Ok(Some(PinnedConfigurationPresence::Unselected));
         }
-        let path = crate::path_utils::workspace_relative_slash_path(file.rel_path());
+        let path = super::workspace::exact_configuration_key(file.rel_path())?;
         let registrations = Arc::clone(
             &*self
                 .paths
@@ -907,15 +1659,72 @@ impl PinnedSourceView {
                 .expect("pinned index poisoned"),
         );
         let key = (registrations.len(), file.rel_path().to_owned());
-        if let Some(cached) = configuration.presence_cache.get(&key) {
-            return Ok(*cached);
+        let state = if let Some(cached) = configuration.presence_cache.get(&key) {
+            *cached
+        } else {
+            let state = selected_configuration_presence_state(
+                registrations.as_slice(),
+                &path,
+                file.rel_path(),
+            )?;
+            if matches!(state, PinnedConfigurationPresence::Unavailable(_)) {
+                configuration.presence_cache.insert(key, state);
+                return Ok(Some(state));
+            }
+            if state == PinnedConfigurationPresence::Absent
+                && self.configuration_negative_path_may_alias(file.rel_path())
+            {
+                return Ok(None);
+            }
+            if matches!(
+                state,
+                PinnedConfigurationPresence::Present | PinnedConfigurationPresence::Absent
+            ) && self.has_legacy_backslash_alias(file)
+            {
+                return Err(pinned_refusal(file.rel_path()));
+            }
+            *configuration.presence_cache.insert(key, state)
+        };
+        if state == PinnedConfigurationPresence::Absent
+            && self.configuration_negative_path_may_alias(file.rel_path())
+        {
+            return Ok(None);
         }
-        let presence =
-            selected_configuration_presence(registrations.as_slice(), &path, file.rel_path())?;
-        if presence.is_some() && self.has_legacy_backslash_alias(file) {
-            return Err(pinned_refusal(file.rel_path()));
+        Ok(Some(state))
+    }
+
+    /// The selected status of a configuration coordinate, from the same cached
+    /// answer every pinned reader uses. It never stats disk and records no
+    /// project read.
+    fn selected_configuration_coordinate_status(
+        &self,
+        rel_path: &Path,
+    ) -> io::Result<Option<brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus>>
+    {
+        use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+        if self.configuration.is_none() || rel_path.as_os_str().is_empty() {
+            return Ok(None);
         }
-        Ok(*configuration.presence_cache.insert(key, presence))
+        // Validate before building the file: an absolute path would panic
+        // there, and `x/../pom.xml` would normalize to `pom.xml`.
+        let exact = super::workspace::exact_configuration_key(rel_path)?;
+        let file = ProjectFile::new(self.root.clone(), &exact);
+        Ok(match self.configuration_presence_checked_state(&file)? {
+            Some(PinnedConfigurationPresence::Present) => Some(Status::Held),
+            Some(PinnedConfigurationPresence::Absent) => Some(Status::Absent),
+            Some(PinnedConfigurationPresence::Unavailable(cause)) => {
+                if self.has_legacy_backslash_alias(&file) {
+                    return Err(pinned_refusal(rel_path));
+                }
+                Some(Status::Unavailable(cause))
+            }
+            Some(PinnedConfigurationPresence::Unselected) => None,
+            None => {
+                return Err(io::Error::other(
+                    "configuration path equivalence is uncertain",
+                ));
+            }
+        })
     }
 
     fn configuration_bytes(&self, file: &ProjectFile) -> io::Result<Option<Vec<u8>>> {
@@ -938,10 +1747,10 @@ impl PinnedSourceView {
         let Some(configuration) = &self.configuration else {
             return Ok(ConfigurationAnswer::Absent);
         };
-        if has_literal_unix_backslash(file.rel_path()) {
-            return Err(pinned_refusal(file.rel_path()));
+        if file.rel_path().as_os_str().is_empty() {
+            return Ok(ConfigurationAnswer::Absent);
         }
-        let path = crate::path_utils::workspace_relative_slash_path(file.rel_path());
+        let path = super::workspace::exact_configuration_key(file.rel_path())?;
         let registrations = Arc::clone(
             &*self
                 .paths
@@ -959,15 +1768,30 @@ impl PinnedSourceView {
                 None => ConfigurationAnswer::Absent,
             });
         }
-        let presence =
-            selected_configuration_presence(registrations.as_slice(), &path, file.rel_path())?;
+        // An unavailable path answers from the presence cache without another
+        // store read: neither bytes nor absence may be reported for it.
+        let state = Self::configuration_presence_state(
+            configuration,
+            &key,
+            registrations.as_slice(),
+            &path,
+            file.rel_path(),
+        )?;
+        let presence = state.into_option(file.rel_path())?;
         if presence.is_some() && self.has_legacy_backslash_alias(file) {
             return Err(pinned_refusal(file.rel_path()));
         }
         match presence {
-            Some(false) => return Err(io::ErrorKind::NotFound.into()),
+            Some(false) => {
+                if self.configuration_negative_path_may_alias(file.rel_path()) {
+                    return Err(io::Error::other(
+                        "configuration path equivalence is uncertain",
+                    ));
+                }
+                return Err(io::ErrorKind::NotFound.into());
+            }
             None => {
-                configuration.presence_cache.insert(key.clone(), presence);
+                configuration.presence_cache.insert(key.clone(), state);
                 configuration.cache.insert(key, None);
                 return Ok(ConfigurationAnswer::Absent);
             }
@@ -983,7 +1807,7 @@ impl PinnedSourceView {
         if max.is_some_and(|max| bytes.len() > max) {
             return Ok(ConfigurationAnswer::OverBound);
         }
-        configuration.presence_cache.insert(key.clone(), presence);
+        configuration.presence_cache.insert(key.clone(), state);
         Ok(match &*configuration.cache.insert(key, Some(bytes)) {
             Some(bytes) if max.is_some_and(|max| bytes.len() > max) => {
                 ConfigurationAnswer::OverBound
@@ -1021,13 +1845,7 @@ impl PinnedSourceView {
             return Err(self.unavailable_bytes(file));
         }
         drop(source_claims);
-        let literal_backslash = has_literal_unix_backslash(file.rel_path());
-        let legacy_alias = !literal_backslash && self.has_legacy_backslash_alias(file);
-        let path = if literal_backslash || legacy_alias {
-            crate::path_utils::rel_path_string(file)
-        } else {
-            crate::path_utils::workspace_relative_slash_path(file.rel_path())
-        };
+        self.paths.read_live_unindexed.store(true, Release);
         let configurations = Arc::clone(
             &self
                 .paths
@@ -1035,17 +1853,37 @@ impl PinnedSourceView {
                 .lock()
                 .expect("pinned index poisoned"),
         );
-        if (literal_backslash || legacy_alias)
-            && selected_configuration_presence(configurations.as_slice(), &path, file.rel_path())?
+        if !configurations.is_empty() {
+            let literal_backslash = has_literal_unix_backslash(file.rel_path());
+            let legacy_alias = !literal_backslash && self.has_legacy_backslash_alias(file);
+            if literal_backslash || legacy_alias {
+                let path = crate::path_utils::rel_path_string(file);
+                if selected_configuration_presence(
+                    configurations.as_slice(),
+                    &path,
+                    file.rel_path(),
+                )?
                 .is_some()
-        {
-            return Err(self.unavailable_bytes(file));
-        }
-        if selected_configuration_lengths(configurations.as_slice(), &path)?
-            .1
-            .is_some()
-        {
-            return Err(self.unavailable_bytes(file));
+                    || selected_configuration_lengths(configurations.as_slice(), &path)?
+                        .1
+                        .is_some()
+                {
+                    return Err(self.unavailable_bytes(file));
+                }
+                if literal_backslash {
+                    return Err(brokk_bifrost_core::contained_read::refuse_non_exact_path(
+                        file.rel_path(),
+                    ));
+                }
+            } else {
+                let path = super::workspace::exact_configuration_key(file.rel_path())?;
+                if selected_configuration_lengths(configurations.as_slice(), &path)?
+                    .1
+                    .is_some()
+                {
+                    return Err(self.unavailable_bytes(file));
+                }
+            }
         }
         Ok(project)
     }
@@ -1210,20 +2048,33 @@ impl PinnedSourceView {
         })
     }
 
-    /// The pinned source's byte length, or the live file's length, proved
-    /// without reading the body.
+    /// A pinned source length from captured facts or verified source, or an
+    /// unindexed live file's length.
     fn source_len(&self, file: &ProjectFile) -> io::Result<Option<u64>> {
-        if let Some(oid) = self.oid_for(file) {
-            if let Some(record) = self.retained(file, oid) {
-                return Ok(Some(record.byte_len as u64));
+        if self.oid_for(file).is_some() {
+            if let Some(size) = pinned_sources_size(self.source_pairs(), file).or_else(|| {
+                if pinned_sources_oid(self.source_pairs(), file).is_some() {
+                    return None;
+                }
+                let sources = self.paths.registered_sources();
+                pinned_sources_size(
+                    sources
+                        .iter()
+                        .map(|(snapshot, pinned)| (&**snapshot, &**pinned)),
+                    file,
+                )
+            }) {
+                return Ok(Some(size));
             }
-            return read_pinned_blob_len(&self.root, file, oid);
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "pinned source size is unknown",
+            ));
         }
-        if let Some(configuration) = &self.configuration {
-            if has_literal_unix_backslash(file.rel_path()) {
-                return Err(pinned_refusal(file.rel_path()));
-            }
-            let path = crate::path_utils::workspace_relative_slash_path(file.rel_path());
+        if let Some(configuration) = &self.configuration
+            && !file.rel_path().as_os_str().is_empty()
+        {
+            let path = super::workspace::exact_configuration_key(file.rel_path())?;
             let registrations = Arc::clone(
                 &*self
                     .paths
@@ -1237,13 +2088,26 @@ impl PinnedSourceView {
             {
                 return Ok(Some(bytes.len() as u64));
             }
-            let presence =
-                selected_configuration_presence(registrations.as_slice(), &path, file.rel_path())?;
+            let presence = Self::configuration_presence_state(
+                configuration,
+                &key,
+                registrations.as_slice(),
+                &path,
+                file.rel_path(),
+            )?
+            .into_option(file.rel_path())?;
             if presence.is_some() && self.has_legacy_backslash_alias(file) {
                 return Err(pinned_refusal(file.rel_path()));
             }
             match presence {
-                Some(false) => return Err(io::ErrorKind::NotFound.into()),
+                Some(false) => {
+                    if self.configuration_negative_path_may_alias(file.rel_path()) {
+                        return Err(io::Error::other(
+                            "configuration path equivalence is uncertain",
+                        ));
+                    }
+                    return Err(io::ErrorKind::NotFound.into());
+                }
                 Some(true) => {
                     let (count, length, equal_lengths) =
                         selected_configuration_lengths(registrations.as_slice(), &path)?;
@@ -1291,8 +2155,16 @@ impl PinnedSourceView {
                 ),
             };
         };
-        if let Some(record) = self.retained(file, oid) {
-            return Ok(record.snapshot.clone());
+        match self.resolved(file, oid, None)? {
+            PinnedResolve::Loaded(record) => return Ok(record.snapshot.clone()),
+            PinnedResolve::Binary(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    BinarySourceRejection,
+                ));
+            }
+            PinnedResolve::Unavailable => {}
+            PinnedResolve::Exceeded => unreachable!("unbounded read cannot exceed a limit"),
         }
         let bytes = read_pinned_blob(&self.root, file, oid)?;
         ProjectSourceSnapshot::disk_bytes(bytes)
@@ -1317,8 +2189,16 @@ impl PinnedSourceView {
                 }
             };
         };
-        if let Some(record) = self.retained(file, oid) {
-            return Ok((record.byte_len <= max_bytes).then(|| record.snapshot.clone()));
+        match self.resolved(file, oid, Some(max_bytes))? {
+            PinnedResolve::Loaded(record) => return Ok(Some(record.snapshot.clone())),
+            PinnedResolve::Binary(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    BinarySourceRejection,
+                ));
+            }
+            PinnedResolve::Exceeded => return Ok(None),
+            PinnedResolve::Unavailable => {}
         }
         let Some(bytes) = read_pinned_blob_limited(&self.root, file, oid, max_bytes)? else {
             return Ok(None);
@@ -1337,14 +2217,45 @@ impl PinnedSourceView {
                 Ok,
             );
         };
-        if let Some(record) = self.retained(file, oid) {
-            return Ok(record.bytes.to_vec());
+        // Copy a cached record once and hand over owned buffers unchanged.
+        match self.resolved(file, oid, None)? {
+            PinnedResolve::Loaded(record) => Ok(record.bytes().to_vec()),
+            PinnedResolve::Binary(raw) => Ok(raw.into_bytes()),
+            PinnedResolve::Unavailable => read_pinned_blob(&self.root, file, oid),
+            PinnedResolve::Exceeded => unreachable!("unbounded read cannot exceed a limit"),
         }
-        read_pinned_blob(&self.root, file, oid)
     }
 
     fn file_snapshot(&self, file: &ProjectFile) -> io::Result<ProjectFileSnapshot> {
+        if let Some(oid) = self.oid_for(file) {
+            return Ok(self
+                .pinned_raw(file, oid, None)?
+                .expect("unbounded read cannot exceed a limit"));
+        }
         Ok(ProjectFileSnapshot::disk(self.bytes(file)?))
+    }
+
+    fn pinned_raw(
+        &self,
+        file: &ProjectFile,
+        oid: Oid,
+        limit: Option<usize>,
+    ) -> io::Result<Option<ProjectFileSnapshot>> {
+        match self.resolved(file, oid, limit)? {
+            PinnedResolve::Loaded(record) => Ok(Some(record.file_snapshot())),
+            PinnedResolve::Binary(raw) => {
+                assert!(limit.is_none_or(|limit| raw.bytes().len() <= limit));
+                Ok(Some(raw))
+            }
+            PinnedResolve::Exceeded => Ok(None),
+            PinnedResolve::Unavailable => match limit {
+                Some(limit) => Ok(read_pinned_blob_limited(&self.root, file, oid, limit)?
+                    .map(ProjectFileSnapshot::disk)),
+                None => Ok(Some(ProjectFileSnapshot::disk(read_pinned_blob(
+                    &self.root, file, oid,
+                )?))),
+            },
+        }
     }
 
     /// The pinned raw bytes only when they fit `max_bytes`, refused before
@@ -1364,12 +2275,7 @@ impl PinnedSourceView {
                     .map(ProjectFileSnapshot::disk)),
             };
         };
-        if let Some(record) = self.retained(file, oid) {
-            return Ok((record.byte_len <= max_bytes)
-                .then(|| ProjectFileSnapshot::disk(record.bytes.to_vec())));
-        }
-        Ok(read_pinned_blob_limited(&self.root, file, oid, max_bytes)?
-            .map(ProjectFileSnapshot::disk))
+        self.pinned_raw(file, oid, Some(max_bytes))
     }
 }
 
@@ -1381,11 +2287,16 @@ fn read_pinned_blob(root: &Path, file: &ProjectFile, oid: Oid) -> io::Result<Vec
     // absent, and `NotFound` would record a path-absence dependency for a file
     // that is present.
     let unavailable = || {
-        io::Error::other(format!(
-            "pinned view {:?} cannot read the blob for {} at {oid}",
-            root,
-            file.rel_path().display()
-        ))
+        io::Error::other(
+            brokk_bifrost_core::analyzer::project_reads::PinnedBytesUnavailable::new(
+                format!(
+                    "pinned view {:?} cannot read the blob for {} at {oid}",
+                    root,
+                    file.rel_path().display()
+                ),
+                WorkspacePathKind::File,
+            ),
+        )
     };
     let repo = crate::gitblob::discover(root).ok_or_else(unavailable)?;
     crate::gitblob::read_blob(&repo, &oid.to_string()).map_err(|_| unavailable())
@@ -1499,23 +2410,6 @@ fn live_memo_error_charge(file: &ProjectFile, error: &PinnedLiveError) -> usize 
         .saturating_add(512)
 }
 
-fn read_pinned_blob_len(root: &Path, file: &ProjectFile, oid: Oid) -> io::Result<Option<u64>> {
-    let unavailable = || {
-        io::Error::other(format!(
-            "pinned view {:?} cannot size the blob for {} at {oid}",
-            root,
-            file.rel_path().display()
-        ))
-    };
-    let repo = crate::gitblob::discover(root).ok_or_else(unavailable)?;
-    let odb = repo.odb().map_err(|_| unavailable())?;
-    let (size, kind) = odb.read_header(oid).map_err(|_| unavailable())?;
-    if kind != git2::ObjectType::Blob {
-        return Err(unavailable());
-    }
-    Ok(Some(size as u64))
-}
-
 fn read_pinned_blob_limited(
     root: &Path,
     file: &ProjectFile,
@@ -1523,11 +2417,16 @@ fn read_pinned_blob_limited(
     max_bytes: usize,
 ) -> io::Result<Option<Vec<u8>>> {
     let unavailable = || {
-        io::Error::other(format!(
-            "pinned view {:?} cannot read the blob for {} at {oid}",
-            root,
-            file.rel_path().display()
-        ))
+        io::Error::other(
+            brokk_bifrost_core::analyzer::project_reads::PinnedBytesUnavailable::new(
+                format!(
+                    "pinned view {:?} cannot read the blob for {} at {oid}",
+                    root,
+                    file.rel_path().display()
+                ),
+                WorkspacePathKind::File,
+            ),
+        )
     };
     let repo = crate::gitblob::discover(root).ok_or_else(unavailable)?;
     let odb = repo.odb().map_err(|_| unavailable())?;
@@ -1712,6 +2611,13 @@ impl ProjectReadFacade<'_> {
     }
 }
 impl Project for ProjectReadFacade<'_> {
+    fn parent_lookup_policy(&self) -> brokk_bifrost_core::contained_read::ParentLookupPolicy {
+        self.pinned.as_ref().map_or_else(
+            || self.delegate.parent_lookup_policy(),
+            |pinned| pinned.parent_lookup_policy,
+        )
+    }
+
     fn listing_covered_prefixes(&self) -> Option<Arc<[PathBuf]>> {
         if self.listing.is_some() {
             self.listing_covered_prefixes.clone()
@@ -1796,6 +2702,35 @@ impl Project for ProjectReadFacade<'_> {
 
     fn selected_configuration_bytes(&self, path: &Path) -> io::Result<Option<Vec<u8>>> {
         self.delegate.selected_configuration_bytes(path)
+    }
+
+    fn selected_configuration_bytes_with_conn(
+        &self,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
+        path: &Path,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.delegate
+            .selected_configuration_bytes_with_conn(conn, path)
+    }
+
+    fn selected_configuration_unavailable_kind_with_conn(
+        &self,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
+        path: &Path,
+    ) -> io::Result<Option<brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind>> {
+        self.delegate
+            .selected_configuration_unavailable_kind_with_conn(conn, path)
+    }
+
+    fn selected_configuration_coordinate_status(
+        &self,
+        path: &Path,
+    ) -> io::Result<Option<brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus>>
+    {
+        if let Some(pinned) = &self.pinned {
+            return pinned.selected_configuration_coordinate_status(path);
+        }
+        self.delegate.selected_configuration_coordinate_status(path)
     }
 
     fn source_path_refusal(
@@ -1930,7 +2865,10 @@ impl Project for ProjectReadFacade<'_> {
         self.delegate.file_listing_stamp()
     }
 
-    fn directory_entries(&self, parent: &Path) -> std::io::Result<BTreeSet<ProjectFile>> {
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> std::io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
         if let Some(pinned) = &self.pinned {
             let _project_read = self
                 .project_read_slot()
@@ -2496,6 +3434,13 @@ impl Project for ProjectReadFacade<'_> {
     }
     fn open_disk_file(&self, file: &ProjectFile) -> io::Result<std::fs::File> {
         if self.pinned.is_some() {
+            #[cfg(test)]
+            if let Some(pinned) = &self.pinned {
+                pinned
+                    .paths
+                    .disk_open_attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             return Err(pinned_refusal(&file.abs_path()));
         }
         self.delegate.open_disk_file(file)
@@ -2506,10 +3451,39 @@ impl Project for ProjectReadFacade<'_> {
                 self.as_project(),
                 file,
                 || pinned.bytes(file),
-                |bytes| git2::Oid::hash_object(git2::ObjectType::Blob, bytes).ok(),
+                |bytes| {
+                    pinned
+                        .oid_for(file)
+                        .or_else(|| git2::Oid::hash_object(git2::ObjectType::Blob, bytes).ok())
+                },
             );
         }
         self.delegate.read_disk_bytes(file)
+    }
+    fn read_disk_bytes_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if let Some(pinned) = &self.pinned {
+            return self.project_reads.source(
+                self.as_project(),
+                file,
+                || {
+                    Ok(pinned
+                        .file_snapshot_limited(file, max_bytes)?
+                        .map(ProjectFileSnapshot::into_bytes))
+                },
+                |bytes| {
+                    bytes.as_ref().and_then(|bytes| {
+                        pinned
+                            .oid_for(file)
+                            .or_else(|| git2::Oid::hash_object(git2::ObjectType::Blob, bytes).ok())
+                    })
+                },
+            );
+        }
+        self.delegate.read_disk_bytes_limited(file, max_bytes)
     }
     fn read_source(&self, file: &ProjectFile) -> io::Result<String> {
         if let Some(pinned) = &self.pinned {
@@ -2646,6 +3620,59 @@ mod tests {
         FilesystemProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
     };
 
+    #[test]
+    fn pinned_root_case_alias_uses_captured_parent_policy() {
+        use brokk_bifrost_core::contained_read::ParentLookupPolicy;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), "a/A.java");
+        let listing =
+            SharedWorkspaceFileListing::new(Arc::new(BTreeSet::from([file])), Arc::new(Vec::new()));
+        let budget = RetentionBudget::for_tests();
+        let paths = PinnedPathIndex::new(&root, &Ok(listing), &budget);
+        let project = FilesystemProject::new(&root).unwrap();
+        let mut view = PinnedSourceView::new(
+            &root,
+            paths,
+            Vec::new(),
+            None,
+            None,
+            project.analyzer_owned_paths(),
+        );
+        assert_eq!(view.kind(Path::new("A")), WorkspacePathKind::Indeterminate);
+        view.parent_lookup_policy = ParentLookupPolicy::ExactSensitive;
+        assert_eq!(view.kind(Path::new("A")), WorkspacePathKind::Absent);
+        // The root policy says nothing about a nested parent.
+        assert_eq!(
+            view.kind(Path::new("a/a.java")),
+            WorkspacePathKind::Indeterminate
+        );
+        let short = SharedWorkspaceFileListing::new(
+            Arc::new(BTreeSet::from([ProjectFile::new(
+                root.clone(),
+                "FOO~1/x.java",
+            )])),
+            Arc::new(Vec::new()),
+        );
+        view.paths = PinnedPathIndex::new(&root, &Ok(short), &budget);
+        assert_eq!(
+            view.kind(Path::new("foo~1")),
+            WorkspacePathKind::Indeterminate
+        );
+        let omitted = SharedWorkspaceFileListing::new(
+            Arc::new(BTreeSet::new()),
+            Arc::new(vec![WorkspaceFileOmission {
+                path: PathBuf::from("A/hidden"),
+                reason: WorkspaceFileOmissionReason::WalkError,
+                link_target: None,
+                bounded: None,
+                directory_entries: None,
+            }]),
+        );
+        view.paths = PinnedPathIndex::new(&root, &Ok(omitted), &budget);
+        assert_eq!(view.kind(Path::new("A")), WorkspacePathKind::Indeterminate);
+    }
+
     /// A generation that captured no ignore decisions must ask the project,
     /// never answer "unignored" for a listing that keeps ignored paths.
     #[test]
@@ -2725,13 +3752,14 @@ mod tests {
         let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
         let file_a = ProjectFile::new(root.clone(), "a.rb");
         let file_b = ProjectFile::new(root.clone(), "b.rb");
+        let file_c = ProjectFile::new(root.clone(), "c.rb");
         let source_a = "def a_only\n  1\nend\n";
         let source_b = "def b_only\n  2\nend\n";
         std::fs::write(root.join("a.rb"), source_a).unwrap();
         std::fs::write(root.join("b.rb"), source_b).unwrap();
 
         let budget = RetentionBudget::for_tests();
-        let sources = [(file_a.clone(), source_a), (file_b.clone(), source_b)]
+        let mut sources = [(file_a.clone(), source_a), (file_b.clone(), source_b)]
             .into_iter()
             .map(|(file, source)| {
                 let snapshot = ProjectSourceSnapshot::disk(source);
@@ -2747,9 +3775,33 @@ mod tests {
                 (map.snapshot(), pinned)
             })
             .collect::<Vec<_>>();
+        // The third delegate holds only an identity, while another delegate
+        // captured identical overlay content before the disk file vanished.
+        let map = LivePathMap::trust_filesystem_generation();
+        map.replace_all([LivePathEntry::filesystem_hashed(
+            file_c.clone(),
+            ProjectSourceSnapshot::disk(source_a).oid(),
+        )]);
+        sources.push((map.snapshot(), Arc::new(PinnedSourceBytes::empty())));
         let listing: SharedWorkspaceFileListing = SharedWorkspaceFileListing::new(
-            Arc::new(BTreeSet::from([file_a.clone(), file_b.clone()])),
+            Arc::new(BTreeSet::from([
+                file_a.clone(),
+                file_b.clone(),
+                file_c.clone(),
+            ])),
             Arc::new(Vec::new()),
+        );
+        let index = PinnedPathIndex::new(&root, &Ok(listing.clone()), &budget);
+        index.register_sources(&sources);
+        let registered = index.registered_sources();
+        assert_eq!(
+            pinned_sources_size(
+                registered
+                    .iter()
+                    .map(|(snapshot, pinned)| (&**snapshot, &**pinned)),
+                &file_c,
+            ),
+            Some(source_a.len() as u64)
         );
         let view =
             with_pinned_sources(project, Ok(listing), sources, &RetentionBudget::for_tests());
@@ -2768,6 +3820,15 @@ mod tests {
             view.read_source_snapshot(&file_b).unwrap().source(),
             source_b,
             "the second delegate's file is pinned by the one composite view"
+        );
+        assert_eq!(
+            view.source_len(&file_c).unwrap(),
+            Some(source_a.len() as u64)
+        );
+        assert_eq!(
+            view.read_source(&file_c).unwrap(),
+            source_a,
+            "a sibling capture supplies the selected OID"
         );
         assert_eq!(view.read_source(&file_b).unwrap(), source_b);
         assert_eq!(view.read_source(&file_a).unwrap(), source_a);
@@ -2892,7 +3953,9 @@ mod tests {
         let index = PinnedPathIndex::new(&root, &listing, &budget);
         let expected = allocation_size(
             std::mem::size_of::<PinnedPathIndex>() + 2 * std::mem::size_of::<usize>(),
-        ) + index.paths.as_ref().unwrap().retained_bytes();
+        ) + index.paths.as_ref().unwrap().retained_bytes()
+            + index.paths.as_ref().unwrap()._files_charge.bytes() as usize
+            + index.paths.as_ref().unwrap()._omissions_charge.bytes() as usize;
         assert!(budget.accounted_bytes() - before >= expected as u64);
         let owned_paths = Arc::new(
             brokk_bifrost_core::analyzer::project::AnalyzerOwnedPaths::lexical_namespace(&root),
@@ -2936,12 +3999,10 @@ mod tests {
             let oid = git2::Oid::hash_object(git2::ObjectType::Blob, bytes).unwrap();
             let map = LivePathMap::trust_filesystem_generation();
             map.replace_all([LivePathEntry::filesystem_hashed(file.clone(), oid)]);
-            let mut known_sizes = crate::hash::HashMap::default();
-            known_sizes.insert(oid, bytes.len());
-            let pinned = Arc::new(PinnedSourceBytes::charged_with_known_blob_sizes(
+            let source = ProjectSourceSnapshot::disk_bytes(bytes.to_vec()).unwrap();
+            let pinned = Arc::new(PinnedSourceBytes::charged(
                 &budget,
-                Vec::new(),
-                known_sizes,
+                [(file.clone(), source, None)],
             ));
             (map.snapshot(), pinned)
         };
@@ -2954,12 +4015,109 @@ mod tests {
         let index = PinnedPathIndex::new(&root, &listing, &budget);
         index.register_sources(&[rust_source, python_source]);
 
-        let sibling_size = index.registered_source_size_reader();
+        let registered = index.registered_sources();
+        let sibling_size = |file| {
+            pinned_sources_size(
+                registered
+                    .iter()
+                    .map(|(snapshot, pinned)| (&**snapshot, &**pinned)),
+                file,
+            )
+        };
         let rust_size = sibling_size(&rust_file).unwrap();
         let python_size = sibling_size(&python_file).unwrap();
         assert_eq!(rust_size, 11);
         assert_eq!(python_size, 17);
         assert_eq!(rust_size + python_size, 28);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: pinned listing equivalence must be evictable and match direct inspection"
+    )]
+    fn pinned_listing_equivalence_is_lazy_evictable_and_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut files: BTreeSet<ProjectFile> = ["src/Foo.rs", "short/LONGFI~1.TS", "other/file.rs"]
+            .into_iter()
+            .map(|path| ProjectFile::new(root.clone(), path))
+            .collect();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            files.insert(ProjectFile::new(
+                root.clone(),
+                PathBuf::from("opaque").join(std::ffi::OsString::from_vec(vec![255])),
+            ));
+        }
+        let listing = Ok(SharedWorkspaceFileListing::new(
+            Arc::new(files),
+            Arc::new(vec![WorkspaceFileOmission {
+                path: PathBuf::from("omitted/Foo.rs"),
+                reason: WorkspaceFileOmissionReason::WalkError,
+                link_target: None,
+                bounded: None,
+                directory_entries: None,
+            }]),
+        ));
+        let cases = [
+            "src/Foo.rs",
+            "src/foo.rs",
+            "short/other.ts",
+            "opaque/missing.rs",
+            "OMITTED/foo.rs",
+            "other/missing.rs",
+        ];
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let index = PinnedPathIndex::new(&root, &listing, &budget);
+        let frozen = index.paths.as_ref().unwrap();
+        let baseline = budget.accounted_bytes();
+        assert!(baseline > 0);
+        assert_eq!(
+            frozen.kind(Path::new("src/Foo.rs")),
+            WorkspacePathKind::File
+        );
+        assert_eq!(budget.accounted_bytes(), baseline);
+        let retained: Vec<_> = cases
+            .iter()
+            .map(|path| frozen.kind(Path::new(path)))
+            .collect();
+        assert_eq!(retained[0], WorkspacePathKind::File);
+        assert_eq!(retained[1], WorkspacePathKind::Indeterminate);
+        assert_eq!(retained[2], WorkspacePathKind::Indeterminate);
+        #[cfg(unix)]
+        assert_eq!(retained[3], WorkspacePathKind::Indeterminate);
+        assert_eq!(retained[4], WorkspacePathKind::Indeterminate);
+        assert_eq!(retained[5], WorkspacePathKind::Absent);
+        assert!(budget.accounted_bytes() > baseline);
+        let pressure =
+            AllocationCharge::acquire_required(&budget, budget.capacity_bytes() as usize);
+        assert!(budget.eviction_count() > 0);
+        assert_eq!(budget.accounted_bytes(), baseline + budget.capacity_bytes());
+        let evicted: Vec<_> = cases
+            .iter()
+            .map(|path| frozen.kind(Path::new(path)))
+            .collect();
+        assert_eq!(evicted, retained);
+        drop(pressure);
+        drop(index);
+        assert_eq!(budget.accounted_bytes(), 0);
+        for capacity in [0, 64] {
+            let budget = RetentionBudget::for_test_capacity(capacity);
+            let index = PinnedPathIndex::new(&root, &listing, &budget);
+            let baseline = budget.accounted_bytes();
+            let frozen = index.paths.as_ref().unwrap();
+            assert_eq!(
+                cases
+                    .iter()
+                    .map(|path| frozen.kind(Path::new(path)))
+                    .collect::<Vec<_>>(),
+                retained
+            );
+            assert_eq!(budget.accounted_bytes(), baseline);
+            drop(index);
+            assert_eq!(budget.accounted_bytes(), 0);
+        }
     }
 
     #[test]
@@ -3452,7 +4610,10 @@ mod tests {
         }
         assert_eq!(
             view.directory_entries(Path::new("ok")).unwrap(),
-            BTreeSet::from([ProjectFile::new(root.clone(), "ok/visible.rs")]),
+            BTreeMap::from([(
+                ProjectFile::new(root.clone(), "ok/visible.rs"),
+                DirectoryEntryKind::File
+            )]),
             "an unaffected sibling directory still enumerates cleanly"
         );
     }
@@ -3635,6 +4796,679 @@ mod tests {
                     .unwrap()
                     .ptr_eq(store.selected_failure_counter())
             );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: registered configuration aliases cannot certify a missing path"
+    )]
+    fn pinned_configuration_aliases_are_not_absent() {
+        use crate::analyzer::store::{WorkspaceConfigurationInput, WorkspaceId};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store
+            .ensure_language_epoch_value("fixture", "test")
+            .unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &WorkspaceId("c".repeat(64)),
+                "fixture",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[
+                    WorkspaceConfigurationInput::new(
+                        ".CARGO/CONFIG.TOML".into(),
+                        b"x".to_vec().into_boxed_slice(),
+                    ),
+                    WorkspaceConfigurationInput::absent(".cargo/config.toml".into()),
+                    WorkspaceConfigurationInput::absent("unrelated.toml".into()),
+                ],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let second = store
+            .sync_workspace_inputs_for_workspace(
+                &WorkspaceId("d".repeat(64)),
+                "fixture",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let listing = Ok(SharedWorkspaceFileListing::new(
+            Arc::new(BTreeSet::new()),
+            Arc::new(Vec::new()),
+        ));
+        let paths = PinnedPathIndex::new(&root, &listing, &RetentionBudget::for_tests());
+        struct ResetInventoryFailure;
+        impl Drop for ResetInventoryFailure {
+            fn drop(&mut self) {
+                CONFIGURATION_INVENTORY_FAIL.with(|flag| flag.set(false));
+            }
+        }
+        let _reset_inventory_failure = ResetInventoryFailure;
+        CONFIGURATION_INVENTORY_FAIL.with(|flag| flag.set(true));
+        CONFIGURATION_INVENTORY_CALLS.with(|calls| calls.set(0));
+        let bytes_before_registration = paths.budget.accounted_bytes();
+        paths.register_configuration_paths(store.clone(), std::slice::from_ref(&snapshot));
+        paths.register_configuration_paths(store.clone(), std::slice::from_ref(&second));
+        paths.register_configuration_paths(store.clone(), &[snapshot.clone(), second.clone()]);
+        assert_eq!(paths.configuration_paths.lock().unwrap().len(), 2);
+        assert_eq!(paths.budget.accounted_bytes(), bytes_before_registration);
+        assert_eq!(CONFIGURATION_INVENTORY_CALLS.with(|calls| calls.get()), 0);
+        let loading: Vec<_> = {
+            let registrations = paths.configuration_paths.lock().unwrap();
+            registrations
+                .values()
+                .map(|registration| match registration {
+                    PinnedConfigurationPathInventory::Pending { loading, .. } => {
+                        Arc::clone(loading)
+                    }
+                    _ => panic!("configuration inventory should be pending"),
+                })
+                .collect()
+        };
+        for slot in &loading {
+            *slot.0.lock().unwrap() = true;
+        }
+        let worker_paths = Arc::clone(&paths);
+        let (sent, received) = std::sync::mpsc::channel();
+        let (finished, completion) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            sent.send(()).unwrap();
+            let answer = worker_paths.configuration_path_may_alias(Path::new("unrelated.toml"));
+            finished
+                .send((
+                    answer,
+                    CONFIGURATION_INVENTORY_CALLS.with(|calls| calls.get()),
+                ))
+                .unwrap();
+        });
+        received.recv().unwrap();
+        assert!(matches!(
+            completion.recv_timeout(std::time::Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let empty = || {
+            let exact = std::collections::HashSet::new();
+            PinnedConfigurationPaths {
+                equivalence:
+                    brokk_bifrost_core::analyzer::project::ListingComponentEquivalenceIndex::new(
+                        std::iter::empty::<&Path>(),
+                    ),
+                exact,
+                unvalidated: std::collections::HashSet::new(),
+                _charge: AllocationCharge::acquire_required(&paths.budget, 0),
+            }
+        };
+        {
+            let mut registrations = paths.configuration_paths.lock().unwrap();
+            for registration in registrations.values_mut() {
+                *registration = PinnedConfigurationPathInventory::Loaded(empty());
+            }
+        }
+        for slot in &loading {
+            *slot.0.lock().unwrap() = false;
+            slot.1.notify_all();
+        }
+        assert_eq!(
+            completion
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+            (false, 0)
+        );
+        worker.join().unwrap();
+        {
+            let mut registrations = paths.configuration_paths.lock().unwrap();
+            for registration in registrations.values_mut() {
+                *registration = PinnedConfigurationPathInventory::Pending {
+                    store: store.clone(),
+                    loading: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
+                };
+            }
+        }
+        assert_eq!(CONFIGURATION_INVENTORY_CALLS.with(|calls| calls.get()), 0);
+        let view = with_pinned_sources_and_configuration(
+            project,
+            listing,
+            Vec::new(),
+            store,
+            &paths,
+            [snapshot.clone(), snapshot.clone()],
+        );
+        assert_eq!(
+            view.observe_rel_path(Path::new("unrelated.toml")).kind,
+            WorkspacePathKind::Indeterminate
+        );
+        CONFIGURATION_INVENTORY_FAIL.with(|flag| flag.set(false));
+        assert_eq!(
+            view.observe_rel_path(Path::new("unrelated.toml")).kind,
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(paths.configurations.lock().unwrap()[0].1.len(), 1);
+        assert_eq!(CONFIGURATION_INVENTORY_CALLS.with(|calls| calls.get()), 3);
+        assert!(!paths.configuration_path_may_alias(Path::new("unrelated.toml")));
+        assert_eq!(CONFIGURATION_INVENTORY_CALLS.with(|calls| calls.get()), 3);
+        assert_eq!(
+            view.observe_rel_path(Path::new(".CARGO/CONFIG.TOML")).kind,
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(
+            view.lookup_literal(Path::new(".CARGO/CONFIG.TOML")).1,
+            WorkspacePathKind::File
+        );
+        assert_eq!(
+            view.probe_selected_path_absence(Path::new(".cargo/config.toml")),
+            SelectedPathAbsence::Unknown
+        );
+        assert_eq!(
+            view.lookup_literal(Path::new(".cargo/config.toml")).1,
+            WorkspacePathKind::Indeterminate
+        );
+        assert_eq!(
+            view.probe_selected_path_absence(Path::new("unrelated.toml")),
+            SelectedPathAbsence::Absent
+        );
+        assert_eq!(
+            view.lookup_literal(Path::new("unrelated.toml")).1,
+            WorkspacePathKind::Absent
+        );
+        let alias = ProjectFile::new(root.clone(), ".cargo/config.toml");
+        let safe = ProjectFile::new(root.clone(), "unrelated.toml");
+        for file in [&alias, &safe] {
+            let expected_not_found = file == &safe;
+            for error in [
+                view.read_disk_bytes(file).err().unwrap(),
+                view.read_source_snapshot_limited(file, 10).err().unwrap(),
+                view.source_len(file).err().unwrap(),
+            ] {
+                assert_eq!(
+                    error.kind() == io::ErrorKind::NotFound,
+                    expected_not_found,
+                    "{error:?}"
+                );
+            }
+        }
+        assert_ne!(
+            view.has_exact_directory_entry(&alias).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(!view.has_exact_directory_entry(&safe).unwrap());
+        struct ResetFailure;
+        impl Drop for ResetFailure {
+            fn drop(&mut self) {
+                CONFIGURATION_PRESENCE_FAIL.with(|flag| flag.set(false));
+            }
+        }
+        let reset = ResetFailure;
+        CONFIGURATION_PRESENCE_FAIL.with(|flag| flag.set(true));
+        assert_eq!(
+            view.probe_selected_path_absence(Path::new(".cargo/config.toml")),
+            SelectedPathAbsence::Unavailable
+        );
+        drop(reset);
+        let unvalidated_path = PathBuf::from("pending/config.toml");
+        let exact =
+            std::collections::HashSet::from([PathBuf::from("pending"), unvalidated_path.clone()]);
+        let unvalidated =
+            std::collections::HashSet::from([PathBuf::from("pending"), unvalidated_path.clone()]);
+        let equivalence =
+            brokk_bifrost_core::analyzer::project::ListingComponentEquivalenceIndex::new(
+                exact.iter().map(PathBuf::as_path),
+            );
+        paths.configuration_paths.lock().unwrap().insert(
+            snapshot,
+            PinnedConfigurationPathInventory::Loaded(PinnedConfigurationPaths {
+                equivalence,
+                exact,
+                unvalidated,
+                _charge: AllocationCharge::acquire_required(&paths.budget, 512),
+            }),
+        );
+        assert_eq!(
+            view.observe_rel_path(Path::new("pending")).kind,
+            WorkspacePathKind::Indeterminate
+        );
+        assert_eq!(
+            view.probe_selected_path_absence(Path::new("pending")),
+            SelectedPathAbsence::Unknown
+        );
+        assert_eq!(
+            view.observe_rel_path(&unvalidated_path).kind,
+            WorkspacePathKind::Indeterminate
+        );
+        assert_eq!(
+            view.probe_selected_path_absence(&unvalidated_path),
+            SelectedPathAbsence::Unknown
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: a pinned unavailable-path probe scanned every unavailable row and was never cached"
+    )]
+    fn pinned_unavailable_configuration_is_one_cached_point_probe() {
+        use crate::analyzer::store::{
+            UnavailableConfigurationCause, UnavailableConfigurationInput,
+            WorkspaceConfigurationInput, WorkspaceId,
+        };
+
+        struct OptIn;
+        impl crate::analyzer::store::StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+        }
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &OptIn,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let workspace = WorkspaceId("d".repeat(64));
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let gap = |path: &str| UnavailableConfigurationInput {
+            rel_path: path.to_owned(),
+            cause: UnavailableConfigurationCause::Refused,
+        };
+        let snapshot = store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &workspace,
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[WorkspaceConfigurationInput::new(
+                    "ok/pyproject.toml".into(),
+                    b"[project]".to_vec().into_boxed_slice(),
+                )],
+                &[
+                    gap("pkg1/pyproject.toml"),
+                    gap("pkg2/pyproject.toml"),
+                    gap("pkg3/pyproject.toml"),
+                ],
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let listing = || {
+            Ok(SharedWorkspaceFileListing::new(
+                Arc::new(BTreeSet::new()),
+                Arc::new(Vec::new()),
+            ))
+        };
+        let paths = PinnedPathIndex::new(&root, &listing(), &RetentionBudget::for_tests());
+        let view = with_pinned_sources_and_configuration(
+            Arc::clone(&project),
+            listing(),
+            Vec::new(),
+            store.clone(),
+            &paths,
+            [snapshot],
+        );
+        let file = |path: &str| ProjectFile::new(root.clone(), path);
+
+        let first = view
+            .has_exact_directory_entry(&file("pkg1/pyproject.toml"))
+            .unwrap_err();
+        assert_eq!(first.kind(), io::ErrorKind::PermissionDenied, "{first:?}");
+        view.has_exact_directory_entry(&file("pkg2/pyproject.toml"))
+            .unwrap_err();
+
+        // Remove every row. A probe that read the store again would now
+        // answer; a cached unavailable hit keeps refusing the path.
+        store.conn.execute_fixture(|conn| {
+            conn.execute("DELETE FROM workspace_unavailable_configuration_inputs", [])
+                .unwrap();
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&seen);
+        let _listener = store.conn.execute_fixture(move |conn| {
+            brokk_bifrost_core::cache_db::sql_profile::attach_listener(
+                conn,
+                Arc::new(move |event| {
+                    if let brokk_bifrost_core::cache_db::sql_profile::ListenerEvent::Statement {
+                        sql: Some(sql),
+                        ..
+                    } = event
+                    {
+                        captured.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+        });
+        for _ in 0..2 {
+            let refusals = [
+                view.has_exact_directory_entry(&file("pkg1/pyproject.toml"))
+                    .unwrap_err(),
+                view.source_len(&file("pkg1/pyproject.toml")).unwrap_err(),
+                view.read_source_snapshot_limited(&file("pkg1/pyproject.toml"), 16)
+                    .unwrap_err(),
+            ];
+            for refusal in refusals {
+                assert_eq!(
+                    refusal.kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "a cached unavailable path must refuse, never read as absent: {refusal:?}"
+                );
+            }
+        }
+        let probed = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sql| {
+                sql.contains("workspace_unavailable_configuration_inputs")
+                    || sql.contains("workspace_configuration_inputs")
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        assert!(
+            probed.is_empty(),
+            "a cached unavailable path must not query the store again: {probed:?}"
+        );
+        // A path the probe never named is unaffected by the unavailable rows.
+        assert_eq!(
+            view.source_len(&file("ok/pyproject.toml")).unwrap(),
+            Some(9)
+        );
+    }
+
+    /// A JVM store whose `pom.xml` and unlisted `.bifrost/jvm-toolchains.json`
+    /// are recorded under the given causes or bytes, and a pinned view over it.
+    mod pinned_jvm_match {
+        use super::*;
+        use crate::analyzer::store::{
+            UnavailableConfigurationCause as Cause, UnavailableConfigurationInput,
+            WorkspaceConfigurationInput, WorkspaceId,
+        };
+        use brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture;
+        use brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId;
+
+        struct OptIn;
+        impl crate::analyzer::store::StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+            fn is_configuration_input_path(&self, path: &Path) -> bool {
+                path == Path::new("pom.xml")
+            }
+        }
+
+        type Store = Arc<crate::analyzer::store::ConcreteAnalyzerStore>;
+
+        /// What one workspace records for `pom.xml`.
+        #[derive(Clone, Copy)]
+        enum Pom {
+            Unavailable(Cause),
+            Present,
+        }
+
+        fn snapshot(store: &Store, seed: &str, pom: Pom, toolchains: Cause) -> WorkspaceSnapshotId {
+            let generation = store.ensure_language_epoch_value("java", "test").unwrap();
+            let (retained, mut gaps) = match pom {
+                Pom::Present => (
+                    vec![WorkspaceConfigurationInput::new(
+                        "pom.xml".into(),
+                        b"<project/>".to_vec().into_boxed_slice(),
+                    )],
+                    Vec::new(),
+                ),
+                Pom::Unavailable(cause) => (
+                    Vec::new(),
+                    vec![UnavailableConfigurationInput {
+                        rel_path: "pom.xml".to_owned(),
+                        cause,
+                    }],
+                ),
+            };
+            gaps.push(UnavailableConfigurationInput {
+                rel_path: ".bifrost/jvm-toolchains.json".to_owned(),
+                cause: toolchains,
+            });
+            store
+                .sync_workspace_inputs_with_unavailable_configuration(
+                    &WorkspaceId(seed.repeat(64)),
+                    "java",
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &retained,
+                    &gaps,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap()
+        }
+
+        fn view(
+            store: &Store,
+            root: &Path,
+            snapshots: Vec<WorkspaceSnapshotId>,
+        ) -> Arc<dyn Project> {
+            let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root).unwrap());
+            let listing = || {
+                Ok(SharedWorkspaceFileListing::new(
+                    Arc::new(BTreeSet::from([ProjectFile::new(root, "pom.xml")])),
+                    Arc::new(Vec::new()),
+                ))
+            };
+            let paths = PinnedPathIndex::new(root, &listing(), &RetentionBudget::for_tests());
+            with_pinned_sources_and_configuration(
+                project,
+                listing(),
+                Vec::new(),
+                store.clone(),
+                &paths,
+                snapshots,
+            )
+        }
+
+        fn fixture() -> (tempfile::TempDir, PathBuf, Store) {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let store =
+                Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+            (dir, root, store)
+        }
+
+        fn matches(
+            store: &Store,
+            view: &dyn Project,
+            snapshot: &WorkspaceSnapshotId,
+        ) -> io::Result<bool> {
+            store
+                .workspace_inputs_match_project(view, snapshot, Language::Java)
+                .map_err(io::Error::other)
+        }
+
+        #[test]
+        fn a_pinned_view_matches_every_stored_unavailable_cause() {
+            let _language = demand_installer_fixture(Language::Java, &OptIn);
+            for cause in Cause::ALL {
+                let (_dir, root, store) = fixture();
+                let stored = snapshot(&store, "a", Pom::Unavailable(cause), cause);
+                let pinned = view(&store, &root, vec![stored.clone()]);
+                assert!(
+                    matches(&store, pinned.as_ref(), &stored).unwrap(),
+                    "{cause:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_pinned_view_that_disagrees_with_the_stored_row_does_not_match() {
+            let _language = demand_installer_fixture(Language::Java, &OptIn);
+            let (_dir, root, store) = fixture();
+            let oversized = snapshot(
+                &store,
+                "a",
+                Pom::Unavailable(Cause::Oversized),
+                Cause::Oversized,
+            );
+            let refused = snapshot(
+                &store,
+                "b",
+                Pom::Unavailable(Cause::Refused),
+                Cause::Oversized,
+            );
+            let present = snapshot(&store, "c", Pom::Present, Cause::Oversized);
+            let pinned = view(&store, &root, vec![oversized.clone()]);
+            assert!(!matches(&store, pinned.as_ref(), &refused).unwrap());
+            assert!(!matches(&store, pinned.as_ref(), &present).unwrap());
+            let pinned_present = view(&store, &root, vec![present]);
+            assert!(!matches(&store, pinned_present.as_ref(), &oversized).unwrap());
+        }
+
+        #[test]
+        fn sibling_snapshots_that_disagree_fail_closed_in_either_order() {
+            let _language = demand_installer_fixture(Language::Java, &OptIn);
+            let (_dir, root, store) = fixture();
+            let oversized = snapshot(
+                &store,
+                "a",
+                Pom::Unavailable(Cause::Oversized),
+                Cause::Oversized,
+            );
+            let present = snapshot(&store, "c", Pom::Present, Cause::Oversized);
+            let refused = snapshot(
+                &store,
+                "b",
+                Pom::Unavailable(Cause::Refused),
+                Cause::Oversized,
+            );
+            for (left, right) in [
+                (&oversized, &present),
+                (&present, &oversized),
+                (&oversized, &refused),
+                (&refused, &oversized),
+            ] {
+                let pinned = view(&store, &root, vec![left.clone(), right.clone()]);
+                // A conflict is an error or a mismatch, never a match.
+                assert!(
+                    !matches(&store, pinned.as_ref(), left).unwrap_or(false),
+                    "{left:?} {right:?}"
+                );
+                let status = pinned
+                    .selected_configuration_coordinate_status(Path::new("pom.xml"))
+                    .unwrap_err();
+                assert_eq!(status.kind(), io::ErrorKind::PermissionDenied, "{status:?}");
+            }
+            // A conflict on an unlisted `Indeterminate` path must fail closed
+            // rather than folding to `Indeterminate` and matching the stored row.
+            let indeterminate = snapshot(
+                &store,
+                "e",
+                Pom::Unavailable(Cause::Oversized),
+                Cause::Indeterminate,
+            );
+            let pinned_unlisted = view(&store, &root, vec![indeterminate.clone(), oversized]);
+            assert!(
+                matches(&store, pinned_unlisted.as_ref(), &indeterminate).is_err(),
+                "unlisted Indeterminate conflict must fail closed"
+            );
+        }
+
+        #[test]
+        fn coordinate_status_reports_each_state_from_one_cached_probe() {
+            use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+            let _language = demand_installer_fixture(Language::Java, &OptIn);
+            let (_dir, root, store) = fixture();
+            let generation = store.ensure_language_epoch_value("java", "test").unwrap();
+            let held = WorkspaceConfigurationInput::new(
+                "held.xml".into(),
+                b"<held/>".to_vec().into_boxed_slice(),
+            );
+            let gone = WorkspaceConfigurationInput::absent("gone.xml".to_owned());
+            let gap = UnavailableConfigurationInput {
+                rel_path: "big.xml".to_owned(),
+                cause: Cause::Oversized,
+            };
+            let selected = store
+                .sync_workspace_inputs_with_unavailable_configuration(
+                    &WorkspaceId("d".repeat(64)),
+                    "java",
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[held, gone],
+                    &[gap],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            let pinned = view(&store, &root, vec![selected]);
+            let status =
+                |path: &str| pinned.selected_configuration_coordinate_status(Path::new(path));
+            // Neither spelling may panic or normalize onto a selected path.
+            for path in ["/abs/pom.xml", "x/../pom.xml"] {
+                let refusal = status(path).unwrap_err();
+                assert_eq!(refusal.kind(), io::ErrorKind::PermissionDenied, "{path}");
+            }
+            let expected = [
+                ("held.xml", Some(Status::Held)),
+                ("gone.xml", Some(Status::Absent)),
+                ("big.xml", Some(Status::Unavailable(Cause::Oversized))),
+                ("unselected.xml", None),
+            ];
+            for (path, want) in expected {
+                assert_eq!(status(path).unwrap(), want, "{path}");
+            }
+            // Delete every row: a second answer from the store would differ.
+            store.conn.execute_fixture(|conn| {
+                conn.execute("DELETE FROM workspace_unavailable_configuration_inputs", [])
+                    .unwrap();
+                conn.execute("DELETE FROM workspace_file_versions", [])
+                    .unwrap();
+            });
+            let (answers, io) =
+                brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+                    expected.map(|(path, _)| status(path).unwrap())
+                });
+            for ((path, want), got) in expected.into_iter().zip(answers) {
+                assert_eq!(got, want, "{path}");
+            }
+            assert_eq!(io.source_reads, 0);
+            assert_eq!(io.walks, 0);
         }
     }
 
@@ -4103,6 +5937,151 @@ mod tests {
             normal_view.read_disk_bytes(&nested_file).unwrap(),
             b"legacy selected config"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22326: a non-exact configuration path was keyed by its lossy rendering and read an exact twin's bytes or answered absent"
+    )]
+    fn pinned_configuration_refuses_non_exact_paths_without_aliasing_exact_twins() {
+        use crate::analyzer::store::{WorkspaceConfigurationInput, WorkspaceId};
+        use brokk_bifrost_core::contained_read::{ContainedReadRefusal, ContainedReadRefusalCause};
+        use std::os::unix::ffi::OsStrExt;
+
+        fn assert_non_exact_refusal(error: &io::Error, path: &Path) {
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{path:?}");
+            let refusal = error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ContainedReadRefusal>())
+                .unwrap_or_else(|| panic!("{path:?} is not a contained-read refusal: {error:?}"));
+            assert!(
+                matches!(
+                    refusal.cause,
+                    ContainedReadRefusalCause::NonExactWorkspacePath
+                ),
+                "{path:?}: {refusal:?}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let exact = Path::new("a/b/pyproject.toml");
+        let replacement = Path::new("a\u{FFFD}/pyproject.toml");
+        let backslash = Path::new("a\\b/pyproject.toml");
+        let invalid = PathBuf::from(std::ffi::OsStr::from_bytes(b"a\xff/pyproject.toml"));
+        for twins in [true, false] {
+            let store =
+                Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+            let generation = store
+                .ensure_language_epoch_value("fixture", "test")
+                .unwrap();
+            let held = if twins {
+                vec![
+                    WorkspaceConfigurationInput::new(
+                        "a/b/pyproject.toml".into(),
+                        b"exact twin".to_vec().into_boxed_slice(),
+                    ),
+                    WorkspaceConfigurationInput::new(
+                        "a\u{FFFD}/pyproject.toml".into(),
+                        b"replacement twin".to_vec().into_boxed_slice(),
+                    ),
+                ]
+            } else {
+                Vec::new()
+            };
+            let snapshot = store
+                .sync_workspace_inputs_for_workspace(
+                    &WorkspaceId("c".repeat(64)),
+                    "fixture",
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &held,
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            let listing = || {
+                Ok(SharedWorkspaceFileListing::new(
+                    Arc::new(BTreeSet::new()),
+                    Arc::new(Vec::new()),
+                ))
+            };
+            let paths = PinnedPathIndex::new(&root, &listing(), &RetentionBudget::for_tests());
+            let view = with_pinned_sources_and_configuration(
+                Arc::clone(&project),
+                listing(),
+                Vec::new(),
+                store,
+                &paths,
+                [snapshot],
+            );
+            for path in [backslash, invalid.as_path()] {
+                let file = ProjectFile::new(root.clone(), path);
+                assert_non_exact_refusal(&view.read_file_snapshot(&file).unwrap_err(), path);
+                assert_non_exact_refusal(
+                    &view.read_file_snapshot_limited(&file, 1024).unwrap_err(),
+                    path,
+                );
+                assert_non_exact_refusal(&view.read_source_snapshot(&file).unwrap_err(), path);
+                assert_non_exact_refusal(&view.source_len(&file).unwrap_err(), path);
+                assert_eq!(
+                    view.probe_selected_path_absence(path),
+                    SelectedPathAbsence::Unavailable,
+                    "{path:?}"
+                );
+            }
+            let expected_absence = if twins {
+                SelectedPathAbsence::Present
+            } else {
+                SelectedPathAbsence::Absent
+            };
+            let expected_kind = if twins {
+                WorkspacePathKind::File
+            } else {
+                WorkspacePathKind::Absent
+            };
+            for spelling in [
+                "a/b/pyproject.toml",
+                "a//b/pyproject.toml",
+                "a/./b/pyproject.toml",
+            ] {
+                let probe = Path::new(spelling);
+                assert_eq!(
+                    view.probe_selected_path_absence(probe),
+                    expected_absence,
+                    "twins={twins} spelling={spelling}"
+                );
+                assert_eq!(
+                    view.lookup_literal(probe).1,
+                    expected_kind,
+                    "twins={twins} spelling={spelling}"
+                );
+            }
+            assert_eq!(
+                view.probe_selected_path_absence(Path::new("")),
+                SelectedPathAbsence::Absent
+            );
+            if twins {
+                // The exact spellings still answer from their own rows.
+                let exact_file = ProjectFile::new(root.clone(), exact);
+                assert_eq!(
+                    view.read_file_snapshot(&exact_file).unwrap().bytes(),
+                    b"exact twin"
+                );
+                let replacement_file = ProjectFile::new(root.clone(), replacement);
+                assert_eq!(
+                    view.read_file_snapshot(&replacement_file).unwrap().bytes(),
+                    b"replacement twin"
+                );
+            }
+        }
     }
 
     #[test]
@@ -5084,6 +7063,44 @@ mod tests {
         assert_eq!(
             selected.listing_covered_prefixes().as_deref(),
             Some([PathBuf::from("first"), PathBuf::from("second")].as_slice())
+        );
+    }
+
+    #[test]
+    fn limited_disk_bytes_follow_the_pinned_blob_and_the_live_file() {
+        use crate::analyzer::store::liveness::{LivePathEntry, LivePathMap};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let oid = repo.blob(b"large blob").unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let blob = ProjectFile::new(root.clone(), "blob.rs");
+        let map = LivePathMap::trust_filesystem_generation();
+        map.replace_all([LivePathEntry::filesystem_hashed(blob.clone(), oid)]);
+        let listing = SharedWorkspaceFileListing::new(
+            Arc::new(BTreeSet::from([blob.clone()])),
+            Arc::new(Vec::new()),
+        );
+        let view = with_pinned_sources(
+            Arc::clone(&project),
+            Ok(listing),
+            vec![(map.snapshot(), Arc::new(PinnedSourceBytes::empty()))],
+            &RetentionBudget::for_tests(),
+        );
+        // The pinned blob answers within the limit and not above it, and the
+        // disk file, which does not exist, is never consulted.
+        assert_eq!(view.read_disk_bytes_limited(&blob, 9).unwrap(), None);
+        assert_eq!(
+            view.read_disk_bytes_limited(&blob, 10).unwrap(),
+            Some(b"large blob".to_vec())
+        );
+        // A live project honours the same limit on the disk file.
+        let live = ProjectFile::new(root.clone(), "live.rs");
+        std::fs::write(root.join("live.rs"), b"live bytes").unwrap();
+        assert_eq!(project.read_disk_bytes_limited(&live, 9).unwrap(), None);
+        assert_eq!(
+            project.read_disk_bytes_limited(&live, 10).unwrap(),
+            Some(b"live bytes".to_vec())
         );
     }
 }

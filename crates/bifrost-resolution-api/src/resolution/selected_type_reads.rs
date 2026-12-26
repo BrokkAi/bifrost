@@ -2,6 +2,7 @@
 //! resolution engine and implemented by language supports.
 
 use brokk_bifrost_core::analyzer::ProjectFile;
+use brokk_bifrost_core::analyzer::type_layers::TypeLayers;
 pub use brokk_bifrost_store_api::selection::{BinaryOperationTypeProof, SelectedTypeOwner};
 
 /// Operation-owned language typing. Languages without a provider retain an
@@ -28,7 +29,6 @@ pub trait BinaryOperationTypeProvider: Send + Sync {
         _output: crate::resolution::SemanticId,
         _left: crate::resolution::ResolutionSlotValue,
         _right: crate::resolution::ResolutionSlotValue,
-        _right_reference: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference,
         _cancellation: &brokk_bifrost_core::CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<Vec<crate::resolution::SemanticId>> {
         Ok(Vec::new())
@@ -41,7 +41,6 @@ pub trait BinaryOperationTypeProvider: Send + Sync {
         output: crate::resolution::SemanticId,
         left: crate::resolution::ResolutionSlotValue,
         right: crate::resolution::ResolutionSlotValue,
-        right_reference: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference,
         cancellation: &brokk_bifrost_core::CancellationToken,
     ) -> brokk_bifrost_store_api::error::Result<BinaryOperationTypeProof>;
 }
@@ -595,6 +594,9 @@ pub struct StandardIterationElementRequest<'a> {
     /// Whether the source identity is a constructed sequence with a known
     /// element slot.
     pub has_sequence_element: bool,
+    /// The layers around the source value, for a container's own
+    /// `IntoIterator` item. `None` when they are not proven.
+    pub source_layers: Option<TypeLayers>,
     /// The row's own element slot, so a hook can ask selection-scoped
     /// questions about it (the crate edition of its file).
     pub slot: crate::resolution::SemanticId,
@@ -627,11 +629,7 @@ impl RustCrateEdition {
 pub enum StandardIterationElement {
     /// The written type argument at `ordinal` supplies the element, behind the
     /// given number of extra pointer and reference layers.
-    Argument {
-        ordinal: u32,
-        indirection_delta: i8,
-        reference_indirection_delta: i8,
-    },
+    Argument { ordinal: u32, layers: TypeLayers },
     /// The certified standard iteration trait's `Item = Ty` binding supplies
     /// the element unchanged.
     ItemBinding,
@@ -639,8 +637,5 @@ pub enum StandardIterationElement {
     SequenceElement,
     /// `[..].into_iter()` supplies the element from the literal's own
     /// elements, behind the layers the crate edition decides.
-    SequenceLiteralIntoIter {
-        indirection_delta: i8,
-        reference_indirection_delta: i8,
-    },
+    SequenceLiteralIntoIter { layers: TypeLayers },
 }

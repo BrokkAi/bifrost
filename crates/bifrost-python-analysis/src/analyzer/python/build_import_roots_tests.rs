@@ -133,6 +133,7 @@ fn check_import_info_read_set(checked: bool) {
 
 #[test]
 fn spelling_authority_reads_scale_with_directories() {
+    use brokk_bifrost_python::source_support::PythonImportRoots;
     let mut builder = crate::inline_project::InlineTestProject::with_language(Language::Python)
         .file(
             "pyproject.toml",
@@ -147,8 +148,13 @@ fn spelling_authority_reads_scale_with_directories() {
     let analyzer = python(&workspace);
     let spellings = analyzer.module_spellings();
     let roots = BuildImportRoots::new();
-    let rows =
-        spellings.authority_rows_with(|file| roots.declared(analyzer, analyzer.project(), file));
+    let operation = OperationRoots {
+        analyzer,
+        roots: &roots,
+        prefetched: None,
+    };
+    let rows = spellings
+        .authority_rows_with_selection(|file| Some(operation.selection(analyzer.project(), file)));
     assert!(rows.iter().filter(|row| row.starts_with("module:")).count() >= 80);
     let fills = roots.fills.load(Ordering::Relaxed);
     assert_eq!(fills, 1, "all modules share one directory");
@@ -186,12 +192,8 @@ fn roots_match_uncached_and_refresh_after_configuration_edit() {
         for path in ["src/pkg/a.py", "src/pkg/b.py", "vendor/lib/pkg/c.py"] {
             let file = fixture.file(path);
             assert_eq!(
-                cached.declared(analyzer.project(), &file),
-                uncached.declared(analyzer.project(), &file)
-            );
-            assert_eq!(
-                cached.effective(analyzer.project(), &file),
-                uncached.effective(analyzer.project(), &file)
+                cached.selection(analyzer.project(), &file),
+                uncached.selection(analyzer.project(), &file)
             );
         }
         let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
@@ -211,10 +213,13 @@ fn roots_match_uncached_and_refresh_after_configuration_edit() {
         assert!(!before.is_empty());
         assert_eq!(before, after);
         assert_eq!(
-            cached
-                .declared(analyzer.project(), &fixture.file("src/pkg/a.py"))
-                .as_deref(),
-            Some(std::path::Path::new("src"))
+            cached.selection(analyzer.project(), &fixture.file("src/pkg/a.py")),
+            brokk_bifrost_python::declarations::PythonImportRootOutcome::Selected(
+                brokk_bifrost_python::declarations::PythonImportRootSelection {
+                    canonical: "src".into(),
+                    declared: Some("src".into())
+                }
+            )
         );
     }
     let config = fixture.file("pyproject.toml");
@@ -230,10 +235,13 @@ fn roots_match_uncached_and_refresh_after_configuration_edit() {
         prefetched: None,
     };
     assert_eq!(
-        cached
-            .declared(analyzer.project(), &fixture.file("src/pkg/a.py"))
-            .as_deref(),
-        Some(std::path::Path::new(""))
+        cached.selection(analyzer.project(), &fixture.file("src/pkg/a.py")),
+        brokk_bifrost_python::declarations::PythonImportRootOutcome::Selected(
+            brokk_bifrost_python::declarations::PythonImportRootSelection {
+                canonical: "".into(),
+                declared: Some("".into())
+            }
+        )
     );
 }
 
@@ -335,9 +343,11 @@ fn relative_initializers_match_fresh_after_root_edits() {
         ] {
             let file = fixture.file(path);
             let name =
-                brokk_bifrost_python::declarations::python_module_name(left.project(), &file);
+                brokk_bifrost_python::declarations::python_module_name(left.project(), &file)
+                    .unwrap();
             let fresh_name =
-                brokk_bifrost_python::declarations::python_module_name(right.project(), &file);
+                brokk_bifrost_python::declarations::python_module_name(right.project(), &file)
+                    .unwrap();
             assert_eq!(name, expected, "incremental module identity for {path}");
             assert_eq!(fresh_name, expected, "fresh module identity for {path}");
         }
@@ -384,21 +394,15 @@ fn cold_external_lookup_scans_with_operation_roots() {
     use brokk_bifrost_python::source_support::{PythonImportRoots, PythonSource};
     struct Uncached;
     impl PythonImportRoots for Uncached {
-        fn declared(
+        fn selection(
             &self,
             _: &dyn brokk_bifrost_core::analyzer::project::Project,
             _: &ProjectFile,
-        ) -> Option<std::path::PathBuf> {
-            panic!("workspace scan must not use uncached root probes")
-        }
-        fn effective(
-            &self,
-            _: &dyn brokk_bifrost_core::analyzer::project::Project,
-            _: &ProjectFile,
-        ) -> std::path::PathBuf {
+        ) -> brokk_bifrost_python::declarations::PythonImportRootOutcome {
             panic!("external module has no workspace candidate")
         }
     }
+
     let mut builder = crate::inline_project::InlineTestProject::with_language(Language::Python)
         .file(
             "pyproject.toml",
@@ -1079,4 +1083,1000 @@ fn certified_directory_link_module_lookup_is_an_index_miss() {
         .find(|g| g.path == "link_pkg/helper.py")
         .unwrap();
     assert!(gap.language_wide() && gap.is_unattributable(), "{gap:?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: sibling Python roots reuse shared ancestor observations and replay their receipts"
+)]
+fn shared_ancestor_observations_are_cached_and_replayed() {
+    use brokk_bifrost_analysis::analyzer::capture_query_reads;
+    use brokk_bifrost_core::analyzer::project::{Project, ProjectFileSnapshot};
+    use brokk_bifrost_core::analyzer::project_reads::{
+        ProjectReadSlot, ReadCapability, WorkspacePathKind,
+    };
+    use brokk_bifrost_python::declarations::PythonImportRootInputs;
+    use brokk_bifrost_python::source_support::PythonImportRoots;
+    struct CountingProject<'a> {
+        inner: &'a dyn Project,
+        project_reads: ProjectReadSlot,
+        manifest_reads: std::sync::atomic::AtomicUsize,
+        marker_probes: std::sync::atomic::AtomicUsize,
+    }
+    impl Project for CountingProject<'_> {
+        fn root(&self) -> &std::path::Path {
+            self.inner.root()
+        }
+        fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, path: &std::path::Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(path)
+        }
+        fn project_read_slot(&self) -> Option<&ProjectReadSlot> {
+            Some(&self.project_reads)
+        }
+        fn install_read_recorder(&self, capability: ReadCapability) -> bool {
+            self.inner.install_read_recorder(capability.clone());
+            self.project_reads.install(capability);
+            true
+        }
+        fn lookup_literal(
+            &self,
+            path: &std::path::Path,
+        ) -> (Option<ProjectFile>, WorkspacePathKind) {
+            if path == std::path::Path::new("pkg/__init__.py") {
+                self.marker_probes.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.lookup_literal(path)
+        }
+        fn read_file_snapshot(&self, file: &ProjectFile) -> std::io::Result<ProjectFileSnapshot> {
+            if file.rel_path() == std::path::Path::new("pyproject.toml") {
+                self.manifest_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.read_file_snapshot(file)
+        }
+    }
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("pyproject.toml", "[project]\nname='root'\n")
+        .file("pkg/__init__.py", "")
+        .file("pkg/a/one.py", "VALUE = 1\n")
+        .file("pkg/b/two.py", "VALUE = 2\n")
+        .build();
+    let ws = workspace(&fixture);
+    let analyzer = python(&ws);
+    let counting = CountingProject {
+        inner: analyzer.project(),
+        project_reads: ProjectReadSlot::default(),
+        manifest_reads: Default::default(),
+        marker_probes: Default::default(),
+    };
+    let roots = BuildImportRoots::new();
+    let inputs = RootInputs {
+        analyzer,
+        project: &counting,
+        roots: &roots,
+    };
+    let manifest = std::path::Path::new("pyproject.toml");
+    let marker = std::path::Path::new("pkg/__init__.py");
+    let (_, first) = capture_query_reads(analyzer, || {
+        assert!(matches!(
+            inputs.configuration_source_status(manifest).unwrap(),
+            brokk_bifrost_python::declarations::PythonImportRootConfigSource::Present(_)
+        ));
+        assert_eq!(
+            inputs.marker_presence(marker),
+            brokk_bifrost_python::declarations::PythonMarkerPresence::Present
+        );
+    });
+    let (_, second) = capture_query_reads(analyzer, || {
+        assert!(matches!(
+            inputs.configuration_source_status(manifest).unwrap(),
+            brokk_bifrost_python::declarations::PythonImportRootConfigSource::Present(_)
+        ));
+        assert_eq!(
+            inputs.marker_presence(marker),
+            brokk_bifrost_python::declarations::PythonMarkerPresence::Present
+        );
+    });
+    assert_eq!(first.keys(), second.keys());
+    let operation = OperationRoots {
+        analyzer,
+        roots: &roots,
+        prefetched: None,
+    };
+    for path in ["pkg/a/one.py", "pkg/b/two.py"] {
+        assert!(matches!(
+            operation.selection(&counting, &fixture.file(path)),
+            brokk_bifrost_python::declarations::PythonImportRootOutcome::Selected(_)
+        ));
+    }
+    assert_eq!(counting.manifest_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(counting.marker_probes.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: a hidden Python mount competes with indexed sibling import names"
+)]
+fn unknown_mount_competes_with_indexed_module_and_import_bindings() {
+    use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupRequest, DefinitionLookupStatus, resolve_definition_batch_with_source,
+    };
+    use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
+    use brokk_bifrost_python::imports::{
+        resolve_import_bindings_with_roots, resolve_imports_batched,
+    };
+    use brokk_bifrost_python::source_support::{
+        resolve_module_code_unit, resolve_module_code_unit_with_roots,
+    };
+
+    let source = concat!(
+        "import pkg.target\nfrom pkg.target import Widget\n",
+        "import pkg\nfrom pkg import target\nWidget()\n",
+    );
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file(
+            "a/pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere=['src']\n",
+        )
+        .file("a/src/pkg/__init__.py", "")
+        .file("a/src/pkg/target.py", "class Widget: pass\n")
+        .file("b/pyproject.toml", "[broken")
+        .file("b/src/pkg/__init__.py", "")
+        .file("b/src/pkg/target.py", "class Widget: pass\n")
+        .file("client.py", source)
+        .file("a/src/client.py", source)
+        .file("b/src/client.py", source)
+        .build();
+    let workspace = fixture
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    crate::prepare_python_workspace_for_test(&workspace);
+    let analyzer = python(&workspace);
+    let cancellation = brokk_bifrost_core::CancellationToken::new();
+    let questions = vec!["pkg".to_owned(), "pkg.target".to_owned()];
+    let prefetched = analyzer
+        .inner
+        .prefetch_path_symbols(&questions, &[], &cancellation);
+    let roots = BuildImportRoots::new();
+    let operation = OperationRoots {
+        analyzer,
+        roots: &roots,
+        prefetched: Some(&prefetched),
+    };
+    for (name, selected) in [
+        ("client.py", false),
+        ("b/src/client.py", false),
+        ("a/src/client.py", true),
+    ] {
+        let importer = fixture.file(name);
+        for module in ["pkg", "pkg.target"] {
+            let answer = resolve_module_code_unit(analyzer, Some(&importer), module);
+            if selected {
+                assert!(
+                    answer
+                        .as_ref()
+                        .is_some_and(|unit| { unit.source().rel_path().starts_with("a/src") }),
+                    "{name} {module}: {answer:?}"
+                );
+            } else {
+                assert!(answer.is_none(), "{name} {module}: {answer:?}");
+            }
+        }
+        for module in ["pkg", "pkg.target"] {
+            let answer =
+                resolve_module_code_unit_with_roots(analyzer, Some(&importer), module, &operation);
+            assert_eq!(answer.is_some(), selected, "prefetched {name} {module}");
+        }
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let prefetched_bindings =
+            resolve_import_bindings_with_roots(analyzer, scope.token(), &importer, &operation);
+        assert_eq!(
+            !prefetched_bindings.is_empty(),
+            selected,
+            "prefetched {name}"
+        );
+        let imports = analyzer.import_info_of(scope.token(), &importer);
+        assert_eq!(imports.len(), 4);
+        for answer in resolve_imports_batched(analyzer, &importer, &imports) {
+            if selected {
+                assert!(!answer.is_empty(), "{name}");
+                assert!(
+                    answer
+                        .iter()
+                        .all(|(_, unit)| unit.source().rel_path().starts_with("a/src"))
+                );
+            } else {
+                assert!(answer.is_empty(), "{name}: {answer:?}");
+            }
+        }
+        let start = source.rfind("Widget").unwrap();
+        let request = DefinitionLookupRequest {
+            file: importer.clone(),
+            line: None,
+            column: None,
+            start_byte: Some(start),
+            end_byte: Some(start + "Widget".len()),
+        };
+        let outcome = resolve_definition_batch_with_source(
+            workspace.analyzer(),
+            vec![request],
+            importer,
+            std::sync::Arc::from(source),
+        )
+        .remove(0);
+        if selected {
+            assert!(
+                outcome
+                    .definitions
+                    .iter()
+                    .any(|unit| { unit.source().rel_path().starts_with("a/src") }),
+                "{name}: {outcome:?}"
+            );
+        } else if name == "client.py" {
+            assert_eq!(
+                outcome.status,
+                DefinitionLookupStatus::Incomplete,
+                "{name}: {outcome:?}"
+            );
+            assert!(
+                outcome
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.kind == "python_provider_open"),
+                "{name}: {outcome:?}"
+            );
+        } else {
+            assert!(outcome.definitions.is_empty(), "{name}: {outcome:?}");
+            assert!(
+                outcome.diagnostics.iter().any(|d| {
+                    d.kind == "query_obligation"
+                        && d.message
+                            .starts_with(&format!("python_unknown_placement:{name}:"))
+                }),
+                "{name}: {outcome:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: withheld reexports and imports shadow prior bindings in source order"
+)]
+fn withheld_imports_shadow_earlier_exports_and_bindings() {
+    use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
+    use brokk_bifrost_python::imports::resolve_exported_fqn;
+    use brokk_bifrost_python::source_support::import_binder_from_imports;
+
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("bad/pyproject.toml", "[broken")
+        .file("bad/src/uncertain.py", "class Target: pass\n")
+        .file("bad/src/pkg/Target.py", "class Inner: pass\n")
+        .file("pkg/__init__.py", "")
+        .file("known.py", "class Target: pass\n")
+        .file("third.py", "class Target: pass\n")
+        .file("healthy_star.py", "class Target: pass\n")
+        .file(
+            "facade_parent.py",
+            "class Target: pass\nfrom uncertain import Target\n",
+        )
+        .file(
+            "facade_child.py",
+            "class Target: pass\nfrom pkg import Target\n",
+        )
+        .file(
+            "facade_star.py",
+            "from healthy_star import *\nfrom uncertain import Target\n",
+        )
+        .file(
+            "parent.py",
+            "from known import Target\nfrom uncertain import Target\n",
+        )
+        .file(
+            "child.py",
+            "from known import Target\nfrom pkg import Target\n",
+        )
+        .file(
+            "star.py",
+            "from known import Target\nfrom uncertain import *\n",
+        )
+        .file(
+            "later.py",
+            concat!(
+                "from known import Target\nfrom uncertain import Target\n",
+                "from third import Target\n"
+            ),
+        )
+        .build();
+    let workspace = fixture
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = python(&workspace);
+    let scope = AnalyzerQueryScope::new(analyzer);
+    assert!(!resolve_exported_fqn(analyzer, None, "known.Target").is_empty());
+    for module in ["facade_parent", "facade_child", "facade_star"] {
+        let answer = resolve_exported_fqn(analyzer, None, &format!("{module}.Target"));
+        assert!(answer.is_empty(), "{module}: {answer:?}");
+    }
+    for path in ["parent.py", "child.py", "star.py", "later.py"] {
+        let file = fixture.file(path);
+        let imports = analyzer.import_info_of(scope.token(), &file);
+        assert!(imports.len() >= 2, "{path}");
+        let binder = import_binder_from_imports(analyzer, &file, &imports);
+        if path == "later.py" {
+            assert_eq!(
+                binder.bindings.get("Target").unwrap().module_specifier,
+                "third"
+            );
+        } else if path == "star.py" {
+            let binding = binder.bindings.get("Target").unwrap();
+            assert_eq!(binding.module_specifier, "uncertain");
+            assert_eq!(
+                binding.kind,
+                brokk_bifrost_core::analyzer::usages::model::ImportKind::Named
+            );
+            assert_eq!(binding.imported_name.as_deref(), Some("Target"));
+        } else {
+            let binding = binder.bindings.get("Target").unwrap();
+            assert_eq!(
+                binding.module_specifier,
+                if path == "parent.py" {
+                    "uncertain"
+                } else {
+                    "pkg.Target"
+                }
+            );
+            assert_eq!(
+                binding.kind,
+                if path == "parent.py" {
+                    brokk_bifrost_core::analyzer::usages::model::ImportKind::Named
+                } else {
+                    brokk_bifrost_core::analyzer::usages::model::ImportKind::Namespace
+                }
+            );
+        }
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: withheld imports retain submodule identity and remove shadowed bindings"
+)]
+fn withheld_imports_remove_resolved_bindings_and_hide_child_class() {
+    use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupRequest, resolve_definition_batch_with_source,
+    };
+    use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
+    use brokk_bifrost_core::analyzer::usages::model::ImportKind;
+    use brokk_bifrost_python::imports::{module_replacement_of, resolve_import_bindings};
+    use brokk_bifrost_python::source_support::import_binder_from_imports;
+
+    let child_source = concat!(
+        "import sys\nfrom pkg import child as alias\nx = alias()\n",
+        "sys.modules[__name__] = alias\n",
+    );
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("bad/pyproject.toml", "[broken")
+        .file("bad/src/uncertain.py", "class Target: pass\n")
+        .file("bad/src/pkg/Target.py", "class Inner: pass\n")
+        .file("bad/src/pkg/child.py", "class Inner: pass\n")
+        .file("bad/src/pkg/missing_child.py", "class Inner: pass\n")
+        .file(
+            "bad/src/relative.py",
+            "from known import Target\nfrom .local import Target\n",
+        )
+        .file(
+            "pkg/__init__.py",
+            "class child: pass\nfrom uncertain import sub\n",
+        )
+        .file("pkg/sub.py", "class Inner: pass\n")
+        .file("child_facade.py", "from pkg import child\n")
+        .file("missing_facade.py", "from pkg import missing_child\n")
+        .file("sub_facade.py", "from pkg import sub\n")
+        .file("impl.py", "class X: pass\n")
+        .file(
+            "star_good.py",
+            "class X: pass\nfrom impl import X\nfrom uncertain import *\n",
+        )
+        .file(
+            "star_bad.py",
+            "class X: pass\nfrom uncertain import X\nfrom uncertain import *\n",
+        )
+        .file(
+            "missing_user.py",
+            "from pkg import missing_child as alias\n",
+        )
+        .file(
+            "sub_user.py",
+            "import sys\nfrom pkg import sub as alias\nsys.modules[__name__] = alias\n",
+        )
+        .file("selfpkg/__init__.py", "from . import backend\n")
+        .file("selfpkg/backend.py", "class backend: pass\n")
+        .file("star_pkg/__init__.py", "from exported import *\n")
+        .file("star_pkg/sub.py", "class Other: pass\n")
+        .file("exported.py", "class sub: pass\n")
+        .file("star_facade.py", "from star_pkg import sub\n")
+        .file("known.py", "class Target: pass\n")
+        .file("third.py", "class Target: pass\n")
+        .file(
+            "facade.py",
+            "class Target: pass\nfrom uncertain import Target\n",
+        )
+        .file(
+            "parent.py",
+            "from known import Target\nfrom uncertain import Target\n",
+        )
+        .file(
+            "child.py",
+            "from known import Target\nfrom pkg import Target\n",
+        )
+        .file(
+            "facade_user.py",
+            "from known import Target\nfrom facade import Target\n",
+        )
+        .file(
+            "wild.py",
+            "from known import Target\nfrom uncertain import *\n",
+        )
+        .file(
+            "namespace.py",
+            "import known as Target\nimport uncertain as Target\n",
+        )
+        .file(
+            "later.py",
+            concat!(
+                "from known import Target\nfrom uncertain import Target\n",
+                "from third import Target\n"
+            ),
+        )
+        .file("use_child.py", child_source)
+        .build();
+    let workspace = fixture
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    crate::prepare_python_workspace_for_test(&workspace);
+    let analyzer = python(&workspace);
+    let scope = AnalyzerQueryScope::new(analyzer);
+    for path in [
+        "parent.py",
+        "child.py",
+        "bad/src/relative.py",
+        "facade_user.py",
+        "wild.py",
+        "namespace.py",
+    ] {
+        let bindings = resolve_import_bindings(analyzer, scope.token(), &fixture.file(path));
+        assert!(!bindings.contains_key("Target"), "{path}: {bindings:?}");
+    }
+    let bindings = resolve_import_bindings(analyzer, scope.token(), &fixture.file("later.py"));
+    assert_eq!(bindings.get("Target").unwrap().fq_name(), "third.Target");
+
+    let file = fixture.file("use_child.py");
+    let imports = analyzer.import_info_of(scope.token(), &file);
+    let binder = import_binder_from_imports(analyzer, &file, &imports);
+    let binding = binder.bindings.get("alias").unwrap();
+    assert_eq!(binding.kind, ImportKind::Named);
+    assert_eq!(binding.module_specifier, "pkg");
+    assert_eq!(binding.imported_name.as_deref(), Some("child"));
+    let resolved = resolve_import_bindings(analyzer, scope.token(), &file);
+    assert_eq!(resolved.get("alias").unwrap().fq_name(), "pkg.child");
+    assert!(module_replacement_of(analyzer, &file, child_source, &imports).is_none());
+    let start = child_source.find("alias()").unwrap();
+    let outcome = resolve_definition_batch_with_source(
+        workspace.analyzer(),
+        vec![DefinitionLookupRequest {
+            file: file.clone(),
+            line: None,
+            column: None,
+            start_byte: Some(start),
+            end_byte: Some(start + "alias".len()),
+        }],
+        file,
+        std::sync::Arc::from(child_source),
+    )
+    .remove(0);
+    assert!(
+        outcome
+            .definitions
+            .iter()
+            .any(|unit| unit.fq_name() == "pkg.child"),
+        "{outcome:?}"
+    );
+    use brokk_bifrost_python::imports::{resolve_exported_fqn, resolve_fqn_candidates};
+    assert!(
+        resolve_exported_fqn(analyzer, None, "child_facade.child")
+            .iter()
+            .any(|unit| unit.fq_name() == "pkg.child")
+    );
+    for (path, module, kind) in [
+        (
+            "missing_user.py",
+            "pkg.missing_child",
+            ImportKind::Namespace,
+        ),
+        ("sub_user.py", "pkg", ImportKind::Named),
+    ] {
+        let file = fixture.file(path);
+        let imports = analyzer.import_info_of(scope.token(), &file);
+        let binder = import_binder_from_imports(analyzer, &file, &imports);
+        let binding = binder.bindings.get("alias").unwrap();
+        assert_eq!(binding.module_specifier, module);
+        assert_eq!(binding.kind, kind);
+        assert!(!resolve_import_bindings(analyzer, scope.token(), &file).contains_key("alias"));
+        let source = if path == "sub_user.py" {
+            "import sys\nfrom pkg import sub as alias\nsys.modules[__name__] = alias\n"
+        } else {
+            "from pkg import missing_child as alias\n"
+        };
+        assert!(module_replacement_of(analyzer, &file, source, &imports).is_none());
+    }
+    for fqn in ["missing_facade.missing_child", "sub_facade.sub"] {
+        assert!(
+            resolve_exported_fqn(analyzer, None, fqn).is_empty(),
+            "{fqn}"
+        );
+    }
+    let backend = resolve_exported_fqn(analyzer, None, "selfpkg.backend");
+    assert_eq!(backend.len(), 1, "{backend:?}");
+    assert!(backend[0].is_module(), "{backend:?}");
+    assert_eq!(backend[0].fq_name(), "selfpkg.backend");
+    let star = resolve_exported_fqn(analyzer, None, "star_facade.sub");
+    assert_eq!(star.len(), 1, "{star:?}");
+    assert_eq!(star[0].fq_name(), "exported.sub");
+    for (path, expected) in [("star_good.py", Some("impl.X")), ("star_bad.py", None)] {
+        let file = fixture.file(path);
+        let imports = analyzer.import_info_of(scope.token(), &file);
+        let binder = import_binder_from_imports(analyzer, &file, &imports);
+        let binding = binder.bindings.get("X").unwrap();
+        assert_eq!(binding.kind, ImportKind::Named);
+        assert_eq!(binding.module_specifier, "uncertain");
+        assert_eq!(binding.imported_name.as_deref(), Some("X"));
+        let fqn = format!("{}.X", path.trim_end_matches(".py"));
+        let found = resolve_fqn_candidates(analyzer, None, &fqn, |_| panic!("unexpected fallback"));
+        assert_eq!(
+            found.first().map(|unit| unit.fq_name()),
+            expected.map(str::to_owned)
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: an unknown source-root initializer competes with a selected root initializer"
+)]
+fn unknown_root_initializer_is_a_module_contender() {
+    use brokk_bifrost_python::source_support::resolve_module_code_unit;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("__init__.py", "")
+        .file("src/pyproject.toml", "[broken")
+        .file("src/__init__.py", "")
+        .file("src/client.py", "")
+        .file("client.py", "")
+        .build();
+    let workspace = fixture
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = python(&workspace);
+    assert!(resolve_module_code_unit(analyzer, None, "__init__").is_none());
+    assert!(
+        resolve_module_code_unit(analyzer, Some(&fixture.file("src/client.py")), "__init__")
+            .is_none()
+    );
+    let root = resolve_module_code_unit(analyzer, Some(&fixture.file("client.py")), "__init__");
+    assert_eq!(
+        root.unwrap().source().rel_path(),
+        std::path::Path::new("__init__.py")
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: unknown package prefixes and relative imports cannot resurrect stale bindings"
+)]
+fn unknown_prefix_relative_facade_and_private_wildcard_fail_closed() {
+    use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
+    use brokk_bifrost_python::imports::{
+        module_replacement_of, resolve_exported_fqn, resolve_imports_batched,
+    };
+    use brokk_bifrost_python::source_support::{
+        import_binder_from_imports, resolve_module_code_unit,
+    };
+    let wildcard = concat!(
+        "import sys\nimport known as _secret\nfrom uncertain import *\n",
+        "sys.modules[__name__] = _secret\n",
+    );
+    let clean = "import sys\nimport known as _secret\nsys.modules[__name__] = _secret\n";
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file(
+            "a/pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere=['src']\n",
+        )
+        .file("a/src/pkg/__init__.py", "")
+        .file("a/src/pkg/sub/__init__.py", "")
+        .file("a/src/pkg/sub/leaf.py", "class X: pass\n")
+        .file("pkg/__init__.py", "")
+        .file("b/src/pkg/sub/leaf.py", "class X: pass\n")
+        .file("b/pyproject.toml", "[broken")
+        .file("b/src/pkg/__init__.py", "")
+        .file("b/src/pkg/sub/__init__.py", "")
+        .file("b/src/uncertain.py", "class X: pass\n")
+        .file("b/src/facade.py", "class A: pass\nfrom .local import A\n")
+        .file(
+            "b/src/client.py",
+            "from known import A\nfrom .local import A\n",
+        )
+        .file("known.py", "class A: pass\n")
+        .file("facade.py", "class X: pass\nfrom uncertain import X\n")
+        .file("user.py", "from facade import X\n")
+        .file(
+            "root.py",
+            "import pkg.sub.leaf\nfrom pkg.sub import leaf\nfrom pkg.sub.leaf import X\n",
+        )
+        .file("a/src/client.py", "")
+        .file("wild.py", wildcard)
+        .file("clean.py", clean)
+        .build();
+    let workspace = fixture
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = python(&workspace);
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let (relative_batch, reads) =
+        brokk_bifrost_analysis::analyzer::capture_query_reads(analyzer, || {
+            brokk_bifrost_python::source_support::resolve_module_code_units_batch_with_roots(
+                analyzer,
+                None,
+                &[".local".to_owned()],
+                &brokk_bifrost_python::source_support::UncachedImportRoots,
+            )
+        });
+    assert_eq!(relative_batch, vec![None]);
+    assert!(reads.keys().is_empty(), "{reads:?}");
+    let root = fixture.file("root.py");
+    assert!(resolve_module_code_unit(analyzer, Some(&root), "pkg.sub.leaf").is_none());
+    let known = resolve_module_code_unit(
+        analyzer,
+        Some(&fixture.file("a/src/client.py")),
+        "pkg.sub.leaf",
+    );
+    assert!(known.is_some_and(|u| u.source().rel_path().starts_with("a/src")));
+    let imports = analyzer.import_info_of(scope.token(), &root);
+    assert_eq!(imports.len(), 3);
+    assert!(
+        resolve_imports_batched(analyzer, &root, &imports)
+            .iter()
+            .all(Vec::is_empty)
+    );
+    let facade = fixture.file("b/src/facade.py");
+    let index = brokk_bifrost_python::source_support::compute_export_index_of(
+        analyzer,
+        scope.token(),
+        &facade,
+    );
+    assert!(matches!(
+        index.exports_by_name.get("A"),
+        Some(brokk_bifrost_core::analyzer::usages::model::ExportEntry::ReexportedNamed {
+            module_specifier, imported_name,
+        }) if module_specifier == ".local" && imported_name == "A"
+    ));
+    let relative = fixture.file("b/src/client.py");
+    let imports = analyzer.import_info_of(scope.token(), &relative);
+    let binder = import_binder_from_imports(analyzer, &relative, &imports);
+    assert_eq!(binder.bindings.get("A").unwrap().module_specifier, ".local");
+    assert!(resolve_exported_fqn(analyzer, None, "facade.X").is_empty());
+    let user = fixture.file("user.py");
+    let imports = analyzer.import_info_of(scope.token(), &user);
+    assert!(
+        resolve_imports_batched(analyzer, &user, &imports)
+            .iter()
+            .all(Vec::is_empty)
+    );
+    for (path, source, expected) in [("wild.py", wildcard, false), ("clean.py", clean, true)] {
+        let file = fixture.file(path);
+        let imports = analyzer.import_info_of(scope.token(), &file);
+        let binder = import_binder_from_imports(analyzer, &file, &imports);
+        let binding = binder.bindings.get("_secret").unwrap();
+        if !expected {
+            assert_eq!(binding.module_specifier, "uncertain");
+            assert_eq!(binding.imported_name.as_deref(), Some("_secret"));
+        }
+        assert_eq!(
+            module_replacement_of(analyzer, &file, source, &imports).is_some(),
+            expected,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: converging re-exports skipped already-visited explicit exports and fell back to \
+     submodule"
+)]
+fn converging_reexports_preserve_explicit_class_over_submodule() {
+    use brokk_bifrost_python::imports::resolve_exported_fqn;
+
+    fn assert_only_class(fixture: &crate::inline_project::BuiltInlineTestProject, module: &str) {
+        let workspace = fixture.certified_workspace_analyzer(
+            brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+        );
+        let analyzer = python(&workspace);
+        let found = resolve_exported_fqn(analyzer, None, &format!("{module}.Child"));
+        assert_eq!(found.len(), 1, "{module}: {found:?}");
+        assert_eq!(found[0].fq_name(), "pkg.Child", "{module}: {found:?}");
+        assert!(!found[0].is_module(), "{module}: {found:?}");
+        assert_eq!(
+            found[0].source().rel_path(),
+            std::path::Path::new("pkg/__init__.py"),
+            "{module}: {found:?}"
+        );
+    }
+
+    let direct = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("facade.py", "from a import *\nfrom b import *\n")
+        .file("a.py", "from pkg import Child\n")
+        .file("b.py", "from pkg import Child\n")
+        .file("pkg/__init__.py", "class Child: pass\n")
+        .file("pkg/Child.py", "class SubmoduleChild: pass\n")
+        .file("two_hop.py", "from two_a import *\nfrom two_b import *\n")
+        .file("two_a.py", "from mid import Child\n")
+        .file("two_b.py", "from mid import Child\n")
+        .file("mid/__init__.py", "from pkg import Child\n")
+        .file("mid/Child.py", "class MidSubmoduleChild: pass\n")
+        .build();
+    assert_only_class(&direct, "facade");
+    assert_only_class(&direct, "two_hop");
+
+    let contender = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("facade.py", "from a import *\nfrom b import *\n")
+        .file("a.py", "from pkg import Child\n")
+        .file("b.py", "from pkg import Child\n")
+        .file("pkg/__init__.py", "class Child: pass\n")
+        .file("pkg/Child.py", "class SubmoduleChild: pass\n")
+        .file("other/pyproject.toml", "[broken")
+        .file("other/pkg/Child.py", "class OtherSubmoduleChild: pass\n")
+        .build();
+    assert_only_class(&contender, "facade");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: omitted unknown-root Python modules left file-graph, importer-search, RQL, \
+     and derived topology lookups reporting complete/empty instead of unavailable"
+)]
+fn withheld_python_roots_report_file_graph_gaps_and_preserve_controls() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete;
+    use brokk_bifrost_analysis::analyzer::usages::candidates as import_candidates;
+    use brokk_bifrost_analysis::analyzer::usages::file_usage_graph::{
+        WorkspaceFileUsageGraphBuildOutcome, build_workspace_file_usage_graph_with_cancellation,
+    };
+    use brokk_bifrost_core::analyzer::capabilities::{
+        ImportAnalysisProvider, ImportEdgeFactsVisit, ImportFileCompleteness,
+        WorkspaceImportGapCause,
+    };
+    use brokk_bifrost_core::cancellation::CancellationToken;
+
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+        .file("broken/pyproject.toml", "[broken")
+        .file("broken/uncertain/__init__.py", "class Secret: pass\n")
+        .file("broken/uncertain/local.py", "from . import helper\n")
+        .file("broken/uncertain/helper.py", "VALUE = 1\n")
+        .file("broken/explicit_pkg/Child.py", "class Other: pass\n")
+        .file("explicit_pkg/__init__.py", "class Child: pass\n")
+        .file("explicit_user.py", "from explicit_pkg import Child\n")
+        .file("importer.py", "from uncertain import Secret\n")
+        .file("healthy_target.py", "class Public: pass\n")
+        .file("healthy_importer.py", "from healthy_target import Public\n")
+        .file("unrelated.py", "x = 1\n")
+        .file(
+            "root_a/pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere = [\"src\"]\n",
+        )
+        .file("root_a/src/shared_mod.py", "A = 1\n")
+        .file("root_a/src/local_user.py", "import shared_mod\n")
+        .file(
+            "root_b/pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere = [\"src\"]\n",
+        )
+        .file("root_b/src/shared_mod.py", "B = 2\n")
+        .file("ambiguous_user.py", "import shared_mod\n")
+        .build();
+    let workspace = fixture
+        .certified_workspace_analyzer(brokk_bifrost_analysis::test_support::no_host_jdk_config());
+    let analyzer = python(&workspace);
+    let importer = fixture.file("importer.py");
+    let broken_rel = fixture.file("broken/uncertain/local.py");
+    let explicit_init = fixture.file("explicit_pkg/__init__.py");
+    let explicit_user = fixture.file("explicit_user.py");
+    let healthy_importer = fixture.file("healthy_importer.py");
+    let healthy_target = fixture.file("healthy_target.py");
+    let unrelated = fixture.file("unrelated.py");
+    let root_a_mod = fixture.file("root_a/src/shared_mod.py");
+    let root_b_mod = fixture.file("root_b/src/shared_mod.py");
+    let root_a_user = fixture.file("root_a/src/local_user.py");
+    let ambiguous_user = fixture.file("ambiguous_user.py");
+    let uncertain_init = fixture.file("broken/uncertain/__init__.py");
+
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let importer_infos = analyzer.import_info_of(scope.token(), &importer);
+    let broken_rel_infos = analyzer.import_info_of(scope.token(), &broken_rel);
+    let explicit_infos = analyzer.import_info_of(scope.token(), &explicit_user);
+    let healthy_infos = analyzer.import_info_of(scope.token(), &healthy_importer);
+    let root_a_infos = analyzer.import_info_of(scope.token(), &root_a_user);
+    let ambiguous_infos = analyzer.import_info_of(scope.token(), &ambiguous_user);
+
+    // 1. Unknown-root import: workspace_imported_files_from_infos reports the typed gap,
+    // and imported_files_from_infos fails closed with None + SemanticEvidenceGap.
+    let answer = analyzer.workspace_imported_files_from_infos(&importer, &importer_infos);
+    assert!(
+        answer
+            .gaps
+            .iter()
+            .any(|gap| gap.cause == WorkspaceImportGapCause::PythonImportRootUnavailable),
+        "expected PythonImportRootUnavailable gap, got {answer:?}"
+    );
+    let (direct, receipt) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+            analyzer,
+            || analyzer.imported_files_from_infos(&importer, &importer_infos),
+        );
+    assert!(
+        direct.is_none(),
+        "imported_files_from_infos must fail closed (None) on withheld roots: {direct:?}"
+    );
+    assert!(
+        receipt
+            .incomplete_reasons()
+            .iter()
+            .any(|reason| { matches!(reason, QueryReadIncomplete::SemanticEvidenceGap { .. }) }),
+        "imported_files_from_infos must record SemanticEvidenceGap when returning None"
+    );
+
+    // 2. Relative import inside an unknown-root file also reports PythonImportRootUnavailable.
+    let rel_answer = analyzer.workspace_imported_files_from_infos(&broken_rel, &broken_rel_infos);
+    assert!(
+        rel_answer
+            .gaps
+            .iter()
+            .any(|gap| gap.cause == WorkspaceImportGapCause::PythonImportRootUnavailable),
+        "unknown-root relative importer must report gap: {rel_answer:?}"
+    );
+
+    // 3. Controls: healthy single-root, explicit export winning over withheld
+    // submodule contender, importer-scoped root_a, and ambiguous multi-root.
+    let explicit_answer =
+        analyzer.workspace_imported_files_from_infos(&explicit_user, &explicit_infos);
+    assert!(
+        explicit_answer.gaps.is_empty(),
+        "explicit export must not report withheld submodule contender: {explicit_answer:?}"
+    );
+    assert_eq!(
+        explicit_answer.files,
+        std::iter::once(explicit_init.clone()).collect()
+    );
+    let (explicit_direct, explicit_receipt) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(
+            analyzer,
+            || analyzer.imported_files_from_infos(&explicit_user, &explicit_infos),
+        );
+    assert_eq!(
+        explicit_direct,
+        Some(std::iter::once(explicit_init).collect())
+    );
+    assert!(
+        explicit_receipt.incomplete_reasons().is_empty(),
+        "explicit export must not record SemanticEvidenceGap: {:?}",
+        explicit_receipt.incomplete_reasons()
+    );
+    let healthy_answer =
+        analyzer.workspace_imported_files_from_infos(&healthy_importer, &healthy_infos);
+    assert!(healthy_answer.gaps.is_empty(), "{healthy_answer:?}");
+    assert_eq!(
+        healthy_answer.files,
+        std::iter::once(healthy_target.clone()).collect()
+    );
+    let root_a_answer = analyzer.workspace_imported_files_from_infos(&root_a_user, &root_a_infos);
+    assert!(root_a_answer.gaps.is_empty(), "{root_a_answer:?}");
+    assert_eq!(
+        root_a_answer.files,
+        std::iter::once(root_a_mod.clone()).collect()
+    );
+    let ambiguous_answer =
+        analyzer.workspace_imported_files_from_infos(&ambiguous_user, &ambiguous_infos);
+    assert!(ambiguous_answer.gaps.is_empty(), "{ambiguous_answer:?}");
+    assert_eq!(
+        ambiguous_answer.files,
+        [root_a_mod.clone(), root_b_mod.clone()]
+            .into_iter()
+            .collect(),
+        "multi-root ambiguity must retain all matching files for RQL/file_graph"
+    );
+
+    // 4. Whole-workspace file usage graph reports Incomplete with PythonImportRootUnavailable.
+    let cancel = CancellationToken::new();
+    match build_workspace_file_usage_graph_with_cancellation(
+        workspace.analyzer(),
+        scope.token(),
+        &std::collections::BTreeSet::from([
+            brokk_bifrost_analysis::analyzer::usages::workspace_graph::UsageEcosystem::Python,
+        ]),
+        &cancel,
+    ) {
+        WorkspaceFileUsageGraphBuildOutcome::Incomplete(_, counts) => {
+            assert!(
+                counts
+                    .get(&WorkspaceImportGapCause::PythonImportRootUnavailable)
+                    .copied()
+                    .unwrap_or(0)
+                    >= 2,
+                "expected PythonImportRootUnavailable counts for importer + broken_rel: {counts:?}"
+            );
+        }
+        _ => panic!("expected Incomplete file usage graph"),
+    }
+
+    // 5. Transitive importer discovery conservatively retains withheld importers.
+    let all_files: Vec<_> = analyzer
+        .project()
+        .all_files()
+        .unwrap()
+        .into_iter()
+        .collect();
+    let seeds = std::iter::once(uncertain_init).collect();
+    let importers = import_candidates::find_transitive_importers_with_cancellation(
+        all_files,
+        analyzer,
+        scope.token(),
+        &seeds,
+        &cancel,
+    );
+    assert!(
+        importers.contains(&importer),
+        "withheld importer must be conservatively retained: {importers:?}"
+    );
+    assert!(
+        importers.contains(&broken_rel),
+        "unknown-root relative importer must be conservatively retained: {importers:?}"
+    );
+    assert!(
+        !importers.contains(&unrelated) && !importers.contains(&healthy_importer),
+        "unrelated healthy files must not be pulled in: {importers:?}"
+    );
+
+    // 6. Structural derived topology visitor marks withheld files Partial, not Complete.
+    let batch = [
+        healthy_importer.clone(),
+        explicit_user.clone(),
+        importer.clone(),
+    ];
+    let mut seen = Vec::new();
+    let visit_outcome = analyzer.for_each_import_edge_facts_from_infos(
+        &batch,
+        None,
+        &Default::default(),
+        Some(&cancel),
+        &mut |file, _, completeness| {
+            seen.push((file.clone(), completeness));
+            true
+        },
+    );
+    assert_eq!(visit_outcome, ImportEdgeFactsVisit::Partial);
+    assert_eq!(
+        seen,
+        vec![
+            (healthy_importer, ImportFileCompleteness::Complete),
+            (explicit_user, ImportFileCompleteness::Complete),
+            (importer, ImportFileCompleteness::Partial),
+        ]
+    );
 }

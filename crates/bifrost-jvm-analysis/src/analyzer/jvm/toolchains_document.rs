@@ -14,7 +14,7 @@ use brokk_bifrost_analysis::workspace_document::validate_workspace_relative_path
 
 pub(crate) const DOCUMENT_PATH: &str = ".bifrost/jvm-toolchains.json";
 
-const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

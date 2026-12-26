@@ -627,80 +627,50 @@ fn rust_non_rs_probes_in(
     cancellation: Option<&crate::CancellationToken>,
 ) -> Result<(HashSet<CrateKey>, Vec<String>, bool)> {
     use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
-    if roster != super::RustRosterState::CertifiedComplete {
+    if roster == super::RustRosterState::Unpublished {
         return Ok((HashSet::new(), Vec::new(), true));
     }
-    let mut stmt = conn.prepare_cached(SQL_LIVE_PARTIAL_NON_RS_PROBED_CRATE_KEYS)?;
-    let mut by_crate: HashMap<CrateKey, (String, Vec<String>)> = HashMap::new();
+    let mut stmt = conn.prepare_cached(SQL_LIVE_PARTIAL_WALK_CANDIDATES)?;
+    let mut invalidated_crates = HashSet::new();
+    let mut invalidated_paths = Vec::new();
     for row in stmt.query_map(
         params![snapshot.workspace_id.as_str(), snapshot.generation.0],
         |row| {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         },
     )? {
         if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
             return Ok((HashSet::new(), Vec::new(), true));
         }
-        let (raw_key, scope, probe_key) = row?;
-        let crate_key = crate_key_from_row(raw_key)?;
-        by_crate
-            .entry(crate_key)
-            .or_insert_with(|| (scope, Vec::new()))
-            .1
-            .push(probe_key);
-    }
-    let mut invalidated_crates = HashSet::new();
-    let mut invalidated_paths = Vec::new();
-    for (crate_key, (scope, probe_keys)) in by_crate {
-        if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+        let (raw_key, scope, recorded, candidate) = row?;
+        if !recorded {
+            // Without a walk receipt the unit's candidates are unknown.
             return Ok((HashSet::new(), Vec::new(), true));
         }
-        match scope.as_str() {
-            "manifest" => {
-                for probe_key in &probe_keys {
-                    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
-                        return Ok((HashSet::new(), Vec::new(), true));
-                    }
-                    let absence = non_rs_probe(Path::new(probe_key));
-                    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
-                        return Ok((HashSet::new(), Vec::new(), true));
-                    }
-                    if absence != ProjectPathAbsence::ProvenAbsent {
-                        invalidated_crates.insert(crate_key);
-                        invalidated_paths.push(probe_key.clone());
-                        break;
-                    }
-                }
-            }
-            "global" if !probe_keys.is_empty() => {
-                let mut all_absent = true;
-                for probe_key in &probe_keys {
-                    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
-                        return Ok((HashSet::new(), Vec::new(), true));
-                    }
-                    let absence = non_rs_probe(Path::new(probe_key));
-                    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
-                        return Ok((HashSet::new(), Vec::new(), true));
-                    }
-                    if absence != ProjectPathAbsence::ProvenAbsent {
-                        all_absent = false;
-                        break;
-                    }
-                }
-                if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
-                    return Ok((HashSet::new(), Vec::new(), true));
-                }
-                if all_absent {
-                    invalidated_crates.insert(crate_key);
-                    invalidated_paths.push(probe_keys[0].clone());
-                }
-            }
-            _ => {}
+        let crate_key = crate_key_from_row(raw_key)?;
+        let Some(candidate) = candidate.filter(|path| !rust_listing_covers_walk_path(path)) else {
+            continue;
+        };
+        if invalidated_crates.contains(&crate_key) {
+            continue;
         }
+        // The candidates include files the walk did place, which are present
+        // and say nothing about why a unit is `global`. So a `global` unit is
+        // always derived again instead of deciding whether it can shrink.
+        let changed = scope == "global"
+            || non_rs_probe(Path::new(&candidate)) != ProjectPathAbsence::ProvenAbsent;
+        if changed {
+            invalidated_crates.insert(crate_key);
+            invalidated_paths.push(candidate);
+        }
+    }
+    if cancellation.is_some_and(crate::CancellationToken::is_cancelled) {
+        return Ok((HashSet::new(), Vec::new(), true));
     }
     Ok((invalidated_crates, invalidated_paths, false))
 }
@@ -4868,28 +4838,23 @@ fn admitted_summary_ids(
 pub(super) const DETACHED_INCOMPLETE_WALKS_SQL: &str = "WITH input AS MATERIALIZED (
                        SELECT value->>0 AS pass_unit_id,value->>1 AS summary_id FROM json_each(?1)
                      )
-                     SELECT requested.pass_unit_id,requested.summary_id FROM input requested WHERE NOT (
-                       WITH selected AS MATERIALIZED (SELECT requested.pass_unit_id AS pass_unit_id,requested.summary_id AS summary_id)
-                     SELECT NOT EXISTS(
-                       SELECT 1 FROM selected
-                       JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
-                       WHERE context.target_kind = 'detached' AND context.broad_complete = 0)
-                     AND NOT EXISTS(
-                       SELECT 1 FROM selected LEFT JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
-                       WHERE selected.summary_id IS NULL OR context.summary_id IS NULL)
-                     AND NOT EXISTS (
-                       SELECT 1 FROM selected JOIN resolution_unit_summary_members member USING(summary_id)
+                     SELECT requested.pass_unit_id,requested.summary_id FROM input requested WHERE EXISTS(
+                       SELECT 1 FROM rust_resolution_unit_summary_contexts context
+                       WHERE context.summary_id=requested.summary_id AND context.target_kind = 'detached' AND context.broad_complete = 0)
+                     OR NOT EXISTS(
+                       SELECT 1 FROM rust_resolution_unit_summary_contexts context WHERE context.summary_id=requested.summary_id)
+                     OR EXISTS (
+                       SELECT 1 FROM resolution_unit_summary_members member
                        LEFT JOIN source_rust_item_manifests manifest ON manifest.blob_id=member.blob_id
-                       WHERE member.blob_id IS NULL OR manifest.blob_id IS NULL)
-                     AND NOT EXISTS (
-                       SELECT 1 FROM selected
-                       JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+                       WHERE member.summary_id=requested.summary_id AND (member.blob_id IS NULL OR manifest.blob_id IS NULL))
+                     OR EXISTS (
+                       SELECT 1 FROM rust_resolution_unit_summary_contexts context
                        JOIN resolution_unit_summary_members active USING(summary_id)
                        JOIN blobs blob ON blob.id=active.blob_id AND blob.lang='rust'
                        JOIN source_rust_item_macro_expansions expansion ON expansion.blob_id=blob.id
                        JOIN source_rust_item_contexts macro_context ON macro_context.blob_id=expansion.blob_id AND macro_context.occurrence_id=expansion.context_occurrence_id
                        LEFT JOIN source_rust_macro_inputs input ON input.blob_id=expansion.blob_id AND input.invocation_occurrence_id=expansion.invocation_occurrence_id
-                       WHERE (expansion.source_position IN (0,1) OR macro_context.context_kind IN (0,1))
+                       WHERE context.summary_id=requested.summary_id AND (expansion.source_position IN (0,1) OR macro_context.context_kind IN (0,1))
                          AND CASE WHEN input.cfg_condition IS NULL THEN -1 ELSE cr_cfg(input.cfg_condition,json(context.cfg_atoms)) END=-1
                          AND NOT EXISTS (
                            SELECT 1 FROM rust_resolution_unit_summary_inactive_placements inactive
@@ -4899,17 +4864,17 @@ pub(super) const DETACHED_INCOMPLETE_WALKS_SQL: &str = "WITH input AS MATERIALIZ
                            JOIN surface_ids ids ON ids.set_id=sets.set_id AND ids.id_space=7 AND ids.surface_ordinal=inactive.module_scope_surface_ordinal
                            JOIN source_rust_module_scopes scope ON scope.blob_id=blob.id AND scope.ordinal=ids.dense_id
                            JOIN source_rust_module_declarations decl ON decl.blob_id=scope.blob_id AND decl.declaration_id=scope.declaration_id
-                           WHERE inactive.summary_id=selected.summary_id AND inactive.activation=0
+                           WHERE inactive.summary_id=requested.summary_id AND inactive.activation=0
                              AND expansion.invocation_start_byte>=decl.body_start_byte
                              AND expansion.invocation_end_byte<=decl.body_end_byte))
-                     AND NOT EXISTS(
-                       SELECT 1 FROM rust_resolution_unit_summary_gaps gap JOIN selected USING(summary_id)
-                       WHERE gap.gap_kind = 'open_export_inventory'
+                     OR EXISTS(
+                       SELECT 1 FROM rust_resolution_unit_summary_gaps gap
+                       WHERE gap.summary_id=requested.summary_id AND gap.gap_kind = 'open_export_inventory'
                          AND json_extract(gap.detail,'$.kind')='macro_invocation'
                          AND json_extract(gap.detail,'$.reason')='UnsupportedMacroGeneratedModule')
-                     AND NOT EXISTS(
-                       SELECT 1 FROM rust_resolution_unit_summary_gaps gap JOIN selected USING(summary_id)
-                       WHERE gap.gap_kind='unknown_activation' AND NOT COALESCE((
+                     OR EXISTS(
+                       SELECT 1 FROM rust_resolution_unit_summary_gaps gap
+                       WHERE gap.summary_id=requested.summary_id AND gap.gap_kind='unknown_activation' AND NOT COALESCE((
                          json_type(gap.detail,'$.evidence')='array'
                          AND json_array_length(gap.detail,'$.evidence')>0
                          AND NOT EXISTS (
@@ -4932,7 +4897,7 @@ pub(super) const DETACHED_INCOMPLETE_WALKS_SQL: &str = "WITH input AS MATERIALIZ
                                  JOIN source_rust_item_manifests manifest ON manifest.blob_id=item.blob_id
                                  JOIN source_rust_item_syntax syntax ON syntax.blob_id=decl.blob_id AND syntax.occurrence_id=decl.occurrence_id
                                  JOIN source_rust_item_contexts item_scope ON item_scope.blob_id=item.blob_id AND item_scope.occurrence_id=item.context_occurrence_id
-                                 JOIN resolution_unit_summary_members member ON member.summary_id=selected.summary_id AND member.blob_id=item.blob_id
+                                 JOIN resolution_unit_summary_members member ON member.summary_id=requested.summary_id AND member.blob_id=item.blob_id
                                  WHERE item.blob_id=json_extract(evidence.value,'$.member_blob')
                                    AND item.declaration_id=json_extract(evidence.value,'$.declaration_id')
                                    AND syntax.has_error=0
@@ -4968,7 +4933,7 @@ pub(super) const DETACHED_INCOMPLETE_WALKS_SQL: &str = "WITH input AS MATERIALIZ
                                  JOIN source_rust_module_scopes scope ON scope.blob_id=blob.id AND scope.ordinal=ids.dense_id
                                  JOIN source_rust_module_declarations decl ON decl.blob_id=scope.blob_id AND decl.declaration_id=scope.declaration_id
                                  JOIN source_rust_item_manifests item_manifest ON item_manifest.blob_id=blob.id
-                                 WHERE receipt.summary_id=selected.summary_id AND receipt.sealed=1
+                                 WHERE receipt.summary_id=requested.summary_id AND receipt.sealed=1
                                    AND root.module_path=gap.subject AND root.placement='inline'
                                    AND root.activation=-1 AND root.frontier=1 AND root.depth_capped=0 AND root.attachment='complete'
                                    AND receipt.walk_count=(SELECT count(*) FROM rust_resolution_unit_summary_walk_rows w WHERE w.summary_id=receipt.summary_id)
@@ -5004,7 +4969,7 @@ pub(super) const DETACHED_INCOMPLETE_WALKS_SQL: &str = "WITH input AS MATERIALIZ
                                        ELSE 0 END)))))
                            ),0) END
                          )
-                       ),0)))";
+                       ),0))";
 
 /// Detached units whose structured walk cannot certify file ownership.
 /// The receipt writer uses these identities to scope incomplete discovery; a
@@ -6663,111 +6628,39 @@ fn is_ignore_rule_file_path(path: &str) -> bool {
         .is_some_and(|name| name == ".gitignore" || name == ".bifrostignore")
 }
 
-/// Live partial (`broad_complete = 0`) crates in `snapshot` with their
-/// `broad_partial_scope` and non-`.rs` / non-`Cargo.toml` probe keys in
-/// admitted summary path probes, so warm reopen can re-probe only those exact keys
-/// and re-derive only crates whose non-`.rs` probe status changed offline.
-const SQL_LIVE_PARTIAL_NON_RS_PROBED_CRATE_KEYS: &str =
-    "SELECT unit.unit_key, context.broad_partial_scope, p.probe_key
+/// The files that the walks of the live partial (`broad_complete = 0`) units in
+/// `snapshot` name, in their original spelling, so a warm reopen can probe them
+/// again and derive only the units whose answer changed offline. Ignore rules
+/// can depend on the spelling, so the case-folded path probes cannot answer this.
+///
+/// Only a walk with an unplaced row (`walk_unbounded`) asks the file system.
+/// The third column is false for a unit without a walk receipt.
+const SQL_LIVE_PARTIAL_WALK_CANDIDATES: &str =
+    "SELECT unit.unit_key, context.broad_partial_scope,
+            receipt.summary_id IS NOT NULL, question.question_key
      FROM temp.selected_rust_roster_bindings binding
      JOIN temp.selected_rust_unit_summaries unit USING(unit_key)
      JOIN main.rust_resolution_unit_summary_contexts context USING(summary_id)
-     JOIN main.rust_resolution_unit_summary_path_probes p USING(summary_id)
+     LEFT JOIN main.rust_resolution_unit_summary_walk_state state
+       ON state.summary_id=unit.summary_id
+     LEFT JOIN main.rust_resolution_unit_summary_walk_receipts receipt
+       ON receipt.summary_id=unit.summary_id
+     LEFT JOIN main.rust_resolution_unit_summary_path_questions question
+       ON question.summary_id=receipt.summary_id
+      AND question.phase='walk' AND question.question_kind='exact'
      WHERE binding.eligible=1 AND unit.workspace_id=?1 AND unit.generation=?2
        AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries u WHERE u.summary_id=unit.summary_id)
        AND context.broad_complete = 0
-       AND p.probe_key NOT LIKE '%.rs'
-       AND p.probe_key != 'cargo.toml'
-       AND p.probe_key NOT LIKE '%/cargo.toml'";
+       AND state.walk_unbounded IS NOT 0";
 
 impl AnalyzerStore {
-    /// Whether `probe_key` (already case-folded via `rust_case_fold_key`) is
-    /// recorded in an admitted summary for any selected crate in `snapshot`.
-    #[doc(hidden)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (update routing); must not produce answers"
-    )]
-    pub fn has_rust_crate_path_probe(
-        &self,
-        snapshot: &WorkspaceSnapshotId,
-        probe_key: &str,
-    ) -> Result<bool> {
-        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
-        let conn = self.read_conn_for_workspace(&snapshots)?;
-
-        if super::rust_roster_state(&conn, snapshot)? != super::RustRosterState::CertifiedComplete {
-            return Ok(true);
-        }
-        let exists: bool = conn
-            .prepare_cached(
-                "SELECT EXISTS(
-                    SELECT 1 FROM main.rust_resolution_unit_summary_path_probes probes
-                    JOIN temp.selected_rust_unit_summaries unit USING(summary_id)
-                    JOIN temp.selected_rust_roster_bindings binding USING(unit_key)
-                    WHERE probes.probe_key = ?3 AND binding.eligible=1
-                      AND unit.workspace_id=?1 AND unit.generation=?2
-                      AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries u WHERE u.summary_id=unit.summary_id)
-                )",
-            )?
-            .query_row(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.generation.0,
-                    probe_key
-                ],
-                |row| row.get(0),
-            )?;
-        Ok(exists)
-    }
-
-    /// Whether any live partial (`broad_complete = 0`) crate in `snapshot` has
-    /// a non-`.rs` probe key (so an ignore-rule edit can affect its scope).
-    #[doc(hidden)]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (update routing); must not produce answers"
-    )]
-    pub fn has_live_partial_non_rs_crate_probes(
-        &self,
-        snapshot: &WorkspaceSnapshotId,
-    ) -> Result<bool> {
-        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot.clone())]);
-        let conn = self.read_conn_for_workspace(&snapshots)?;
-
-        if super::rust_roster_state(&conn, snapshot)? != super::RustRosterState::CertifiedComplete {
-            return Ok(true);
-        }
-        let exists: bool = conn
-            .prepare_cached(
-                "SELECT EXISTS(
-                    SELECT 1
-                    FROM temp.selected_rust_roster_bindings binding
-                    JOIN temp.selected_rust_unit_summaries unit USING(unit_key)
-                    JOIN main.rust_resolution_unit_summary_contexts context USING(summary_id)
-                    JOIN main.rust_resolution_unit_summary_path_probes p USING(summary_id)
-                    WHERE binding.eligible=1 AND unit.workspace_id=?1 AND unit.generation=?2
-                      AND NOT EXISTS(SELECT 1 FROM temp.selected_rust_unverified_summaries u WHERE u.summary_id=unit.summary_id)
-                      AND context.broad_complete = 0
-                      AND p.probe_key NOT LIKE '%.rs'
-                      AND p.probe_key != 'cargo.toml'
-                      AND p.probe_key NOT LIKE '%/cargo.toml'
-                )",
-            )?
-            .query_row(
-                params![snapshot.workspace_id.as_str(), snapshot.generation.0],
-                |row| row.get(0),
-            )?;
-        Ok(exists)
-    }
-
-    /// Return only the partial crates (and their triggering probe keys) whose
-    /// recorded non-`.rs` probe outcome disagrees with the cached
-    /// `broad_partial_scope`:
-    /// - `manifest` with any probe no longer `ProvenAbsent` (file appeared or became ignored),
-    /// - `global` with all non-`.rs` probes now `ProvenAbsent` (present file deleted or unignored).
+    /// Return the partial crates, with one candidate path each, whose recorded
+    /// non-`.rs` probe outcome may no longer hold:
+    /// - `manifest` with any candidate no longer `ProvenAbsent` (file appeared or became ignored),
+    /// - every `global` crate with such a candidate (see `rust_non_rs_probes_in`).
     ///
-    /// When no probed non-`.rs` target changed offline, returns empty (zero re-derivations).
+    /// The last value is true when no roster is published, a unit has no walk
+    /// receipt, or the check was cancelled.
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
@@ -7572,21 +7465,42 @@ impl AnalyzerStore {
         let (rust_paths, other_paths): (Vec<_>, Vec<_>) = changed_paths.iter().partition(|path| {
             has_extension(path, "rs") || has_extension(path, "toml") || has_extension(path, "lock")
         });
-        if rust_paths.is_empty() && other_paths.is_empty() {
-            return Ok(CrateReconcileScope::Reached {
-                crates: HashSet::new(),
-                from_revision,
-                created: Vec::new(),
-            });
-        }
         if rust_paths
             .iter()
             .any(|path| has_extension(path, "toml") || has_extension(path, "lock"))
         {
             return Ok(CrateReconcileScope::Everything);
         }
+        let tracks_unavailable =
+            super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang);
+        if !tracks_unavailable && rust_paths.is_empty() && other_paths.is_empty() {
+            return Ok(CrateReconcileScope::Reached {
+                crates: HashSet::new(),
+                from_revision,
+                created: Vec::new(),
+            });
+        }
         let snapshots = WorkspaceSnapshots::from_iter([("rust".to_string(), snapshot.clone())]);
         let conn = self.read_conn_for_workspace(&snapshots)?;
+        // A new unavailable row is no file-version event, so changed paths
+        // cannot name it. Any difference in the unavailable set widens the
+        // scope; an untracked language returns above before checking out `conn`.
+        if tracks_unavailable {
+            if super::workspace_inputs::read_selected_unavailable_configuration(&conn, snapshot)?
+                != super::workspace_inputs::read_selected_unavailable_configuration(
+                    &conn, &previous,
+                )?
+            {
+                return Ok(CrateReconcileScope::Everything);
+            }
+            if rust_paths.is_empty() && other_paths.is_empty() {
+                return Ok(CrateReconcileScope::Reached {
+                    crates: HashSet::new(),
+                    from_revision,
+                    created: Vec::new(),
+                });
+            }
+        }
         let Some(roster) = super::rust_feature_projections::selected_roster(&conn, &previous)?
         else {
             // An uncertified inventory cannot prove that a changed path has no owner.
@@ -8417,6 +8331,8 @@ impl AnalyzerStore {
                 configuration_files: _,
                 mut inventory_errors,
                 manifest_versions,
+                layout_unavailable,
+                unavailable_configuration,
             } = load_selected_cargo_inputs(&conn, snapshot)?;
             let paths = conn
                 .prepare_cached(SQL_SELECTED_WORKSPACE_FILE_VERSIONS_3)?
@@ -8544,7 +8460,8 @@ impl AnalyzerStore {
             // the conservative route-publication proof still wants it.
             let roster_inputs_complete = listing_failures.as_ref().is_some_and(Vec::is_empty)
                 && discovery_complete.values().all(|complete| *complete)
-                && workspace_failures.failed_roots().is_empty();
+                && workspace_failures.failed_roots().is_empty()
+                && layout_unavailable.is_empty();
             let discovery_inputs_complete = roster_inputs_complete
                 && manifests.iter().all(|manifest| {
                     configuration.acquisition_is_complete(
@@ -8658,12 +8575,25 @@ impl AnalyzerStore {
             }
             let mut target_map = package_routes::TargetMap {
                 boundaries: manifest_paths.clone(),
+                explicit_target_paths: if layout_unavailable.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    package_routes::explicit_target_paths(&manifest_map)
+                },
                 manifests: manifest_versions
                     .iter()
                     .map(|(p, v)| (p.clone(), (*v, manifest_map[p].content_oid)))
                     .collect(),
                 ..Default::default()
-            };
+            }
+            .with_unavailable_configuration_entries(unavailable_configuration);
+            degrade_targets_for_unavailable_layout(
+                &mut targets,
+                &layout_unavailable,
+                &target_map.boundaries,
+                &manifest_map,
+                &target_map.explicit_target_paths,
+            );
             let libraries: HashMap<_, _> = targets
                 .iter()
                 .filter(|target| target.kind == RustCallerTargetKind::Library)
@@ -8781,6 +8711,11 @@ impl AnalyzerStore {
             for root in workspace_failures.failed_roots().keys() {
                 cargo_failures.insert(RosterFailure::manifest(root, "workspace"));
             }
+            cargo_failures.extend(unavailable_layout_failures(
+                &layout_unavailable,
+                &target_map.boundaries,
+                &target_map.explicit_target_paths,
+            ));
             if !discovery_inputs_complete && cargo_failures.is_empty() {
                 cargo_failures.insert(RosterFailure::global("unscoped"));
             }
@@ -14725,7 +14660,7 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
             )?;
             use super::unit_summaries::{
                 InputFileValue, MemberInput, UnitInputFile, UnitSummaryInputRole,
-                member_input_for_derivation,
+                member_input_selected,
             };
             // The published order is (role, rel_path) with a stable sort. The
             // roles sort as cargo_config < inactive_source < own_manifest <
@@ -14789,12 +14724,18 @@ SELECT targets.unit_id FROM temp.rust_schedule_next AS next
                 } else {
                     conn.prepare_cached("SELECT blob_oid FROM selected_workspace_file_versions WHERE lang='rust' AND rel_path=?1")?.query_row([path],|row|row.get(0))?
                 };
-                let value = match blob
-                    .map(|blob| member_input_for_derivation(conn, "rust", blob, &oid))
-                    .transpose()?
-                {
-                    Some(MemberInput::Surface(fp)) => InputFileValue::Fingerprint(fp),
-                    Some(MemberInput::NoFactsOid(oid)) => InputFileValue::NoFactsOid(oid),
+                let value = match blob {
+                    Some(blob) => match member_input_selected(conn, "rust", blob, &oid)? {
+                        Some(MemberInput::Surface(fp)) => InputFileValue::Fingerprint(fp),
+                        Some(MemberInput::NoFactsOid(oid)) => InputFileValue::NoFactsOid(oid),
+                        None => {
+                            return Ok(
+                                super::rust_unit_summaries::unmaterialized_inactive_input(
+                                    path, blob,
+                                ),
+                            );
+                        }
+                    },
                     None => InputFileValue::NoFactsOid(oid),
                 };
                 input_row(UnitInputFile {
@@ -15417,8 +15358,16 @@ fn dependency_kind(kind: RustCargoDependencyKind) -> &'static str {
     }
 }
 /// `base` joined with the relative `path`, normalizing `.` and `..`; `None`
-/// when the path is absolute or leaves the workspace.
+/// when the path is absolute, leaves the workspace, or has a `..` that is not
+/// lexical (see `rust_source_literal_is_lexical`). A `base` that ends in `/` is
+/// an inline module's directory, which no source file proves is a real one.
 pub(in crate::analyzer::store) fn join_relative(base: &str, path: &str) -> Option<String> {
+    if !brokk_bifrost_rust::cargo_routes::rust_source_literal_is_lexical(
+        Path::new(path),
+        !base.ends_with('/'),
+    ) {
+        return None;
+    }
     let mut result = PathBuf::from(base);
     for part in Path::new(path).components() {
         match part {
@@ -15441,8 +15390,10 @@ pub(in crate::analyzer::store) fn join_relative(base: &str, path: &str) -> Optio
 /// could be mounted. A `#[path]` value is relative to `path_dir` (the directory
 /// of the declaring source file), any other declaration to `module_dir` (the
 /// directory of the declaring module's children). `suffix` is `.rs` or
-/// `/mod.rs` for the two files an ordinary `mod x;` names, and empty for the
-/// directory an inline module opens. `None` when the join leaves the workspace.
+/// `/mod.rs` for the two files an ordinary `mod x;` names. For the directory an
+/// inline module opens it is empty for its `module_dir` and `/` for its
+/// `path_dir`, which keeps that slash (see `join_relative`). `None` when the
+/// join leaves the workspace.
 pub(in crate::analyzer::store::rust_crates) fn module_candidate(
     module_dir: Option<&str>,
     path_dir: Option<&str>,
@@ -15455,10 +15406,14 @@ pub(in crate::analyzer::store::rust_crates) fn module_candidate(
     } else {
         path_dir?
     };
-    match path_attribute {
-        Some(path) => join_relative(base, path),
-        None => join_relative(base, &format!("{name}{suffix}")),
+    let mut joined = match path_attribute {
+        Some(path) => join_relative(base, path)?,
+        None => join_relative(base, &format!("{name}{suffix}"))?,
+    };
+    if suffix == "/" && !joined.is_empty() {
+        joined.push('/');
     }
+    Some(joined)
 }
 
 /// The files a `mod x;` declaration can mount, as a JSON array: the single
@@ -15783,6 +15738,71 @@ impl RosterFailure {
     }
 }
 
+/// A target-layout input that cannot be read may add or remove targets of its
+/// owning package, so that package's targets lose inventory completeness.
+/// Feature resolution, dependencies and other packages do not read layout
+/// files, so none of them change.
+fn degrade_targets_for_unavailable_layout(
+    targets: &mut [RustCrateTarget],
+    layout_unavailable: &[(
+        PathBuf,
+        super::workspace_inputs::UnavailableConfigurationCause,
+    )],
+    boundaries: &BTreeSet<PathBuf>,
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+    explicit_targets: &BTreeMap<PathBuf, package_routes::PackageLayoutInfo>,
+) {
+    for (path, cause) in layout_unavailable {
+        for owner in package_routes::unavailable_layout_owners(path, boundaries, explicit_targets) {
+            if !manifests.contains_key(&owner) {
+                // An unavailable or rejected owner already fails its own targets.
+                continue;
+            }
+            for target in targets
+                .iter_mut()
+                .filter(|target| target.manifest_path == owner)
+            {
+                target.inventory_complete = false;
+                target.inventory_error.get_or_insert_with(|| {
+                    format!(
+                        "selected Cargo layout input '{}' is unavailable ({})",
+                        stable_path(path),
+                        cause.as_str()
+                    )
+                });
+            }
+        }
+    }
+}
+
+/// Roster failures for unavailable target-layout inputs, scoped to the owning
+/// package directory, or to the input's own directory when no manifest owns it.
+/// The category must be one that `rust_roster_failure_scopes` accepts, or the
+/// reader widens the scope to the whole workspace.
+fn unavailable_layout_failures<'a>(
+    layout_unavailable: &'a [(
+        PathBuf,
+        super::workspace_inputs::UnavailableConfigurationCause,
+    )],
+    boundaries: &'a BTreeSet<PathBuf>,
+    explicit_targets: &'a BTreeMap<PathBuf, package_routes::PackageLayoutInfo>,
+) -> impl Iterator<Item = RosterFailure> + 'a {
+    layout_unavailable.iter().flat_map(|(path, _)| {
+        let owners = package_routes::unavailable_layout_owners(path, boundaries, explicit_targets);
+        let covered = owners
+            .iter()
+            .any(|owner| path.starts_with(owner.parent().unwrap_or_else(|| Path::new(""))));
+        let mut failures: Vec<_> = owners
+            .iter()
+            .map(|owner| RosterFailure::manifest(owner, "manifest"))
+            .collect();
+        if !covered {
+            failures.push(RosterFailure::manifest(path, "manifest"));
+        }
+        failures
+    })
+}
+
 /// Cargo manifests and configuration files of one snapshot, parsed from their
 /// retained sources. A file that cannot be parsed is reported in
 /// `inventory_errors` and left out of the other fields.
@@ -15835,6 +15855,16 @@ struct SelectedCargoInputs {
     configuration_files: Vec<(PathBuf, RustCargoConfigDocument)>,
     inventory_errors: Vec<CargoInventoryError>,
     manifest_versions: HashMap<PathBuf, i64>,
+    /// Target-layout inputs (`src/bin/<name>/main.rs` and directory keys)
+    /// that capture could not read. Empty unless the language opts in to
+    /// unavailable configuration capture.
+    layout_unavailable: Vec<(
+        PathBuf,
+        super::workspace_inputs::UnavailableConfigurationCause,
+    )>,
+    /// Selected unavailable configuration rows loaded on the same snapshot so
+    /// downstream target-route setup reuses them without a duplicate query.
+    unavailable_configuration: Vec<super::workspace_inputs::UnavailableConfigurationInput>,
 }
 
 fn parse_selected_manifest(
@@ -15871,11 +15901,22 @@ fn load_selected_cargo_inputs(
             },
         )?
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    let tracks_unavailable =
+        super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang);
+    // Every retained path, including the lock, toolchain and layout rows the
+    // loop skips: an unavailable path must never also be retained.
+    let retained_paths: HashSet<String> = if tracks_unavailable {
+        rows.iter().map(|(_, path, _, _)| path.clone()).collect()
+    } else {
+        HashSet::new()
+    };
     let mut inputs = SelectedCargoInputs {
         manifests: Vec::new(),
         configuration_files: Vec::new(),
         inventory_errors: Vec::new(),
         manifest_versions: HashMap::new(),
+        layout_unavailable: Vec::new(),
+        unavailable_configuration: Vec::new(),
     };
     #[cfg(any(test, feature = "test-support"))]
     let parse_other_inputs =
@@ -15968,14 +16009,55 @@ fn load_selected_cargo_inputs(
             .insert(PathBuf::from(path), version);
         inputs.manifests.push(manifest);
     }
+    if tracks_unavailable {
+        let unavailable =
+            super::workspace_inputs::read_selected_unavailable_configuration(conn, snapshot)?;
+        for entry in &unavailable {
+            if retained_paths.contains(&entry.rel_path) {
+                return Err(StoreError::corrupt(format!(
+                    "selected Rust configuration path '{}' is both retained and unavailable",
+                    entry.rel_path
+                )));
+            }
+            let path = PathBuf::from(&entry.rel_path);
+            let file_name = path.file_name().and_then(|name| name.to_str());
+            if file_name == Some("Cargo.toml") {
+                // The unavailable root may claim workspace members, so it must
+                // reach the same workspace-failure, boundary, roster and
+                // detached-attribution paths as a manifest that cannot be
+                // used. `WorkspaceManifestSemantics` is the category that
+                // does; no new variant is needed.
+                inputs.inventory_errors.push(CargoInventoryError {
+                    path,
+                    category: CargoInventoryErrorCategory::WorkspaceManifestSemantics,
+                    diagnostic: format!(
+                        "selected Cargo manifest is unavailable: {}",
+                        entry.cause.as_str()
+                    ),
+                });
+            } else if is_cargo_configuration_path(&path) {
+                // The acquired configuration view degrades the owner and
+                // `features_complete`. A `Configuration` error is excluded from
+                // roster membership (#19912), so it would add nothing here.
+            } else if matches!(
+                file_name,
+                Some("Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml")
+            ) {
+                // Dependency-evidence inputs, not Cargo discovery inputs.
+            } else {
+                inputs.layout_unavailable.push((path, entry.cause));
+            }
+        }
+        inputs.unavailable_configuration = unavailable;
+    }
     Ok(inputs)
 }
 
 impl AnalyzerStore {
     /// Read the selected Cargo configuration files at the requested paths, parsed
     /// as crate routing parses them. A path with no selected file is absent. A
-    /// selected file whose source is missing or does not parse is a failure,
-    /// because it cannot establish package identity.
+    /// selected file whose source is missing or does not parse, or that is
+    /// unavailable, is a failure, because it cannot establish package identity.
     #[doc(hidden)]
     pub fn rust_selected_cargo_configuration_at_paths(
         conn: &Connection,
@@ -16013,6 +16095,8 @@ impl AnalyzerStore {
                 ))
             },
         )?;
+        let tracks_unavailable =
+            super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang);
         let mut files = Vec::new();
         let mut failures = Vec::new();
         for row in rows {
@@ -16021,7 +16105,26 @@ impl AnalyzerStore {
                 is_cargo_configuration_path(Path::new(&path)),
                 "{path:?} is not a Cargo configuration file"
             );
-            if oid.is_none() || present == Some(false) {
+            let retained = oid.is_some() && present != Some(false);
+            if tracks_unavailable
+                && let Some(cause) =
+                    super::workspace_inputs::read_selected_unavailable_configuration_for_path(
+                        conn, snapshot, &path,
+                    )?
+            {
+                if retained {
+                    return Err(StoreError::corrupt(format!(
+                        "selected Rust configuration path '{path}' is both retained and unavailable"
+                    )));
+                }
+                // An unavailable file is not an absent one.
+                failures.push(format!(
+                    "{path}: selected configuration is unavailable ({})",
+                    cause.as_str()
+                ));
+                continue;
+            }
+            if !retained {
                 continue;
             }
             let Some(source) = source else {
@@ -16044,8 +16147,8 @@ impl AnalyzerStore {
     /// both present and absent paths. Never consults the filesystem.
     ///
     /// The third element lists each requested manifest that is selected but
-    /// unreadable, as the whole-index loader words its inventory errors. A
-    /// path with no selected manifest is not a failure.
+    /// unreadable or unavailable, as the whole-index loader words its
+    /// inventory errors. A path with no selected manifest is not a failure.
     #[doc(hidden)]
     pub fn rust_selected_manifest_mounts_at_paths(
         conn: &Connection,
@@ -16071,12 +16174,35 @@ impl AnalyzerStore {
         let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
             b"rust-route-naming-inputs:v1",
         );
+        let tracks_unavailable =
+            super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang);
         let mut manifests = Vec::new();
         let mut failures = Vec::new();
         for row in rows {
             let (path, oid, source) = row?;
             hash.value(path.as_bytes());
             hash.value(oid.as_deref().unwrap_or("").as_bytes());
+            if tracks_unavailable
+                && let Some(cause) =
+                    super::workspace_inputs::read_selected_unavailable_configuration_for_path(
+                        conn, snapshot, &path,
+                    )?
+            {
+                if oid.is_some() {
+                    return Err(StoreError::corrupt(format!(
+                        "selected Rust manifest path '{path}' is both retained and unavailable"
+                    )));
+                }
+                // The identity of an unavailable manifest differs from an
+                // absent one and from every retained one.
+                hash.value(b"unavailable");
+                hash.value(cause.as_str().as_bytes());
+                failures.push(format!(
+                    "{path}: selected manifest is unavailable ({})",
+                    cause.as_str()
+                ));
+                continue;
+            }
             let Some(oid) = oid else {
                 continue;
             };
@@ -17336,10 +17462,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#15818: without gap statistics the plan sought gaps by kind alone, so each detached unit read every crate's gap rows"
+    )]
     fn detached_incomplete_walks_seek_selected_gap_rows() {
         use super::*;
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
-        for state in PlannerStatisticsState::BOTH {
+        // The representative capture has no gap statistics, as in a store whose
+        // statistics predate its first gap row. The last case adds a finished store's.
+        for (state, gap_statistics) in [
+            (PlannerStatisticsState::Absent, false),
+            (PlannerStatisticsState::Representative, false),
+            (PlannerStatisticsState::Representative, true),
+        ] {
             let mut conn = Connection::open_in_memory().unwrap();
             brokk_bifrost_core::cache_db::configure_connection(&mut conn).unwrap();
             brokk_bifrost_core::cache_db::migrate(&mut conn).unwrap();
@@ -17352,6 +17487,15 @@ pub(super) mod tests {
             .unwrap();
             register_functions(&conn).unwrap();
             state.install(&conn);
+            if gap_statistics {
+                conn.execute_batch(
+                    "INSERT INTO sqlite_stat1(tbl,idx,stat) VALUES
+                     ('rust_resolution_unit_summary_gaps','rust_resolution_unit_summary_gaps_subject','768712 251 2 1'),
+                     ('rust_resolution_unit_summary_gaps','sqlite_autoindex_rust_resolution_unit_summary_gaps_1','768712 4 3 1');
+                     ANALYZE sqlite_schema;",
+                )
+                .unwrap();
+            }
             let plan = conn
                 .prepare(&format!(
                     "EXPLAIN QUERY PLAN {DETACHED_INCOMPLETE_WALKS_SQL}"
@@ -17372,8 +17516,11 @@ pub(super) mod tests {
                 .filter(|line| line.contains(" gap "))
                 .collect::<Vec<_>>();
             assert!(
-                gaps.len() >= 2 && gaps.iter().all(|line| line.contains("SEARCH gap")),
-                "{state:?}: selected detached gaps must use indexed seeks: {plan:#?}"
+                gaps.len() == 2
+                    && gaps.iter().all(|line| line.contains(
+                        "SEARCH gap USING INDEX sqlite_autoindex_rust_resolution_unit_summary_gaps_1 (summary_id=? AND gap_kind=?)"
+                    )),
+                "{state:?}, gap statistics {gap_statistics}: gaps must be sought by summary, not read for every crate: {plan:#?}"
             );
             for alias in [
                 "item",
@@ -19609,6 +19756,474 @@ pub(super) mod tests {
         assert_ne!(
             before, after,
             "a formerly absent governing manifest changes identity"
+        );
+    }
+
+    struct UnavailableOptIn;
+    impl super::super::language_support::StoreLanguageSupport for UnavailableOptIn {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+    }
+
+    struct UnavailableSqlSeen(std::sync::Mutex<Vec<String>>);
+    impl brokk_bifrost_core::attribution::StatementObserver for UnavailableSqlSeen {
+        fn statement(&self, sql: &str) {
+            self.0.lock().unwrap().push(sql.to_owned());
+        }
+    }
+
+    /// Whether `run` executed any statement on the unavailable-input relation.
+    fn reads_unavailable_relation<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        let seen = std::sync::Arc::new(UnavailableSqlSeen(std::sync::Mutex::new(Vec::new())));
+        let guard = brokk_bifrost_core::attribution::observe_statements(seen.clone());
+        let result = run();
+        drop(guard);
+        let read = seen
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sql| sql.contains("workspace_unavailable_configuration_inputs"));
+        (result, read)
+    }
+
+    fn unavailable_cargo_connection() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE workspace_file_versions(
+            file_version_id INTEGER PRIMARY KEY, workspace_id, lang, generation,
+            input_kind, valid_from, valid_until, rel_path, blob_oid, file_present);
+            CREATE TABLE workspace_input_sources(content_oid, source_bytes);
+            CREATE TABLE workspace_unavailable_configuration_inputs(
+            workspace_id, lang, generation, rel_path, cause, valid_from, valid_until);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn plant_retained(conn: &Connection, path: &str, source: &str) {
+        let oid = Oid::hash_object(git2::ObjectType::Blob, source.as_bytes())
+            .unwrap()
+            .to_string();
+        conn.execute(
+            "INSERT OR IGNORE INTO workspace_input_sources VALUES(?1, ?2)",
+            params![oid, source.as_bytes()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_file_versions(workspace_id, lang, generation, input_kind,
+             valid_from, valid_until, rel_path, blob_oid, file_present)
+             VALUES('test','rust',1,'configuration',1,NULL,?1,?2,1)",
+            params![path, oid],
+        )
+        .unwrap();
+    }
+
+    fn plant_unavailable(conn: &Connection, path: &str, cause: &str) {
+        conn.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs
+             VALUES('test','rust',1,?1,?2,1,NULL)",
+            params![path, cause],
+        )
+        .unwrap();
+    }
+
+    fn unavailable_snapshot() -> WorkspaceSnapshotId {
+        WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId("test".into()),
+            lang: "rust".into(),
+            generation: super::super::GenerationId(1),
+            revision: 1,
+        }
+    }
+
+    const APP_MANIFEST: &str = "[package]\nname = 'app'\nversion = '0.1.0'\n";
+
+    #[test]
+    #[hardwon(
+        "#22308: an unavailable Cargo input read as a missing file and kept its package complete"
+    )]
+    fn load_selected_cargo_inputs_unavailable_inputs_fail_closed() {
+        use super::super::workspace_inputs::UnavailableConfigurationCause as Cause;
+        let conn = unavailable_cargo_connection();
+        let snapshot = unavailable_snapshot();
+        plant_retained(&conn, "Cargo.toml", APP_MANIFEST);
+        plant_retained(&conn, "Cargo.lock", "version = 3\n");
+        for (path, cause) in [
+            ("member/Cargo.toml", "oversized"),
+            (".cargo/config.toml", "refused"),
+            ("rust-toolchain.toml", "read_unavailable"),
+            ("pkg/src/bin/tool/main.rs", "indeterminate"),
+            ("pkg/src/bin/dir", "non_regular"),
+        ] {
+            plant_unavailable(&conn, path, cause);
+        }
+        // A language that does not opt in never reads the relation.
+        let (inputs, read) =
+            reads_unavailable_relation(|| load_selected_cargo_inputs(&conn, &snapshot).unwrap());
+        assert!(!read, "an untracked language reads no unavailable row");
+        assert!(inputs.inventory_errors.is_empty() && inputs.layout_unavailable.is_empty());
+
+        let _rules = super::super::language_support::neutral_fixture::demand_installer_fixture(
+            crate::analyzer::Language::Rust,
+            &UnavailableOptIn,
+        );
+        let inputs = load_selected_cargo_inputs(&conn, &snapshot).unwrap();
+        assert_eq!(
+            inputs
+                .manifests
+                .iter()
+                .map(|manifest| manifest.relative_path.clone())
+                .collect::<Vec<_>>(),
+            [PathBuf::from("Cargo.toml")],
+            "the retained manifest is unaffected"
+        );
+        assert!(inputs.configuration_files.is_empty());
+        assert_eq!(
+            inputs.inventory_errors.len(),
+            1,
+            "{:?}",
+            inputs.inventory_errors
+        );
+        let error = &inputs.inventory_errors[0];
+        assert_eq!(error.path, PathBuf::from("member/Cargo.toml"));
+        assert!(matches!(
+            error.category,
+            CargoInventoryErrorCategory::WorkspaceManifestSemantics
+        ));
+        assert!(
+            error.diagnostic.contains("unavailable: oversized"),
+            "{error:?}"
+        );
+        assert_eq!(
+            inputs.layout_unavailable,
+            [
+                (PathBuf::from("pkg/src/bin/dir"), Cause::NonRegular),
+                (
+                    PathBuf::from("pkg/src/bin/tool/main.rs"),
+                    Cause::Indeterminate
+                ),
+            ],
+            "only target-layout paths: not configuration, lock or toolchain files"
+        );
+
+        // A skipped retained row (here Cargo.lock) must not also be unavailable.
+        plant_unavailable(&conn, "Cargo.lock", "refused");
+        let error = load_selected_cargo_inputs(&conn, &snapshot)
+            .err()
+            .expect("an overlapping row is corrupt");
+        assert!(
+            error.to_string().contains("both retained and unavailable"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22308: route naming read an unavailable manifest as absent and kept its digest unchanged"
+    )]
+    fn rust_route_naming_unavailable_manifest_is_a_failure_with_its_own_identity() {
+        let conn = unavailable_cargo_connection();
+        let snapshot = unavailable_snapshot();
+        plant_retained(&conn, "Cargo.toml", APP_MANIFEST);
+        let paths = vec!["Cargo.toml".to_string(), "src/Cargo.toml".to_string()];
+        let read =
+            || AnalyzerStore::rust_selected_manifest_mounts_at_paths(&conn, &snapshot, &paths);
+        let (mounts, absent, failures) = read().unwrap();
+        assert_eq!((mounts.len(), failures.len()), (1, 0));
+
+        plant_unavailable(&conn, "src/Cargo.toml", "oversized");
+        let (untracked, saw) = reads_unavailable_relation(|| read().unwrap());
+        assert!(!saw, "an untracked language reads no unavailable row");
+        assert_eq!((untracked.1, untracked.2.len()), (absent, 0));
+
+        let _rules = super::super::language_support::neutral_fixture::demand_installer_fixture(
+            crate::analyzer::Language::Rust,
+            &UnavailableOptIn,
+        );
+        let (mounts, oversized, failures) = read().unwrap();
+        assert_eq!(mounts.len(), 1);
+        assert_eq!(
+            failures,
+            ["src/Cargo.toml: selected manifest is unavailable (oversized)"]
+        );
+        assert_ne!(oversized, absent, "unavailable differs from absent");
+        conn.execute(
+            "UPDATE workspace_unavailable_configuration_inputs SET cause='read_unavailable'",
+            [],
+        )
+        .unwrap();
+        assert_ne!(
+            read().unwrap().1,
+            oversized,
+            "the cause is part of the identity"
+        );
+        conn.execute("DELETE FROM workspace_unavailable_configuration_inputs", [])
+            .unwrap();
+        let (_, recovered, failures) = read().unwrap();
+        assert_eq!(recovered, absent, "tracked with no rows is byte-identical");
+        assert!(failures.is_empty());
+
+        plant_unavailable(&conn, "Cargo.toml", "refused");
+        let error = match read() {
+            Err(error) => error,
+            Ok(_) => panic!("a retained and unavailable manifest is corrupt"),
+        };
+        assert!(
+            error.to_string().contains("both retained and unavailable"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    #[hardwon("#22308: the Cargo configuration point reader treated an unavailable file as absent")]
+    fn rust_selected_cargo_configuration_unavailable_file_is_a_failure() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId(0),
+            revision: 1,
+        };
+        let paths = vec![
+            ".cargo/config".to_string(),
+            ".cargo/config.toml".to_string(),
+        ];
+        let read = || {
+            AnalyzerStore::rust_selected_cargo_configuration_at_paths(&conn, &snapshot, &paths)
+                .unwrap()
+        };
+        assert!(read().is_ok(), "absent files are not failures");
+        conn.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs
+             (workspace_id,lang,generation,rel_path,cause,valid_from)
+             VALUES(?1,'rust',0,'.cargo/config.toml','oversized',1)",
+            [snapshot.workspace_id.as_str()],
+        )
+        .unwrap();
+        let (untracked, saw) = reads_unavailable_relation(read);
+        assert!(
+            !saw && untracked.is_ok(),
+            "an untracked language reads no unavailable row"
+        );
+
+        let _rules = super::super::language_support::neutral_fixture::demand_installer_fixture(
+            crate::analyzer::Language::Rust,
+            &UnavailableOptIn,
+        );
+        match read() {
+            Err(failures) => assert_eq!(
+                failures,
+                [".cargo/config.toml: selected configuration is unavailable (oversized)"]
+            ),
+            Ok(_) => panic!("an unavailable configuration file must fail the read"),
+        }
+        conn.execute("DELETE FROM workspace_unavailable_configuration_inputs", [])
+            .unwrap();
+        assert!(read().is_ok(), "tracked with no rows is unchanged");
+
+        conn.execute(
+            "INSERT INTO workspace_file_versions
+             (workspace_id,lang,generation,rel_path,blob_oid,input_kind,file_present,valid_from)
+             VALUES(?1,'rust',0,'.cargo/config.toml',?2,'configuration',1,1)",
+            params![snapshot.workspace_id.as_str(), "a".repeat(40)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs
+             (workspace_id,lang,generation,rel_path,cause,valid_from)
+             VALUES(?1,'rust',0,'.cargo/config.toml','refused',1)",
+            [snapshot.workspace_id.as_str()],
+        )
+        .unwrap();
+        let error = match AnalyzerStore::rust_selected_cargo_configuration_at_paths(
+            &conn, &snapshot, &paths,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("a retained and unavailable file is corrupt"),
+        };
+        assert!(
+            error.to_string().contains("both retained and unavailable"),
+            "{error}"
+        );
+    }
+
+    fn layout_test_target(manifest: &str, root: &str) -> RustCrateTarget {
+        RustCrateTarget {
+            manifest_path: manifest.into(),
+            root_path: root.into(),
+            root_unavailable: None,
+            kind: RustCallerTargetKind::Library,
+            target_name: "t".into(),
+            name: "t".into(),
+            edition: RustCargoEdition::Rust2021,
+            cfg_atoms: Default::default(),
+            features: Default::default(),
+            features_complete: true,
+            feature_projection: Vec::new(),
+            configuration_directory: PathBuf::new(),
+            compile: RustCompileContext::Unavailable,
+            dependencies: Vec::new(),
+            dropped_dev_dependencies: Vec::new(),
+            inventory_complete: true,
+            inventory_error: None,
+            extern_prelude_open: false,
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22308: an unavailable target-layout file must degrade only the package that owns it"
+    )]
+    fn unavailable_layout_degrades_only_the_owning_package() {
+        use super::super::workspace_inputs::UnavailableConfigurationCause as Cause;
+        let oid = Oid::hash_object(git2::ObjectType::Blob, APP_MANIFEST.as_bytes()).unwrap();
+        let mount = |path: &str| {
+            RustSelectedManifestMount::from_retained_source(
+                PathBuf::from(path),
+                oid,
+                APP_MANIFEST.as_bytes().into(),
+            )
+            .unwrap()
+        };
+        let manifests: BTreeMap<PathBuf, RustSelectedManifestMount> =
+            ["pkg/Cargo.toml", "other/Cargo.toml"]
+                .into_iter()
+                .map(|path| (PathBuf::from(path), mount(path)))
+                .collect();
+        // `gone/Cargo.toml` is unavailable: a boundary without a mounted manifest.
+        let boundaries: BTreeSet<PathBuf> =
+            ["pkg/Cargo.toml", "other/Cargo.toml", "gone/Cargo.toml"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect();
+        let mut targets = vec![
+            layout_test_target("pkg/Cargo.toml", "pkg/src/lib.rs"),
+            layout_test_target("other/Cargo.toml", "other/src/lib.rs"),
+        ];
+        targets[0].inventory_error = Some("invalid Cargo workspace: earlier".into());
+        let layout = vec![
+            (PathBuf::from("pkg/src/bin/foo/main.rs"), Cause::Oversized),
+            (PathBuf::from("gone/src/bin/x/main.rs"), Cause::Refused),
+            (PathBuf::from("loose/src/bin/y/main.rs"), Cause::Refused),
+        ];
+        degrade_targets_for_unavailable_layout(
+            &mut targets,
+            &layout,
+            &boundaries,
+            &manifests,
+            &BTreeMap::new(),
+        );
+        assert!(!targets[0].inventory_complete);
+        assert_eq!(
+            targets[0].inventory_error.as_deref(),
+            Some("invalid Cargo workspace: earlier"),
+            "an earlier error is preserved"
+        );
+        assert!(
+            targets[0].features_complete,
+            "layout files never change features"
+        );
+        assert!(targets[1].inventory_complete && targets[1].inventory_error.is_none());
+        let mut fresh = vec![layout_test_target("pkg/Cargo.toml", "pkg/src/lib.rs")];
+        degrade_targets_for_unavailable_layout(
+            &mut fresh,
+            &layout,
+            &boundaries,
+            &manifests,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            fresh[0].inventory_error.as_deref(),
+            Some(
+                "selected Cargo layout input 'pkg/src/bin/foo/main.rs' is unavailable (oversized)"
+            )
+        );
+
+        let failures: Vec<_> =
+            unavailable_layout_failures(&layout, &boundaries, &BTreeMap::new()).collect();
+        assert_eq!(
+            failures,
+            [
+                RosterFailure {
+                    scope_path: "pkg".into(),
+                    category: "manifest"
+                },
+                RosterFailure {
+                    scope_path: "gone".into(),
+                    category: "manifest"
+                },
+                RosterFailure {
+                    scope_path: "loose/src/bin/y".into(),
+                    category: "manifest"
+                },
+            ],
+            "scoped to the owning package, or to the input's own directory when unowned"
+        );
+
+        // Directory keys (`pkg` and `""`) must attribute to their own package,
+        // never to an ancestor root manifest.
+        let nested_manifests: BTreeMap<PathBuf, RustSelectedManifestMount> =
+            ["Cargo.toml", "pkg/Cargo.toml", "other/Cargo.toml"]
+                .into_iter()
+                .map(|path| (PathBuf::from(path), mount(path)))
+                .collect();
+        let nested_boundaries: BTreeSet<PathBuf> = nested_manifests.keys().cloned().collect();
+        let mut dir_targets = vec![
+            layout_test_target("Cargo.toml", "src/lib.rs"),
+            layout_test_target("pkg/Cargo.toml", "pkg/src/lib.rs"),
+            layout_test_target("other/Cargo.toml", "other/src/lib.rs"),
+        ];
+        let pkg_dir = vec![(PathBuf::from("pkg"), Cause::Oversized)];
+        degrade_targets_for_unavailable_layout(
+            &mut dir_targets,
+            &pkg_dir,
+            &nested_boundaries,
+            &nested_manifests,
+            &BTreeMap::new(),
+        );
+        assert!(
+            dir_targets[0].inventory_complete && dir_targets[0].inventory_error.is_none(),
+            "root package must stay complete when nested package dir `pkg` is unavailable"
+        );
+        assert!(
+            !dir_targets[1].inventory_complete,
+            "nested package `pkg` must lose inventory completeness for directory key `pkg`"
+        );
+        assert!(dir_targets[2].inventory_complete);
+        assert_eq!(
+            unavailable_layout_failures(&pkg_dir, &nested_boundaries, &BTreeMap::new())
+                .collect::<Vec<_>>(),
+            [RosterFailure {
+                scope_path: "pkg".into(),
+                category: "manifest",
+            }]
+        );
+
+        let mut root_dir_targets = vec![
+            layout_test_target("Cargo.toml", "src/lib.rs"),
+            layout_test_target("pkg/Cargo.toml", "pkg/src/lib.rs"),
+        ];
+        let root_dir = vec![(PathBuf::new(), Cause::Oversized)];
+        degrade_targets_for_unavailable_layout(
+            &mut root_dir_targets,
+            &root_dir,
+            &nested_boundaries,
+            &nested_manifests,
+            &BTreeMap::new(),
+        );
+        assert!(!root_dir_targets[0].inventory_complete);
+        assert!(root_dir_targets[1].inventory_complete);
+        assert_eq!(
+            unavailable_layout_failures(&root_dir, &nested_boundaries, &BTreeMap::new())
+                .collect::<Vec<_>>(),
+            [RosterFailure {
+                scope_path: String::new(),
+                category: "manifest",
+            }]
         );
     }
 
@@ -22186,6 +22801,318 @@ pub(super) mod tests {
         }
     }
 
+    fn plant_unavailable_rows(
+        store: &AnalyzerStore,
+        snapshot: &WorkspaceSnapshotId,
+        rows: &[(&str, &str, i64, Option<i64>)],
+    ) {
+        let snapshot = snapshot.clone();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|(path, cause, from, until)| (path.to_string(), cause.to_string(), *from, *until))
+            .collect();
+        store.conn.execute_fixture(move |conn| {
+            for (path, cause, from, until) in &rows {
+                conn.execute(
+                    "INSERT INTO workspace_unavailable_configuration_inputs
+                     (workspace_id,lang,generation,rel_path,cause,valid_from,valid_until)
+                     VALUES(?1,'rust',?2,?3,?4,?5,?6)",
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.0,
+                        path,
+                        cause,
+                        from,
+                        until
+                    ],
+                )
+                .unwrap();
+            }
+        });
+    }
+
+    #[test]
+    #[hardwon(
+        "#22308: a new unavailable Cargo input is no file event, so a scoped reconcile missed it"
+    )]
+    fn rust_crate_reconcile_scope_widens_when_the_unavailable_set_changes() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let base = WorkspaceSnapshotId {
+            workspace_id: super::super::WorkspaceId("b".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId::from_persisted(0),
+            revision: 1,
+        };
+        let head = WorkspaceSnapshotId {
+            revision: 2,
+            ..base.clone()
+        };
+        {
+            let conn = store.conn.lock().unwrap();
+            let _fixture = super::super::sealed_families::Fixture::new(&conn);
+            for revision in 1..=2 {
+                conn.execute(
+                    "INSERT OR IGNORE INTO workspace_revisions \
+                     (workspace_id,lang,generation,revision) VALUES(?1,'rust',0,?2)",
+                    params![base.workspace_id.as_str(), revision],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO workspace_heads VALUES(?1,'rust',0,2)",
+                [base.workspace_id.as_str()],
+            )
+            .unwrap();
+        }
+        let scope = || store.rust_crate_reconcile_scope(&head, 1, &[]).unwrap();
+        let unchanged = |scope: CrateReconcileScope| {
+            matches!(scope, CrateReconcileScope::Reached { crates, created, .. }
+                if crates.is_empty() && created.is_empty())
+        };
+        plant_unavailable_rows(
+            &store,
+            &head,
+            &[("pkg/src/bin/x/main.rs", "oversized", 2, None)],
+        );
+        let (untracked, read) = reads_unavailable_relation(scope);
+        assert!(!read, "an untracked language reads no unavailable row");
+        assert!(unchanged(untracked));
+
+        let _rules = super::super::language_support::neutral_fixture::demand_installer_fixture(
+            crate::analyzer::Language::Rust,
+            &UnavailableOptIn,
+        );
+        assert!(
+            matches!(scope(), CrateReconcileScope::Everything),
+            "a path that becomes unavailable"
+        );
+        store.conn.execute_fixture(|conn| {
+            conn.execute(
+                "UPDATE workspace_unavailable_configuration_inputs SET valid_from=1",
+                [],
+            )
+            .unwrap();
+        });
+        assert!(
+            unchanged(scope()),
+            "the same unavailable set at both revisions"
+        );
+        store.conn.execute_fixture(|conn| {
+            conn.execute(
+                "UPDATE workspace_unavailable_configuration_inputs SET valid_until=2",
+                [],
+            )
+            .unwrap();
+        });
+        assert!(
+            matches!(scope(), CrateReconcileScope::Everything),
+            "a path that recovers"
+        );
+    }
+
+    fn unavailable_roster_fixture(
+        id: &str,
+        unavailable: &[(&str, &str)],
+    ) -> (AnalyzerStore, WorkspaceSnapshotId) {
+        use super::super::{
+            RustListingInput, WorkspaceConfigurationInput, WorkspaceFileRow, WorkspaceId,
+            rust_source_listing_derivation_identity,
+        };
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let generation = store
+            .ensure_language_epoch_value("rust", "unavailable-roster")
+            .unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", crate::analyzer::Language::Rust)
+            .unwrap();
+        let oid = publish_empty_member(&store, generation);
+        let files = ["a/src/lib.rs", "b/src/lib.rs", "c/src/lib.rs", "loose/x.rs"].map(|path| {
+            WorkspaceFileRow {
+                rel_path: path.into(),
+                blob_oid: oid,
+                decision: None,
+            }
+        });
+        let configuration = ["b", "c"].map(|directory| {
+            WorkspaceConfigurationInput::new(
+                format!("{directory}/Cargo.toml"),
+                format!("[package]\nname='{directory}'\nversion='0.1.0'\n")
+                    .into_bytes()
+                    .into_boxed_slice(),
+            )
+        });
+        let snapshot = store
+            .sync_workspace_inputs_with_rust_listing(
+                &WorkspaceId(id.repeat(64)),
+                "rust",
+                generation,
+                &files,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &configuration,
+                &[],
+                &[],
+                &[],
+                Some(RustListingInput::new(
+                    rust_source_listing_derivation_identity(),
+                    Vec::new(),
+                )),
+            )
+            .unwrap();
+        let rows: Vec<_> = unavailable
+            .iter()
+            .map(|(path, cause)| (*path, *cause, snapshot.revision, None))
+            .collect();
+        plant_unavailable_rows(&store, &snapshot, &rows);
+        store
+            .reconcile_rust_crates_unless_current(&snapshot)
+            .unwrap();
+        (store, snapshot)
+    }
+
+    /// Whether the named roster receipt (`"cargo"` or `"detached"`) is complete,
+    /// and its recorded failure scopes.
+    fn roster_receipt(
+        store: &AnalyzerStore,
+        snapshot: &WorkspaceSnapshotId,
+        roster: &str,
+    ) -> (Option<bool>, Vec<(String, String)>) {
+        let conn = store.conn.lock().unwrap();
+        let key = params![
+            snapshot.workspace_id.as_str(),
+            snapshot.generation.0,
+            snapshot.revision,
+            roster
+        ];
+        let complete = conn
+            .query_row(
+                "SELECT discovery_complete FROM rust_unit_manifest_binding_receipts
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3
+                   AND roster=?4",
+                key,
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .unwrap();
+        let failures = conn
+            .prepare(
+                "SELECT scope_path,category FROM rust_unit_manifest_binding_receipt_failures
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2 AND revision=?3
+                   AND roster=?4 ORDER BY scope_path,category",
+            )
+            .unwrap()
+            .query_map(key, |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        (complete, failures)
+    }
+
+    #[test]
+    #[hardwon(
+        "#22308: an unavailable Cargo manifest or layout file left the Cargo roster complete \
+         or widened detached failures globally"
+    )]
+    fn unavailable_cargo_inputs_fail_only_their_package_roster_scopes() {
+        let unavailable = [
+            ("a/Cargo.toml", "oversized"),
+            ("c/src/bin/gone/main.rs", "refused"),
+        ];
+        let (store, snapshot) = unavailable_roster_fixture("d", &unavailable);
+        assert_eq!(
+            roster_receipt(&store, &snapshot, "cargo"),
+            (Some(true), Vec::new()),
+            "an untracked language ignores unavailable rows"
+        );
+        assert_eq!(
+            roster_receipt(&store, &snapshot, "detached"),
+            (Some(true), Vec::new()),
+            "an untracked language keeps the detached roster complete"
+        );
+
+        let _rules = super::super::language_support::neutral_fixture::demand_installer_fixture(
+            crate::analyzer::Language::Rust,
+            &UnavailableOptIn,
+        );
+        // A layout file: only its owning package is incomplete across BOTH rosters.
+        let (store, snapshot) =
+            unavailable_roster_fixture("e", &[("c/src/bin/gone/main.rs", "refused")]);
+        let (cargo_complete, cargo_failures) = roster_receipt(&store, &snapshot, "cargo");
+        let (detached_complete, detached_failures) = roster_receipt(&store, &snapshot, "detached");
+        assert_eq!(cargo_complete, Some(false));
+        assert_eq!(detached_complete, Some(false));
+        assert_eq!(
+            cargo_failures,
+            [("c".to_string(), "manifest".to_string())],
+            "Cargo failure stays scoped to the owning package directory, never global"
+        );
+        // The detached receipt may add its own walk failure, but only scoped to
+        // the owning package directory, never global.
+        assert_eq!(
+            detached_failures,
+            [
+                ("c".to_string(), "manifest".to_string()),
+                ("c".to_string(), "walk".to_string())
+            ],
+            "detached failures for a package-local layout file stay scoped to its package"
+        );
+        let combined_scopes: Vec<_> = cargo_failures
+            .into_iter()
+            .chain(detached_failures)
+            .map(|(scope, _)| (!scope.is_empty()).then_some(scope))
+            .collect();
+        let affects = |path| {
+            super::super::rust_roster_failure_scopes_affect_path(&combined_scopes, Some(path))
+        };
+        assert!(affects("c/src/lib.rs"));
+        assert!(
+            !affects("b/src/lib.rs") && !affects("a/src/lib.rs") && !affects("loose/x.rs"),
+            "healthy sibling packages and detached files stay unaffected: {combined_scopes:?}"
+        );
+
+        // Unrelated configuration/lock/toolchain files must not emit any global walk
+        // failure or degrade either membership roster.
+        for (id, path) in [
+            ("1", "Cargo.lock"),
+            ("2", ".cargo/config.toml"),
+            ("3", "rust-toolchain.toml"),
+        ] {
+            let (store, snapshot) = unavailable_roster_fixture(id, &[(path, "oversized")]);
+            assert_eq!(
+                roster_receipt(&store, &snapshot, "cargo"),
+                (Some(true), Vec::new()),
+                "{path} must not degrade the Cargo membership roster"
+            );
+            assert_eq!(
+                roster_receipt(&store, &snapshot, "detached"),
+                (Some(true), Vec::new()),
+                "{path} must not emit a global walk failure on the detached roster"
+            );
+        }
+
+        // A manifest: both rosters are incomplete and stay scoped to the manifest directory.
+        let (store, snapshot) = unavailable_roster_fixture("f", &[("a/Cargo.toml", "oversized")]);
+        let (cargo_complete, cargo_failures) = roster_receipt(&store, &snapshot, "cargo");
+        let (detached_complete, detached_failures) = roster_receipt(&store, &snapshot, "detached");
+        assert_eq!(cargo_complete, Some(false));
+        assert_eq!(detached_complete, Some(false));
+        assert!(
+            cargo_failures.contains(&("a".to_string(), "workspace".to_string())),
+            "{cargo_failures:?}"
+        );
+        assert!(
+            detached_failures.contains(&("a".to_string(), "workspace".to_string()))
+                && !detached_failures
+                    .iter()
+                    .any(|(scope, category)| scope.is_empty() && category == "walk"),
+            "unavailable manifest must not widen detached failures with global walk: \
+             {detached_failures:?}"
+        );
+    }
+
     #[test]
     fn selected_live_roster_answers_do_not_include_the_unused_surface_slot() {
         use super::super::rust_feature_projections::tests::seed_summary;
@@ -23868,6 +24795,258 @@ pub(super) mod tests {
                 "{state}: damaged wave frontier excluded from headers"
             );
         }
+    }
+    #[test]
+    #[hardwon("#22308: unavailable nested layout degrades all affected owners")]
+    fn unavailable_layout_degrades_multiple_owners() {
+        use super::super::workspace_inputs::UnavailableConfigurationCause as Cause;
+        let oid = Oid::hash_object(git2::ObjectType::Blob, APP_MANIFEST.as_bytes()).unwrap();
+        let names = [
+            "Cargo.toml",
+            "pkg/Cargo.toml",
+            "pkg/examples/foo/Cargo.toml",
+            "examples/foo/Cargo.toml",
+            "other/Cargo.toml",
+        ];
+        let manifests: BTreeMap<_, _> = names
+            .iter()
+            .map(|name| {
+                let path = PathBuf::from(name);
+                let mount = RustSelectedManifestMount::from_retained_source(
+                    path.clone(),
+                    oid,
+                    APP_MANIFEST.as_bytes().into(),
+                )
+                .unwrap();
+                (path, mount)
+            })
+            .collect();
+        let boundaries = manifests.keys().cloned().collect();
+        for (path, expected) in [
+            ("pkg/examples/foo/main.rs", vec!["pkg", "pkg/examples/foo"]),
+            ("pkg/examples/foo", vec!["pkg", "pkg/examples/foo"]),
+            (
+                "pkg/examples/foo/src/bin/bar/main.rs",
+                vec!["pkg/examples/foo"],
+            ),
+            ("pkg/src/bin/tool/main.rs", vec!["pkg"]),
+            ("examples/foo/main.rs", vec!["", "examples/foo"]),
+        ] {
+            let input = [(PathBuf::from(path), Cause::Oversized)];
+            let mut targets: Vec<_> = names
+                .iter()
+                .map(|name| layout_test_target(name, "src/lib.rs"))
+                .collect();
+            degrade_targets_for_unavailable_layout(
+                &mut targets,
+                &input,
+                &boundaries,
+                &manifests,
+                &BTreeMap::new(),
+            );
+            let failures: Vec<_> =
+                unavailable_layout_failures(&input, &boundaries, &BTreeMap::new()).collect();
+            for target in &targets {
+                let owner = target.manifest_path.parent().unwrap().to_string_lossy();
+                assert_eq!(
+                    !target.inventory_complete,
+                    expected.contains(&owner.as_ref()),
+                    "{path} {owner}"
+                );
+            }
+            assert_eq!(
+                failures
+                    .iter()
+                    .map(|f| f.scope_path.as_str())
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+    #[test]
+    #[hardwon("#22308: explicit targets across boundaries degrade every owner")]
+    fn unavailable_layout_explicit_targets_degrade_and_fail_roster() {
+        use super::super::workspace_inputs::UnavailableConfigurationCause as Cause;
+        let sources = [
+            (
+                "pkg/Cargo.toml",
+                concat!(
+                    "[package]\nname='pkg'\nversion='0.1.0'\n",
+                    "[[bin]]\nname='tool'\npath='nested/examples/tool/main.rs'\n"
+                ),
+            ),
+            (
+                "pkg/nested/Cargo.toml",
+                "[package]\nname='nested'\nversion='0.1.0'\n",
+            ),
+            (
+                "other/Cargo.toml",
+                "[package]\nname='other'\nversion='0.1.0'\n",
+            ),
+            (
+                "sibling/Cargo.toml",
+                concat!(
+                    "[package]\nname='sibling'\nversion='0.1.0'\n",
+                    "[[bin]]\nname='tool'\npath='../pkg/examples/foo/main.rs'\n"
+                ),
+            ),
+        ];
+        let manifests: BTreeMap<_, _> = sources
+            .iter()
+            .map(|(path, text)| {
+                (
+                    PathBuf::from(path),
+                    RustSelectedManifestMount::from_source(*path, text).unwrap(),
+                )
+            })
+            .collect();
+        let boundaries = manifests.keys().cloned().collect();
+        let explicit = package_routes::explicit_target_paths(&manifests);
+        for (path, expected, expected_failures) in [
+            (
+                "pkg/nested/examples/tool/main.rs",
+                vec!["pkg", "pkg/nested"],
+                vec!["pkg", "pkg/nested"],
+            ),
+            (
+                "pkg/nested/examples/tool",
+                vec!["pkg", "pkg/nested"],
+                vec!["pkg", "pkg/nested"],
+            ),
+            (
+                "pkg/examples/foo/main.rs",
+                vec!["pkg", "sibling"],
+                vec!["pkg", "sibling"],
+            ),
+        ] {
+            let input = [(PathBuf::from(path), Cause::Oversized)];
+            let mut targets: Vec<_> = sources
+                .iter()
+                .map(|(name, _)| layout_test_target(name, "src/lib.rs"))
+                .collect();
+            degrade_targets_for_unavailable_layout(
+                &mut targets,
+                &input,
+                &boundaries,
+                &manifests,
+                &explicit,
+            );
+            let failures: Vec<_> =
+                unavailable_layout_failures(&input, &boundaries, &explicit).collect();
+            for target in &targets {
+                let owner = target.manifest_path.parent().unwrap().to_string_lossy();
+                assert_eq!(
+                    !target.inventory_complete,
+                    expected.contains(&owner.as_ref()),
+                    "{path} {owner}"
+                );
+            }
+            assert_eq!(
+                failures
+                    .iter()
+                    .map(|f| f.scope_path.as_str())
+                    .collect::<Vec<_>>(),
+                expected_failures
+            );
+        }
+        let bad = RustSelectedManifestMount::from_source(
+            "other/Cargo.toml",
+            concat!(
+                "[package]\nname='other'\nversion='0.1.0'\n",
+                "[[bin]]\nname='bad'\npath='../../outside/main.rs'\n"
+            ),
+        )
+        .unwrap();
+        let explicit = package_routes::explicit_target_paths(
+            &[(PathBuf::from("other/Cargo.toml"), bad)].into(),
+        );
+        let input = [(PathBuf::from("pkg/examples/foo/main.rs"), Cause::Oversized)];
+        let mut targets = vec![
+            layout_test_target("pkg/Cargo.toml", "src/lib.rs"),
+            layout_test_target("other/Cargo.toml", "src/lib.rs"),
+        ];
+        degrade_targets_for_unavailable_layout(
+            &mut targets,
+            &input,
+            &boundaries,
+            &manifests,
+            &explicit,
+        );
+        assert!(!targets[0].inventory_complete);
+        assert!(targets[1].inventory_complete);
+        assert_eq!(
+            unavailable_layout_failures(&input, &boundaries, &explicit)
+                .map(|f| f.scope_path)
+                .collect::<Vec<_>>(),
+            ["pkg"]
+        );
+
+        let sibling = RustSelectedManifestMount::from_source(
+            "sibling/Cargo.toml",
+            concat!(
+                "[package]\nname='sibling'\nversion='0.1.0'\n",
+                "[[bin]]\nname='tool'\npath='../shared/tool.rs'\n"
+            ),
+        )
+        .unwrap();
+        let explicit = package_routes::explicit_target_paths(
+            &[(PathBuf::from("sibling/Cargo.toml"), sibling)].into(),
+        );
+        let input = [(PathBuf::from("shared/tool.rs"), Cause::Oversized)];
+        assert_eq!(
+            unavailable_layout_failures(&input, &boundaries, &explicit)
+                .map(|f| f.scope_path)
+                .collect::<Vec<_>>(),
+            ["sibling", "shared"]
+        );
+    }
+
+    #[test]
+    fn unavailable_layout_virtual_and_disabled_keep_scoped_fallback() {
+        use super::super::workspace_inputs::UnavailableConfigurationCause as Cause;
+        let sources = [
+            ("Cargo.toml", "[workspace]\nmembers=['pkg']\n"),
+            (
+                "pkg/Cargo.toml",
+                "[package]\nname='pkg'\nautoexamples=false\n",
+            ),
+            (
+                "pkg/examples/member/Cargo.toml",
+                "[package]\nname='member'\n",
+            ),
+        ];
+        let manifests: BTreeMap<_, _> = sources
+            .into_iter()
+            .map(|(path, text)| {
+                (
+                    PathBuf::from(path),
+                    RustSelectedManifestMount::from_source(path, text).unwrap(),
+                )
+            })
+            .collect();
+        let boundaries = manifests.keys().cloned().collect();
+        let layouts = package_routes::explicit_target_paths(&manifests);
+        for (path, expected) in [
+            ("examples/orphan/main.rs", vec!["examples/orphan"]),
+            ("pkg/examples/foo/main.rs", vec!["pkg"]),
+            ("pkg/examples/member/main.rs", vec!["pkg/examples/member"]),
+        ] {
+            let inputs = [(PathBuf::from(path), Cause::Oversized)];
+            let failures: Vec<_> = unavailable_layout_failures(&inputs, &boundaries, &layouts)
+                .map(|failure| failure.scope_path)
+                .collect();
+            assert_eq!(failures, expected, "{path}");
+        }
+        let inputs = [(PathBuf::from("pkg/examples/foo/main.rs"), Cause::Oversized)];
+        let mut targets = vec![layout_test_target("pkg/Cargo.toml", "src/lib.rs")];
+        degrade_targets_for_unavailable_layout(
+            &mut targets,
+            &inputs,
+            &boundaries,
+            &manifests,
+            &layouts,
+        );
+        assert!(!targets[0].inventory_complete);
     }
 }
 

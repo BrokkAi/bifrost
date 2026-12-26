@@ -14,6 +14,7 @@ use brokk_bifrost_core::analyzer::Range;
 use brokk_bifrost_core::analyzer::semantic_diagnostics::contains_node as covers;
 use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use brokk_bifrost_core::analyzer::work_budget::NodeBudget;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -23,7 +24,11 @@ use crate::bindings::{
     python_name_binding_owner_at, python_name_resolution_at,
 };
 use crate::imports::python_import_bindings_from_tree;
-use crate::syntax::{python_parameter_name, python_plain_string_literal};
+use crate::structural::python_unwrap_parenthesized;
+use crate::syntax::{
+    python_binding_operation, python_enclosing_attribute, python_parameter_name,
+    python_plain_string_literal,
+};
 
 /// The reviewed process-input containers this syntax pass looks for.
 ///
@@ -410,24 +415,14 @@ fn access_key(subscript: Node<'_>, source: &str) -> PythonRuntimeAccessKey {
 }
 
 /// Whether this node is written rather than read: an assignment target, an
-/// augmented-assignment target, a `del` operand, or a `for` target.
+/// augmented-assignment target, a `del` operand, or a `for` or `with` target.
+///
+/// `name += value` first hands the object `name` holds to `value.__radd__`, so
+/// it reads the name. An attribute or subscript target is still a write.
 fn is_binding_target(node: Node<'_>) -> bool {
-    let mut current = node;
-    while let Some(parent) = current.parent() {
-        match parent.kind() {
-            "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
-                return parent
-                    .child_by_field_name("left")
-                    .is_some_and(|left| left.id() == current.id());
-            }
-            "delete_statement" => return true,
-            "pattern_list" | "tuple_pattern" | "list_pattern" | "list_splat_pattern" => {
-                current = parent;
-            }
-            _ => return false,
-        }
-    }
-    false
+    python_binding_operation(node).is_some_and(|operation| {
+        node.kind() != "identifier" || operation.kind() != "augmented_assignment"
+    })
 }
 
 /// Whether this occurrence of a name binds or declares it instead of reading
@@ -771,23 +766,42 @@ pub enum PythonModuleMemberMutation {
 ///
 ///  1. A write-shaped target -- an assignment, an augmented assignment, or a
 ///     `del` -- whose attribute access resolves to the module. A statically
-///     named attribute refuses that member; `setattr` and every other dynamic
-///     form arrives through the escape rule below.
+///     named attribute, NFKC-normalized as Python normalizes identifiers,
+///     refuses that member; `setattr` and every other dynamic form arrives
+///     through the escape rule below.
 ///  2. Any use of a name bound to the module outside its own import statement
 ///     and its attribute-object position. An alias, a call argument, a return,
 ///     or a subscript can carry the shared module object to a writer this walk
 ///     cannot see, so the proof refuses every member instead of following the
 ///     value. An occurrence in a binding or declaration position is not a read
-///     of the module object, so it is not an escape witness. A `sys.modules`
-///     read is classified by its structured key;
-///     dynamic-key results are possible aliases and use the same alias
-///     handling. A table write matters only when its stored value is or may
-///     be this module. `sys.modules` passed as the mapping of pytest's
-///     `MonkeyPatch.setitem`/`delitem` or of `mock.patch.dict` is that table
-///     write, delete, or update, as is `mock.patch.dict("sys.modules", ...)`;
-///     any other callee receiving it is an escape.
+///     of the module object, so it is not an escape witness. A first member
+///     that `types.ModuleType` itself defines (`__dict__`, `__class__`,
+///     `__setattr__`, ...) hands out or replaces the namespace, so it is an
+///     escape in any position. The builtin `getattr(module, "name")` reads
+///     that member like `module.name`; any other `getattr` name is an
+///     escape. The builtin `hasattr` only answers a question. A file that
+///     spells either name other than as a direct callee, or has a wildcard
+///     import, may rebind the builtin, so it gets no exemption. A
+///     `sys.modules` read is classified by its structured key, and the module
+///     it yields takes these same rules, except that a parenthesized result is
+///     never a harmless call receiver; dynamic-key results are possible
+///     aliases and use the same alias handling. A name that may be such an alias is read as the module even
+///     when an import also binds it. A table write matters only when its
+///     stored value is or may be this module. `sys.modules` passed as the
+///     mapping of pytest's `MonkeyPatch.setitem`/`delitem` or of
+///     `mock.patch.dict` is that table write, delete, or update, as is
+///     `mock.patch.dict("sys.modules", ...)`; any other callee receiving it
+///     is an escape. A `mock.patch` target naming a `types.ModuleType` member
+///     of the module, or of a package that holds it, is an escape too. The
+///     exemptions trust that `builtins.getattr` and `builtins.hasattr`
+///     themselves are not replaced anywhere in the workspace (#23092).
 ///
-/// A file that never binds the module proves the absence vacuously. The walk
+/// The walk classifies the module object itself, never a value read from one
+/// of its members: `os.getenv.__globals__` reaches the namespace again, and
+/// so does a file that imports only `getenv` (#23090). A file that never binds
+/// the module proves the absence vacuously. The walk does not see a module
+/// reached through an import call (#17770), through another object's
+/// attribute (#23090), or through `exec` in another file (#22765). The walk
 /// is iterative and bounded; exhausting the bound refuses every member.
 pub fn python_module_member_mutation(
     root: Node<'_>,
@@ -811,6 +825,7 @@ pub fn python_module_member_mutation(
             ModuleMutationFinding::Escape(range) => Some(PythonModuleMemberMutation::Escape(range)),
         },
     )
+    .err()
 }
 
 /// Everything in one file that can replace a member of `module`, for every
@@ -829,6 +844,55 @@ pub struct PythonModuleMutationFacts {
     pub end: Option<PythonModuleMemberMutation>,
 }
 
+/// What one complete walk of a file proves about every other module.
+///
+/// A finding for a module starts only at an import bound to the module or to a
+/// dotted prefix of it, at a `mock.patch` target that names one of its members,
+/// or at a use of the `sys.modules` table. A file with a table use gets no
+/// reach, because the walk has to judge the table's keys for each module. In
+/// any other file the walk visits the same nodes whatever the module is, so
+/// `visited` is what its budget must admit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PythonModuleMutationReach {
+    bound: HashSet<String>,
+    patched: HashSet<String>,
+    visited: usize,
+}
+
+impl PythonModuleMutationReach {
+    /// Whether a walk for `module` under `max_nodes` would reach the file's end
+    /// and find nothing.
+    pub fn excludes(&self, module: &str, max_nodes: usize) -> bool {
+        self.visited <= max_nodes
+            && !self
+                .bound
+                .iter()
+                .any(|bound| import_reaches_module(bound, module))
+            && !self
+                .patched
+                .iter()
+                .any(|target| patched_effect(target, module).is_some())
+    }
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for PythonModuleMutationReach {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+        use brokk_bifrost_core::domain_memo::hash_table_allocation_bytes;
+        std::mem::size_of::<Self>()
+            + [&self.bound, &self.patched]
+                .into_iter()
+                .map(|names| {
+                    hash_table_allocation_bytes(names.capacity(), std::mem::size_of::<String>())
+                        + names
+                            .iter()
+                            .map(|name| allocation_size(name.capacity()))
+                            .sum::<usize>()
+                })
+                .sum::<usize>()
+    }
+}
+
 pub fn python_module_mutation_facts(
     root: Node<'_>,
     source: &str,
@@ -836,8 +900,46 @@ pub fn python_module_mutation_facts(
     module: &str,
     max_nodes: usize,
 ) -> PythonModuleMutationFacts {
+    module_mutation_facts(root, source, source_module, module, max_nodes).0
+}
+
+/// [`python_module_mutation_facts`], with the file's reach when the walk
+/// reached the file's end and the file does not use the `sys.modules` table.
+pub fn python_module_mutation_facts_with_reach(
+    root: Node<'_>,
+    source: &str,
+    source_module: &str,
+    module: &str,
+    max_nodes: usize,
+) -> (PythonModuleMutationFacts, Option<PythonModuleMutationReach>) {
+    let (facts, walk) = module_mutation_facts(root, source, source_module, module, max_nodes);
+    let reach = walk
+        .filter(|walk| !walk.uses_module_table)
+        .map(|walk| PythonModuleMutationReach {
+            bound: walk
+                .bindings
+                .iter()
+                .map(|binding| module_import_binding_name(binding).to_owned())
+                .collect(),
+            patched: walk.patched.into_iter().map(str::to_owned).collect(),
+            visited: walk.visited,
+        });
+    (facts, reach)
+}
+
+/// The facts, and the walk behind them if it reached the file's end.
+fn module_mutation_facts<'source>(
+    root: Node<'_>,
+    source: &'source str,
+    source_module: &str,
+    module: &str,
+    max_nodes: usize,
+) -> (
+    PythonModuleMutationFacts,
+    Option<CompletedModuleWalk<'source>>,
+) {
     let mut named = HashSet::default();
-    let end = walk_module_mutations(
+    let walked = walk_module_mutations(
         root,
         source,
         source_module,
@@ -851,7 +953,20 @@ pub fn python_module_mutation_facts(
             ModuleMutationFinding::Escape(range) => Some(PythonModuleMemberMutation::Escape(range)),
         },
     );
-    PythonModuleMutationFacts { named, end }
+    let (end, walk) = match walked {
+        Ok(walk) => (None, Some(walk)),
+        Err(end) => (Some(end), None),
+    };
+    (PythonModuleMutationFacts { named, end }, walk)
+}
+
+/// What a walk that reached the file's end saw of every module.
+struct CompletedModuleWalk<'source> {
+    bindings: Vec<crate::imports::PythonImportBinding>,
+    /// Every `mock.patch` string target.
+    patched: Vec<&'source str>,
+    uses_module_table: bool,
+    visited: usize,
 }
 
 /// One replacement the walk found: a write-shaped target naming a member of the
@@ -863,50 +978,56 @@ enum ModuleMutationFinding {
 
 /// The walk behind both questions. `on_finding` returns the stop to end the
 /// walk with, or `None` to keep walking; the walk itself never looks at a
-/// member.
-fn walk_module_mutations(
+/// member. A stopped walk is an error.
+fn walk_module_mutations<'source>(
     root: Node<'_>,
-    source: &str,
+    source: &'source str,
     source_module: &str,
     module: &str,
     max_nodes: usize,
     on_finding: &mut dyn FnMut(ModuleMutationFinding) -> Option<PythonModuleMemberMutation>,
-) -> Option<PythonModuleMemberMutation> {
+) -> Result<CompletedModuleWalk<'source>, PythonModuleMemberMutation> {
     let mut budget = NodeBudget::new(max_nodes);
     let bindings = python_import_bindings_from_tree(root, source);
     let Some(facts) =
         python_sys_modules_aliases(root, source, source_module, module, &bindings, &mut budget)
     else {
-        return Some(PythonModuleMemberMutation::Budget);
+        return Err(PythonModuleMemberMutation::Budget);
     };
     let table_aliases = &facts.aliases;
+    let shadowed = |name: &str| facts.rebound_reflection_builtins.contains(name);
     let mut locals: HashMap<&str, Vec<_>> = HashMap::default();
     for binding in &bindings {
-        let bound = module_import_binding_name(binding);
-        if module == bound
-            || module
-                .strip_prefix(bound)
-                .is_some_and(|suffix| suffix.starts_with('.'))
-        {
+        if import_reaches_module(module_import_binding_name(binding), module) {
             locals
                 .entry(binding.local_name.as_str())
                 .or_default()
                 .push(binding);
         }
     }
+    let mut patched = Vec::new();
+    let mut uses_module_table = false;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if !budget.visit() {
-            return Some(PythonModuleMemberMutation::Budget);
+            return Err(PythonModuleMemberMutation::Budget);
         }
         if node.kind() == "call"
-            && let Some(member) = python_mock_patch_replaced_member(node, source, &bindings, module)
-            && let Some(stop) = on_finding(ModuleMutationFinding::Write(
-                member.to_owned(),
-                node_source_range(node),
-            ))
+            && let Some(target) = python_mock_patch_target(node, source, &bindings)
         {
-            return Some(stop);
+            patched.push(target);
+            if let Some(effect) = patched_effect(target, module)
+                && let Some(stop) = on_finding(match effect {
+                    PatchedEffect::Namespace => {
+                        ModuleMutationFinding::Escape(node_source_range(node))
+                    }
+                    PatchedEffect::Member(member) => {
+                        ModuleMutationFinding::Write(member.to_owned(), node_source_range(node))
+                    }
+                })
+            {
+                return Err(stop);
+            }
         }
         // `mock.patch.dict` resolves a dotted string target by import, so
         // `"sys.modules"` names the table without an attribute node to find.
@@ -916,6 +1037,7 @@ fn walk_module_mutations(
             && let Some(target) = python_mock_patch_dict_target(node, source)
             && python_plain_string_literal(target, source) == Some("sys.modules")
         {
+            uses_module_table = true;
             let proof = PythonSysModulesProofContext {
                 source,
                 source_module,
@@ -926,7 +1048,7 @@ fn walk_module_mutations(
             if python_mock_patch_dict_values(node, &proof, &mut budget)
                 != PythonSysModulesStoredValue::Unrelated
             {
-                return Some(PythonModuleMemberMutation::Escape(node_source_range(
+                return Err(PythonModuleMemberMutation::Escape(node_source_range(
                     target,
                 )));
             }
@@ -934,9 +1056,7 @@ fn walk_module_mutations(
         if node.kind() == "identifier" {
             let name = node_text(node, source);
             if let Some(table) = python_sys_modules_table(node, source) {
-                if python_imported_path(table, source, &bindings)
-                    .is_some_and(|path| path == ["sys", "modules"])
-                {
+                if python_is_sys_modules_table(table, source, &bindings) {
                     match python_sys_modules_lookup(
                         table,
                         source,
@@ -948,19 +1068,19 @@ fn walk_module_mutations(
                     ) {
                         PythonSysModulesLookup::Unrelated => {}
                         PythonSysModulesLookup::Escape(range) => {
-                            return Some(PythonModuleMemberMutation::Escape(range));
+                            return Err(PythonModuleMemberMutation::Escape(range));
                         }
                         PythonSysModulesLookup::Target(read) => {
                             if let Some(finding) =
-                                python_sys_modules_read_use(read, source, table_aliases)
+                                python_sys_modules_read_use(read, source, table_aliases, &shadowed)
                                 && let Some(stop) = on_finding(finding)
                             {
-                                return Some(stop);
+                                return Err(stop);
                             }
                         }
                     }
                 } else {
-                    return Some(PythonModuleMemberMutation::Escape(node_source_range(node)));
+                    return Err(PythonModuleMemberMutation::Escape(node_source_range(node)));
                 }
             }
             // Attribute-name identifiers are members, not references to a
@@ -971,6 +1091,7 @@ fn walk_module_mutations(
                         .child_by_field_name("attribute")
                         .is_some_and(|attribute| attribute.id() == node.id())
             }) {
+                uses_module_table |= name == "modules";
                 continue;
             }
             let table_alias = table_aliases.contains(name);
@@ -996,11 +1117,18 @@ fn walk_module_mutations(
                 !module.contains('.') && import_use
             };
             if ordinary_use
-                && let Some(finding) =
-                    module_binding_use(node, source, &bindings, table_aliases, module, None)
+                && let Some(finding) = module_binding_use(
+                    node,
+                    source,
+                    &bindings,
+                    table_aliases,
+                    module,
+                    None,
+                    &shadowed,
+                )
                 && let Some(stop) = on_finding(finding)
             {
-                return Some(stop);
+                return Err(stop);
             }
             if module.contains('.') && import_use {
                 for binding in matching_bindings {
@@ -1011,9 +1139,10 @@ fn walk_module_mutations(
                         table_aliases,
                         module,
                         Some(module_import_binding_name(binding)),
+                        &shadowed,
                     ) && let Some(stop) = on_finding(finding)
                     {
-                        return Some(stop);
+                        return Err(stop);
                     }
                 }
             }
@@ -1021,7 +1150,50 @@ fn walk_module_mutations(
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
     }
-    None
+    Ok(CompletedModuleWalk {
+        bindings,
+        patched,
+        uses_module_table,
+        visited: budget.visited(),
+    })
+}
+
+/// Whether a name an import binds is `module` or a dotted prefix of it.
+fn import_reaches_module(bound: &str, module: &str) -> bool {
+    module
+        .strip_prefix(bound)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('.'))
+}
+
+/// What a dotted `mock.patch` target replaces for `module`.
+enum PatchedEffect<'target> {
+    /// A [`module_type_member`] of the module or of a package that holds it,
+    /// such as `os.__class__` for `os.path`, which replaces how every member
+    /// is found.
+    Namespace,
+    /// The named member of `module`.
+    Member(&'target str),
+}
+
+fn patched_effect<'target>(target: &'target str, module: &str) -> Option<PatchedEffect<'target>> {
+    let packages = module
+        .match_indices('.')
+        .map(|(end, _)| &module[..end])
+        .chain(std::iter::once(module));
+    for package in packages {
+        if target
+            .strip_prefix(package)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .and_then(|rest| rest.split('.').next())
+            .is_some_and(module_type_member)
+        {
+            return Some(PatchedEffect::Namespace);
+        }
+    }
+    target
+        .strip_prefix(module)?
+        .strip_prefix('.')
+        .map(PatchedEffect::Member)
 }
 
 enum PythonSysModulesLookup<'tree> {
@@ -1032,15 +1204,26 @@ enum PythonSysModulesLookup<'tree> {
 
 /// Return the `sys.modules` attribute when an identifier is its object.
 fn python_sys_modules_table<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
-    let table = node.parent()?;
-    (table.kind() == "attribute"
-        && table
-            .child_by_field_name("object")
-            .is_some_and(|object| object.id() == node.id())
-        && table
+    python_enclosing_attribute(node).filter(|table| {
+        table
             .child_by_field_name("attribute")
-            .is_some_and(|attribute| node_text(attribute, source) == "modules"))
-    .then_some(table)
+            .is_some_and(|attribute| node_text(attribute, source) == "modules")
+    })
+}
+
+/// Whether the object of a `modules` attribute is the imported `sys` module,
+/// parenthesized or not.
+fn python_is_sys_modules_table(
+    table: Node<'_>,
+    source: &str,
+    bindings: &[crate::imports::PythonImportBinding],
+) -> bool {
+    table
+        .child_by_field_name("object")
+        .and_then(|object| {
+            python_imported_path(python_unwrap_parenthesized(object), source, bindings)
+        })
+        .is_some_and(|path| path == ["sys"])
 }
 
 fn python_sys_modules_read_table<'tree>(read: Node<'tree>, source: &str) -> Option<Node<'tree>> {
@@ -1086,7 +1269,7 @@ fn python_sys_modules_lookup<'tree>(
     // mutate the referenced module's globals. Only storing or producing this
     // queried module as a value can create another write-through alias.
     let escaped = || PythonSysModulesLookup::Escape(node_source_range(table));
-    if python_imported_path(table, source, bindings).is_none_or(|path| path != ["sys", "modules"]) {
+    if !python_is_sys_modules_table(table, source, bindings) {
         return escaped();
     }
     let Some(parent) = table.parent() else {
@@ -1105,9 +1288,8 @@ fn python_sys_modules_lookup<'tree>(
             .is_some_and(|value| value.id() == table.id())
     {
         if is_binding_target(parent) {
-            if parent
-                .parent()
-                .is_some_and(|parent| parent.kind() == "delete_statement")
+            if python_binding_operation(parent)
+                .is_some_and(|operation| operation.kind() == "delete_statement")
             {
                 return PythonSysModulesLookup::Unrelated;
             }
@@ -1929,6 +2111,9 @@ struct PythonSysModulesFacts<'tree> {
     /// The context-manager expression of each `with <expression> as name`.
     context_managers: HashMap<(usize, usize, String), Vec<Node<'tree>>>,
     classes: Vec<PythonExternalClassAlias>,
+    /// `getattr` and `hasattr` when this file spells the name anywhere other
+    /// than as a direct call callee, or has a wildcard import.
+    rebound_reflection_builtins: HashSet<&'static str>,
 }
 
 struct PythonSysModulesProofContext<'a, 'tree> {
@@ -2004,9 +2189,7 @@ fn python_sys_modules_stored_value<'tree>(
         return PythonSysModulesStoredValue::Unknown;
     }
     if let Some(table) = python_sys_modules_read_table(value, source) {
-        if python_imported_path(table, source, bindings)
-            .is_none_or(|path| path != ["sys", "modules"])
-        {
+        if !python_is_sys_modules_table(table, source, bindings) {
             return PythonSysModulesStoredValue::Unknown;
         }
         return match python_sys_modules_read_identity(
@@ -2172,10 +2355,28 @@ fn python_sys_modules_aliases<'tree>(
     let mut context_managers = HashMap::<(usize, usize, String), Vec<Node<'_>>>::default();
     let mut classes = Vec::new();
     let mut pending_table_aliases = Vec::<(Vec<String>, Option<Node<'_>>, Node<'_>)>::new();
+    let mut rebound_reflection_builtins = HashSet::default();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if !budget.visit() {
             return None;
+        }
+        // The builtin is proved only by the complement: every occurrence of
+        // its name in the file is a direct call callee. Any other occurrence
+        // -- a binding of any kind, `builtins.getattr = ...`, or a value use --
+        // and any wildcard import may hand the call something else.
+        if node.kind() == "wildcard_import" {
+            rebound_reflection_builtins.extend(PYTHON_REFLECTION_BUILTINS);
+        } else if node.kind() == "identifier"
+            && let name = brokk_bifrost_core::text_utils::nfkc_normalize(node_text(node, source))
+            && let Some(builtin) = PYTHON_REFLECTION_BUILTINS
+                .into_iter()
+                .find(|builtin| name == *builtin)
+            && node.parent().is_none_or(|parent| {
+                parent.kind() != "call" || parent.child_by_field_name("function") != Some(node)
+            })
+        {
+            rebound_reflection_builtins.insert(builtin);
         }
         if node.kind() == "class_definition"
             && let Some(name) = node.child_by_field_name("name")
@@ -2260,10 +2461,9 @@ fn python_sys_modules_aliases<'tree>(
                     .iter()
                     .map(|target| node_text(*target, source).to_owned())
                     .collect::<Vec<_>>();
-                if python_sys_modules_read_table(value, source).is_some_and(|table| {
-                    python_imported_path(table, source, bindings)
-                        .is_some_and(|path| path == ["sys", "modules"])
-                }) {
+                if python_sys_modules_read_table(value, source)
+                    .is_some_and(|table| python_is_sys_modules_table(table, source, bindings))
+                {
                     pending_table_aliases.push((
                         target_names,
                         if value.kind() == "subscript" {
@@ -2291,6 +2491,7 @@ fn python_sys_modules_aliases<'tree>(
         binding_counts,
         context_managers,
         classes,
+        rebound_reflection_builtins,
     };
     let mut target_aliases = Vec::new();
     {
@@ -2329,36 +2530,8 @@ fn python_sys_modules_read_use(
     read: Node<'_>,
     source: &str,
     aliases: &HashSet<String>,
+    shadowed: &dyn Fn(&str) -> bool,
 ) -> Option<ModuleMutationFinding> {
-    let mut expression = read;
-    let mut direct_attribute = None;
-    while let Some(parent) = expression.parent() {
-        if parent.kind() != "attribute"
-            || parent
-                .child_by_field_name("object")
-                .is_none_or(|object| object.id() != expression.id())
-        {
-            break;
-        }
-        if direct_attribute.is_none() {
-            direct_attribute = Some(parent);
-        }
-        expression = parent;
-    }
-    if let Some(attribute) = direct_attribute {
-        let name = attribute
-            .child_by_field_name("attribute")
-            .map(|name| node_text(name, source));
-        if name == Some("__dict__") {
-            return Some(ModuleMutationFinding::Escape(node_source_range(attribute)));
-        }
-        return name.filter(|_| is_binding_target(attribute)).map(|member| {
-            ModuleMutationFinding::Write(member.to_owned(), node_source_range(attribute))
-        });
-    }
-    if python_builtin_module_read(expression, source) {
-        return None;
-    }
     if read.parent().is_some_and(|parent| {
         parent.kind() == "assignment"
             && parent
@@ -2378,36 +2551,117 @@ fn python_sys_modules_read_use(
     }) {
         return None;
     }
-    Some(ModuleMutationFinding::Escape(node_source_range(read)))
+    module_expression_use(read, source, shadowed)
 }
 
-fn python_builtin_module_read(expression: Node<'_>, source: &str) -> bool {
-    let Some(arguments) = expression
-        .parent()
-        .filter(|node| node.kind() == "argument_list")
-    else {
-        return false;
-    };
-    let Some(call) = arguments.parent().filter(|node| node.kind() == "call") else {
-        return false;
-    };
-    let Some(function) = call.child_by_field_name("function") else {
-        return false;
-    };
-    if function.kind() != "identifier"
-        || !matches!(node_text(function, source), "getattr" | "hasattr")
-        || matches!(
-            python_name_resolution_at(node_text(function, source), function, source),
-            PythonLexicalNameResolution::Local | PythonLexicalNameResolution::Nonlocal
-        )
-    {
-        return false;
+/// The builtins whose module argument the scan reads as a member access.
+const PYTHON_REFLECTION_BUILTINS: [&str; 2] = ["getattr", "hasattr"];
+
+/// Whether `name`, read from a module object, is defined by `types.ModuleType`
+/// rather than by the module's own dict.
+///
+/// Except for the data attributes `__annotations__` and `__doc__`, such a name
+/// hands out or replaces the namespace (`m.__getstate__() is m.__dict__`,
+/// `m.__class__ = C`, `m.__setattr__(...)`). Every other name resolves in the
+/// module's dict, so it is an ordinary member.
+fn module_type_member(name: &str) -> bool {
+    matches!(
+        name,
+        "__class__"
+            | "__delattr__"
+            | "__dict__"
+            | "__dir__"
+            | "__eq__"
+            | "__format__"
+            | "__ge__"
+            | "__getattribute__"
+            | "__getstate__"
+            | "__gt__"
+            | "__hash__"
+            | "__init__"
+            | "__init_subclass__"
+            | "__le__"
+            | "__lt__"
+            | "__ne__"
+            | "__new__"
+            | "__reduce__"
+            | "__reduce_ex__"
+            | "__repr__"
+            | "__setattr__"
+            | "__sizeof__"
+            | "__str__"
+            | "__subclasshook__"
+    )
+}
+
+/// Classify one use of an expression that evaluates to the module object: a
+/// name bound to it, the module node after a dotted import prefix, or a
+/// `sys.modules` read of it. Every route shares these rules.
+///
+/// Only the module object is classified, never a value read from one of its
+/// members. An attribute chain is a `Write` of its dotted member path when it
+/// is a write-shaped target, and is otherwise harmless, unless its first
+/// member is a [`module_type_member`]. The builtin `getattr(module, "name")`
+/// reads `name` the same way; a computed name may be `__dict__`. The builtin
+/// `hasattr` only answers a question. Every other use of the module object,
+/// including through a possibly rebound `getattr` or `hasattr`, escapes.
+fn module_expression_use(
+    expression: Node<'_>,
+    source: &str,
+    shadowed: &dyn Fn(&str) -> bool,
+) -> Option<ModuleMutationFinding> {
+    let mut target = expression;
+    let mut members = Vec::new();
+    while let Some(parent) = target.parent() {
+        if parent.kind() != "attribute"
+            || parent
+                .child_by_field_name("object")
+                .is_none_or(|object| object.id() != target.id())
+        {
+            break;
+        }
+        members.push(brokk_bifrost_core::text_utils::nfkc_normalize(node_text(
+            parent.child_by_field_name("attribute")?,
+            source,
+        )));
+        target = parent;
     }
-    let mut cursor = arguments.walk();
-    arguments
-        .named_children(&mut cursor)
-        .find(|argument| argument.kind() != "keyword_argument")
-        .is_some_and(|first| first.id() == expression.id())
+    if let Some(first) = members.first() {
+        if module_type_member(first) {
+            return Some(ModuleMutationFinding::Escape(node_source_range(target)));
+        }
+        return is_binding_target(target)
+            .then(|| ModuleMutationFinding::Write(members.join("."), node_source_range(target)));
+    }
+    if let Some(args) = expression.parent().filter(|p| p.kind() == "argument_list")
+        && let Some(call) = args.parent().filter(|p| p.kind() == "call")
+        && let Some(function) = call
+            .child_by_field_name("function")
+            .filter(|f| f.kind() == "identifier")
+        && let name = brokk_bifrost_core::text_utils::nfkc_normalize(node_text(function, source))
+        && let Some(name) = PYTHON_REFLECTION_BUILTINS
+            .into_iter()
+            .find(|builtin| name == *builtin)
+        && !shadowed(name)
+    {
+        let mut cursor = args.walk();
+        let mut arguments = args
+            .named_children(&mut cursor)
+            .filter(|n| n.kind() != "comment");
+        if arguments.next() == Some(expression) {
+            if name == "hasattr" {
+                return None;
+            }
+            if let Some(member) = arguments
+                .next()
+                .and_then(|n| python_plain_string_literal(n, source))
+                && !module_type_member(member)
+            {
+                return None;
+            }
+        }
+    }
+    Some(ModuleMutationFinding::Escape(node_source_range(expression)))
 }
 
 fn python_module_table_alias_binding_use(
@@ -2934,6 +3188,20 @@ fn module_import_binding_name(binding: &crate::imports::PythonImportBinding) -> 
     }
 }
 
+/// The member that `(module).member()` calls, when `expression` is the module
+/// in parentheses.
+///
+/// Every other parenthesized use of a module stays an escape. A dunder member
+/// such as `__setattr__` can replace the others.
+fn called_member<'source>(expression: Node<'_>, source: &'source str) -> Option<Cow<'source, str>> {
+    let attribute = python_enclosing_attribute(expression)?;
+    let call = attribute.parent().filter(|call| call.kind() == "call")?;
+    let member = node_text(attribute.child_by_field_name("attribute")?, source);
+    let member = brokk_bifrost_core::text_utils::nfkc_normalize(member);
+    (call.child_by_field_name("function") == Some(attribute) && !member.starts_with("__"))
+        .then_some(member)
+}
+
 /// Classify one occurrence of a name bound to the module object.
 fn module_binding_use(
     node: Node<'_>,
@@ -2942,6 +3210,7 @@ fn module_binding_use(
     table_aliases: &HashSet<String>,
     module: &str,
     bound_module: Option<&str>,
+    shadowed: &dyn Fn(&str) -> bool,
 ) -> Option<ModuleMutationFinding> {
     let Some(parent) = node.parent() else {
         return Some(ModuleMutationFinding::Escape(node_source_range(node)));
@@ -2968,67 +3237,38 @@ fn module_binding_use(
                             .child_by_field_name("object")
                             .is_some_and(|object| object.id() == expression.id())
                 }) else {
-                    return Some(ModuleMutationFinding::Escape(node_source_range(expression)));
+                    // Calling `segment` calls the queried module or its package.
+                    let harmless =
+                        called_member(expression, source).is_some_and(|member| member != segment);
+                    return (!harmless)
+                        .then(|| ModuleMutationFinding::Escape(node_source_range(expression)));
                 };
                 let name = parent.child_by_field_name("attribute")?;
-                if node_text(name, source) != segment {
-                    return None;
+                let name = brokk_bifrost_core::text_utils::nfkc_normalize(node_text(name, source));
+                if name != segment {
+                    // A package's own namespace holds the submodule binding.
+                    return module_type_member(&name)
+                        .then(|| ModuleMutationFinding::Escape(node_source_range(parent)));
                 }
                 expression = parent;
             }
         }
     }
-    let mut members = Vec::new();
-    while let Some(parent) = expression.parent() {
-        if parent.kind() != "attribute"
-            || parent
-                .child_by_field_name("object")
-                .is_none_or(|object| object.id() != expression.id())
+    if bound_module.is_none() && !table_aliases.contains(node_text(node, source)) {
+        let imported = python_imported_path(node, source, bindings);
+        if imported
+            .as_ref()
+            .is_none_or(|path| path.join(".") != module)
         {
-            break;
+            return Some(ModuleMutationFinding::Escape(node_source_range(node)));
         }
-        if bound_module.is_some() {
-            members.push(node_text(parent.child_by_field_name("attribute")?, source).to_owned());
-        }
-        expression = parent;
     }
-    if python_builtin_module_read(expression, source) {
+    // `(os).getcwd()` calls an ordinary member of the bound module. A
+    // `sys.modules` result keeps no such exemption.
+    if called_member(expression, source).is_some() {
         return None;
     }
-    let path = if bound_module.is_some() {
-        let mut path = vec![module.to_owned()];
-        path.extend(members);
-        path
-    } else {
-        let imported_path = python_imported_path(expression, source, bindings);
-        let table_alias_path = python_static_path(expression, source).and_then(|(root, suffix)| {
-            let root_name = node_text(root, source);
-            table_aliases.contains(root_name).then(|| {
-                let mut resolved = vec![module.to_owned()];
-                resolved.extend(suffix.into_iter().skip(1));
-                resolved
-            })
-        });
-        let Some(path) = imported_path.or(table_alias_path) else {
-            return Some(ModuleMutationFinding::Escape(node_source_range(node)));
-        };
-        path
-    };
-    let path = path.join(".");
-    // `module.__dict__` hands out every member, so it is an escape before it
-    // is a write of a member that happens to be named `__dict__`.
-    if path == format!("{module}.__dict__") || path == module {
-        return Some(ModuleMutationFinding::Escape(node_source_range(expression)));
-    }
-    match path
-        .strip_prefix(module)
-        .and_then(|rest| rest.strip_prefix('.'))
-    {
-        Some(member) => is_binding_target(expression).then(|| {
-            ModuleMutationFinding::Write(member.to_owned(), node_source_range(expression))
-        }),
-        None => Some(ModuleMutationFinding::Escape(node_source_range(node))),
-    }
+    module_expression_use(expression, source, shadowed)
 }
 
 /// A test-helper call whose effect on its arguments is known.
@@ -3071,12 +3311,11 @@ fn python_test_helper_call<'tree>(
     }
 }
 
-/// The member of `module` a `mock.patch("module.member")` call replaces.
-fn python_mock_patch_replaced_member<'source>(
+/// The dotted target a `mock.patch("module.member")` call replaces.
+fn python_mock_patch_target<'source>(
     call: Node<'_>,
     source: &'source str,
     bindings: &[crate::imports::PythonImportBinding],
-    module: &str,
 ) -> Option<&'source str> {
     if python_test_helper_call(call, source, bindings) != Some(PythonTestHelperCall::MockPatch) {
         return None;
@@ -3084,9 +3323,7 @@ fn python_mock_patch_replaced_member<'source>(
     let arguments = call.child_by_field_name("arguments")?;
     let mut cursor = arguments.walk();
     let target = arguments.named_children(&mut cursor).next()?;
-    python_plain_string_literal(target, source)?
-        .strip_prefix(module)?
-        .strip_prefix('.')
+    python_plain_string_literal(target, source)
 }
 
 impl From<PythonRuntimeReadFacts>
@@ -3216,6 +3453,91 @@ mod tests {
             python_module_member_mutation(tree.root_node(), source, "test", "os", "system", 4096)
                 .is_some()
         );
+    }
+
+    /// Whatever module the recording walk asked about, a file's reach may
+    /// exclude a module only where that module's own walk, under the same
+    /// budget, ends at the file's end with no finding.
+    #[test]
+    fn a_reach_excludes_only_modules_whose_own_walk_finds_nothing() {
+        const MODULES: [&str; 9] = [
+            "a",
+            "a.b",
+            "a.b.c",
+            "ab",
+            "os",
+            "sys",
+            "alias",
+            "unittest.mock",
+            "missing",
+        ];
+        for (source, excluded) in [
+            ("import os\nvalue = os.getcwd()\n", 8),
+            ("import a.b\na.b.c = fake\n", 6),
+            ("import a.b as x\nx.c.d = fake\n", 7),
+            ("from a import b\nb.c.d = fake\n", 7),
+            ("def f():\n    import os\n    os.x = fake\n", 8),
+            (
+                "from unittest import mock as m\np = m.patch\nm.patch('a.b.c')\nm.patch('ab')\n",
+                6,
+            ),
+            ("import unittest.mock\nunittest.mock.patch('os.x')\n", 7),
+            // A package's namespace patch reaches its submodules too.
+            ("from unittest import mock\nmock.patch('a.__class__')\n", 5),
+            // Binding targets charge more than one visit for some nodes.
+            (
+                "with f() as (x, (y, [z, *w])), g() as q:\n    for i, (j, k) in x:\n        a, (b, c) = d = i\n",
+                9,
+            ),
+            // A `sys.modules` use needs a walk for every module.
+            ("import sys\nsys.modules['a'].x = fake\n", 0),
+            ("def f(x):\n    return x.modules\n", 0),
+            ("def f(x):\n    return x.y.modules['a']\n", 0),
+            (
+                "from unittest.mock import patch\npatch.dict('sys.modules', {'a': b})\n",
+                0,
+            ),
+            (
+                "from unittest.mock import patch\npatch.dict(in_dict='sys.modules', a=b)\n",
+                0,
+            ),
+        ] {
+            let tree = crate::declarations::parse_python_tree(source).unwrap();
+            let walk = |module, max_nodes| {
+                let root = tree.root_node();
+                python_module_mutation_facts_with_reach(root, source, "test", module, max_nodes)
+            };
+            let empty =
+                |facts: &PythonModuleMutationFacts| facts.named.is_empty() && facts.end.is_none();
+            let reaches = MODULES
+                .into_iter()
+                .filter_map(|module| walk(module, usize::MAX).1)
+                .collect::<Vec<_>>();
+            let Some(reach) = reaches.first() else {
+                assert_eq!(excluded, 0, "{source}: a completed walk records the reach");
+                continue;
+            };
+            assert!(reaches.iter().all(|other| other == reach), "{source}");
+            let cost = reach.visited;
+            let mut found = 0;
+            for module in MODULES {
+                assert!(!reach.excludes(module, cost - 1), "{source}: {module}");
+                for max_nodes in [cost, cost + 1, usize::MAX] {
+                    if reach.excludes(module, max_nodes) {
+                        assert!(empty(&walk(module, max_nodes).0), "{source}: {module}");
+                    }
+                }
+                if reach.excludes(module, cost) {
+                    found += 1;
+                    assert_eq!(
+                        walk(module, cost - 1).0.end,
+                        Some(PythonModuleMemberMutation::Budget),
+                        "{source}: {module}"
+                    );
+                }
+            }
+            assert_eq!(found, excluded, "{source}");
+        }
     }
 
     // Python's integer grammar admits radix prefixes and digit separators.
@@ -3482,6 +3804,211 @@ mod module_member_tests {
             .expect("python grammar loads");
         let tree = parser.parse(source, None).expect("fixture parses");
         python_module_member_mutation(tree.root_node(), source, "test", module, member, 4096)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21010: a parenthesized read of a module withdrew every fact about it, and a parenthesized write or del of its member was missed"
+    )]
+    fn parenthesized_module_uses_escape_unless_a_member_is_called() {
+        for body in [
+            "(os).getcwd()",
+            "((os)).getcwd()",
+            "( # c\n    os).getcwd()",
+            "here = (os).getcwd()",
+            "mode = (os.chmod)",
+        ] {
+            assert_eq!(
+                None,
+                mutation(&format!("import os\n{body}\n"), "chmod"),
+                "{body}"
+            );
+        }
+        for (module, body) in [
+            ("os", "(os).chmod = f"),
+            ("os", "(os.chmod) = f"),
+            ("os", "(os.chmod) += f"),
+            ("os", "(os).chmod, other = f, g"),
+            ("os", "for (os).chmod in fs:\n    pass"),
+            ("os", "with cm as os.chmod:\n    pass"),
+            ("os", "with cm as (os).chmod:\n    pass"),
+            ("os", "del (os.chmod)"),
+            ("os", "del (os).chmod"),
+            ("os", "del other, (os.chmod)"),
+            ("os", "del (other, os.chmod)"),
+            ("os", "del [os.chmod]"),
+            ("os", "setattr((os), 'chmod', f)"),
+            ("os", "getattr((os), name)['chmod'] = f"),
+            ("os", "leak((os))"),
+            ("os", "(os) += repl"),
+            ("os", "((os)) += repl"),
+            ("os", "(os).__class__ = M"),
+            ("os", "(os).__dict__.update(chmod=f)"),
+            ("os", "(os).__setattr__('chmod', f)"),
+            ("os", "(os)._\u{ff3f}setattr__('chmod', f)"),
+            ("os", "(os).getenv.__globals__['chmod'] = f"),
+            ("os", "(os).path.os.chmod = f"),
+            ("sys", "(sys).modules['os'].chmod = f"),
+            ("sys", "m = (sys).modules['os']\nm.chmod = f"),
+            ("sys", "sys.modules['x'] = (sys).modules['os']"),
+            ("sys", "m = (sys).modules[key]\nm.chmod = f"),
+            ("sys", "(sys.modules)['os'].chmod = f"),
+            ("sys", "(sys.modules['os']).chmod = f"),
+            ("sys", "(sys).modules.get('os').chmod = f"),
+            ("sys", "(sys.modules['os']) = f"),
+            ("sys", "m = sys.modules['os']\nm += repl"),
+            ("sys", "m = sys.modules['os']\n(m) += repl"),
+            (
+                "sys, shutil",
+                "sys.modules['x'] = (shutil).os\nsys.modules['x'].chmod = f",
+            ),
+        ] {
+            assert!(
+                mutation(&format!("import {module}\n{body}\n"), "chmod").is_some(),
+                "{body}"
+            );
+        }
+        for body in ["(os).path.join = f", "del (os.path.join)", "(os).path()"] {
+            assert!(
+                mutation_in(&format!("import os\n{body}\n"), "os.path", "join").is_some(),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            None,
+            mutation_in("import os\n(os).getcwd()\n", "os.path", "join")
+        );
+        for body in [
+            "del (sys.modules['a']), sys.modules['b']",
+            "del (sys).modules['unrelated']",
+            "x = (sys).modules['unrelated']",
+        ] {
+            assert_eq!(
+                None,
+                mutation(&format!("import sys\n{body}\n"), "chmod"),
+                "other registry entries do not change os: {body}"
+            );
+        }
+        assert_eq!(
+            None,
+            mutation_in(
+                "import pkg\nkeys = pkg.Widget.__dict__.keys()\n",
+                "pkg",
+                "other"
+            ),
+            "a member's own namespace is not the module's"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22765: __dict__ methods, __class__/__setattr__, getattr and a sys.modules alias over an import replaced module members without refusing them"
+    )]
+    fn module_namespace_reflection_escapes() {
+        for (module, body) in [
+            ("os", "os.__dict__.update(chmod=f)"),
+            ("os", "os.__dict__.setdefault('chmod', f)"),
+            ("os", "os.__dict__.pop('chmod')"),
+            ("os", "os.__dict__.clear()"),
+            ("os", "os.__class__ = M"),
+            ("os", "os.__setattr__('chmod', f)"),
+            ("os", "os.__delattr__('chmod')"),
+            ("os", "os._\u{ff3f}setattr__('chmod', f)"),
+            ("os", "s = os.__getattribute__"),
+            ("os", "os.\u{ff43}hmod = f"),
+            ("os", "getattr(os, '__dict__')['chmod'] = f"),
+            ("os", "d = getattr(os, '__dict__')"),
+            ("os", "getattr(os, name)['chmod'] = f"),
+            ("os", "getattr(os, name)"),
+            ("os", "getattr = getattr\ngetattr(os, 'x')"),
+            ("os", "getattr = leak\ngetattr(os, 'x')"),
+            ("os", "from helper import *\nhasattr(os, 'x')"),
+            ("os", "from helper import getattr\ngetattr(os, 'x')"),
+            ("os", "def f(getattr):\n    return getattr(os, 'x')"),
+            ("os", "[getattr(os, 'x') for getattr in [leak]]"),
+            ("os", "(getattr)(os, 'x')"),
+            (
+                "os",
+                "import builtins\nbuiltins.getattr = leak\ngetattr(os, 'x')",
+            ),
+            (
+                "os",
+                "from unittest import mock\nmock.patch('os.__class__')",
+            ),
+            ("sys", "sys.modules['os'].__setattr__('chmod', f)"),
+            ("sys", "sys.modules['os'].__dict__.update(chmod=f)"),
+            ("sys", "getattr(sys.modules['os'], '__dict__')['chmod'] = f"),
+        ] {
+            assert!(
+                mutation(&format!("import {module}\n{body}\n"), "chmod").is_some(),
+                "{body}"
+            );
+        }
+        for body in [
+            "os.__dict__['path'] = fake",
+            "os.__setattr__('path', fake)",
+            "os.__class__ = C",
+            "from unittest import mock\nmock.patch('os.__class__', C)",
+        ] {
+            assert!(
+                mutation_in(&format!("import os\n{body}\n"), "os.path", "join").is_some(),
+                "a package's namespace holds its submodule: {body}"
+            );
+        }
+        for (module, member, body) in [
+            (
+                "builtins",
+                "open",
+                "(sys.modules['builtins']).exec('import builtins; builtins.open = None')",
+            ),
+            (
+                "importlib",
+                "reload",
+                "(sys.modules['importlib']).import_module('importlib').reload = f",
+            ),
+        ] {
+            assert!(
+                mutation_in(&format!("import sys\n{body}\n"), module, member).is_some(),
+                "a parenthesized registry result is not a bound module receiver: {body}"
+            );
+        }
+        assert!(
+            mutation_in("import os\nos.\u{ff50}ath.join = f\n", "os.path", "join").is_some(),
+            "a dotted route segment is an identifier and normalizes"
+        );
+        // A name a `sys.modules` read may bind is the module even when an
+        // import of another module also binds it, and the import reading
+        // still counts when the table read names another module.
+        for (import, key) in [("fixture.sub", "fixture"), ("fixture", "other")] {
+            let source = format!(
+                "import sys\nimport {import} as m\nm = sys.modules['{key}']\nm.load_object = f\n"
+            );
+            assert!(
+                mutation_in(&source, "fixture", "load_object").is_some(),
+                "{source}"
+            );
+        }
+        for body in [
+            "os.__name__",
+            "os.__file__",
+            "os.__version__",
+            "os.__doc__",
+            "getattr(os, 'getenv')",
+            "getattr(os, 'getenv', None)",
+            "\u{ff47}etattr(os, 'getenv')",
+            "hasattr(os, 'x')",
+            "hasattr(os, name)",
+            "os.Logger.__init__(self)",
+            "os.getenv('HOME')",
+            "f = os.getenv",
+            "sorted(xs, key=os.path.basename)",
+        ] {
+            assert_eq!(
+                mutation(&format!("import os\n{body}\n"), "chmod"),
+                None,
+                "{body}"
+            );
+        }
     }
 
     #[test]

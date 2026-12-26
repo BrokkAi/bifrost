@@ -548,7 +548,8 @@ class Owner {\n\
                     Some((semantic, target.clone()))
                 }
                 FactReferenceEdgeDeclaration::Graph(_)
-                | FactReferenceEdgeDeclaration::OutOfGraphDomain => None,
+                | FactReferenceEdgeDeclaration::OutOfGraphDomain
+                | FactReferenceEdgeDeclaration::Unprojected => None,
             })
             .collect::<Vec<_>>();
         siblings.sort_unstable_by(|left, right| left.1.cmp(&right.1));
@@ -1332,7 +1333,8 @@ class Owner {\n\
                     Some(semantic)
                 }
                 FactReferenceEdgeDeclaration::Graph(_)
-                | FactReferenceEdgeDeclaration::OutOfGraphDomain => None,
+                | FactReferenceEdgeDeclaration::OutOfGraphDomain
+                | FactReferenceEdgeDeclaration::Unprojected => None,
             })
             .expect("the fixture must map its field declaration");
         let complete_field = ResolutionAnswer::new([field], [], ResolutionCompletion::Complete);
@@ -1755,7 +1757,8 @@ class Owner {\n\
                     Some(target.clone())
                 }
                 FactReferenceEdgeDeclaration::Graph(_)
-                | FactReferenceEdgeDeclaration::OutOfGraphDomain => None,
+                | FactReferenceEdgeDeclaration::OutOfGraphDomain
+                | FactReferenceEdgeDeclaration::Unprojected => None,
             })
             .collect::<Vec<_>>();
         type_targets.sort_unstable();
@@ -1771,7 +1774,8 @@ class Owner {\n\
                     Some(target.clone())
                 }
                 FactReferenceEdgeDeclaration::Graph(_)
-                | FactReferenceEdgeDeclaration::OutOfGraphDomain => None,
+                | FactReferenceEdgeDeclaration::OutOfGraphDomain
+                | FactReferenceEdgeDeclaration::Unprojected => None,
             })
             .expect("the global-gap law requires one field target");
         let target_domains = [

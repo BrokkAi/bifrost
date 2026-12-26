@@ -2747,9 +2747,12 @@ impl<'facts> FactIndex<'facts> {
                             .parent
                             .expect("a lexical import scope has a containing module scope");
                     }
+                    // The route starts where the language looks up its first
+                    // segment: at the import or at the module around it.
                     assert!(
                         facts.sites[reference.index()].scope == import.fact.root_scope
-                            && target.fact.root_scope == route_scope
+                            && (target.fact.root_scope == route_scope
+                                || target.fact.root_scope == import.fact.root_scope)
                             && target.fact.anchor == import.fact.anchor
                             && target.fact.prefix_reference.is_none()
                             && target.segments == import.segments,
@@ -2788,21 +2791,24 @@ impl<'facts> FactIndex<'facts> {
                     reference.reference, reference.root_scope
                 )
             });
-            // A bare lexical root's walk starts at its attachment scope, so only
-            // it may attach below the package. Import routes and qualified roots
-            // keep their package-level attachment. Fall-through roots that must
-            // lose to every lexical binding belong at the outermost scope of
-            // their module; language hooks may select their own lookup start.
-            if matches!(
-                root_scope.kind,
-                ResolutionScopeKind::CompilationUnit | ResolutionScopeKind::Package
-            ) || !facts.is_bare_lexical_root(&reference)
-            {
-                assert_import_scope(*root_scope, "root reference");
-            }
             let site = sites.get(&reference.reference).unwrap_or_else(|| {
                 panic!("root reference names unknown site {}", reference.reference)
             });
+            // A bare lexical root's walk starts at its attachment scope, and the
+            // route of an import target may start at its import, so only they may
+            // attach below the package. Qualified roots keep their package-level
+            // attachment. Fall-through roots that must lose to every lexical
+            // binding belong at the outermost scope of their module; language
+            // hooks may select their own lookup start.
+            assert!(
+                matches!(
+                    root_scope.kind,
+                    ResolutionScopeKind::CompilationUnit | ResolutionScopeKind::Package
+                ) || facts.is_bare_lexical_root(&reference)
+                    || (site.kind == ResolutionSiteKind::ImportDeclaration
+                        && reference.prefix_reference.is_none()),
+                "root reference needs a CompilationUnit or Package attachment scope: {reference:?}, {site:?}, {root_scope:?}"
+            );
             let identifier = identifiers_by_site
                 .get(&reference.reference)
                 .and_then(|identifiers| identifiers.first())
@@ -3751,16 +3757,6 @@ impl<'facts> FactIndex<'facts> {
             site,
         )
     }
-}
-
-fn assert_import_scope(scope: ResolutionScopeFact, owner: &str) {
-    assert!(
-        matches!(
-            scope.kind,
-            ResolutionScopeKind::CompilationUnit | ResolutionScopeKind::Package
-        ),
-        "{owner} needs a CompilationUnit or Package attachment scope: {scope:?}"
-    );
 }
 
 fn root_scope_is_ancestor(
@@ -7652,6 +7648,51 @@ mod tests {
             summary.completion(),
             ResolutionCompletion::Incomplete(_)
         ));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unnamed_declaration_leaves_its_whole_scope_open() {
+        let declaration = ResolutionSiteId::new(0);
+        let malformed = ResolutionGapKind::MalformedSyntax;
+        let mut facts = FileResolutionFacts {
+            scopes: vec![scope(0, None, 0, 100)],
+            sites: vec![site(0, 0, ResolutionSiteKind::CallableDeclaration, 1)],
+            binders: vec![binder(
+                0,
+                0,
+                ResolutionBinderKind::Callable,
+                HoistingClass::ScopeWide,
+                0,
+                100,
+            )],
+            gaps: vec![ResolutionGapFact::new(declaration, malformed)],
+            ..FileResolutionFacts::default()
+        };
+        facts.add_unnamed_site(
+            declaration,
+            ResolutionIdentifierRole::Declaration,
+            ResolutionNamespace::Callable,
+            None,
+        );
+        facts.name_unnamed_sites(&mut Vec::new());
+        let (lowered, identities) =
+            crate::resolution::lower_lexical_for_test(fragment(), Language::Scala, &facts);
+        let whole_scope = LoweringCoverageFrontier::Candidate {
+            direction: LoweredCandidateDirection::Forward,
+            endpoint: identities
+                .node_for_identity(scope_head_node_identity(ResolutionScopeId::new(0)))
+                .expect("the lexical scope is registered"),
+            lookup: None,
+        };
+        assert!(
+            lowered
+                .gaps()
+                .iter()
+                .any(|gap| gap.frontier() == whole_scope),
+            "{:?}",
+            lowered.gaps()
+        );
     }
 
     #[cfg(test)]

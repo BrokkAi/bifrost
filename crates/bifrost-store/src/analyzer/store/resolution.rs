@@ -313,6 +313,8 @@ typed_fact_relations! {
     /// Candidate blobs declaring an alias with this spelled target terminal.
     AliasTargetLookup = 44,
     BinaryOperationOutput = 45,
+    /// Candidate blobs with a named defined-type underlying type.
+    UnderlyingTypeNameLookup = 46,
 }
 
 impl TypedFactRelation {
@@ -2944,20 +2946,22 @@ fn insert_typed_fact_rows(
     }
     if !super::row_batch::insert_typed_rows(
         tx,
-        "INSERT INTO resolution_type_transfers(blob_id, source_slot, rule, target_slot, kind, indirection_delta, reference_indirection_delta, value_transform, completion) VALUES",
-        "(?, ?, ?, ?, ?, ?, ?, ?, jsonb(?))",
+        "INSERT INTO resolution_type_transfers(blob_id, source_slot, rule, target_slot, kind, indirection_delta, reference_indirection_delta, mutable_references, value_transform, completion) VALUES",
+        "(?, ?, ?, ?, ?, ?, ?, ?, ?, jsonb(?))",
         &rows
             .type_transfers
             .iter()
             .map(|row| {
+                let (depth, references, mutable) = typed_rows::encode_change(row.change);
                 (
                     blob_id,
                     row.source_slot,
                     row.rule,
                     row.target_slot,
                     row.kind,
-                    row.indirection_delta,
-                    row.reference_indirection_delta,
+                    depth,
+                    references,
+                    mutable,
                     row.value_transform,
                     optional_body(&row.completion),
                 )
@@ -2969,8 +2973,8 @@ fn insert_typed_fact_rows(
     }
     if !super::row_batch::insert_typed_rows(
         tx,
-        "INSERT INTO resolution_binary_operations(blob_id, output_slot, left_slot, right_slot, operator, right_reference) VALUES",
-        "(?, ?, ?, ?, ?, ?)",
+        "INSERT INTO resolution_binary_operations(blob_id, output_slot, left_slot, right_slot, operator) VALUES",
+        "(?, ?, ?, ?, ?)",
         &rows
             .binary_operations
             .iter()
@@ -2981,7 +2985,6 @@ fn insert_typed_fact_rows(
                     row.left_slot,
                     row.right_slot,
                     row.operator,
-                    row.right_reference,
                 )
             })
             .collect::<Vec<_>>(),
@@ -3037,20 +3040,22 @@ fn insert_typed_fact_rows(
         tx,
         "INSERT INTO resolution_type_arguments(
            blob_id, application_slot, ordinal, argument_slot, indirection_delta,
-           reference_indirection_delta
+           reference_indirection_delta, mutable_references
          ) VALUES",
-        "(?, ?, ?, ?, ?, ?)",
+        "(?, ?, ?, ?, ?, ?, ?)",
         &rows
             .type_arguments
             .iter()
             .map(|row| {
+                let (depth, references, mutable) = typed_rows::encode_layers(row.layers);
                 (
                     blob_id,
                     row.application_slot,
                     row.ordinal,
                     row.argument_slot,
-                    row.indirection_delta,
-                    row.reference_indirection_delta,
+                    depth,
+                    references,
+                    mutable,
                 )
             })
             .collect::<Vec<_>>(),
@@ -3090,21 +3095,23 @@ fn insert_typed_fact_rows(
         tx,
         "INSERT INTO resolution_generic_type_alias_parameters(
            blob_id, alias_definition, ordinal, parameter_definition, target_slot,
-           indirection_delta, reference_indirection_delta
+           indirection_delta, reference_indirection_delta, mutable_references
          ) VALUES",
-        "(?, ?, ?, ?, ?, ?, ?)",
+        "(?, ?, ?, ?, ?, ?, ?, ?)",
         &rows
             .generic_type_alias_parameters
             .iter()
             .map(|row| {
+                let (depth, references, mutable) = typed_rows::encode_layers(row.layers);
                 (
                     blob_id,
                     row.alias_definition,
                     row.ordinal,
                     row.parameter_definition,
                     row.target_slot,
-                    row.indirection_delta,
-                    row.reference_indirection_delta,
+                    depth,
+                    references,
+                    mutable,
                 )
             })
             .collect::<Vec<_>>(),
@@ -4026,8 +4033,7 @@ mod tests {
                 rule: 0,
                 target_slot: 0,
                 kind: 0,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: brokk_bifrost_core::analyzer::type_layers::LayerChange::NONE,
                 value_transform: 0,
                 completion: Some(body.clone()),
             });

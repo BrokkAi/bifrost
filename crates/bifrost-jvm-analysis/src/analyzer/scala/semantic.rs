@@ -122,6 +122,8 @@ use crate::analyzer::scala::semantic_adaptation::ScalaAdaptationCatalog;
 
 use crate::analyzer::scala::semantic_adaptation::ScalaConversionCallableKind;
 
+use crate::analyzer::scala::semantic_adaptation::LibraryName;
+
 use crate::analyzer::scala::semantic_adaptation::SelectedAdaptationKind;
 
 use crate::analyzer::scala::semantic_adaptation::scala_nominal_types_match;
@@ -1252,6 +1254,38 @@ fn lower_procedure<'tree>(
             Ok(())
         },
     )
+}
+
+impl<'stack, 'tree, 'targets, 'catalog> DerivedValueHooks<'tree, 'targets, WorkStack<'stack, 'tree>>
+    for LoweringContext<'tree, 'targets, 'catalog>
+{
+    type Error = ScalaLoweringError;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+        &mut self.session
+    }
+
+    fn derived_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<Option<ValueId>, ScalaLoweringError> {
+        implicit_result_node(node)
+            .map(|value| self.expression_value(builder, value, expression_value_kind(value)))
+            .transpose()
+    }
+
+    fn schedule_operands(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        operands: &[Node<'tree>],
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'stack, 'tree>,
+    ) -> Result<(), ScalaLoweringError> {
+        self.schedule_expressions(builder, entry, operands, next, scope, stack)
+    }
 }
 
 impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
@@ -2416,31 +2450,7 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 self.schedule_expressions(builder, entry, &children, next, scope, stack)
             }
             "interpolated_string_expression" => {
-                for (capability, detail) in [
-                    (
-                        SemanticCapability::Calls,
-                        "string interpolation invokes an interpolator and may invoke formatting or conversion protocols",
-                    ),
-                    (
-                        SemanticCapability::ExceptionalControlFlow,
-                        "interpolator resolution, formatting, or implicit conversion may complete exceptionally",
-                    ),
-                    (
-                        SemanticCapability::Values,
-                        "interpolator selection and formatted result values are not represented",
-                    ),
-                ] {
-                    self.session.record_gap(
-                        builder,
-                        entry,
-                        SemanticGapSubject::Point,
-                        capability,
-                        SemanticGapKind::Unknown,
-                        detail,
-                    )?;
-                }
-                let children = runtime_expression_children(node);
-                self.schedule_expressions(builder, entry, &children, next, scope, stack)
+                self.interpolated_string(builder, node, entry, next, scope, stack)
             }
             "infix_expression" => {
                 if matches!(
@@ -2529,6 +2539,134 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                 "Scala executable syntax is retained at a typed semantic boundary",
             ),
         }
+    }
+
+    /// Lower `id"..."`, which Scala defines as `StringContext(parts).id(args)`:
+    /// every interpolated expression is evaluated in source order before the
+    /// interpolator receives them.
+    ///
+    /// The library's own `s`, `f` and `raw` build a string from their
+    /// arguments, so the result derives from each of them. Any other
+    /// interpolator is user or library code, possibly a macro, that this
+    /// lowering does not resolve: its operands are evaluated, but its result
+    /// stays unknown.
+    #[allow(clippy::too_many_arguments)]
+    fn interpolated_string(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'_, 'tree>,
+    ) -> Result<(), ScalaLoweringError> {
+        let operands = scala_interpolated_operands(node);
+        let terminal = self.session.add_node_point(builder, node, Vec::new())?;
+        let result = self.expression_value(builder, node, expression_value_kind(node))?;
+        let built_in = self.built_in_interpolator(node);
+        // An unproven `StringContext` may be another one, so it keeps every
+        // gap of a custom interpolator. Its result still derives from the
+        // operands, which is what the library's interpolators do.
+        let gaps: &[_] = match built_in {
+            Some(interpolator)
+                if self.adaptations.library_name("StringContext") == LibraryName::Library =>
+            {
+                if self.interpolation_runs_no_user_code(interpolator, &operands) {
+                    &[]
+                } else {
+                    &[
+                        (
+                            SemanticGapSubject::Point,
+                            SemanticCapability::Calls,
+                            "string interpolation may invoke a user-defined toString, formatting, or implicit conversion",
+                        ),
+                        (
+                            SemanticGapSubject::Point,
+                            SemanticCapability::ExceptionalControlFlow,
+                            "converting an interpolated value to a string may complete exceptionally",
+                        ),
+                    ]
+                }
+            }
+            _ => &[
+                (
+                    SemanticGapSubject::Point,
+                    SemanticCapability::Calls,
+                    "a custom string interpolator invokes user or library code that is not resolved",
+                ),
+                (
+                    SemanticGapSubject::Point,
+                    SemanticCapability::ExceptionalControlFlow,
+                    "a custom string interpolator may complete exceptionally",
+                ),
+                (
+                    SemanticGapSubject::Point,
+                    SemanticCapability::DeferredExecution,
+                    "a custom string interpolator may be a macro or take by-name arguments, so its operands may not be evaluated eagerly",
+                ),
+                (
+                    SemanticGapSubject::Value(result),
+                    SemanticCapability::Values,
+                    "the result of a custom string interpolator is not represented",
+                ),
+            ],
+        };
+        for &(subject, capability, detail) in gaps {
+            self.session.record_gap(
+                builder,
+                terminal,
+                subject,
+                capability,
+                SemanticGapKind::Unknown,
+                detail,
+            )?;
+        }
+        if built_in.is_some() {
+            return self.derive_from_operands(
+                builder, result, &operands, entry, terminal, next, scope, stack,
+            );
+        }
+        self.session.add_target_edge(builder, terminal, next)?;
+        self.schedule_expressions(
+            builder,
+            entry,
+            &operands,
+            EdgeTarget::normal(terminal),
+            scope,
+            stack,
+        )
+    }
+
+    /// The interpolator of `node` when it is one that `scala.StringContext`
+    /// declares. An extension cannot replace those members, so only another
+    /// binding of the name `StringContext` changes what they mean.
+    fn built_in_interpolator(&self, node: Node<'tree>) -> Option<&'tree str> {
+        let source = self.prepared.source();
+        let name = node_text(source, node.child_by_field_name("interpolator")?)?;
+        (matches!(name, "s" | "f" | "raw")
+            && self.adaptations.library_name("StringContext") != LibraryName::Rebound)
+            .then_some(name)
+    }
+
+    /// Whether every operand of a library interpolator is a primitive or a
+    /// `String`, whose conversion to a string runs no user code and cannot
+    /// throw. `f` also applies format specifiers and
+    /// implicit views to its operands, which are not modeled.
+    fn interpolation_runs_no_user_code(
+        &self,
+        interpolator: &str,
+        operands: &[Node<'tree>],
+    ) -> bool {
+        (operands.is_empty() || interpolator != "f")
+            && operands.iter().all(|operand| {
+                implicit_result_node(*operand)
+                    .and_then(|value| self.expression_type_identity(value))
+                    .is_some_and(|identity| {
+                        matches!(identity.as_ref(), [name]
+                            if scala_type_name_is_language_defined(name)
+                                && self.adaptations.library_name(name) == LibraryName::Library)
+                    })
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4657,6 +4795,10 @@ impl<'tree, 'targets, 'catalog> LoweringContext<'tree, 'targets, 'catalog> {
                         .or_else(|| self.call_result_type_identity(current))?;
                 }
                 "infix_expression" => break self.infix_result_type_identity(current)?,
+                "interpolated_string_expression" => {
+                    self.built_in_interpolator(current)?;
+                    break Arc::from(vec!["String".to_string()].into_boxed_slice());
+                }
                 _ => {
                     break scala_literal_type_name(source, current)
                         .map(|name| Arc::from(vec![name.to_string()].into_boxed_slice()))?;
@@ -6450,6 +6592,18 @@ fn enclosing_extension_definition(mut node: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
+/// The identifiers and blocks an interpolated string evaluates, in source
+/// order.
+fn scala_interpolated_operands(node: Node<'_>) -> Vec<Node<'_>> {
+    first_named_child_of_kind(node, "interpolated_string")
+        .map(named_children)
+        .into_iter()
+        .flatten()
+        .filter(|part| part.kind() == "interpolation")
+        .flat_map(runtime_expression_children)
+        .collect()
+}
+
 fn implicit_result_node(mut body: Node<'_>) -> Option<Node<'_>> {
     loop {
         if !matches!(
@@ -6676,7 +6830,7 @@ fn scala_literal_has_declared_identity_type(
 /// Whether a type names one of the Scala value classes (or `String`) whose
 /// operator members the language defines, rather than a user type that can
 /// give an operator its own meaning.
-fn scala_type_name_is_language_defined(name: &str) -> bool {
+pub(super) fn scala_type_name_is_language_defined(name: &str) -> bool {
     matches!(
         name,
         "Int" | "Long" | "Short" | "Byte" | "Double" | "Float" | "Char" | "Boolean" | "String"

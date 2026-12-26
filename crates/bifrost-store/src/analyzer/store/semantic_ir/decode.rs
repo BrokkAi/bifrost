@@ -471,6 +471,19 @@ fn dense(cells: &Cells<'_>, id: usize, expected: usize) -> Result<()> {
     Ok(())
 }
 
+#[derive(Default)]
+struct DecodedIdentities {
+    texts: Vec<Arc<str>>,
+    locators: Vec<SemanticLocator>,
+}
+
+impl DecodedIdentities {
+    fn swap(&mut self, decoder: &mut Decoder<'_>) {
+        std::mem::swap(&mut self.texts, &mut decoder.texts);
+        std::mem::swap(&mut self.locators, &mut decoder.locators);
+    }
+}
+
 type EventKey = (u32, u32, u32);
 
 struct Decoder<'a> {
@@ -593,34 +606,367 @@ pub(super) fn read_exceeded_partial_flow_procedures(
     Ok(indices.into_boxed_slice())
 }
 
-/// Bound materialized JSON text, cell slabs, nested JSON and decoded parts.
-/// The writer supplies JSON value counts and the stored JSONB byte lengths.
-pub(super) fn decoded_reservation_bytes(
-    peak: u64,
-    nodes: usize,
-    text_bytes: usize,
-    procedures: usize,
-) -> Option<usize> {
-    let allocation = brokk_bifrost_core::allocation_size::conservative_heap_bytes;
-    let element = std::mem::size_of::<Cell>()
-        .max(std::mem::size_of::<Json>())
-        .max(std::mem::size_of::<(String, Json)>());
-    let per_node = allocation(element.checked_mul(4)?).checked_add(allocation(1))?;
-    // JSON may spell one stored byte as a six-byte \uXXXX escape. Two
-    // simultaneous copies cover the returned JSON and decoded string data.
-    let text_bound = text_bytes.checked_mul(6)?.checked_mul(2)?;
-    let image_bytes = procedures
-        .checked_mul(std::mem::size_of::<ProcedureImage>())?
-        .checked_mul(2)?;
-    let image_bytes = allocation(image_bytes);
-    if image_bytes == usize::MAX {
-        return None;
+use brokk_bifrost_core::allocation_size::{conservative_heap_bytes as heap, hash_table_heap_bytes};
+
+const NAME_ALLOWANCE: usize = 256;
+
+pub(super) fn mounted_bytes(base: usize, path: &WorkspaceRelativePath) -> Option<usize> {
+    let name = path.as_path().file_name()?.to_str()?;
+    let prepaid = heap(NAME_ALLOWANCE);
+    // The identity phase includes one allowance per distinct File declaration.
+    let extra = heap(name.len()).saturating_sub(prepaid);
+    sum([
+        base,
+        (base / prepaid).checked_mul(extra)?,
+        heap(path.as_str().len()).checked_mul(2)?,
+    ])
+}
+
+fn sum<const N: usize>(terms: [usize; N]) -> Option<usize> {
+    terms.into_iter().try_fold(0, usize::checked_add)
+}
+
+/// Backing after repeated pushes. Account for the old backing separately
+/// during growth, but never across successive procedure reads.
+fn pushed<T>(len: usize) -> Option<usize> {
+    if len == 0 {
+        return Some(0);
     }
-    usize::try_from(peak)
-        .ok()?
-        .checked_add(text_bound)?
-        .checked_add(nodes.checked_mul(per_node)?)?
-        .checked_add(image_bytes)
+    let minimum = if size_of::<T>() == 1 { 8 } else { 4 };
+    Some(heap(
+        len.checked_next_power_of_two()?
+            .max(minimum)
+            .checked_mul(size_of::<T>())?,
+    ))
+}
+
+fn growing_map<T>(len: usize) -> Option<usize> {
+    let capacity = len.checked_mul(2)?;
+    capacity.checked_add(1)?.checked_next_power_of_two()?;
+    hash_table_heap_bytes(capacity, size_of::<T>())
+        .checked_add(hash_table_heap_bytes(len, size_of::<T>()))
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct PartBound {
+    decoded: usize,
+    exact: usize,
+    scratch: usize,
+}
+
+impl PartBound {
+    // Keep the shared weigher's nested strings, boxes and shared allocations.
+    // Replace writer vector capacities with decoder push bounds. Only the
+    // length-sized backings are subtracted from the cold peak later.
+    fn lane<T>(&mut self, rows: &[T], capacity: usize) -> Option<()> {
+        self.exact = self.exact.checked_add(heap(size_of_val(rows)))?;
+        self.decoded = self
+            .decoded
+            .checked_sub(heap(capacity.checked_mul(size_of::<T>())?))?
+            .checked_add(pushed::<T>(rows.len())?)?;
+        Some(())
+    }
+
+    pub(super) fn new(p: &ProcedureSemanticsParts) -> Option<Self> {
+        use brokk_bifrost_semantic::analyzer::semantic::procedure_parts_retained_bytes;
+        let mut bound = Self {
+            decoded: procedure_parts_retained_bytes(p)
+                .checked_sub(size_of::<ProcedureSemanticsParts>())?,
+            exact: 0,
+            scratch: 0,
+        };
+        macro_rules! lanes {
+            ($($field:ident),+ $(,)?) => {
+                $(bound.lane(&p.$field, p.$field.capacity())?;)+
+            };
+        }
+        lanes!(
+            source_range_holes,
+            values,
+            allocations,
+            memory_locations,
+            captures,
+            call_sites,
+            source_mappings,
+            statement_entries,
+            program_point_sources,
+            loop_sites,
+            evidence_rows,
+            gaps,
+            blocks,
+            points,
+            control_edges,
+            guard_facts,
+            switch_facts,
+            drops,
+            move_outs,
+            scope_ends,
+            pointer_origins,
+            pointer_aliases,
+            pointer_accesses,
+            pointer_invalidations,
+            incomplete_facts,
+            receiver_type_facts,
+            guarded_pattern_projections,
+            go_predeclared_builtin_assumptions,
+        );
+        for fact in &p.switch_facts {
+            bound.lane(&fact.cases, fact.cases.capacity())?;
+        }
+        bound.lane(
+            &p.footprint_coverage.call_target_obligations,
+            p.footprint_coverage.call_target_obligations.capacity(),
+        )?;
+        bound.lane(
+            &p.footprint_coverage.residual_conversions,
+            p.footprint_coverage.residual_conversions.capacity(),
+        )?;
+        bound.lane(
+            &p.call_control_coverage.branches,
+            p.call_control_coverage.branches.capacity(),
+        )?;
+        bound.lane(
+            &p.call_control_coverage.call_target_obligations,
+            p.call_control_coverage.call_target_obligations.capacity(),
+        )?;
+        bound.lane(
+            &p.call_control_coverage.residual_conversions,
+            p.call_control_coverage.residual_conversions.capacity(),
+        )?;
+        if let Some(metadata) = p.occurrence_metadata() {
+            let (calls, writes) = metadata.allocation_capacities();
+            bound.lane(p.certified_calls(), calls)?;
+            bound.lane(p.certified_indexed_writes(), writes)?;
+        }
+        let events = p
+            .points
+            .iter()
+            .try_fold(0usize, |n, point| n.checked_add(point.events.len()))?;
+        // One slot plus temporary event joins, receiver uniqueness, unboxed
+        // target/argument/event groups and their conversion to boxed slices.
+        let groups = sum([events, p.call_sites.len(), p.points.len()])?;
+        bound.scratch = sum([
+            pushed::<ProcedureSemanticsParts>(1)?,
+            growing_map::<(u32, usize)>(1)?,
+            growing_map::<(EventKey, ValueTransfer)>(events)?,
+            growing_map::<(EventKey, OffsetRow)>(events)?,
+            growing_map::<(EventKey, (CallableTargetResolution, EvidenceId))>(events)?,
+            growing_map::<(EventKey, SynchronizationPayload)>(events)?,
+            growing_map::<(EventKey, (ControlContinuation, ControlContinuation))>(events)?,
+            growing_map::<(u32, u32)>(p.receiver_type_facts.len())?,
+            growing_map::<(u32, u32)>(p.gaps.len())?,
+            pushed::<Vec<usize>>(groups.checked_add(3)?)?.checked_mul(4)?,
+            bound.decoded.checked_mul(4)?,
+        ])?;
+        Some(bound)
+    }
+}
+
+#[derive(Debug, PartialEq, Default)]
+pub(super) struct DecodeCensus {
+    build: usize,
+    live: usize,
+    parts: usize,
+    exact: usize,
+    head: usize,
+    summary: usize,
+    union: usize,
+    /// Resident prefix plus transient bytes, excluding SQLite JSONB lengths.
+    rows: Vec<usize>,
+}
+
+fn builtin_scratch(count: usize) -> Option<usize> {
+    sum([
+        pushed::<String>(count)?.checked_mul(2)?,
+        count.checked_mul(heap(1))?,
+        pushed::<GoPredeclaredBuiltin>(count)?,
+    ])
+}
+
+impl DecodeCensus {
+    pub(super) fn new(
+        encoded: &super::encode::EncodedRows,
+        stored: &super::StoredIr,
+        parts: Option<Vec<PartBound>>,
+        builtins: &str,
+        summary: Option<&str>,
+    ) -> Option<Self> {
+        use super::stored::json_node_count;
+        let parts = parts?;
+        assert_eq!(parts.len(), stored.procedures.len());
+        let entries = |json: &str| json_node_count(json).ok()?.checked_sub(1);
+        let mut census = Self::default();
+        let shared = census.identities(encoded)?;
+        census.head = sum([heap(32), heap(16), builtin_scratch(entries(builtins)?)?])?;
+        if let Some(summary) = summary {
+            let count = entries(summary)?;
+            census.summary = sum([
+                pushed::<u32>(count)?.checked_mul(2)?,
+                heap(count.checked_mul(size_of::<u32>())?),
+                heap(1),
+            ])?;
+        }
+        let element = size_of::<Cell>()
+            .max(size_of::<Json>())
+            .max(size_of::<(String, Json)>());
+        let per_node = heap(element.checked_mul(4)?).checked_add(heap(1))?;
+        let mut union = 0usize;
+        for (index, (row, part)) in stored.procedures.iter().zip(parts).enumerate() {
+            let mut nodes = json_node_count(&row.body).ok()?;
+            let mut names = 0;
+            if let Some(text) = &row.go_predeclared_builtins {
+                let count = json_node_count(text).ok()?;
+                nodes = nodes.checked_add(count)?;
+                names = count.checked_sub(1)?;
+                union = union.checked_add(names)?;
+            }
+            census.parts = census.parts.checked_add(part.decoded)?;
+            census.exact = census.exact.checked_add(part.exact)?;
+            // Only one procedure image is live. Include cleanup cell vectors
+            // and a nested JSON clone while converting an artifact identity.
+            census.rows.push(sum([
+                census.parts,
+                pushed::<ProcedureSemanticsParts>(index.checked_add(1)?)?.checked_mul(2)?,
+                part.scratch,
+                heap(size_of::<ProcedureImage>()),
+                nodes.checked_mul(per_node)?.checked_mul(2)?,
+                builtin_scratch(names)?,
+            ])?);
+        }
+        // The arenas drop before the union, but their shared declarations
+        // and paths survive in mounted parts, including replacement names.
+        census.parts = census.parts.checked_add(shared)?.checked_add(pushed::<
+            ProcedureSemanticsParts,
+        >(
+            census.rows.len()
+        )?)?;
+        census.union = pushed::<GoPredeclaredBuiltin>(union)?.checked_mul(2)?;
+        Some(census)
+    }
+
+    fn identities(&mut self, rows: &super::encode::EncodedRows) -> Option<usize> {
+        use rusqlite::types::Value;
+        type Slot = (DeclarationLocator, Option<DeclarationLocator>);
+        let arc = size_of::<[usize; 2]>();
+        let texts = super::stored::identity_rows(rows, Table::Texts);
+        let name_bytes = |cell: &Value| {
+            let Value::Integer(id) = cell else {
+                return None;
+            };
+            let Value::Text(text) = &texts.clone().nth(usize::try_from(*id).ok()?)?[1] else {
+                return None;
+            };
+            Some(text.len())
+        };
+        let mut live = pushed::<Arc<str>>(texts.len())?;
+        let mut scratch = live;
+        let mut longest = 0;
+        for row in texts.clone() {
+            let Value::Text(text) = &row[1] else {
+                return None;
+            };
+            live = live.checked_add(heap(arc.checked_add(text.len())?))?;
+            longest = longest.max(text.len());
+        }
+        let text_arena = live;
+        let mut declarations = 0usize;
+        let mut segments =
+            super::stored::identity_rows(rows, Table::DeclarationSegments).peekable();
+        while let Some(first) = segments.peek() {
+            let file = first[2] == Value::Integer(DeclarationSegmentKind::File.code());
+            let mut len = 0usize;
+            while let Some(row) = segments.next() {
+                let name = if row[3] == Value::Null {
+                    0
+                } else {
+                    heap(name_bytes(&row[3])?)
+                };
+                live = live.checked_add(name)?;
+                if file {
+                    live = live.checked_add(if len == 0 { heap(NAME_ALLOWANCE) } else { name })?;
+                }
+                len = len.checked_add(1)?;
+                if segments
+                    .peek()
+                    .is_none_or(|next| next[1] == Value::Integer(0))
+                {
+                    break;
+                }
+            }
+            declarations = declarations.checked_add(1)?;
+            let bytes = len.checked_mul(size_of::<DeclarationSegment>())?;
+            let backing = heap(arc.checked_add(bytes)?);
+            live = live.checked_add(backing)?;
+            scratch = scratch.checked_add(pushed::<DeclarationSegment>(len)?.checked_mul(2)?)?;
+            if file {
+                live = live.checked_add(backing)?;
+                scratch = scratch.checked_add(heap(bytes))?;
+            }
+        }
+        let locators = super::stored::identity_rows(rows, Table::Locators);
+        let slots = pushed::<SemanticLocator>(locators.len())?;
+        live = live.checked_add(slots)?;
+        let mut paths = HashSet::default();
+        for row in locators {
+            let id = match &row[1] {
+                Value::Integer(id) => Some(*id),
+                Value::Null => None,
+                _ => return None,
+            };
+            if paths.insert(id) {
+                live =
+                    live.checked_add(heap(arc.checked_add(size_of::<WorkspaceRelativePath>())?))?;
+                if id.is_some() {
+                    live = live.checked_add(heap(name_bytes(&row[1])?))?;
+                }
+            }
+        }
+        self.live = live;
+        self.build = sum([
+            live,
+            scratch,
+            slots,
+            pushed::<Vec<DeclarationSegment>>(declarations)?.checked_mul(2)?,
+            pushed::<Slot>(declarations)?.checked_mul(2)?,
+            growing_map::<(Option<i64>, usize)>(paths.len())?,
+            heap(longest.checked_mul(4)?),
+            pushed::<Cell>(16)?.checked_mul(2)?,
+        ])?;
+        live.checked_sub(text_arena)?.checked_sub(slots)
+    }
+
+    pub(super) fn decoded_reservation_bytes(
+        &self,
+        peak: u64,
+        head: usize,
+        identity: usize,
+        summary: usize,
+        lengths: &[usize],
+    ) -> Option<usize> {
+        if lengths.len() != self.rows.len() {
+            return None;
+        }
+        // A stored byte may expand to six escaped bytes in the returned
+        // text. Allow both the text and its decoded copy.
+        let json = |bytes: usize| bytes.checked_mul(12);
+        let head = self.head.checked_add(json(head)?)?;
+        let build = sum([head, self.build, json(identity)?])?;
+        let mut cursor = 0;
+        for (&row, &bytes) in self.rows.iter().zip(lengths) {
+            cursor = cursor.max(sum([head, self.live, row, json(bytes)?])?);
+        }
+        let union = sum([head, self.parts, self.union])?;
+        // The cold construction peak already covers length-sized parts
+        // plus validation and freeze. Charge only the excess backing.
+        let cold = usize::try_from(peak)
+            .ok()?
+            .checked_add(self.parts.saturating_sub(self.exact))?;
+        sum([
+            self.summary,
+            json(summary)?,
+            cold.max(build).max(cursor).max(union),
+        ])
+    }
 }
 
 /// The head columns every row reader checks before it decodes a child.
@@ -716,6 +1062,21 @@ fn load_image(
     blob_id: i64,
     selected: Option<u32>,
 ) -> Result<BlobImage> {
+    let mut image = BlobImage::default();
+    visit_procedures(tx, layout, blob_id, selected, |row| {
+        image.procedures.push(row);
+        Ok(())
+    })?;
+    Ok(image)
+}
+
+fn visit_procedures(
+    tx: &Connection,
+    layout: Layout,
+    blob_id: i64,
+    selected: Option<u32>,
+    mut visit: impl FnMut(ProcedureImage) -> Result<()>,
+) -> Result<()> {
     let (_, procedures) = layout.relations();
     let width = super::PROCEDURE_HEADER_COLUMNS.split(", ").count();
     let builtin_columns = match layout {
@@ -724,8 +1085,7 @@ fn load_image(
         }
         Layout::Candidate => "NULL, 0",
     };
-    let collect = |mut rows: rusqlite::Rows<'_>| -> Result<BlobImage> {
-        let mut image = BlobImage::default();
+    let mut collect = |mut rows: rusqlite::Rows<'_>| -> Result<()> {
         while let Some(row) = rows.next()? {
             let mut procedure = ProcedureImage::with_row(row)?;
             if row.get::<_, bool>(width + 2)? {
@@ -735,9 +1095,9 @@ fn load_image(
             if let Some(body) = row.get::<_, Option<String>>(width)? {
                 procedure = procedure.with_place(Place::Body, &body)?;
             }
-            image.procedures.push(procedure);
+            visit(procedure)?;
         }
-        Ok(image)
+        Ok(())
     };
     match selected {
         Some(id) => {
@@ -849,11 +1209,34 @@ fn decode_checked_head(
     scope: &SemanticIrMountScope,
     head: Head,
 ) -> Result<Option<Vec<ProcedureSemanticsParts>>> {
-    let image = load_image(tx, Layout::Ordinary, blob_id, None)?;
-    let identity = fetch_identity(tx, Layout::Ordinary, blob_id)?;
-    let mut decoder = Decoder::new(blob_id, scope, &image, Layout::Ordinary);
-    decoder.read(&identity)?;
-    let mut parts = decoder.finish()?;
+    let count = usize::try_from(head.procedure_count)
+        .map_err(|_| corrupt(blob_id, "invalid procedure count"))?;
+    let mut identities = DecodedIdentities::default();
+    {
+        let empty = BlobImage::default();
+        let mut decoder = Decoder::new(blob_id, scope, &empty, Layout::Ordinary);
+        decoder.read_identities(&fetch_identity(tx, Layout::Ordinary, blob_id)?)?;
+        identities.swap(&mut decoder);
+    }
+    let mut parts = Vec::new();
+    visit_procedures(tx, Layout::Ordinary, blob_id, None, |row| {
+        let id = row.procedure;
+        let image = BlobImage {
+            procedures: vec![row],
+        };
+        let mut decoder = Decoder::new(blob_id, scope, &image, Layout::Ordinary);
+        decoder.selected_procedure = Some(id);
+        decoder.procedure_count = Some(count);
+        identities.swap(&mut decoder);
+        decoder.read_procedures(Some(parts.len()))?;
+        identities.swap(&mut decoder);
+        let mut decoded = decoder.finish()?;
+        restore_procedure_builtins(blob_id, &image, &mut decoded)?;
+        // The builtin check above also verifies one matching header per row.
+        parts.push(decoded.pop().expect("one procedure image"));
+        Ok(())
+    })?;
+    drop(identities);
     if i64::try_from(parts.len()).ok() != Some(head.procedure_count) {
         return Err(corrupt(
             blob_id,
@@ -865,7 +1248,6 @@ fn decode_checked_head(
         ));
     }
     let head_builtins = parse_builtins(blob_id, &head.builtins)?;
-    restore_procedure_builtins(blob_id, &image, &mut parts)?;
     let mut union: Vec<_> = parts
         .iter()
         .flat_map(|p| p.go_predeclared_builtin_assumptions.iter().copied())
@@ -1994,7 +2376,6 @@ pub(super) fn publication_outcome(
         }
         OutcomeTag::Incomplete => SemanticIrPublicationOutcome::Incomplete(detail()?),
         OutcomeTag::Error => SemanticIrPublicationOutcome::Error(detail()?),
-        OutcomeTag::Panicked => SemanticIrPublicationOutcome::Panicked(detail()?),
     })
 }
 
@@ -2170,7 +2551,7 @@ impl Decoder<'_> {
 
     fn read(&mut self, identity: &IdentityJson) -> Result<()> {
         self.read_identities(identity)?;
-        self.read_procedures()
+        self.read_procedures(None)
     }
 
     /// The texts, declarations and locators the rows name. A partial-flow
@@ -2234,12 +2615,14 @@ impl Decoder<'_> {
                 Ok(())
             },
         )?;
-        let declarations = std::mem::take(&mut self.declarations)
+        let mut declarations = std::mem::take(&mut self.declarations)
             .into_iter()
             .map(|segments| {
-                DeclarationLocator::new(segments).map_err(|error| {
-                    corrupt(blob_id, format!("stores an invalid declaration: {error}"))
-                })
+                DeclarationLocator::new(segments)
+                    .map(|original| (original, None))
+                    .map_err(|error| {
+                        corrupt(blob_id, format!("stores an invalid declaration: {error}"))
+                    })
             })
             .collect::<Result<Vec<_>>>()?;
         let mut paths: HashMap<Option<i64>, usize> = HashMap::default();
@@ -2256,15 +2639,13 @@ impl Decoder<'_> {
                 let declaration = cells.int()?;
                 let role = cells.code()?;
                 let anchor = cells.anchor()?;
-                let declaration = usize::try_from(declaration)
+                let (original, remounted) = usize::try_from(declaration)
                     .ok()
-                    .and_then(|index| declarations.get(index))
+                    .and_then(|index| declarations.get_mut(index))
                     .ok_or_else(|| cells.fail_at("declaration", "names a missing declaration"))?;
-                // A null path denotes this blob's reading placement. Declaration
-                // rows are shared across placements, and may also be referenced by
-                // an explicit foreign-path locator, so rescope only here, and only
-                // when the stored file name differs from this placement's.
-                let file = &declaration.segments()[0];
+                // Only the null path follows the reading placement. Foreign
+                // references to this same declaration always keep the original.
+                let file = &original.segments()[0];
                 let declaration = if path.is_none() && file.kind() == DeclarationSegmentKind::File {
                     let name = self
                         .scope
@@ -2274,20 +2655,27 @@ impl Decoder<'_> {
                         .and_then(|s| s.to_str())
                         .expect("a workspace-relative path has a UTF-8 file name");
                     if file.name() == Some(name) {
-                        declaration.clone()
+                        original.clone()
                     } else {
-                        let mut segments = declaration.segments().to_vec();
-                        segments[0] = DeclarationSegment::named(
-                            DeclarationSegmentKind::File,
-                            name,
-                            file.anchor(),
-                            file.sibling_ordinal(),
-                        )
-                        .expect("a workspace-relative file name is nonempty");
-                        DeclarationLocator::new(segments).expect("the declaration remains nonempty")
+                        remounted
+                            .get_or_insert_with(|| {
+                                let mut segments = Vec::with_capacity(original.segments().len());
+                                segments.push(
+                                    DeclarationSegment::named(
+                                        DeclarationSegmentKind::File,
+                                        name,
+                                        file.anchor(),
+                                        file.sibling_ordinal(),
+                                    )
+                                    .expect("a workspace-relative file name is nonempty"),
+                                );
+                                segments.extend_from_slice(&original.segments()[1..]);
+                                DeclarationLocator::new(segments).expect("nonempty declaration")
+                            })
+                            .clone()
                     }
                 } else {
-                    declaration.clone()
+                    original.clone()
                 };
                 let locator = if let Some(&index) = paths.get(&path) {
                     self.locators[index].with_declaration_role_anchor(declaration, role, anchor)
@@ -2314,7 +2702,7 @@ impl Decoder<'_> {
         Ok(())
     }
 
-    fn read_procedures(&mut self) -> Result<()> {
+    fn read_procedures(&mut self, expected_id: Option<usize>) -> Result<()> {
         let blob_id = self.blob_id;
         let selected_procedure = self.selected_procedure;
         each_row(
@@ -2324,11 +2712,14 @@ impl Decoder<'_> {
             Table::Procedures,
             |cells| {
                 let id = cells.key_u32()?;
-                // Only the candidate tables may have sparse IDs.
-                // A selected read has one header; `has_dense_procedures` checked
-                // the ids.
-                if self.layout == Layout::Ordinary && selected_procedure.is_none() {
-                    dense(cells, id as usize, self.parts.len())?;
+                // A full cursor checks global order. A point lookup checked
+                // density separately, and guarded headers can be sparse.
+                if self.layout == Layout::Ordinary {
+                    if let Some(expected) = expected_id {
+                        dense(cells, id as usize, expected)?;
+                    } else if selected_procedure.is_none() {
+                        dense(cells, id as usize, self.parts.len())?;
+                    }
                 }
                 if self.procedure_slots.insert(id, self.parts.len()).is_some() {
                     return Err(cells.fail_row("repeats a procedure"));

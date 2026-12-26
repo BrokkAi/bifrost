@@ -350,7 +350,8 @@ each status). Each result has `status`, `symbol`, `fq_name`,
 unproven hit can carry `reason_kind`, which names why it is not proven; for
 example, `unknown_activation` marks a Rust site whose `cfg` cannot be decided
 for the selected configuration. Sites whose `cfg` is proven inactive are not
-reported.
+reported. `dynamic_dispatch` marks a Go site that uses an interface method the
+target implements: the site may run the target or another implementation.
 
 `status` is one of:
 
@@ -668,6 +669,36 @@ reports `forward_reference_incomplete` with an uncovered `PatternPosition`
 role. Empty selected deltas under that result do not prove that calls were
 unchanged. Check the endpoint reasons before using a negative result.
 
+For Go, `changed_lines` resolves each selected call against every Go file of the
+endpoint, not only the changed files. Each endpoint is complete when every
+selected call names a proven target: a function, a concrete or promoted method,
+a generic function, a built-in, a type conversion, or a function literal called
+in place. The endpoint is incomplete, and lists the affected lines, when a
+selected call is one of these:
+
+- A call into the standard library or a third-party module that no installed
+  semantic pack models. Both endpoints use the installed packs. While a pack is
+  still being installed, the reason `semantic_models_pending` says so.
+  `analyze_diff` does not read the catalog that the legacy
+  `BIFROST_SEMANTIC_PACK_CATALOG` selects: with it set, Go endpoints use no pack
+  and are incomplete with the reason `semantic_models_unavailable`.
+- A call through a variable, field, parameter, or other computed function value.
+- An interface method call, whose receiver decides the target at run time.
+- A call into a package that more than one directory provides.
+
+A committed endpoint does not follow a directory symbolic link, so a package
+that is reached only through one is not resolved there. No Go endpoint is
+complete when the server cannot run `go`, which selects the files of a build.
+
+In a diff that changes Go and another language, the calls of Go and the calls of
+the other languages are compared separately. A gap in one of the two withholds
+none of the other's changes, but `status` is `incomplete` for the whole diff.
+
+These answers need two commits. When the target is the working tree and the diff
+adds or edits a Go line, each endpoint with a changed Go line is incomplete and
+no Go call change is reported. Commit the change and pass that commit as
+`target`.
+
 The selected scope compares exact declaration IDs. It reports
 `ambiguous_diff_attribution` when the patch-symbol name group cannot represent
 distinct declarations, and `unknown_declaration_correspondence` when a moved
@@ -678,6 +709,11 @@ Affected attribution is omitted with incomplete endpoint metadata.
 Selection bounds reference target resolution, while endpoint parsing,
 occurrence classification, and dependency materialization still read whole
 files. `omit` uses the lighter symbol-image path and skips call resolution.
+
+For `score_diff`, `blast_radius`, and `missing_tests` with a worktree target,
+the tools refuse if the selected source differs from the analyzer. The refusal
+names affected paths; call `update_paths` and retry. Configuration inputs and files
+outside the patch are not covered by this check.
 
 ### blast_radius
 

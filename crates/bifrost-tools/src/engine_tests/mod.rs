@@ -194,6 +194,7 @@ mod declaration_limits;
 mod definition_index_inventory;
 mod escaped_identifier_rename;
 mod extern_crate_native_scope;
+mod generation_immutable_reads;
 mod go_native_graph;
 mod hit_path_read_parity;
 mod ignore_membership;

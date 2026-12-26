@@ -320,7 +320,8 @@ impl<'tree> KotlinConstants<'_, 'tree, '_> {
         node: Node<'tree>,
     ) -> Option<Expression<Node<'tree>, KotlinIntegerDomain>> {
         let source = self.context.prepared.source();
-        let name = node_text(source, node)?;
+        let raw_name = node_text(source, node)?;
+        let name = brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(raw_name);
 
         if let Some(value) = self.context.local_at(name, node.start_byte()) {
             if self.context.mutable_locals.contains(&value)
@@ -381,9 +382,10 @@ impl<'tree> KotlinConstants<'_, 'tree, '_> {
             });
         }
 
-        if self.context.parameters.contains_key(name)
+        if !self.context.allow_top_level_constant_fallback
+            || self.context.parameters.contains_key(name)
             || self.context.captured_bindings.contains_key(name)
-            || self.context.local_callables.contains_key(name)
+            || self.context.local_callables.contains_key(raw_name)
             || self.context.receiver.is_some()
             || self.context.captured_receiver.is_some()
             || self.context.properties.declares_name(name)

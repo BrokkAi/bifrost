@@ -1234,7 +1234,6 @@ fn verify_query_receipt_with_optional_host(
                     | LookupKind::ResolvedName
                     | LookupKind::RustTraitsImplementedByInventory
                     | LookupKind::RustAliasBlobInventory
-                    | LookupKind::RustMacroExpansionInventory
                     | LookupKind::RustBoundTraitImplInventory
                     | LookupKind::RustUnresolvedTraitImplInventory
                     | LookupKind::RustModuleImportCandidateInventory
@@ -1730,10 +1729,19 @@ mod integration_tests {
         use brokk_bifrost_core::analyzer::project::Project;
         use brokk_bifrost_core::gitblob::ParseVariant;
 
+        let _rules = crate::analyzer::test_support::pinned_view_fixture::install();
         let project = crate::inline_project::InlineTestProject::new()
             .file("main.cs", "class C {}\n")
+            .file("main.rb", "class C\nend\n")
             .build();
         let analyzer = EmptyAnalyzer::new(project.project_dyn());
+        let inventory_workspace =
+            crate::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+                project.certified_project_dyn(),
+                Default::default(),
+                &std::collections::BTreeSet::from([Language::Ruby]),
+            )
+            .unwrap();
         let fixture = SelectionFixture::with_blob_writer(
             brokk_bifrost_store::analyzer::store::AnalyzerStore::open_ephemeral().unwrap(),
             0,
@@ -1756,24 +1764,25 @@ mod integration_tests {
         let snapshot = project.project().read_file_snapshot(&file).unwrap();
         let inventory =
             crate::analyzer::workspace_authority::selected_language_file_inventory_answer(
-                &analyzer,
-                Language::CSharp,
+                inventory_workspace.analyzer(),
+                Language::Ruby,
             )
             .unwrap();
-        let (_, inventory_receipt) = QueryReadReceipt::capture_deferred(&analyzer, || {
-            analyzer.record_read(ReadKey::lookup(
-                LookupKind::WorkspaceFact,
-                LookupQuestion::WorkspaceFact {
-                    family: WorkspaceFactFamily::SelectedLanguageFileInventory,
-                    language: Language::CSharp,
-                    subject: FactSubject::Whole,
-                },
-                inventory,
-            ));
-        });
+        let (_, inventory_receipt) =
+            QueryReadReceipt::capture_deferred(inventory_workspace.analyzer(), || {
+                inventory_workspace.analyzer().record_read(ReadKey::lookup(
+                    LookupKind::WorkspaceFact,
+                    LookupQuestion::WorkspaceFact {
+                        family: WorkspaceFactFamily::SelectedLanguageFileInventory,
+                        language: Language::Ruby,
+                        subject: FactSubject::Whole,
+                    },
+                    inventory,
+                ));
+            });
         assert!(verify_query_receipt_for_test(
             None,
-            &analyzer,
+            inventory_workspace.analyzer(),
             &inventory_receipt,
             &crate::CancellationToken::default()
         ));
@@ -1796,18 +1805,26 @@ mod integration_tests {
         assert!(!host.verify_receipt_in_operation(&analyzer, &operation, &file_receipt));
         assert!(verify_query_receipt_for_test(
             None,
-            &analyzer,
+            inventory_workspace.analyzer(),
             &inventory_receipt,
             &crate::CancellationToken::default()
         ));
-        std::fs::write(project.root().join("added.cs"), "class Added {}\n").unwrap();
+        let added = project.file("added.rb");
+        added.write("class Added\nend\n").unwrap();
+        assert!(verify_query_receipt_for_test(
+            None,
+            inventory_workspace.analyzer(),
+            &inventory_receipt,
+            &crate::CancellationToken::default()
+        ));
+        let updated_inventory =
+            inventory_workspace.update(&std::collections::BTreeSet::from([added]));
         assert!(!verify_query_receipt_for_test(
             None,
-            &analyzer,
+            updated_inventory.analyzer(),
             &inventory_receipt,
             &crate::CancellationToken::default()
         ));
-        std::fs::remove_file(project.root().join("added.cs")).unwrap();
         std::fs::write(project.root().join("main.cs"), "class C {}\n").unwrap();
         assert!(host.verify_receipt_in_operation(&analyzer, &operation, &file_receipt));
 

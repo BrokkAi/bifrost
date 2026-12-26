@@ -1222,7 +1222,7 @@ impl OrderTrace {
                 owners.push(row.owner);
                 Ok(())
             })?);
-            self.orders.push((status.complete, owners));
+            self.orders.push((status.is_closed(), owners));
         }
         Ok(())
     }

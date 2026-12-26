@@ -9174,8 +9174,9 @@ fn reaches_demand_is_sparse_and_scope_independent() {
     assert!(oracle.rows.len() > 400);
     let limits = CodeQueryExecutionLimits {
         max_pipeline_rows: 2048,
-        // Include the semantic artifact as well as sparse relation state.
-        max_pipeline_bytes: 1024 * 1024,
+        // Cover the ~3.9 MiB Rust artifact construction peak and sparse state,
+        // while remaining well below the ~133.6 MiB full closure.
+        max_pipeline_bytes: 16 * 1024 * 1024,
         ..CodeQueryExecutionLimits::default()
     };
     let cut = run(limits, CodeQueryExecutionScope::whole_workspace());

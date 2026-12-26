@@ -159,6 +159,25 @@ line per shipped pack and the catalog SHA-256 to stderr, in the same form that
 catalog produced the result. In a `--format json` report, each run also records
 its policy ID and manifest semantic hash.
 
+If the scan cannot load or select any rules, it exits 2 and explains why on
+stderr. With `--format json`, the report has `status: "not-evaluated"`, empty
+`findings`, a `reason` and a `detail` message.
+
+- `offline-cache-miss`, `no-compatible-release`, `pending` and `unsupported`
+  describe why acquisition did not select packs.
+- `unavailable` covers failed downloads, catalog errors and rejected rules
+  that leave nothing to run.
+- `no-active-rule-packs` means the catalog contains no active rule packs.
+- `no-default-policies` means the scan could not select any default policies.
+
+If you set `BIFROST_OPEN_PACKS_DISABLE=1` and supply no policy pack roots,
+the scan exits 0. Its JSON report gives `no-active-rule-packs` with no `detail`.
+
+For an unevaluated scan, `--format json --output PATH` atomically replaces
+the file with this report and leaves stdout empty. A write failure exits 2.
+The human and SARIF formats write no report and leave any existing file
+unchanged.
+
 `bifrost scan --list-builtin-policies` prints the catalog as JSON without
 running anything. A scan accepts `--format`, `--fail-on`, `--evaluation-date`,
 `--no-incremental`, `--output`, `--verbose`, and `--color`. It reads the default
@@ -316,6 +335,7 @@ The process status is:
 | `0` | The run is reliable, no active unsuppressed finding met the threshold, and no suppression record is orphaned. |
 | `1` | The run is reliable, and at least one active unsuppressed finding met the threshold or at least one suppression record is orphaned. An orphaned record names a file that the run analyzed, but that file no longer has the finding. |
 | `2` | A policy, suppression, schema, composition, evaluation, completeness, serialization, output, or argument problem made the run unreliable. Status 2 takes precedence over status 1. |
+| `101` | Bifrost itself failed: an internal error (a Rust panic) stopped the run. No report is written, neither to stdout nor to `--output`. The last line on stderr starts with `bifrost: internal error` and names the file that was being analyzed when it is known. Do not read this status as a clean run. |
 
 [Policies Reference](/reference/policies/) lists every condition that makes a
 run unreliable, including the completion states that cannot support a clean

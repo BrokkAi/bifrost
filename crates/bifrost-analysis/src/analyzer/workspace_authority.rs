@@ -366,7 +366,8 @@ impl MemoAttribution for AnalyzerMemoAttribution<'_> {
         read_attribution_records_reads(|| attached)
     }
     fn is_recording_authorities(&self) -> bool {
-        brokk_bifrost_core::analyzer::carried_context::current_evaluation().is_some()
+        (!super::i_analyzer::in_build_phase_attribution()
+            && brokk_bifrost_core::analyzer::carried_context::current_evaluation().is_some())
             || self.is_capturing()
     }
     fn capture_identity(&self) -> Option<CaptureIdentity> {
@@ -620,20 +621,59 @@ pub fn workspace_authority_file_input(
                 ));
                 return None;
             }
-            if brokk_bifrost_core::analyzer::project_reads::pinned_path_not_file(&error) {
+            if brokk_bifrost_core::analyzer::project_reads::pinned_path_not_file(&error)
+                || brokk_bifrost_core::contained_read::NonRegularFile::is(&error)
+            {
                 return None;
             }
             if brokk_bifrost_core::analyzer::project_reads::revision_view_unavailable(&error)
                 || brokk_bifrost_core::contained_read::refusal(&error).is_some()
+                || brokk_bifrost_core::analyzer_owned_paths::analyzer_owned_refusal(&error)
+                    .is_some()
             {
                 return None;
             }
-            analyzer.record_query_failure(brokk_bifrost_store_api::error::StoreError::new(
-                format!("reading authority input {file:?}: {error}"),
-            ));
+            let store_error = error
+                .get_ref()
+                .and_then(|source| {
+                    source.downcast_ref::<brokk_bifrost_store_api::error::StoreError>()
+                })
+                .cloned()
+                .unwrap_or_else(|| {
+                    brokk_bifrost_store_api::error::StoreError::new(format!(
+                        "reading authority input {file:?}: {error}"
+                    ))
+                });
+            analyzer.record_query_failure(store_error);
             None
         }
     }
+}
+
+/// Record, for the current evaluation, the Cargo configuration the Rust
+/// analyzer acquired outside the tree. Topology, cfg activation, targets and
+/// the extern premise all derive from it without a query read of their own, so
+/// each evaluation over a workspace holding Rust records it once (#14930).
+pub fn record_cargo_environment(analyzer: &dyn IAnalyzer) {
+    if !analyzer.languages().contains(&Language::Rust) {
+        return;
+    }
+    let subject = super::FactSubject::Named {
+        name: super::semantic::read_ledger::CARGO_ENVIRONMENT.into(),
+    };
+    let family = WorkspaceFactFamily::SelectedDependencyEvidence;
+    let answer = super::languages::language_support(Language::Rust).and_then(|support| {
+        support.workspace_fact_answer(analyzer, family, Language::Rust, &subject)
+    });
+    record_workspace_authority_read(
+        analyzer,
+        family,
+        answer.map_or(AuthorityInputs::Unnamed, |answer| AuthorityInputs::Fact {
+            language: Language::Rust,
+            subject,
+            answer,
+        }),
+    );
 }
 
 /// Certificate funnel for workspace authorities without a memo wrapper.
@@ -646,6 +686,7 @@ pub fn record_workspace_authority_read(
     // The authority owner is the recording boundary. Do not depend on a
     // wrapper forwarding ordinary ledger operations to reach the evaluation.
     if family.is_selection_authority()
+        && !super::i_analyzer::in_build_phase_attribution()
         && let Some(evaluation) =
             brokk_bifrost_core::analyzer::carried_context::current_evaluation()
     {
@@ -1814,45 +1855,8 @@ pub(crate) fn selected_language_file_inventory_answer(
     analyzer: &dyn IAnalyzer,
     language: Language,
 ) -> Option<StableDigest> {
-    brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
-        let files = analyzer.project().all_files_shared().ok()?;
-        let selection = brokk_bifrost_core::analyzer::project_reads::file_set_receipt(
-            analyzer.project(),
-            &files,
-        )
-        .ok()?;
-        selected_language_file_inventory_answer_for_receipt(analyzer, language, &files, &selection)
-    })
-}
-
-pub(crate) fn selected_language_file_inventory_answer_for_receipt(
-    analyzer: &dyn IAnalyzer,
-    language: Language,
-    files: &std::collections::BTreeSet<super::ProjectFile>,
-    selection: &brokk_bifrost_core::analyzer::project_reads::ProjectReadReceipt,
-) -> Option<StableDigest> {
-    brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
-        let mut entries = Vec::new();
-        for file in files.iter().filter(|file| file.language() == language) {
-            entries.push((
-                brokk_bifrost_core::path_utils::rel_path_string(file),
-                analyzer.selected_parse_variant(file)?,
-            ));
-        }
-        entries.sort_unstable();
-        let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
-            b"bifrost:selected-language-file-inventory:v1",
-        );
-        hash.field("language", language.config_label().as_bytes());
-        hash.field("selection", &selection.inventory?);
-        hash.field("rules", &selection.ignore_rules?);
-        hash.sequence("files", &entries, |hash, (path, variant)| {
-            hash.field("path", path.as_bytes());
-            hash.field("language", language.config_label().as_bytes());
-            hash.field("parse_variant", variant.as_bytes());
-        });
-        Some(StableDigest::from_array(hash.finish()))
-    })
+    crate::analyzer::i_analyzer::selected_language_inventory_for_verification(analyzer, language)
+        .map(|(_, digest)| digest)
 }
 
 /// Replay the project getter's scalar inventory certificate into every consumer.

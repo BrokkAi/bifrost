@@ -538,6 +538,8 @@ pub use taint_rows::{TaintBudgetStop, TaintBudgetStopLane, TaintOutputRows};
 
 pub use crate::engine::wrappers::{continue_empty_operand_zero, continue_intersect_prefix};
 
-pub use crate::engine::wrappers::execute_code_query_detailed_eager_index_workspace;
+pub use crate::engine::wrappers::{
+    execute_code_query_detailed_eager_index_workspace, execute_exact_call_reachability_workspace,
+};
 
 pub use crate::structural::results::{CallPathCoverage, CodeQueryCompletion};

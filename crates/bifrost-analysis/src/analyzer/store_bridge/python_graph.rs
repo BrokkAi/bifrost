@@ -106,14 +106,13 @@ impl GraphStageAdapter for PythonGraphStageAdapter<'_> {
             cancellation,
             context_metrics,
             &mut NativeReferenceEdgeBatchProjector::new(self.analyzer),
-            |projector, definitions, session, missing| {
+            |projector, definitions, session| {
                 project_native_graph_definitions(
                     operation,
                     projector,
                     definitions,
                     cancellation,
                     session,
-                    missing,
                 )
             },
             |_file, source, edges, _projector| {

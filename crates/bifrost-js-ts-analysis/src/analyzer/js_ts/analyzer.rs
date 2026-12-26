@@ -129,12 +129,6 @@ pub trait JsTsAdapterKind: LanguageAdapter + Default + Clone {
     /// The language used for resolution and path-based grammar selection.
     const LANGUAGE: Language;
 
-    /// Reproject the analyzer onto a project with the same root.
-    fn clone_with_project(
-        analyzer: &JsTsAnalyzer<Self>,
-        project: Arc<dyn Project>,
-    ) -> JsTsAnalyzer<Self>;
-
     /// Collect semantic diagnostics for this language.
     fn diagnostics(
         analyzer: &JsTsAnalyzer<Self>,
@@ -335,22 +329,6 @@ impl<A: JsTsAdapterKind> JsTsAnalyzer<A> {
             ));
             Self::assemble(inner, self.memo_budget, memo_caches)
         })
-    }
-
-    pub(crate) fn clone_with_project_impl(&self, project: Arc<dyn Project>) -> Self {
-        // Reprojection preserves the root, but the recording callback must
-        // read the clone's selected project rather than the original handle.
-        debug_assert_eq!(
-            self.inner.project().root(),
-            project.root(),
-            "re-projecting a JS/TS analyzer must not change its root"
-        );
-        let inner = self.inner.clone_with_project(project);
-        let memo_caches = Arc::new(
-            self.memo_caches
-                .fresh_dependencies(self.memo_budget, inner.analyzer_store().retention_budget()),
-        );
-        Self::assemble(inner, self.memo_budget, memo_caches)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -879,6 +857,9 @@ impl<A: JsTsAdapterKind> IAnalyzer for JsTsAnalyzer<A> {
         end_query,
         ensure_resolution_for_tool,
         find_nearest_declaration,
+        indexed_source_files_of,
+        selected_generation_ignore_rules,
+        selected_generation_source,
         generation_membership,
         import_statements,
         in_test_region,
@@ -1084,20 +1065,6 @@ where
         &self,
     ) -> &dyn brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider {
         self
-    }
-
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(A::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(A::clone_with_project(self, project))
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {

@@ -290,7 +290,8 @@ pub struct RubySemanticIndex<'a, A: MemoAttribution> {
     pub graph: RubyGraphSource<'a, A>,
     pub ruby: &'a dyn RubySource,
     target: Option<CodeUnit>,
-    direct_requires: ResolutionMemo<ProjectFile, Vec<ProjectFile>, A::Key>,
+    direct_requires:
+        ResolutionMemo<ProjectFile, Vec<crate::graph_support::RequiredFileCandidate>, A::Key>,
     forward_owner_facts: ResolutionMemo<String, RubyForwardOwnerFacts, A::Key>,
     factory_return_cache: ResolutionMemo<FactoryInferenceKey, Option<String>, A::Key>,
 }
@@ -484,17 +485,34 @@ impl<'a, A: MemoAttribution> RubySemanticIndex<'a, A> {
         file: &ProjectFile,
         partial: &mut bool,
     ) -> Option<Vec<ProjectFile>> {
-        let mut files = read_memo(&self.direct_requires, self.graph.attribution, file, || {
-            crate::imports::ruby_required_files_checked(self.ruby, self.graph.token, file).ok_or(())
+        use crate::graph_support::RequiredFileCandidate;
+        let candidates = read_memo(&self.direct_requires, self.graph.attribution, file, || {
+            crate::imports::ruby_required_file_candidates_checked(self.ruby, self.graph.token, file)
+                .ok_or(())
         })
         .ok()?;
-        // Every query context needs the typed unindexed-target cause; memo
-        // replay carries reads and channels, not that cause or its path.
-        files.retain(|target| {
-            let unindexed = self.ruby.reports_unindexed_load_target(target);
-            *partial |= unindexed;
-            !unindexed
-        });
+        let mut files = Vec::new();
+        // Replay the path-specific cause for every query, including memo hits.
+        for candidate in candidates {
+            match candidate {
+                RequiredFileCandidate::Indexed(target) => {
+                    let unindexed = self.ruby.reports_unindexed_load_target(&target);
+                    *partial |= unindexed;
+                    if !unindexed {
+                        files.push(target);
+                    }
+                }
+                RequiredFileCandidate::UnindexedPresent(target) => {
+                    self.ruby.reports_unindexed_load_target(&target);
+                    *partial = true;
+                }
+                RequiredFileCandidate::Unavailable(target) => {
+                    self.ruby.report_unavailable_load_target(&target);
+                    *partial = true;
+                }
+                RequiredFileCandidate::ProvenAbsent => {}
+            }
+        }
         Some(files)
     }
 
@@ -1325,10 +1343,11 @@ pub fn resolve_constant_reference<A: MemoAttribution>(
     };
     // Both graph walks visit the superclass before entering the class and
     // again during ordinary descent. The superclass belongs to the outer cref.
-    let lexical_stack = if lexical_stack.len() == type_scopes {
-        &lexical_stack[..lexical_stack.len() - 1]
-    } else {
-        lexical_stack
+    // Recovery can leave a superclass outside any class, so the stack can be
+    // empty here.
+    let lexical_stack = match lexical_stack.split_last() {
+        Some((_, outer)) if lexical_stack.len() == type_scopes => outer,
+        _ => lexical_stack,
     };
     let Some(class_name) = class.child_by_field_name("name") else {
         return NoMatch;
@@ -1506,6 +1525,17 @@ mod tests {
         }
         fn required_file_exists(&self, file: &ProjectFile) -> bool {
             self.files.iter().any(|(candidate, _)| candidate == file)
+        }
+
+        fn required_file_candidate(
+            &self,
+            file: &ProjectFile,
+        ) -> crate::graph_support::RequiredFileCandidate {
+            if self.required_file_exists(file) {
+                crate::graph_support::RequiredFileCandidate::Indexed(file.clone())
+            } else {
+                crate::graph_support::RequiredFileCandidate::ProvenAbsent
+            }
         }
 
         fn all_files(&self) -> Vec<ProjectFile> {

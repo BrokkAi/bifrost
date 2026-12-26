@@ -1771,7 +1771,7 @@ fn check_pack_catalogs(
     if manifest.catalogs.is_empty() {
         return Ok(());
     }
-    let capability = WorkspaceRoot::open(root).map_err(|error| {
+    let capability = WorkspaceRoot::open_installed_packs(root).map_err(|error| {
         reject(
             PolicyPackRejection::InvalidContent,
             format!("cannot open the policy pack root: {error}"),
@@ -2813,7 +2813,7 @@ pub(crate) fn register_run_catalogs(
         if manifest.catalogs.is_empty() {
             continue;
         }
-        let capability = WorkspaceRoot::open(root).map_err(|error| {
+        let capability = WorkspaceRoot::open_installed_packs(root).map_err(|error| {
             BuiltInPolicyError::new(format!(
                 "cannot open configured policy pack root `{}`: {error}",
                 root.display()

@@ -194,6 +194,7 @@ pub(super) const SOURCE_FACTS: &[&str] = &[
     "source_scala_declaration_lexical_prefixes",
     "source_scala_declaration_lexical_scopes",
     "source_scala_declarations",
+    "source_structural_recovered_words",
     "source_rust_callable_parameters",
     "source_rust_constructor_fields",
     "source_rust_declaration_properties",

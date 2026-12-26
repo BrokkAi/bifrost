@@ -2696,15 +2696,59 @@ fn staged_members(conn: &Connection, unit_id: i64, unit_key: &[u8; 32]) -> Resul
     Ok(members)
 }
 
-fn staged_input_files(conn: &Connection, unit_key: &[u8; 32]) -> Result<Vec<UnitInputFile>> {
-    Ok(conn.prepare_cached(&staged::sql("SELECT source_role,rel_path,input_value_kind,input_value FROM $stage.input_files WHERE unit_key=?1 ORDER BY source_role,rel_path"))?
-        .query_map([unit_key.as_slice()],|row| {
-            let role:String=row.get(0)?;
-            Ok(UnitInputFile {
-                role:match role.as_str(){"inactive_source"=>UnitSummaryInputRole::InactiveSource,"own_manifest"=>UnitSummaryInputRole::OwnManifest,"workspace_manifest"=>UnitSummaryInputRole::WorkspaceManifest,"cargo_config"=>UnitSummaryInputRole::CargoConfig,other=>panic!("unknown staged input role {other:?}")},
-                rel_path:row.get(1)?,value:InputFileValue::from_stored(row.get(2)?,row.get(3)?),
-            })
-        })?.collect::<rusqlite::Result<Vec<_>>>()?)
+/// The staged row of an inactive source whose admitted facts have no surface set
+/// for this binary's list. A worker's pinned snapshot is read-only, so the row
+/// names the blob under a NULL value kind and the summary writer publishes the
+/// set, as it does for an active member.
+pub(super) fn unmaterialized_inactive_input(
+    rel_path: &str,
+    blob_id: i64,
+) -> Vec<rusqlite::types::Value> {
+    use rusqlite::types::Value;
+    vec![
+        Value::Text(UnitSummaryInputRole::InactiveSource.as_str().into()),
+        Value::Text(rel_path.into()),
+        Value::Null,
+        Value::Integer(blob_id),
+    ]
+}
+
+/// One unit's staged input files. `materialize` answers for each row that
+/// [`unmaterialized_inactive_input`] staged.
+fn staged_input_files(
+    conn: &Connection,
+    unit_key: &[u8; 32],
+    materialize: impl Fn(i64) -> Result<[u8; 32]>,
+) -> Result<Vec<UnitInputFile>> {
+    let mut statement = conn.prepare_cached(&staged::sql("SELECT source_role,rel_path,input_value_kind,input_value FROM $stage.input_files WHERE unit_key=?1 ORDER BY source_role,rel_path"))?;
+    let mut rows = statement.query([unit_key.as_slice()])?;
+    let mut files = Vec::new();
+    while let Some(row) = rows.next()? {
+        let role: String = row.get(0)?;
+        let role = match role.as_str() {
+            "inactive_source" => UnitSummaryInputRole::InactiveSource,
+            "own_manifest" => UnitSummaryInputRole::OwnManifest,
+            "workspace_manifest" => UnitSummaryInputRole::WorkspaceManifest,
+            "cargo_config" => UnitSummaryInputRole::CargoConfig,
+            other => panic!("unknown staged input role {other:?}"),
+        };
+        let value = match row.get::<_, Option<String>>(2)? {
+            None => {
+                assert!(
+                    matches!(role, UnitSummaryInputRole::InactiveSource),
+                    "only an inactive source is staged without a value: {role:?}"
+                );
+                InputFileValue::Fingerprint(materialize(row.get(3)?)?)
+            }
+            kind => InputFileValue::from_stored(kind, row.get(3)?),
+        };
+        files.push(UnitInputFile {
+            role,
+            rel_path: row.get(1)?,
+            value,
+        });
+    }
+    Ok(files)
 }
 
 fn staged_placements(
@@ -2896,7 +2940,9 @@ pub(super) fn native_summary_inputs(
         .feature_digest
         .ok_or_else(|| StoreError::corrupt("Rust worker has no frozen feature projection"))?;
     let members = staged_members(conn, own.unit_id, &input.key)?;
-    let mut input_files = staged_input_files(conn, &input.key)?;
+    let mut input_files = staged_input_files(conn, &input.key, |_| {
+        Err(declared_inputs::needs_writer_materialization())
+    })?;
     let mut reads = read_rows(input.producer_epoch);
     reads.push(UnitRead {
         kind: "configuration",
@@ -5857,7 +5903,9 @@ impl UnitSummaryLanguage for RustUnitSummaries {
         staged::note_input_assembly(&label);
 
         let members = staged_members(conn, unit_id, &unit_key)?;
-        let mut input_files = staged_input_files(conn, &unit_key)?;
+        let mut input_files = staged_input_files(conn, &unit_key, |blob| {
+            declared_inputs::materialized_fingerprint(conn, blob)
+        })?;
 
         let producer_epoch: String = conn
             .prepare_cached(
@@ -9760,12 +9808,13 @@ fn resolved_trait_endpoints_sql() -> String {
         SELECT unit_key, impl_blob_id, impl_site, impl_rel_path, impl_declaration_id,
                'subject' AS endpoint_role, subject_declaring_crate_key AS target_crate_key,
                subject_declaring_module_path AS target_module_path,
-               subject_declaring_name AS target_name, NULL AS impl_owner_module_path
+               subject_declaring_name AS target_name,
+               owner_module_path AS impl_owner_module_path
           FROM $stage.trait_impls WHERE unit_key = ?2
         UNION ALL
         SELECT unit_key, impl_blob_id, impl_site, impl_rel_path, impl_declaration_id,
                'trait', trait_declaring_crate_key, trait_declaring_module_path,
-               trait_declaring_name, NULL
+               trait_declaring_name, owner_module_path
           FROM $stage.trait_impls WHERE unit_key = ?2
         UNION ALL
         -- A subject can be named independently of its trait. Keep incomplete
@@ -9786,8 +9835,7 @@ fn resolved_trait_endpoints_sql() -> String {
           JOIN sources_selected AS owners
             ON owners.unit_key = impls.unit_key
            AND owners.blob_id = impls.impl_blob_id AND owners.rel_path = impls.impl_rel_path
-           AND (impls.impl_owner_module_path IS NULL
-                OR owners.container_path = impls.impl_owner_module_path)
+           AND owners.container_path = impls.impl_owner_module_path
           {IMPL_OWNER_SCOPE_JOIN_SQL}
          WHERE {IMPL_OWNER_SCOPE_PREDICATE_SQL}
       )

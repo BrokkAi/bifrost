@@ -703,6 +703,16 @@ fn record_removal_scan(scanned: usize) {
 fn record_removal_scan(_scanned: usize) {}
 
 impl ParsedFile {
+    /// See [`FileResolutionFacts::name_unnamed_sites`].
+    pub fn name_unnamed_sites(&mut self) {
+        let mut unpublished = Vec::new();
+        let occurrences = self
+            .source_facts
+            .as_mut()
+            .map_or(&mut unpublished, |facts| &mut facts.native_site_occurrences);
+        self.resolution_facts.name_unnamed_sites(occurrences);
+    }
+
     pub fn new(package_name: String) -> Self {
         Self {
             content_qualifier: package_name.clone(),

@@ -453,6 +453,7 @@ mod tests {
                         }),
                         authority: ImplicitBaseAuthority::Intrinsic { descriptor: owner },
                         completion: ResolutionCompletion::Complete,
+                        decorators: ResolutionCompletion::Complete,
                     },
                 );
                 source.base_guard_test_members.insert(
@@ -1110,6 +1111,7 @@ impl FactEvaluation<'_, '_> {
                     .map_or(&inputs.completion, |guard| &guard.completion);
                 if !inputs.written_inventory_complete
                     || completion != &ResolutionCompletion::Complete
+                    || inputs.decorators != ResolutionCompletion::Complete
                 {
                     if mutation {
                         if terminal_mutation {

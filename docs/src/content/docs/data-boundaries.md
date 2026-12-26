@@ -64,7 +64,7 @@ workspace. It only reads them; it never writes to them.
 | `$GRADLE_USER_HOME/caches/modules-2/files-2.1`, or `~/.gradle/caches/modules-2/files-2.1` | JVM workspaces, for coordinates found in build files, by default |
 | `$NUGET_PACKAGES` and `~/.nuget/packages` | C# workspaces whose restore output names packages there |
 | Python standard library and site-packages directories | Only when `.bifrost/packs.json` configures a Python runtime environment |
-| Go module metadata through `go list` | A CLI policy run in a Go workspace; see [Subprocesses](#subprocesses) |
+| Go module metadata through `go env` and `go list` | Go workspaces, by default; see [Subprocesses](#subprocesses) |
 | Semantic-pack bundles and policy roots named by `BIFROST_OPEN_SEMANTIC_PACK_BUNDLE` and `BIFROST_POLICY_PACK_ROOT` | When those variables are set |
 
 ## Subprocesses
@@ -73,7 +73,7 @@ workspace. It only reads them; it never writes to them.
 | --- | --- | --- |
 | `git` | Building the workspace inventory, file status, history ranking (`most_relevant_files`), and `--diff-base` exports | Runs local commands such as `status`, `rev-list`, and `cat-file`. Bifrost sets `GIT_OPTIONAL_LOCKS=0` so that it does not take Git's optional index lock. |
 | `mvn`, `gradle` | Only when an embedding selects offline build-tool JVM dependency discovery | Run with `--offline`. The default discovery mode reads build metadata and does not run them. |
-| `go` | A CLI policy run (`bifrost scan` or the policy flags) in a Go workspace, to find the exact module versions that select compatible semantic packs | Runs `go list` with `-mod=readonly` (or `-mod=vendor` for a vendored module), `GOPROXY=off`, `GOTOOLCHAIN=local`, and `GOFLAGS=-buildvcs=false` in a cleared environment, so it does not download modules or toolchains. Other modes run `go` only when an embedding turns on Go dependency discovery. |
+| `go` | Indexing or updating a Go workspace, to find its packages and the exact module versions that select compatible semantic packs. An embedding can turn it off. | Runs `go env` and `go list` from the Go build cache directory, so files in the repository cannot choose which Go version a version manager starts. Needs Go 1.20 or newer. `go list` runs with `-mod=readonly` (or `-mod=vendor` for a vendored module), `GOPROXY=off`, `GOTOOLCHAIN=local`, and `GOFLAGS=-buildvcs=false` in a cleared environment, so `go` does not download modules or toolchains. |
 | Coding-host CLIs (`codex`, `claude`, `opencode2`, `kimi`, `hermes`, `omp`) | Only during `bifrost --install` | Registers the `brokk` MCP server. |
 
 ## Persistent Repository Cache

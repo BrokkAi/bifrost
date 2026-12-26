@@ -149,7 +149,18 @@ fn guard_call_outcome(
     if call_node.kind() != "call" {
         return None;
     }
-    let call = exact_call_site(semantics.call_sites(), subject)?;
+    // The call whose result this decision tests is the one that continues into
+    // it. A `finally` body is lowered once per way out of its `try`, so the
+    // result alone names every copy of the call.
+    let [call] = semantics
+        .predecessor_edges(guard.point)
+        .find_map(|(_, edge)| semantics.call_result_site_ids(subject, edge.source_point))?
+    else {
+        panic!("one call produces a result at one continuation");
+    };
+    let call = semantics
+        .call_site(*call)
+        .expect("the call-result index names a live call site");
     if !matches!(call.invocation_mode, CallInvocationMode::Ordinary) {
         return None;
     }
@@ -181,7 +192,7 @@ fn guard_call_outcome(
     let python = python_analyzer(workspace);
     let _scope = AnalyzerQueryScope::new(python);
     let mut operation = PythonDefinitionBatchOperation::new(python);
-    match exact_callee(workspace, &mut operation, &file, &prepared, function)? {
+    match exact_callee(workspace, &mut operation, &file, &prepared, function) {
         GuardCallee::Unmodeled => return Some(CallGuardOutcome::Unmodeled { values }),
         GuardCallee::Workspace(target) => {
             assert!(
@@ -235,40 +246,41 @@ enum GuardCallee {
     /// The uniquely bound workspace declaration the native lookup selected.
     /// The workspace summary may still read its body.
     Workspace(CodeUnit),
-    /// The native lookup left the callee open, or an identifier the binder
-    /// places has no definition: the call constrains its arguments in a way
-    /// this adapter cannot name.
+    /// Any other callee: a method, a local or rebound name, a computed callee,
+    /// or a reference the native lookup left open. Which function runs is not
+    /// proven, but the call was still handed its arguments, so it constrains
+    /// them in a way this adapter cannot name.
     Unmodeled,
 }
 
 /// The callee a guard condition names, when the engine can say which callable
-/// the reference is.
-///
-/// `None` means it cannot: a rebound name, a local holding a function, or an
-/// attribute of something that is not a proven module. The condition then
-/// constrains nothing, which is what keeps `if x.is_ready(): x.run()` out --
-/// a method call on the receiver constrains the receiver's members, not its
-/// class set.
+/// the reference is, and `Unmodeled` when it cannot.
 fn exact_callee(
     workspace: &WorkspaceAnalyzer,
     operation: &mut PythonDefinitionBatchOperation<'_>,
     file: &brokk_bifrost_core::analyzer::model::ProjectFile,
     prepared: &PreparedSyntaxTree,
     function: Node<'_>,
-) -> Option<GuardCallee> {
+) -> GuardCallee {
     let source = prepared.source();
     let root = prepared.tree().root_node();
+    let is_name = function.kind() == "identifier";
     // For `module.predicate(value)` the name that must not be rebound is the
     // module's.
-    let binder = match function.kind() {
-        "identifier" => function,
-        "attribute" => function
+    let binder = if is_name {
+        Some(function)
+    } else {
+        function
             .child_by_field_name("object")
-            .filter(|object| object.kind() == "identifier")?,
-        _ => return None,
+            .filter(|object| function.kind() == "attribute" && object.kind() == "identifier")
     };
-    if unbound_at_reference(binder, source, MAX_BINDING_NODES)?
-        && unique_module_binding(root, node_text(binder, source)?, source).is_some()
+    let Some((binder, binder_name)) =
+        binder.and_then(|binder| Some((binder, node_text(binder, source)?)))
+    else {
+        return GuardCallee::Unmodeled;
+    };
+    if unbound_at_reference(binder, source, MAX_BINDING_NODES) == Some(true)
+        && unique_module_binding(root, binder_name, source).is_some()
     {
         return match python_native_imported_symbol(
             workspace.analyzer(),
@@ -279,32 +291,28 @@ fn exact_callee(
             operation,
         ) {
             NativeImportedSymbol::External { module, member, .. } => {
-                Some(GuardCallee::External { module, member })
+                GuardCallee::External { module, member }
             }
             // An attribute callee names a workspace function only through a
             // module qualifier, which this guard does not summarize.
-            NativeImportedSymbol::Workspace(target) => {
-                (function.kind() == "identifier").then_some(GuardCallee::Workspace(target))
-            }
-            NativeImportedSymbol::Open(_) => Some(GuardCallee::Unmodeled),
-            // The binder places the name, so a missing definition leaves an
-            // identifier call unmodeled. An attribute of a non-module is a
-            // method call on its receiver and constrains nothing here.
-            NativeImportedSymbol::NotBound => {
-                (function.kind() == "identifier").then_some(GuardCallee::Unmodeled)
-            }
+            NativeImportedSymbol::Workspace(target) if is_name => GuardCallee::Workspace(target),
+            NativeImportedSymbol::Workspace(_)
+            | NativeImportedSymbol::Open(_)
+            | NativeImportedSymbol::NotBound => GuardCallee::Unmodeled,
         };
     }
     // A builtin needs no module binding: the name resolves to `builtins` when
     // no enclosing scope binds it.
-    let name = node_text(function, source)?;
-    (function.kind() == "identifier"
-        && is_python_builtin_or_constant(name)
-        && builtin_base_is_unshadowed(function, source)?)
-    .then(|| GuardCallee::External {
-        module: "builtins".to_owned(),
-        member: name.to_owned(),
-    })
+    if is_name
+        && is_python_builtin_or_constant(binder_name)
+        && builtin_base_is_unshadowed(function, source) == Some(true)
+    {
+        return GuardCallee::External {
+            module: "builtins".to_owned(),
+            member: binder_name.to_owned(),
+        };
+    }
+    GuardCallee::Unmodeled
 }
 
 /// Summarize a uniquely resolved single-parameter workspace helper.
@@ -798,14 +806,6 @@ fn predicate_target_symbol<'target>(
         return None;
     }
     Some((std::sync::Arc::clone(symbol), arguments))
-}
-
-// Point mappings and expression-value mappings can differ for the same AST
-// call. The call's result ValueId is the semantic identity tested by the guard.
-fn exact_call_site(calls: &[SemanticCallSite], subject: ValueId) -> Option<&SemanticCallSite> {
-    let mut matches = calls.iter().filter(|call| call.result == Some(subject));
-    let call = matches.next()?;
-    matches.next().is_none().then_some(call)
 }
 
 fn ordinary_workspace_function(target: &CodeUnit, node: Node<'_>) -> bool {

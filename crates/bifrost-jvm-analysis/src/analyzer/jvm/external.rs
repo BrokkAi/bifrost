@@ -287,6 +287,7 @@ const JVM_EXTERNAL_INDEX_MEMO_DOMAIN: &[u8] = b"bifrost-jvm-external-index-memo/
 const JVM_EXTERNAL_GAP_IDENTITY_DOMAIN: &[u8] = b"bifrost-jvm-external-gap-identity/v1";
 /// Domain of the read-free identity of one JDK's selected JMOD set.
 const JDK_JMOD_SET_SOURCE_IDENTITY_DOMAIN: &[u8] = b"bifrost.jdk-jmod-set-state.v2";
+const JVM_ARCHIVE_SOURCE_IDENTITY_DOMAIN: &[u8] = b"bifrost.jvm-archive-state.v1";
 const JDK_DISCOVERY_HOME_ID_DOMAIN: &[u8] = b"bifrost-jvm.jdk-discovery-home-id/v1";
 /// Domains of the content digests that pin a JDK's artifacts (#9559). Each one
 /// names the framing it computes, so a cached digest can never be reused under
@@ -4127,12 +4128,57 @@ fn resolved_jdk_dependency(
 fn jdk_source_zip_identity(path: &Path) -> Option<ArtifactSourceIdentity> {
     let canonical = path.canonicalize().ok()?;
     let identity = jvm_artifact_change_identity(&canonical).ok()??;
+    Some(jdk_source_zip_identity_from(&canonical, &identity))
+}
+
+fn jdk_source_zip_identity_from(
+    canonical: &Path,
+    identity: &brokk_bifrost_core::content_digest::FileIdentity,
+) -> ArtifactSourceIdentity {
     let mut digest = LengthDelimitedDigest::new(b"bifrost.jdk-source-zip-state.v2");
     digest.push(canonical.as_os_str().as_encoded_bytes());
     digest.push(&identity.digest());
-    Some(ArtifactSourceIdentity::from_digest(
-        digest.finish().to_string(),
+    ArtifactSourceIdentity::from_digest(digest.finish().to_string())
+}
+
+fn jvm_archive_source_identity_from(
+    selected_path: &Path,
+    canonical_path: &Path,
+    identity: &brokk_bifrost_core::content_digest::FileIdentity,
+) -> ArtifactSourceIdentity {
+    let mut digest = LengthDelimitedDigest::new(JVM_ARCHIVE_SOURCE_IDENTITY_DOMAIN);
+    digest.push(selected_path.as_os_str().as_encoded_bytes());
+    digest.push(canonical_path.as_os_str().as_encoded_bytes());
+    digest.push(&identity.digest());
+    ArtifactSourceIdentity::from_digest(digest.finish().to_string())
+}
+
+fn jvm_archive_source_identity(path: &Path) -> Option<ArtifactSourceIdentity> {
+    let observed_at = jdk_identity_clock();
+    let canonical = path.canonicalize().ok()?;
+    let identity = jvm_artifact_change_identity(&canonical).ok()??;
+    if identity.racy_at(
+        observed_at,
+        brokk_bifrost_core::content_digest::FILE_TIMESTAMP_GRANULARITY,
+    ) {
+        return None;
+    }
+    Some(jvm_archive_source_identity_from(
+        path, &canonical, &identity,
     ))
+}
+
+fn resolved_jvm_archive_artifact(
+    role: DependencyArtifactRole,
+    kind: ExternalArtifactKind,
+    path: PathBuf,
+) -> ResolvedDependencyArtifact {
+    let identity = jvm_archive_source_identity(&path);
+    let artifact = ResolvedDependencyArtifact::file(role, kind, path);
+    match identity {
+        Some(identity) => artifact.with_source_identity(identity),
+        None => artifact,
+    }
 }
 
 fn resolved_jdk_jmod_dependency(
@@ -4294,6 +4340,105 @@ pub(super) struct JvmMergeEvidence {
 }
 
 impl DependencyPackAdapter for JvmDependencyPackAdapter {
+    fn revalidate_source_identity(&self, dependency: &ResolvedDependency) -> bool {
+        for artifact in &dependency.artifacts {
+            match artifact.kind {
+                ExternalArtifactKind::JdkJmodSet => continue,
+                ExternalArtifactKind::JavaClassJar
+                | ExternalArtifactKind::JavaSourceJar
+                | ExternalArtifactKind::KotlinSourceJar
+                | ExternalArtifactKind::ScalaSourceJar => {
+                    let Some(expected) = artifact.source_identity.as_ref() else {
+                        return false;
+                    };
+                    if jvm_archive_source_identity(artifact.path()).as_ref() != Some(expected) {
+                        return false;
+                    }
+                }
+                ExternalArtifactKind::JdkSourceZip => {
+                    if let Some(expected) = artifact.source_identity.as_ref()
+                        && jdk_source_zip_identity(artifact.path()).as_ref() != Some(expected)
+                    {
+                        return false;
+                    }
+                }
+                _ => {
+                    if artifact.source_identity.is_some() {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn confirm_exact_source_identity(
+        &self,
+        dependency: &ResolvedDependency,
+        exact_artifacts: &[ExactDependencyArtifact],
+    ) -> bool {
+        if dependency.artifacts.len() != exact_artifacts.len() {
+            return false;
+        }
+        let observed_at = jdk_identity_clock();
+        for (artifact, exact) in dependency.artifacts.iter().zip(exact_artifacts) {
+            let archive = matches!(
+                artifact.kind,
+                ExternalArtifactKind::JavaClassJar
+                    | ExternalArtifactKind::JavaSourceJar
+                    | ExternalArtifactKind::KotlinSourceJar
+                    | ExternalArtifactKind::ScalaSourceJar
+            );
+            if artifact.kind == ExternalArtifactKind::JdkJmodSet {
+                continue;
+            }
+            if !archive && artifact.kind != ExternalArtifactKind::JdkSourceZip {
+                if artifact.source_identity.is_some() {
+                    return false;
+                }
+                continue;
+            }
+            let Some(expected) = artifact.source_identity.as_ref() else {
+                if archive {
+                    return false;
+                }
+                continue;
+            };
+            let Some(read_id) = exact.artifact.opened_identity() else {
+                return false;
+            };
+            if archive
+                && read_id.racy_at(
+                    observed_at,
+                    brokk_bifrost_core::content_digest::FILE_TIMESTAMP_GRANULARITY,
+                )
+            {
+                return false;
+            }
+            let Ok(canonical) = artifact.path().canonicalize() else {
+                return false;
+            };
+            let Ok(Some(current_id)) = jvm_artifact_change_identity(&canonical) else {
+                return false;
+            };
+            if current_id != *read_id {
+                return false;
+            }
+            let actual = if archive {
+                Some(jvm_archive_source_identity_from(
+                    artifact.path(),
+                    &canonical,
+                    read_id,
+                ))
+            } else {
+                Some(jdk_source_zip_identity_from(&canonical, read_id))
+            };
+            if actual.as_ref() != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
     fn adapter_name(&self) -> &str {
         "bifrost-jvm-dependency"
     }
@@ -4961,13 +5106,13 @@ fn resolved_semantic_pack_dependency_while(
         ExternalArtifactKind::JavaSourceJar
     };
     let artifacts = if is_source_jar(&artifact.artifact_path) {
-        vec![ResolvedDependencyArtifact::file(
+        vec![resolved_jvm_archive_artifact(
             DependencyArtifactRole::Sources,
             source_kind,
             artifact.artifact_path,
         )]
     } else if (scala_library || kotlin) && artifact.source_artifact_path.is_some() {
-        vec![ResolvedDependencyArtifact::file(
+        vec![resolved_jvm_archive_artifact(
             DependencyArtifactRole::Sources,
             source_kind,
             artifact
@@ -4975,13 +5120,13 @@ fn resolved_semantic_pack_dependency_while(
                 .expect("source path was checked above"),
         )]
     } else {
-        let mut artifacts = vec![ResolvedDependencyArtifact::file(
+        let mut artifacts = vec![resolved_jvm_archive_artifact(
             DependencyArtifactRole::Binary,
             ExternalArtifactKind::JavaClassJar,
             artifact.artifact_path,
         )];
         if let Some(source_artifact_path) = artifact.source_artifact_path {
-            artifacts.push(ResolvedDependencyArtifact::file(
+            artifacts.push(resolved_jvm_archive_artifact(
                 DependencyArtifactRole::Sources,
                 source_kind,
                 source_artifact_path,
@@ -8291,6 +8436,13 @@ pub(super) struct ExternalInventorySelection {
 impl ExternalInventorySelection {
     pub(super) fn artifacts_empty(&self) -> bool {
         self.artifacts.is_empty() && self.productions.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn production_dependencies_for_test(
+        &self,
+    ) -> impl Iterator<Item = &ResolvedDependency> {
+        self.productions.iter().map(|(dependency, _, _)| dependency)
     }
 
     #[cfg(test)]
@@ -14543,6 +14695,7 @@ impl JvmExternalMember {
         // Keep their existing unresolved diagnostic rather than inventing one.
         (!candidates.is_empty()).then(|| {
             Box::new(ProjectedNativeModelMemberSelection {
+                undeclared_owner: None,
                 native_target_count: 0,
                 candidates,
                 identityless_shapes,
@@ -27196,6 +27349,7 @@ verified_raw_artifacts: Vec::new(),
                 product_kind: "rows".into(),
                 peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
+                product_read_bytes: 64,
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),
                 snapshots: vec![[1; 32]],
@@ -27663,7 +27817,8 @@ verified_raw_artifacts: Vec::new(),
         CLASS_JAR_RECORD_LIMIT.set(None);
     }
 
-    #[cfg(unix)]
+    // APFS refuses a file name that is not valid UTF-8, so macOS cannot build this fixture.
+    #[cfg(target_os = "linux")]
     #[test]
     #[hardwon(
         "#21138: an invalid-filename alias of a certified class jar sealed the shared provider"
@@ -37213,5 +37368,320 @@ mod external_index_memo_jdk_tests {
                 if count == 256 { Some(&[]) } else { None },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod archive_identity_21927_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::semantic_model::catalog::SemanticPackCatalog;
+    use brokk_bifrost_analysis::analyzer::semantic_model::dependency::prepare_dependency_semantic_packs;
+    use brokk_bifrost_analysis::analyzer::semantic_model::{CatalogOpenMode, CatalogOptions};
+    use brokk_bifrost_test_macros::hardwon;
+
+    struct AgedClock;
+    impl AgedClock {
+        fn enter() -> Self {
+            JDK_IDENTITY_CLOCK.set(Some(
+                std::time::SystemTime::now() + std::time::Duration::from_secs(30),
+            ));
+            Self
+        }
+    }
+    impl Drop for AgedClock {
+        fn drop(&mut self) {
+            JDK_IDENTITY_CLOCK.set(None);
+        }
+    }
+
+    fn write_class(path: &Path, name: &str) {
+        let name = format!("example/{name}");
+        let class = test_class_file_bytes(&TestClassFile {
+            internal_name: &name,
+            super_internal_name: "java/lang/Object",
+            methods: &[],
+            private_nested: false,
+        });
+        let entry = format!("{name}.class");
+        tests::write_zip_entries(path, &[(&entry, &class)]);
+    }
+
+    fn dependency(path: PathBuf, source: Option<PathBuf>, name: &str) -> ResolvedDependency {
+        resolved_semantic_pack_dependency(ResolvedJvmArtifact {
+            artifact_path: path,
+            source_artifact_path: source,
+            coordinate: Some(JvmMavenCoordinate::new("example", name, "1.0.0")),
+            origin: JvmDependencyOrigin::ExplicitPath,
+        })
+    }
+
+    fn catalog(path: &Path, mode: CatalogOpenMode) -> SemanticPackCatalog {
+        SemanticPackCatalog::open(path, mode, CatalogOptions::default()).unwrap()
+    }
+
+    #[test]
+    #[hardwon("#21927: warm JVM archives must not consume the aggregate artifact read budget")]
+    fn warm_archive_catalog_reuse_exceeds_cold_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let one = root.path().join("one.jar");
+        let two = root.path().join("two.jar");
+        let source = root.path().join("two-sources.jar");
+        write_class(&one, "One");
+        write_class(&two, "Two");
+        tests::write_zip_entries(
+            &source,
+            &[("example/Two.java", b"package example; public class Two {}")],
+        );
+        let _clock = AgedClock::enter();
+        let dependencies = vec![
+            dependency(one.clone(), None, "one"),
+            dependency(two, Some(source), "two"),
+        ];
+        assert!(
+            dependencies
+                .iter()
+                .flat_map(|d| &d.artifacts)
+                .all(|a| a.source_identity.is_some())
+        );
+        let initial_limits = DependencyPackLimits::default();
+        let path = root.path().join("catalog");
+        let c = catalog(&path, CatalogOpenMode::ReadWrite);
+        let cold = prepare_dependency_semantic_packs(
+            &c,
+            &JvmDependencyPackAdapter,
+            &dependencies,
+            &initial_limits,
+            None,
+        );
+        assert!(cold.complete, "{:#?}", cold.diagnostics);
+        assert_eq!(cold.profile.artifacts_read, 3);
+        drop(c);
+        let mut small_limits = initial_limits;
+        small_limits.max_total_artifact_bytes = fs::metadata(&one).unwrap().len();
+        let c = catalog(&path, CatalogOpenMode::ReadOnly);
+        let warm = prepare_dependency_semantic_packs(
+            &c,
+            &JvmDependencyPackAdapter,
+            &dependencies,
+            &small_limits,
+            None,
+        );
+        assert!(warm.complete, "{:#?}", warm.diagnostics);
+        assert_eq!(warm.profile.artifacts_read, 0);
+        assert_eq!(warm.profile.artifact_bytes_read, 0);
+        assert_eq!(warm.profile.reused_packs, 2);
+        let empty = catalog(&root.path().join("empty"), CatalogOpenMode::ReadWrite);
+        let cold = prepare_dependency_semantic_packs(
+            &empty,
+            &JvmDependencyPackAdapter,
+            &dependencies,
+            &small_limits,
+            None,
+        );
+        assert!(!cold.complete);
+        assert!(
+            cold.diagnostics
+                .iter()
+                .any(|d| d.code == "limit.total_artifact_bytes"),
+            "{:#?}",
+            cold.diagnostics
+        );
+    }
+
+    #[test]
+    #[hardwon("#21927: a changed archive cannot poison a discovery identity after the exact read")]
+    fn archive_discovery_to_exact_read_drift_refuses_alias() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("dep.jar");
+        write_class(&path, "Before");
+        let _clock = AgedClock::enter();
+        let dep = dependency(path.clone(), None, "dep");
+        assert!(dep.artifacts[0].source_identity.is_some());
+        write_class(&path, "Afterx");
+        let limits = DependencyPackLimits::default();
+        let exact = ExactDependencyArtifact::from_exact(
+            dep.artifacts[0].role,
+            dep.artifacts[0].kind,
+            None,
+            brokk_bifrost_semantic_model::analyzer::semantic_model::producer::read_exact_artifact(
+                &path,
+                &limits.producer,
+            )
+            .unwrap(),
+        );
+        assert!(!JvmDependencyPackAdapter.confirm_exact_source_identity(&dep, &[exact]));
+        let c = catalog(&root.path().join("catalog"), CatalogOpenMode::ReadWrite);
+        let first = prepare_dependency_semantic_packs(
+            &c,
+            &JvmDependencyPackAdapter,
+            std::slice::from_ref(&dep),
+            &limits,
+            None,
+        );
+        assert!(first.complete, "{:#?}", first.diagnostics);
+        assert_eq!(first.profile.artifacts_read, 1);
+        let second =
+            prepare_dependency_semantic_packs(&c, &JvmDependencyPackAdapter, &[dep], &limits, None);
+        assert!(second.complete, "{:#?}", second.diagnostics);
+        assert_eq!(
+            second.profile.artifacts_read, 1,
+            "stale identity must not acquire an alias"
+        );
+        assert_eq!(
+            first.packs[0].production.key,
+            second.packs[0].production.key
+        );
+        let current = dependency(path, None, "dep");
+        let fresh_catalog = catalog(&root.path().join("current"), CatalogOpenMode::ReadWrite);
+        let current = prepare_dependency_semantic_packs(
+            &fresh_catalog,
+            &JvmDependencyPackAdapter,
+            &[current],
+            &limits,
+            None,
+        );
+        assert!(current.complete, "{:#?}", current.diagnostics);
+        assert_eq!(
+            first.packs[0].production.key,
+            current.packs[0].production.key
+        );
+    }
+
+    #[test]
+    #[hardwon("#21927: archive identity must reject replacement, racy and missing inputs")]
+    fn archive_identity_tracks_replacement_and_refuses_racy_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("dep.jar");
+        write_class(&path, "Before");
+        assert!(jvm_archive_source_identity(&path).is_none());
+        let _clock = AgedClock::enter();
+        let before = jvm_archive_source_identity(&path).unwrap();
+        let metadata = fs::metadata(&path).unwrap();
+        let mtime = metadata.modified().unwrap();
+        let replacement = root.path().join("replacement.jar");
+        write_class(&replacement, "Afterx");
+        File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        #[cfg(windows)]
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), metadata.len());
+        let after = jvm_archive_source_identity(&path).unwrap();
+        assert_ne!(after, before);
+        write_class(&path, "LongerName");
+        assert_ne!(fs::metadata(&path).unwrap().len(), metadata.len());
+        assert_ne!(jvm_archive_source_identity(&path).unwrap(), after);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let other = root.path().join("other.jar");
+            write_class(&other, "Otherx");
+            let link = root.path().join("link.jar");
+            symlink(&path, &link).unwrap();
+            let old = jvm_archive_source_identity(&link).unwrap();
+            fs::remove_file(&link).unwrap();
+            symlink(&other, &link).unwrap();
+            assert_ne!(jvm_archive_source_identity(&link).unwrap(), old);
+        }
+        assert!(jvm_archive_source_identity(root.path()).is_none());
+        fs::remove_file(&path).unwrap();
+        assert!(jvm_archive_source_identity(&path).is_none());
+    }
+
+    #[test]
+    #[hardwon("#21927: warm archive aliases must be revalidated after discovery")]
+    fn warm_archive_replaced_after_discovery_does_not_reuse_or_poison_alias() {
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::dependency::dependency_source_identity;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("dep.jar");
+        write_class(&path, "Before");
+        let _clock = AgedClock::enter();
+        let dep = dependency(path.clone(), None, "dep");
+        let adapter = JvmDependencyPackAdapter;
+        let limits = DependencyPackLimits::default();
+        let identity = dependency_source_identity(&adapter, &dep, &limits).unwrap();
+        let c = catalog(&root.path().join("catalog"), CatalogOpenMode::ReadWrite);
+        let first = prepare_dependency_semantic_packs(
+            &c,
+            &adapter,
+            std::slice::from_ref(&dep),
+            &limits,
+            None,
+        );
+        assert!(first.complete, "{:#?}", first.diagnostics);
+        let original = c
+            .generated_production_by_source_identity(
+                identity.as_str(),
+                &adapter.producer(),
+                adapter.production_schema_version(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.key, first.packs[0].production.key);
+        let replacement = root.path().join("replacement.jar");
+        write_class(&replacement, "Afterx");
+        #[cfg(windows)]
+        fs::remove_file(&path).unwrap();
+        fs::rename(&replacement, &path).unwrap();
+        let second = prepare_dependency_semantic_packs(&c, &adapter, &[dep], &limits, None);
+        assert!(second.complete, "{:#?}", second.diagnostics);
+        assert_eq!(second.profile.artifacts_read, 1);
+        assert_ne!(second.packs[0].production.key, original.key);
+        let still_original = c
+            .generated_production_by_source_identity(
+                identity.as_str(),
+                &adapter.producer(),
+                adapter.production_schema_version(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(still_original.key, original.key);
+    }
+
+    #[test]
+    #[hardwon("#21927: deleted archives cannot reuse a warm catalog alias")]
+    fn warm_archive_deleted_after_discovery_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("dep.jar");
+        write_class(&path, "Before");
+        let _clock = AgedClock::enter();
+        let dep = dependency(path.clone(), None, "dep");
+        let adapter = JvmDependencyPackAdapter;
+        let limits = DependencyPackLimits::default();
+        let c = catalog(&root.path().join("catalog"), CatalogOpenMode::ReadWrite);
+        let first = prepare_dependency_semantic_packs(
+            &c,
+            &adapter,
+            std::slice::from_ref(&dep),
+            &limits,
+            None,
+        );
+        assert!(first.complete, "{:#?}", first.diagnostics);
+        let warm = prepare_dependency_semantic_packs(
+            &c,
+            &adapter,
+            std::slice::from_ref(&dep),
+            &limits,
+            None,
+        );
+        assert_eq!(warm.profile.artifacts_read, 0);
+        assert_eq!(warm.profile.reused_packs, 1);
+        fs::remove_file(&path).unwrap();
+        let second = prepare_dependency_semantic_packs(&c, &adapter, &[dep], &limits, None);
+        assert!(!second.complete);
+        assert!(second.packs.is_empty());
+        assert!(
+            second
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "artifact.metadata"),
+            "{:#?}",
+            second.diagnostics
+        );
     }
 }

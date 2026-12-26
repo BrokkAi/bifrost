@@ -59,6 +59,8 @@ pub struct GoPackageStageUnit {
     #[doc(hidden)]
     pub package_id: i64,
     #[doc(hidden)]
+    pub world: Option<crate::resolution::go_external_authority::GoBuildWorld>,
+    #[doc(hidden)]
     pub source_role: String,
 }
 
@@ -68,6 +70,10 @@ pub struct GoPackageStageUnit {
 pub struct GoDemandContext {
     #[doc(hidden)]
     pub context_id: i64,
+    #[doc(hidden)]
+    pub world: Option<crate::resolution::go_external_authority::GoBuildWorld>,
+    #[doc(hidden)]
+    pub caller_package_id: Option<i64>,
     #[doc(hidden)]
     pub import_packages: HashMap<(SelectedResolutionMountOrdinal, SemanticId), i64>,
     #[doc(hidden)]
@@ -87,6 +93,14 @@ impl GoDemandContext {
         assert_eq!(
             self.context_id, other.context_id,
             "one selected Go operation uses one publication context"
+        );
+        assert_eq!(
+            self.world, other.world,
+            "Go demands must share one build world"
+        );
+        assert_eq!(
+            self.caller_package_id, other.caller_package_id,
+            "Go demands must share one package instance"
         );
         for (key, package) in other.import_packages {
             if let Some(previous) = self.import_packages.insert(key, package) {
@@ -208,14 +222,18 @@ pub enum JvmGraphFileContext {
     Cancelled,
 }
 
-/// What a Rust graph stage's definition projection answers: the declaration
-/// of each source definition, or none for a definition the graph cannot draw
-/// (a lexical binding, a language universe entry, an item without a unit).
+/// What a Rust graph stage's projection answers for one definition.
 #[doc(hidden)]
-pub enum RustGraphDefinitionProjection {
-    Complete(Vec<(SemanticId, Option<CodeUnit>)>),
-    Unavailable,
-    Cancelled,
+pub enum RustGraphDefinition {
+    Unit(CodeUnit),
+    /// A definition the graph cannot draw: a lexical binding, a language
+    /// universe entry or an item without a unit. The graph's nodes are
+    /// `CodeUnit`s, so this is no failure of the request.
+    OutOfGraph,
+    /// A definition with no source projection, or with several placements of
+    /// which the unit cannot select one. It is a hole in the answer that the
+    /// request must report.
+    Unprojected,
 }
 
 /// Everything a graph stage adapter asks of its operation.
@@ -244,6 +262,16 @@ pub trait GraphStageOperation<'input>: SelectedOperation<'input> {
     fn forward_lexical_source<'a>(
         &'a self,
         fragments: &'a HashSet<BindingFragmentId>,
+    ) -> Box<dyn BatchResolutionFragmentSource + 'a>;
+
+    /// [`GraphStageOperation::forward_lexical_source`], restricted further to
+    /// references that start in one of `starts`: sorted, disjoint byte ranges.
+    /// A reference without a source site is kept, because no range can rule it
+    /// out. Only seed enumeration is restricted, never dependency lookup.
+    fn forward_lexical_source_for_starts<'a>(
+        &'a self,
+        fragments: &'a HashSet<BindingFragmentId>,
+        starts: &'a [std::ops::Range<usize>],
     ) -> Box<dyn BatchResolutionFragmentSource + 'a>;
 
     fn reference_projection_facts(
@@ -373,15 +401,20 @@ pub trait GraphStageOperation<'input>: SelectedOperation<'input> {
         cancellation: &CancellationToken,
     ) -> Result<Box<dyn OperationScope + '_>>;
 
+    /// One answer for each requested definition, for a unit that stages
+    /// `crate_keys`. `None` reports cancellation.
     fn project_rust_graph_definitions(
         &self,
+        crate_keys: &[[u8; 32]],
         definitions: &[SemanticId],
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> Result<RustGraphDefinitionProjection>;
+    ) -> Result<Option<Vec<(SemanticId, RustGraphDefinition)>>>;
 
+    #[allow(clippy::too_many_arguments)]
     fn stage_rust_workspace_reference_batches(
         &self,
+        crate_keys: &[[u8; 32]],
         blueprint: &dyn SelectedFactResolutionBlueprintApi,
         lexical: &dyn BatchResolutionFragmentSource,
         typed: &dyn SelectedTypedFactSource,

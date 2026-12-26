@@ -8,7 +8,9 @@ use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
 use brokk_bifrost_analysis::analyzer::i_analyzer::{
     QueryReadReceipt, scope_filter_descendant_answer,
 };
-use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoForwardEmptyInterfaceScan;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::{
+    GoForwardEmptyInterfaceScan, go_hierarchy_reasons_have_terminal_stop,
+};
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::{
     GoHierarchyDefinitionMatch, GoHierarchyHydration, SelectedNativeDefinition,
 };
@@ -183,6 +185,222 @@ mod publication_tests {
             assert_eq!(count, 1, "the first blob commits before cancellation");
         }
     }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21396: post-scan soft deadline in read_member_family must truncate both directions and exit the context loop"
+    )]
+    fn member_family_post_scan_soft_deadline_truncates_both_directions_and_stops_contexts() {
+        use brokk_bifrost_analysis::analyzer::store::go_package_context::{
+            GoInputObservationOutcome, profile_digest,
+        };
+
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("owner/go.mod", "module example.test/owner\n\ngo 1.22\n")
+            .file(
+                "owner/lib.go",
+                "package owner\ntype T struct{}\nfunc (T) M() {}\ntype I interface { M() }\n",
+            )
+            .file(
+                "consumer/go.mod",
+                "module example.test/consumer\n\ngo 1.22\n\nrequire example.test/owner v0.0.0\nreplace example.test/owner => ../owner\n",
+            )
+            .file(
+                "consumer/use.go",
+                "package consumer\nimport \"example.test/owner\"\nfunc Use(i owner.I) { i.M() }\n",
+            )
+            .build();
+        let analyzer = GoAnalyzer::new(fixture.project_dyn());
+        super::super::persist_live_go_sources_for_test(&analyzer);
+        let token = CancellationToken::new();
+        let snapshot = analyzer.selected_snapshot_for_test().expect("snapshot");
+        let store = analyzer.inner.analyzer_store();
+        let concrete_store =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref());
+        let inputs = [
+            ("owner/go.mod", "module example.test/owner\n\ngo 1.22\n"),
+            (
+                "consumer/go.mod",
+                "module example.test/consumer\n\ngo 1.22\n\nrequire example.test/owner v0.0.0\nreplace example.test/owner => ../owner\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, source)| (std::path::PathBuf::from(path), source.to_owned()))
+        .collect::<Vec<_>>();
+        let domains =
+            brokk_bifrost_go::package_discovery::go_discovery_domains(fixture.root(), &inputs)
+                .expect("domains");
+        assert_eq!(domains.len(), 2, "{domains:?}");
+        for domain in domains {
+            let GoInputObservationOutcome::Ready(before) = concrete_store
+                .observe_go_context_inputs(&snapshot, analyzer.project(), &token)
+                .expect("observe inputs")
+            else {
+                panic!("inputs unavailable");
+            };
+            let config = &analyzer.inner.analyzer_config().go;
+            let env = super::super::dependency_discovery::domain_environment(
+                config,
+                analyzer.project(),
+                &domain,
+                &token,
+            )
+            .expect("Go environment");
+            let discovery = super::super::dependency_discovery::discover_domain(
+                config,
+                analyzer.project(),
+                &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
+                &token,
+                &domain,
+                env,
+                None,
+                None,
+            )
+            .canonical
+            .expect("Go discovery");
+            let profile = profile_digest(&discovery);
+            let context = crate::test_support::publish_go_discovery_tail_for_test(
+                &analyzer,
+                concrete_store,
+                analyzer.project(),
+                fixture.root(),
+                &snapshot,
+                &before,
+                profile,
+                discovery,
+                &token,
+                "inputs unavailable",
+                "publication unavailable",
+            );
+            let report = crate::test_support::reconcile_go_summaries_for_test(
+                concrete_store,
+                &snapshot,
+                profile,
+                context,
+                &token,
+            )
+            .expect("summary reconciliation");
+            assert!(report.failed.is_empty(), "{:?}", report.failed);
+        }
+        let snapshots = analyzer.inner.selected_workspace_snapshots();
+        let snapshot = snapshots.get("go").expect("Go snapshot");
+        let base = analyzer
+            .native_context_base_profile()
+            .expect("base profile");
+        let contexts = analyzer
+            .inner
+            .analyzer_store()
+            .go_contexts_for_file(snapshot, &base, "owner/lib.go")
+            .expect("contexts");
+        assert!(
+            contexts.len() >= 2,
+            "expected owner and consumer contexts: {contexts:?}"
+        );
+        let method = analyzer
+            .declarations(&fixture.file("owner/lib.go"))
+            .into_iter()
+            .find(|unit| unit.is_function() && unit.identifier() == "M")
+            .expect("T.M");
+        let probe = family_deadline_probe::Guard::arm();
+        let answer = member_family(&analyzer, &method, Some(&token));
+        assert!(probe.expired(), "soft deadline probe must fire after scan");
+        assert_eq!(
+            probe.contexts_entered(),
+            1,
+            "post-scan soft deadline must stop before entering later contexts"
+        );
+        assert_eq!(
+            answer.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.reason,
+            Some(MemberFamilyReason::HierarchyTruncated),
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.ancestors.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.ancestors.reason,
+            Some(MemberFamilyReason::HierarchyTruncated),
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.descendants.outcome,
+            MemberFamilyOutcome::Incomplete,
+            "{answer:?}"
+        );
+        assert_eq!(
+            answer.descendants.reason,
+            Some(MemberFamilyReason::HierarchyTruncated),
+            "{answer:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod family_deadline_probe {
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+        static EXPIRED: Cell<bool> = const { Cell::new(false) };
+        static CONTEXTS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) struct Guard(std::marker::PhantomData<std::rc::Rc<()>>);
+
+    impl Guard {
+        pub(super) fn arm() -> Self {
+            assert!(
+                !ACTIVE.replace(true),
+                "family deadline probe already active"
+            );
+            ARMED.set(true);
+            EXPIRED.set(false);
+            CONTEXTS.set(0);
+            Self(std::marker::PhantomData)
+        }
+
+        pub(super) fn expired(&self) -> bool {
+            EXPIRED.get()
+        }
+
+        pub(super) fn contexts_entered(&self) -> usize {
+            CONTEXTS.get()
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ARMED.set(false);
+            EXPIRED.set(false);
+            CONTEXTS.set(0);
+            ACTIVE.set(false);
+        }
+    }
+
+    pub(super) fn entered_context() {
+        if ACTIVE.get() {
+            CONTEXTS.set(CONTEXTS.get() + 1);
+        }
+    }
+
+    pub(super) fn expire_after_scan(token: &mut CancellationToken) {
+        if ARMED.replace(false) {
+            *token = token
+                .clone()
+                .with_soft_deadline(Instant::now() - Duration::from_secs(1));
+            EXPIRED.set(true);
+        }
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -328,10 +546,18 @@ fn copy_answer(a: &HierarchyAnswer) -> HierarchyAnswer {
         open: a.open.clone(),
     }
 }
+fn token_stopped(token: &CancellationToken) -> bool {
+    token.is_cancelled() || token.soft_deadline_passed()
+}
+
+fn session_or_token_stopped(session: &ResolutionSession, token: &CancellationToken) -> bool {
+    !session.observe_cancellation() || token_stopped(token)
+}
+
 fn classified(session: &ResolutionSession, token: &CancellationToken) -> HierarchyAnswer {
     match session.finish(()) {
         BoundedResolution::Exceeded { .. } | BoundedResolution::Cancelled { .. } => stopped(),
-        BoundedResolution::Complete { .. } if token.is_cancelled() => stopped(),
+        BoundedResolution::Complete { .. } if token_stopped(token) => stopped(),
         BoundedResolution::Complete { .. } | BoundedResolution::Unavailable { .. } => open(),
     }
 }
@@ -347,7 +573,7 @@ struct NativeQuery<'a, 'input> {
 }
 impl NativeQuery<'_, '_> {
     fn read(&mut self, unit: &CodeUnit, reverse: bool) -> Result<HierarchyAnswer> {
-        if self.token.is_cancelled() {
+        if token_stopped(&self.token) {
             return Ok(stopped());
         }
         if reverse {
@@ -358,7 +584,7 @@ impl NativeQuery<'_, '_> {
         let path = brokk_bifrost_core::path_utils::rel_path_string(unit.source());
         let contexts = (&*self.operation as &dyn GoSelectedOperation<'_>)
             .go_contexts_for_file(&self.base, &path)?;
-        if self.token.is_cancelled() {
+        if token_stopped(&self.token) {
             return Ok(stopped());
         }
         if contexts.is_empty() {
@@ -372,30 +598,57 @@ impl NativeQuery<'_, '_> {
         };
         let mut answer = HierarchyAnswer::complete(Vec::new());
         for (context, _) in contexts {
-            if self.token.is_cancelled() {
+            if token_stopped(&self.token) {
                 answer.merge(stopped());
                 break;
             }
             let session = self.sessions.entry(context.context_id).or_insert_with(|| {
                 ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&self.token))
             });
-            let Some(role) = (&*self.operation as &dyn GoSelectedOperation<'_>)
-                .go_source_role_for_mount(context.context_id, mount.ordinal(), &self.token)?
-            else {
+            if session_or_token_stopped(session, &self.token) {
+                answer.merge(stopped());
+                break;
+            }
+            let role = match (&*self.operation as &dyn GoSelectedOperation<'_>)
+                .go_source_role_for_mount(context.context_id, mount.ordinal(), &self.token)
+            {
+                Ok(role) => role,
+                Err(error) if error.is_cancelled() => {
+                    self.go
+                        .inner
+                        .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                    answer.merge(stopped());
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(role) = role else {
+                if session_or_token_stopped(session, &self.token) {
+                    answer.merge(stopped());
+                    break;
+                }
                 answer.merge(classified(session, &self.token));
                 continue;
             };
+            if session_or_token_stopped(session, &self.token) {
+                answer.merge(stopped());
+                break;
+            }
             let definition = match (&*self.operation as &dyn GoSelectedOperation<'_>)
                 .go_hierarchy_definition_match(unit, &self.token, session)?
             {
                 GoHierarchyDefinitionMatch::Found(id) => id,
                 GoHierarchyDefinitionMatch::Stopped { .. } => {
                     answer.merge(stopped());
-                    continue;
+                    break;
                 }
                 GoHierarchyDefinitionMatch::Missing
                 | GoHierarchyDefinitionMatch::Ambiguous(_)
                 | GoHierarchyDefinitionMatch::Unavailable => {
+                    if session_or_token_stopped(session, &self.token) {
+                        answer.merge(stopped());
+                        break;
+                    }
                     answer.merge(open());
                     continue;
                 }
@@ -408,12 +661,18 @@ impl NativeQuery<'_, '_> {
                     &self.token,
                     session,
                 )?;
+                if go_hierarchy_reasons_have_terminal_stop(&raw.open_reasons)
+                    || session_or_token_stopped(session, &self.token)
+                {
+                    answer.merge(stopped());
+                    break;
+                }
                 if !raw.is_complete() {
                     answer.merge(classified(session, &self.token));
                 }
                 let mut ids = raw.edges.clone();
                 ids.extend(raw.ambiguous.iter().copied());
-                let units = Self::hydrate(
+                let (units, hydrated_stopped) = Self::hydrate(
                     &*self.operation as &dyn GoSelectedOperation<'_>,
                     &self.token,
                     &ids,
@@ -437,13 +696,17 @@ impl NativeQuery<'_, '_> {
                 if !raw.open.is_empty() {
                     answer.merge(open());
                 }
+                if hydrated_stopped || session_or_token_stopped(session, &self.token) {
+                    answer.merge(stopped());
+                    break;
+                }
             } else {
                 let scan_key = (context.context_id, role.clone());
                 if let Some((_, receipt)) = self.forward_scans.get(&scan_key) {
                     receipt.replay(self.go);
-                    if !session.observe_cancellation() || self.token.is_cancelled() {
+                    if session_or_token_stopped(session, &self.token) {
                         answer.merge(stopped());
-                        continue;
+                        break;
                     }
                 } else {
                     #[cfg(any(test, feature = "test-support"))]
@@ -462,10 +725,13 @@ impl NativeQuery<'_, '_> {
                             )
                     });
                     let scan = scan?;
-                    if scan.is_complete()
-                        && session.observe_cancellation()
-                        && !self.token.is_cancelled()
+                    if go_hierarchy_reasons_have_terminal_stop(&scan.open_reasons)
+                        || session_or_token_stopped(session, &self.token)
                     {
+                        answer.merge(stopped());
+                        break;
+                    }
+                    if scan.is_complete() {
                         self.forward_scans.insert(scan_key.clone(), (scan, receipt));
                         #[cfg(any(test, feature = "test-support"))]
                         forward_scan_probe::inserted();
@@ -481,13 +747,17 @@ impl NativeQuery<'_, '_> {
                                 &self.token,
                                 session,
                             )?;
-                        Self::merge_supertype_answer(
+                        let terminal = Self::merge_supertype_answer(
                             &*self.operation as &dyn GoSelectedOperation<'_>,
                             &self.token,
                             &mut answer,
                             raw,
                             session,
                         )?;
+                        if terminal || session_or_token_stopped(session, &self.token) {
+                            answer.merge(stopped());
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -505,13 +775,17 @@ impl NativeQuery<'_, '_> {
                         &self.token,
                         session,
                     )?;
-                Self::merge_supertype_answer(
+                let terminal = Self::merge_supertype_answer(
                     &*self.operation as &dyn GoSelectedOperation<'_>,
                     &self.token,
                     &mut answer,
                     raw,
                     session,
                 )?;
+                if terminal || session_or_token_stopped(session, &self.token) {
+                    answer.merge(stopped());
+                    break;
+                }
             }
         }
         answer.edges.sort();
@@ -524,7 +798,14 @@ impl NativeQuery<'_, '_> {
         answer: &mut HierarchyAnswer,
         raw: brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoDirectSupertypeAnswer,
         session: &ResolutionSession,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        if go_hierarchy_reasons_have_terminal_stop(&raw.open_reasons)
+            || go_hierarchy_reasons_have_terminal_stop(&raw.forward_open_reasons)
+            || session_or_token_stopped(session, token)
+        {
+            answer.merge(stopped());
+            return Ok(true);
+        }
         if !raw.embeddings_complete() {
             answer.merge(classified(session, token));
         }
@@ -551,13 +832,18 @@ impl NativeQuery<'_, '_> {
             }
         }
         for parent in raw.parents {
+            if session_or_token_stopped(session, token) {
+                answer.merge(stopped());
+                return Ok(true);
+            }
             if parent.completion
                 != brokk_bifrost_resolution::resolution::ResolutionCompletion::Complete
                 || parent.open_reason.is_some()
             {
                 answer.merge(open());
             }
-            let units = Self::hydrate(operation, token, &parent.targets, session, answer)?;
+            let (units, hydrated_stopped) =
+                Self::hydrate(operation, token, &parent.targets, session, answer)?;
             let mut group = Vec::new();
             for id in &parent.targets {
                 if let Some(unit) = units.get(id) {
@@ -576,8 +862,12 @@ impl NativeQuery<'_, '_> {
             } else if !group.is_empty() {
                 answer.ambiguous.push(group);
             }
+            if hydrated_stopped || session_or_token_stopped(session, token) {
+                answer.merge(stopped());
+                return Ok(true);
+            }
         }
-        Ok(())
+        Ok(false)
     }
     fn hydrate(
         operation: &dyn GoSelectedOperation<'_>,
@@ -585,19 +875,28 @@ impl NativeQuery<'_, '_> {
         ids: &[brokk_bifrost_resolution::resolution::SemanticId],
         session: &ResolutionSession,
         answer: &mut HierarchyAnswer,
-    ) -> Result<HashMap<brokk_bifrost_resolution::resolution::SemanticId, CodeUnit>> {
+    ) -> Result<(
+        HashMap<brokk_bifrost_resolution::resolution::SemanticId, CodeUnit>,
+        bool,
+    )> {
         let mut units = HashMap::new();
+        let mut stopped_any = false;
         for id in ids {
+            if session_or_token_stopped(session, token) {
+                answer.merge(stopped());
+                stopped_any = true;
+                break;
+            }
             let result = operation.go_hierarchy_definition_units(&[*id], token, session)?;
-            let rows = match result {
-                GoHierarchyHydration::Complete(rows) => rows,
+            let (rows, was_stopped) = match result {
+                GoHierarchyHydration::Complete(rows) => (rows, false),
                 GoHierarchyHydration::Stopped(rows) => {
                     answer.merge(stopped());
-                    rows
+                    (rows, true)
                 }
                 GoHierarchyHydration::Unavailable(rows) => {
                     answer.merge(open());
-                    rows
+                    (rows, false)
                 }
             };
             for (id, value) in rows {
@@ -607,12 +906,13 @@ impl NativeQuery<'_, '_> {
                     answer.merge(open());
                 }
             }
-            if !session.observe_cancellation() {
+            if was_stopped || session_or_token_stopped(session, token) {
                 answer.merge(stopped());
+                stopped_any = true;
                 break;
             }
         }
-        Ok(units)
+        Ok((units, stopped_any))
     }
 }
 // The trial path returns every satisfied interface as a direct ancestor: the
@@ -622,27 +922,53 @@ impl NativeQuery<'_, '_> {
 // embedded struct is still reported as a supertype or subtype on this path.
 impl HierarchyQuery for NativeQuery<'_, '_> {
     fn direct_ancestors(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
-        if self.token.is_cancelled() {
+        if token_stopped(&self.token) {
             return stopped();
         }
         if let Some((answer, receipt)) = self.ancestors.get(unit) {
             receipt.replay(self.go);
+            if token_stopped(&self.token) {
+                return stopped();
+            }
             return copy_answer(answer);
         }
         let (answer, receipt) = QueryReadReceipt::capture(self.go, || {
             self.read(unit, false).unwrap_or_else(|error| {
-                self.go.inner.record_query_failure(error);
+                if error.is_cancelled() {
+                    self.go
+                        .inner
+                        .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                } else {
+                    self.go.inner.record_query_failure(error);
+                }
                 stopped()
             })
         });
-        self.ancestors
-            .insert(unit.clone(), (copy_answer(&answer), receipt));
+        if !token_stopped(&self.token)
+            && self.sessions.values().all(|session| !session.is_stopped())
+            && !answer.open.contains(&HierarchyOpenReason::MemberFamily(
+                MemberFamilyReason::HierarchyTruncated,
+            ))
+        {
+            self.ancestors
+                .insert(unit.clone(), (copy_answer(&answer), receipt));
+        }
         answer
     }
     fn direct_descendants(&mut self, unit: &CodeUnit) -> HierarchyAnswer {
+        if token_stopped(&self.token) {
+            return stopped();
+        }
         self.read(unit, true).unwrap_or_else(|error| {
-            self.go.inner.record_query_failure(error);
-            open()
+            if error.is_cancelled() {
+                self.go
+                    .inner
+                    .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                stopped()
+            } else {
+                self.go.inner.record_query_failure(error);
+                open()
+            }
         })
     }
     fn direct_descendants_within(
@@ -820,6 +1146,7 @@ fn with_open_query<T>(
                 return Err(OpenFailure::Unavailable(reason));
             }
         };
+        let token = token.combined_with(&operation.inventory().selected_read_cancellation());
         let mut query = NativeQuery {
             go,
             operation,
@@ -864,6 +1191,13 @@ impl HierarchyQuery for Fallback {
 }
 pub(super) fn supports(go: &GoAnalyzer, unit: &CodeUnit) -> bool {
     let result = with_open_query(go, None, |query| -> Result<bool> {
+        if token_stopped(&query.token) {
+            if query.token.is_cancelled() {
+                go.inner
+                    .record_query_incomplete(QueryReadIncomplete::Cancelled);
+            }
+            return Ok(true);
+        }
         let path = brokk_bifrost_core::path_utils::rel_path_string(unit.source());
         let Some(mount) = (&*query.operation as &dyn GoSelectedOperation<'_>)
             .mount_table()
@@ -877,18 +1211,45 @@ pub(super) fn supports(go: &GoAnalyzer, unit: &CodeUnit) -> bool {
             return Ok(true);
         }
         for (context, _) in contexts {
+            if token_stopped(&query.token) {
+                if query.token.is_cancelled() {
+                    go.inner
+                        .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                }
+                return Ok(true);
+            }
             let session = query.sessions.entry(context.context_id).or_insert_with(|| {
                 ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&query.token))
             });
-            let Some(role) = (&*query.operation as &dyn GoSelectedOperation<'_>)
-                .go_source_role_for_mount(context.context_id, mount.ordinal(), &query.token)?
-            else {
+            if session_or_token_stopped(session, &query.token) {
+                if query.token.is_cancelled() {
+                    go.inner
+                        .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                }
+                return Ok(true);
+            }
+            let role = match (&*query.operation as &dyn GoSelectedOperation<'_>)
+                .go_source_role_for_mount(context.context_id, mount.ordinal(), &query.token)
+            {
+                Ok(role) => role,
+                Err(error) if error.is_cancelled() => {
+                    go.inner
+                        .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(role) = role else {
                 return Ok(true);
             };
             let GoHierarchyDefinitionMatch::Found(id) = (&*query.operation
                 as &dyn GoSelectedOperation<'_>)
                 .go_hierarchy_definition_match(unit, &query.token, session)?
             else {
+                if query.token.is_cancelled() {
+                    go.inner
+                        .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                }
                 return Ok(true);
             };
             if (&*query.operation as &dyn GoSelectedOperation<'_>).go_type_supports(context.context_id, &role, id, &query.token)? != brokk_bifrost_analysis::analyzer::store::resolution_operation::go_hierarchy::GoTypeSupport::Unsupported { return Ok(true); }
@@ -897,6 +1258,11 @@ pub(super) fn supports(go: &GoAnalyzer, unit: &CodeUnit) -> bool {
     });
     match result {
         Ok(Ok(value)) => value,
+        Ok(Err(error)) if error.is_cancelled() => {
+            go.inner
+                .record_query_incomplete(QueryReadIncomplete::Cancelled);
+            true
+        }
         Ok(Err(error)) => {
             go.inner.record_query_failure(error);
             true
@@ -949,7 +1315,7 @@ fn family_gap(session: &ResolutionSession, token: &CancellationToken) -> MemberF
         BoundedResolution::Exceeded { .. } | BoundedResolution::Cancelled { .. } => {
             MemberFamilyReason::HierarchyTruncated
         }
-        BoundedResolution::Complete { .. } if token.is_cancelled() => {
+        BoundedResolution::Complete { .. } if token_stopped(token) => {
             MemberFamilyReason::HierarchyTruncated
         }
         BoundedResolution::Complete { .. } | BoundedResolution::Unavailable { .. } => {
@@ -976,23 +1342,31 @@ fn hydrate_family_direction(
     session: &ResolutionSession,
     direction: &mut FamilyDirection,
     #[cfg(any(test, feature = "test-support"))] inverse: bool,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut stopped_any = false;
     for id in ids {
-        let rows = match operation.go_hierarchy_definition_units(&[*id], token, session)? {
-            GoHierarchyHydration::Complete(rows) => rows,
-            GoHierarchyHydration::Stopped(rows) => {
-                direction.mark(MemberFamilyReason::HierarchyTruncated);
-                rows
-            }
-            GoHierarchyHydration::Unavailable(rows) => {
-                go.inner
-                    .record_query_incomplete(QueryReadIncomplete::SemanticEvidenceUnavailable(
-                        "Go hierarchy method hydration unavailable".into(),
-                    ));
-                direction.mark(family_provider_gap(session, token));
-                rows
-            }
-        };
+        if session_or_token_stopped(session, token) {
+            direction.mark(MemberFamilyReason::HierarchyTruncated);
+            stopped_any = true;
+            break;
+        }
+        let (rows, stopped) =
+            match operation.go_hierarchy_definition_units(&[*id], token, session)? {
+                GoHierarchyHydration::Complete(rows) => (rows, false),
+                GoHierarchyHydration::Stopped(rows) => {
+                    direction.mark(MemberFamilyReason::HierarchyTruncated);
+                    (rows, true)
+                }
+                GoHierarchyHydration::Unavailable(rows) => {
+                    go.inner.record_query_incomplete(
+                        QueryReadIncomplete::SemanticEvidenceUnavailable(
+                            "Go hierarchy method hydration unavailable".into(),
+                        ),
+                    );
+                    direction.mark(family_provider_gap(session, token));
+                    (rows, false)
+                }
+            };
         let mut units = rows.into_iter().filter_map(|(found, value)| {
             (found == *id)
                 .then_some(value)
@@ -1003,27 +1377,49 @@ fn hydrate_family_direction(
         });
         let Some(unit) = units.next() else {
             direction.mark(family_gap(session, token));
+            if stopped || session_or_token_stopped(session, token) {
+                direction.mark(MemberFamilyReason::HierarchyTruncated);
+                stopped_any = true;
+                break;
+            }
             continue;
         };
         if units.next().is_some() {
             direction.mark(MemberFamilyReason::HierarchyAmbiguous);
+            if stopped || session_or_token_stopped(session, token) {
+                direction.mark(MemberFamilyReason::HierarchyTruncated);
+                stopped_any = true;
+                break;
+            }
             continue;
         }
         let Some(owner) = go.inner.parent_of(&unit).filter(CodeUnit::is_class) else {
             direction.mark(MemberFamilyReason::CoverageIncomplete);
+            if stopped || session_or_token_stopped(session, token) {
+                direction.mark(MemberFamilyReason::HierarchyTruncated);
+                stopped_any = true;
+                break;
+            }
             continue;
         };
         direction.edges.push((unit, owner));
         #[cfg(any(test, feature = "test-support"))]
         family_positive_stop_probe::after_positive(inverse, session);
+        if stopped || session_or_token_stopped(session, token) {
+            direction.mark(MemberFamilyReason::HierarchyTruncated);
+            stopped_any = true;
+            break;
+        }
     }
     if matches!(
         session.finish(()),
         BoundedResolution::Exceeded { .. } | BoundedResolution::Cancelled { .. }
-    ) {
+    ) || token_stopped(token)
+    {
         direction.mark(MemberFamilyReason::HierarchyTruncated);
+        stopped_any = true;
     }
-    Ok(())
+    Ok(stopped_any)
 }
 
 fn read_member_family(
@@ -1034,7 +1430,7 @@ fn read_member_family(
     // The selected coverage key does not certify role or outcome, including
     // an empty context discovery. Capture this crossing with the call.
     query.go.inner.record_unattributed_read();
-    if query.token.is_cancelled() {
+    if token_stopped(&query.token) {
         return Ok(MemberFamilyAnswer::incomplete(
             capability,
             MemberFamilyReason::HierarchyTruncated,
@@ -1043,7 +1439,7 @@ fn read_member_family(
     let path = brokk_bifrost_core::path_utils::rel_path_string(member.source());
     let contexts = (&*query.operation as &dyn GoSelectedOperation<'_>)
         .go_contexts_for_file(&query.base, &path)?;
-    if query.token.is_cancelled() {
+    if token_stopped(&query.token) {
         return Ok(MemberFamilyAnswer::incomplete(
             capability,
             MemberFamilyReason::HierarchyTruncated,
@@ -1065,23 +1461,42 @@ fn read_member_family(
         inverse.mark(MemberFamilyReason::CoverageIncomplete);
     }
     for (context, _) in contexts {
-        let session = query.sessions.entry(context.context_id).or_insert_with(|| {
-            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&query.token))
-        });
-        if !session.observe_cancellation() {
+        if token_stopped(&query.token) {
             forward.mark(MemberFamilyReason::HierarchyTruncated);
             inverse.mark(MemberFamilyReason::HierarchyTruncated);
             break;
         }
+        let session = query.sessions.entry(context.context_id).or_insert_with(|| {
+            ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&query.token))
+        });
+        if session_or_token_stopped(session, &query.token) {
+            forward.mark(MemberFamilyReason::HierarchyTruncated);
+            inverse.mark(MemberFamilyReason::HierarchyTruncated);
+            break;
+        }
+        #[cfg(test)]
+        family_deadline_probe::entered_context();
         let role = match (&*query.operation as &dyn GoSelectedOperation<'_>)
             .go_source_role_for_mount(context.context_id, mount.ordinal(), &query.token)
         {
             Ok(role) => role,
+            Err(error) if error.is_cancelled() => {
+                query
+                    .go
+                    .inner
+                    .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                forward.mark(MemberFamilyReason::HierarchyTruncated);
+                inverse.mark(MemberFamilyReason::HierarchyTruncated);
+                break;
+            }
             Err(error) => {
                 record_family_store_failure(query.go, error);
                 let reason = family_provider_gap(session, &query.token);
                 forward.mark(reason);
                 inverse.mark(reason);
+                if reason == MemberFamilyReason::HierarchyTruncated {
+                    break;
+                }
                 continue;
             }
         };
@@ -1089,8 +1504,16 @@ fn read_member_family(
             let reason = family_gap(session, &query.token);
             forward.mark(reason);
             inverse.mark(reason);
+            if reason == MemberFamilyReason::HierarchyTruncated {
+                break;
+            }
             continue;
         };
+        if session_or_token_stopped(session, &query.token) {
+            forward.mark(MemberFamilyReason::HierarchyTruncated);
+            inverse.mark(MemberFamilyReason::HierarchyTruncated);
+            break;
+        }
         let id = match (&*query.operation as &dyn GoSelectedOperation<'_>)
             .go_hierarchy_definition_match(member, &query.token, session)
         {
@@ -1099,17 +1522,25 @@ fn read_member_family(
                 GoHierarchyDefinitionMatch::Ambiguous(_) => {
                     forward.mark(MemberFamilyReason::HierarchyAmbiguous);
                     inverse.mark(MemberFamilyReason::HierarchyAmbiguous);
+                    if session_or_token_stopped(session, &query.token) {
+                        forward.mark(MemberFamilyReason::HierarchyTruncated);
+                        inverse.mark(MemberFamilyReason::HierarchyTruncated);
+                        break;
+                    }
                     continue;
                 }
                 GoHierarchyDefinitionMatch::Stopped { .. } => {
                     forward.mark(MemberFamilyReason::HierarchyTruncated);
                     inverse.mark(MemberFamilyReason::HierarchyTruncated);
-                    continue;
+                    break;
                 }
                 GoHierarchyDefinitionMatch::Missing => {
                     let reason = family_gap(session, &query.token);
                     forward.mark(reason);
                     inverse.mark(reason);
+                    if reason == MemberFamilyReason::HierarchyTruncated {
+                        break;
+                    }
                     continue;
                 }
                 GoHierarchyDefinitionMatch::Unavailable => {
@@ -1121,14 +1552,29 @@ fn read_member_family(
                     let reason = family_provider_gap(session, &query.token);
                     forward.mark(reason);
                     inverse.mark(reason);
+                    if reason == MemberFamilyReason::HierarchyTruncated {
+                        break;
+                    }
                     continue;
                 }
             },
+            Err(error) if error.is_cancelled() => {
+                query
+                    .go
+                    .inner
+                    .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                forward.mark(MemberFamilyReason::HierarchyTruncated);
+                inverse.mark(MemberFamilyReason::HierarchyTruncated);
+                break;
+            }
             Err(error) => {
                 record_family_store_failure(query.go, error);
                 let reason = family_provider_gap(session, &query.token);
                 forward.mark(reason);
                 inverse.mark(reason);
+                if reason == MemberFamilyReason::HierarchyTruncated {
+                    break;
+                }
                 continue;
             }
         };
@@ -1152,24 +1598,46 @@ fn read_member_family(
                         #[cfg(any(test, feature = "test-support"))]
                         true,
                     )
+                    .map(|_| ())
                 },
             ) {
             Ok(raw) => raw,
+            Err(error) if error.is_cancelled() => {
+                query
+                    .go
+                    .inner
+                    .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                forward.mark(MemberFamilyReason::HierarchyTruncated);
+                inverse.mark(MemberFamilyReason::HierarchyTruncated);
+                break;
+            }
             Err(error) => {
                 record_family_store_failure(query.go, error);
                 let reason = family_provider_gap(session, &query.token);
                 forward.mark(reason);
                 inverse.mark(reason);
+                if reason == MemberFamilyReason::HierarchyTruncated {
+                    break;
+                }
                 continue;
             }
         };
+        if go_hierarchy_reasons_have_terminal_stop(&raw.implements.open_reasons)
+            || go_hierarchy_reasons_have_terminal_stop(&raw.implemented_by.open_reasons)
+            || inverse.reason == Some(MemberFamilyReason::HierarchyTruncated)
+            || session_or_token_stopped(session, &query.token)
+        {
+            forward.mark(MemberFamilyReason::HierarchyTruncated);
+            inverse.mark(MemberFamilyReason::HierarchyTruncated);
+            break;
+        }
         if !raw.implements.is_complete() {
             forward.mark(family_gap(session, &query.token));
         }
         if !raw.implemented_by.is_complete() {
             inverse.mark(family_gap(session, &query.token));
         }
-        if let Err(error) = hydrate_family_direction(
+        let forward_stopped = match hydrate_family_direction(
             &*query.operation as &dyn GoSelectedOperation<'_>,
             query.go,
             &query.token,
@@ -1179,12 +1647,35 @@ fn read_member_family(
             #[cfg(any(test, feature = "test-support"))]
             false,
         ) {
-            record_family_store_failure(query.go, error);
-            forward.mark(family_provider_gap(session, &query.token));
+            Ok(stopped) => stopped,
+            Err(error) if error.is_cancelled() => {
+                query
+                    .go
+                    .inner
+                    .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                forward.mark(MemberFamilyReason::HierarchyTruncated);
+                inverse.mark(MemberFamilyReason::HierarchyTruncated);
+                break;
+            }
+            Err(error) => {
+                record_family_store_failure(query.go, error);
+                forward.mark(family_provider_gap(session, &query.token));
+                false
+            }
+        };
+        if forward_stopped || session_or_token_stopped(session, &query.token) {
+            forward.mark(MemberFamilyReason::HierarchyTruncated);
+            inverse.mark(MemberFamilyReason::HierarchyTruncated);
+            break;
         }
         let scan_key = (context.context_id, role.clone());
         if let Some((scan, receipt)) = query.forward_scans.get(&scan_key) {
             receipt.replay(query.go);
+            if go_hierarchy_reasons_have_terminal_stop(&scan.open_reasons) {
+                forward.mark(MemberFamilyReason::HierarchyTruncated);
+                inverse.mark(MemberFamilyReason::HierarchyTruncated);
+                break;
+            }
             if scan.has_open_reasons() {
                 forward.mark(family_gap(session, &query.token));
             }
@@ -1200,15 +1691,26 @@ fn read_member_family(
             });
             match scan {
                 Ok(scan) => {
+                    if go_hierarchy_reasons_have_terminal_stop(&scan.open_reasons) {
+                        forward.mark(MemberFamilyReason::HierarchyTruncated);
+                        inverse.mark(MemberFamilyReason::HierarchyTruncated);
+                        break;
+                    }
                     if scan.has_open_reasons() {
                         forward.mark(family_gap(session, &query.token));
                     }
-                    if scan.is_complete()
-                        && session.observe_cancellation()
-                        && !query.token.is_cancelled()
-                    {
+                    if scan.is_complete() && !session_or_token_stopped(session, &query.token) {
                         query.forward_scans.insert(scan_key, (scan, receipt));
                     }
+                }
+                Err(error) if error.is_cancelled() => {
+                    query
+                        .go
+                        .inner
+                        .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                    forward.mark(MemberFamilyReason::HierarchyTruncated);
+                    inverse.mark(MemberFamilyReason::HierarchyTruncated);
+                    break;
                 }
                 Err(error) => {
                     record_family_store_failure(query.go, error);
@@ -1216,8 +1718,12 @@ fn read_member_family(
                 }
             }
         }
-        if !session.observe_cancellation() || query.token.is_cancelled() {
+        #[cfg(test)]
+        family_deadline_probe::expire_after_scan(&mut query.token);
+        if session_or_token_stopped(session, &query.token) {
             forward.mark(MemberFamilyReason::HierarchyTruncated);
+            inverse.mark(MemberFamilyReason::HierarchyTruncated);
+            break;
         }
     }
     Ok(assemble_member_family(capability, member, forward, inverse))
@@ -1312,7 +1818,7 @@ pub(super) fn member_family(
     if capability == MemberFamilyCapability::Unsupported {
         return MemberFamilyAnswer::unsupported_answer();
     }
-    if token.is_cancelled() {
+    if token_stopped(&token) {
         return MemberFamilyAnswer::incomplete(capability, MemberFamilyReason::HierarchyTruncated);
     }
     if !member.is_function() {
@@ -1326,6 +1832,11 @@ pub(super) fn member_family(
     let (answer, _receipt) = QueryReadReceipt::capture(go, || {
         match with_open_query(go, Some(&token), |query| read_member_family(query, member)) {
             Ok(Ok(answer)) => answer,
+            Ok(Err(error)) if error.is_cancelled() => {
+                go.inner
+                    .record_query_incomplete(QueryReadIncomplete::Cancelled);
+                MemberFamilyAnswer::incomplete(capability, MemberFamilyReason::HierarchyTruncated)
+            }
             Ok(Err(error)) => {
                 go.inner
                     .record_query_incomplete(QueryReadIncomplete::StoreFailure(error.clone()));

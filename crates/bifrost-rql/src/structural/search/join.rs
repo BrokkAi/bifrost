@@ -260,7 +260,10 @@ impl<'a> RefusedSources<'a> {
         if let Some(refused) = self.files.get(file) {
             return Ok(*refused);
         }
-        let refused = self.paths.contains(rel_path_string(file).as_str());
+        let refused = self.paths.contains(
+            brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_source_scope_path(file)
+                .as_str(),
+        );
         let slots = if self.files.is_empty() { 6 } else { 2 };
         reserve_query_bytes(
             seed_cache,
@@ -1047,11 +1050,24 @@ mod tests {
         assert!(lookup.contains(&file, &mut cache).unwrap());
         assert!(lookup.contains(&file, &mut cache).unwrap());
         assert!(!lookup.contains(&other, &mut cache).unwrap());
+        #[cfg(unix)]
+        assert!(!lookup.contains(&backslash, &mut cache).unwrap());
+        #[cfg(not(unix))]
         assert!(lookup.contains(&backslash, &mut cache).unwrap());
         assert!(lookup.files.len() >= 2);
         assert!(budget.local_live_bytes() > 0);
         drop(lookup);
         assert_eq!(budget.local_live_bytes(), 0);
+        #[cfg(unix)]
+        {
+            let non_exact_paths = vec![r"src\refused.py".to_string()];
+            let mut non_exact =
+                RefusedSources::new(&non_exact_paths, budget.clone(), &mut cache).unwrap();
+            assert!(non_exact.contains(&backslash, &mut cache).unwrap());
+            assert!(!non_exact.contains(&file, &mut cache).unwrap());
+            drop(non_exact);
+            assert_eq!(budget.local_live_bytes(), 0);
+        }
     }
 
     #[test]

@@ -1624,7 +1624,8 @@ pub const DECODED_MANIFEST_MEMO_BYTES: usize = 32 * 1024 * 1024;
 // 22: defer cross-type enclosing binder checks until the complete pack.
 // 23: static Java members cannot capture the owner type parameters.
 // 24: validate rest-formal claims by formal variadic_kind when formals are declared (#22119).
-pub const SHARD_VALIDATION_VERSION: u32 = 24;
+// 25: validate summary formals against same-pack declarations (#22294).
+pub const SHARD_VALIDATION_VERSION: u32 = 25;
 
 #[doc(hidden)]
 pub fn decode_limits_digest(limits: &DecodeLimits) -> String {
@@ -2533,6 +2534,23 @@ pub fn validate_decoded_pack_invariants(
         })
         .map(AsRef::as_ref)
         .collect::<Vec<_>>();
+    let decoded = shards
+        .iter()
+        .map(|shard| &shard.decoded)
+        .collect::<Vec<_>>();
+    let formal_diagnostics =
+        crate::analyzer::semantic_model::validate::validate_compiled_summary_formals(
+            &manifest.language,
+            manifest.schema_version,
+            &decoded,
+        );
+    if !formal_diagnostics.is_empty() {
+        return Err(CatalogError::artifact(
+            crate::analyzer::semantic_model::artifact::ArtifactError::SemanticValidation(
+                formal_diagnostics,
+            ),
+        ));
+    }
     let scope_diagnostics =
         crate::analyzer::semantic_model::validate::validate_enclosing_scopes(&types);
     if !scope_diagnostics.is_empty() {

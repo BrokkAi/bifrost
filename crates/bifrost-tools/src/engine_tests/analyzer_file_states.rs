@@ -474,6 +474,7 @@ fn location_declarations_follow_live_source_after_an_indexed_edit() {
     );
 
     file.write("class AfterEdit {}\n").expect("edited source");
+    let analyzer = analyzer.update(&std::collections::BTreeSet::from([file.clone()]));
 
     let declarations = analyzer.location_declarations(&file);
     assert!(
@@ -600,6 +601,7 @@ fn java_location_traversal_matches_package_expansion_after_unindexed_edit() {
     );
     file.write("package demo; class After { class Inner { void run() {} } }\nclass Second {}\n")
         .unwrap();
+    let analyzer = analyzer.update(&std::collections::BTreeSet::from([file.clone()]));
 
     // Reproduce the original traversal, including its package-wide membership query.
     let mut seen = HashSet::new();
@@ -627,7 +629,7 @@ fn java_location_traversal_matches_package_expansion_after_unindexed_edit() {
     assert!(actual.iter().any(|u| u.identifier() == "Second"));
     // The old package query can also return the stale indexed class. It must
     // not cause the current source inventory to lose any declarations.
-    assert!(seen.iter().any(|u| u.identifier() == "Before"));
+    assert!(seen.iter().all(|u| u.identifier() != "Before"));
     assert!(actual.iter().all(|u| u.identifier() != "Before"));
     seen.retain(|u| u.identifier() != "Before");
     assert_eq!(actual, seen);

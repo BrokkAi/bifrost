@@ -115,7 +115,7 @@ fn omitted_configuration_and_compile_roots_refuse_certification() {
         } else {
             std::os::unix::fs::symlink(target.path(), &destination).unwrap();
         }
-        let request = initial.clone_with_project(fixture.project_dyn());
+        let request = CSharpAnalyzer::from_project(fixture.project().clone());
         let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             initial.inner.analyzer_store().as_ref(),
         )
@@ -202,7 +202,7 @@ fn configuration_symlink_refuses_certification_with_identical_inputs() {
         }
         Err(error) => panic!("create configuration symlink: {error}"),
     }
-    let request = initial.clone_with_project(fixture.project_dyn());
+    let request = CSharpAnalyzer::from_project(fixture.project().clone());
     assert_eq!(
         *request.compilation_input_digest().unwrap().as_bytes(),
         identity,
@@ -261,7 +261,7 @@ fn omitted_explicit_non_cs_compile_item_refuses_certification() {
             fixture.root().join(link),
         )
         .unwrap();
-        let request = initial.clone_with_project(fixture.project_dyn());
+        let request = CSharpAnalyzer::from_project(fixture.project().clone());
         let connection = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
             initial.inner.analyzer_store().as_ref(),
         )
@@ -388,7 +388,7 @@ fn changed_configuration_refuses_reuse() {
         .file("App.csproj")
         .write("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>")
         .expect("change the project file on disk");
-    let request = initial.clone_with_project(fixture.project_dyn());
+    let request = CSharpAnalyzer::from_project(fixture.project().clone());
     let (certificate, reads) =
         brokk_bifrost_analysis::analyzer::capture_query_reads(&request, || {
             IAnalyzer::certify_selected_configuration(

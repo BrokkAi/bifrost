@@ -17,6 +17,13 @@ use crate::analyzer::resolution::{
 };
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
 
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum GoForwardStop {
+    Cancelled(ResolutionCompletion),
+    Unavailable,
+}
+
 #[cfg(any(test, feature = "test-support"))]
 static GO_UNPROVIDED_MEMBER_PROBE: std::sync::Mutex<Option<Vec<(String, bool)>>> =
     std::sync::Mutex::new(None);
@@ -117,6 +124,8 @@ pub(super) struct GoProviderRegistrationKey {
     context_id: i64,
     mount: SelectedResolutionMountOrdinal,
     source_role: String,
+    world: Option<crate::analyzer::resolution::go_external_authority::GoBuildWorld>,
+    package_id: Option<i64>,
     scope: [u8; 32],
     stage_epoch: (u64, u64),
 }
@@ -137,6 +146,7 @@ struct GoPreparedDemandContext {
     blueprint: SelectedFactOperationBlueprint,
     demand: GoDemandContext,
     completion: ResolutionCompletion,
+    inventory: super::go_context::GoPackageInventoryState,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -179,6 +189,7 @@ struct GoDemandState<'a, 'store, 'input> {
     cancellation: &'a CancellationToken,
     demand: GoDemandContext,
     caller: SelectedResolutionMountOrdinal,
+    caller_role: String,
     remote_root_expansion: GoRemoteRootExpansion,
     package_mounts: HashMap<i64, Vec<SelectedResolutionMountOrdinal>>,
     package_inventories: HashSet<i64>,
@@ -292,7 +303,7 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
                 preparation.clone(),
                 std::sync::Arc::new(blueprint.clone()),
                 context,
-                package_inventory,
+                package_inventory.clone(),
             );
         }
         // Go attaches inventory completion only to roots whose binding uses
@@ -304,6 +315,7 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
                 blueprint,
                 demand,
                 completion,
+                inventory: package_inventory,
             },
             completion: ResolutionCompletion::Complete,
         })
@@ -321,10 +333,17 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
         }
         // An ignored row identifies a point caller's production package, but
         // does not authorize remote source admission or a root certificate.
-        let role = self
-            .operation
-            .go_source_role_for_mount(self.demand.context_id, mount, self.cancellation)?
-            .filter(|role| role != "ignored");
+        let role = match self.operation.go_source_role_for_mount_read(
+            self.demand.context_id,
+            mount,
+            self.cancellation,
+        ) {
+            Ok(role) => role.filter(|role| role != "ignored"),
+            Err(super::go_world::GoReadError::Cancelled) => {
+                return Err(StoreError::cancelled("Go source role read cancelled"));
+            }
+            Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+        };
         if let Some(role) = &role {
             self.source_roles.insert(
                 mount,
@@ -362,6 +381,37 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
             && authority == &key
         {
             return Ok(Some(*proven));
+        }
+        let world = self
+            .operation
+            .ready
+            .go_definition_contexts
+            .borrow()
+            .active_world
+            .clone();
+        if let Some(world) = world.filter(|world| {
+            matches!(
+                world.world,
+                crate::analyzer::resolution::go_external_authority::GoBuildWorld::Test { .. }
+            )
+        }) {
+            use crate::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+            let (declaring, _) = go_read_or!(
+                self.operation
+                    .ready
+                    .go_world_mount(&world, mount.get(), self.cancellation),
+                None
+            );
+            let GoDeclaringPackage::Selected(package_id) = declaring else {
+                return Ok(Some(false));
+            };
+            self.operation.ready.record_go_world_scope();
+            let proven = world.complete_package_members(package_id).is_some();
+            self.source_roles
+                .get_mut(&mount)
+                .expect("selected source-role entry remains live")
+                .preparation_proof = Some((key, proven));
+            return Ok(Some(proven));
         }
         let Some(selection) = self
             .operation
@@ -631,10 +681,17 @@ impl<'store, 'input> GoDemandState<'_, 'store, 'input> {
         mount: SelectedResolutionMountOrdinal,
         source_role: &str,
     ) -> Result<ContextRegistrationOutcome> {
+        let (world, package_id) = go_read_or!(
+            self.operation
+                .go_world_witness(self.demand.context_id, mount, self.cancellation),
+            ContextRegistrationOutcome::Cancelled
+        );
         let key = GoProviderRegistrationKey {
             context_id: self.demand.context_id,
             mount,
             source_role: source_role.to_owned(),
+            world,
+            package_id,
             scope: self.operation.ready.inventory.scope_identity(),
             stage_epoch: self.operation.ready.inventory.staged_read_epoch(),
         };
@@ -1284,19 +1341,19 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         _cancellation: &CancellationToken,
     ) -> Result<ContextRegistrationOutcome> {
         let source = self.source(frame)?;
-        let role = self.language.operation.go_source_role_for_mount(
-            self.language.demand.context_id,
-            source.mount,
-            self.language.cancellation,
-        )?;
         if self.language.cancellation.is_cancelled() {
             return Ok(ContextRegistrationOutcome::Cancelled);
         }
-        self.language.register_blueprint(
-            registration,
-            source.mount,
-            &role.expect("an admitted Go exporting source has a selected role"),
-        )
+        let role = if source.mount == self.language.caller {
+            self.language.caller_role.as_str()
+        } else {
+            source
+                .source_role
+                .as_deref()
+                .expect("certified remote Go publication carries its source role")
+        };
+        self.language
+            .register_blueprint(registration, source.mount, role)
     }
 
     fn publication(
@@ -1315,21 +1372,15 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
             .get(key)
             .expect("a promised ready Go preparation remains in GoRules");
         let prep_key = &demand.preparation;
-        let prepared = self
-            .language
-            .operation
-            .go_prepared_contexts
-            .get(prep_key)
-            .expect("a promised ready Go preparation remains in its request memo");
         let imports = crate::analyzer::resolution::selected_context::GoRemoteImportPublication {
             imports: std::sync::Arc::clone(registration.go_import_publication()),
-            completion: prepared.context.inventory_completion().clone(),
+            completion: demand.completion.clone(),
         };
         super::demand_closure::PublicationMaterial {
             registration,
             certificate: Some(GoPublicationCertificate {
                 operation: self.language.operation,
-                inventory: prepared.package_inventory,
+                inventory: demand.inventory.clone(),
                 go_import_publications: self.language.go_import_publications,
                 key: prep_key.clone(),
                 is_base_mount: self
@@ -1476,169 +1527,20 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         else {
             return Ok(Read::Cancelled(cancelled_completion()));
         };
-        // An incomplete import may still identify one modeled nominal owner.
-        // Preserve its open completion; only the owner identity joins the same
-        // native receiver walk used for a confirmed import.
         let mut endpoint_completion = None;
-        let mut selected_owner = None;
         let import_gap_only = matches!(&binding, ResolutionCompletion::Incomplete(reasons)
             if reasons.iter().all(|reason| matches!(reason,
                 ResolutionIncompleteReason::UnsupportedSemantic(id)
                     if self.language.operation.ready.context_identities.named_reason(*id)
                         .is_some_and(|(name, _)| name == super::GO_IMPORT_INCOMPLETE))));
-        if frame.halves.len() == 1
-            && recipe.namespace() == ResolutionNamespace::Type
-            && import_gap_only
-            && answer.binding().targets().len() == 1
-            // A source-backed import must keep its source owner, even when
-            // its import inventory is incomplete. GoTool provenance is only
-            // admitted by import authority for providers without source.
-            && (package_targets.is_empty()
-                || selected_demand
-                    .modeled_imports
-                    .get(&(source_mount, answer.binding().targets()[0]))
-                    .is_some_and(|provider| matches!(&provider.provenance,
-                        super::go_named::GoExternalPackageProvenance::GoTool { .. })))
-        {
-            let paths = answer
-                .projected_frontiers()
-                .iter()
-                .flat_map(|state| state.unindexed_external())
-                .filter(|frontier| frontier.member.is_none())
-                .map(|frontier| &frontier.provider_path)
-                .collect::<BTreeSet<_>>();
-            if let Some(path) = paths.iter().next().filter(|_| paths.len() == 1)
-                && let Some(authority) = self.language.operation.ready.model_authority()
-                && let Some(models) = authority.active_models()
-            {
-                use crate::analyzer::semantic_model::TypeRef;
-                use crate::analyzer::semantic_model::overlay::ModelTypeOwnerAnswer;
-                let nominal = TypeRef::Named {
-                    name: format!("{}.{}", path, recipe.spelling()),
-                    arguments: Vec::new(),
-                    nullable: false,
-                };
-                if self.language.cancellation.is_cancelled() || !self.language.session.scope_step()
-                {
-                    // Keep the import's keyed incompleteness with the stop.
-                    return Ok(Read::Cancelled(binding.combine(&cancelled_completion())));
-                }
-                let selection = models.model_provider_selection();
-                let selected = authority.model_type_owner(
-                    "go",
-                    &nominal,
-                    &selection,
-                    self.language.cancellation,
-                );
-                if self.language.cancellation.is_cancelled() {
-                    return Ok(Read::Cancelled(cancelled_completion()));
-                }
-                if let ModelTypeOwnerAnswer::Unique { owner, declaration } =
-                    selected.map_err(|error| {
-                        StoreError::new(format!("Go incomplete-import model owner: {error:?}"))
-                    })?
-                {
-                    assert!(declaration.kind.is_type_declaration());
-                    // An incomplete import keeps its gap and records no witness.
-                    selected_owner = Some((owner, declaration, false));
-                }
-            }
-        }
-        // Package provenance identifies its confirming authority, not its type
-        // provider. Models select their pack; GoTool uses all active Go packs.
-        // Only a unique Type terminal establishes nominal identity.
-        if recipe.namespace() == ResolutionNamespace::Type
-            && answer.binding().completion() == &ResolutionCompletion::Complete
-            && let [binder] = answer.binding().targets()
-            && let Some(provider) = selected_demand
-                .modeled_imports
-                .get(&(source_mount, *binder))
-            // GoTool package rows retain durable package IDs even without
-            // indexed source. The import authority admits this tag only when
-            // the selected provider has no source declarations.
-            && (package_targets.is_empty() || matches!(&provider.provenance,
-                super::go_named::GoExternalPackageProvenance::GoTool { .. }))
-            && let Some(models) = self
-                .language
-                .operation
-                .ready
-                .model_authority()
-                .and_then(|authority| authority.active_models())
-            && let Some(authority) = self.language.operation.ready.model_authority()
-        {
-            use crate::analyzer::semantic_model::TypeRef;
-            use crate::analyzer::semantic_model::overlay::{
-                ModelProvider, ModelProviderSelection, ModelTypeOwnerAnswer,
-            };
-
-            let providers = models
-                .shards()
-                .iter()
-                .filter(|shard| {
-                    crate::analyzer::LanguageDialect::Standard(Language::Go)
-                        .accepts_semantic_pack_language(&shard.manifest.language)
-                })
-                .filter(|shard| match &provider.provenance {
-                    super::go_named::GoExternalPackageProvenance::SemanticModel {
-                        pack_id,
-                        pack_digest,
-                        ..
-                    } => {
-                        shard.manifest.pack_id == *pack_id
-                            && shard.manifest.semantic_sha256 == *pack_digest
-                    }
-                    super::go_named::GoExternalPackageProvenance::GoTool { .. } => true,
-                })
-                .map(|shard| ModelProvider {
-                    pack_id: shard.manifest.pack_id.clone(),
-                    pack_version: shard.manifest.version.clone(),
-                    pack_digest: shard.manifest.semantic_sha256.clone(),
-                })
-                .collect::<BTreeSet<_>>();
-            if !providers.is_empty()
-                && (matches!(
-                    &provider.provenance,
-                    super::go_named::GoExternalPackageProvenance::GoTool { .. }
-                ) || providers.len() == 1)
-            {
-                let selection = ModelProviderSelection::new(providers);
-                let nominal = TypeRef::Named {
-                    name: format!("{}.{}", provider.import_path, recipe.spelling()),
-                    arguments: Vec::new(),
-                    nullable: false,
-                };
-                if self.language.cancellation.is_cancelled() || !self.language.session.scope_step()
-                {
-                    return Ok(Read::Cancelled(cancelled_completion()));
-                }
-                let selected = authority.model_type_owner(
-                    "go",
-                    &nominal,
-                    &selection,
-                    self.language.cancellation,
-                );
-                if self.language.cancellation.is_cancelled() {
-                    return Ok(Read::Cancelled(cancelled_completion()));
-                }
-                let selected = selected
-                    .map_err(|error| StoreError::new(format!("Go model type owner: {error:?}")))?;
-                if let ModelTypeOwnerAnswer::Unique { owner, declaration } = selected {
-                    assert!(declaration.kind.is_type_declaration());
-                    // A Complete single-binder import may record a witness.
-                    selected_owner = Some((owner, declaration, true));
-                }
-            }
-        }
-        // Witnesses wait for the provider's final completion: later export
-        // reads may stop, and the combined context completion may be open.
-        let mut pending_witnesses = Vec::new();
-        let mut pending_receipts = Vec::new();
-        let owner_selected = selected_owner.is_some();
         // A source-less qualifier names an imported package that no indexed
         // source declares: a GoTool-admitted import, or an import with no
         // source package whose binders external authority admits or whose
         // only gap is the unconfirmed import itself. A qualifier that names no
-        // import, or a local declaration that shadows one, is not one.
+        // import, or a local declaration that shadows one, is not one. GoTool
+        // package rows retain durable package IDs even without indexed source;
+        // the import authority admits that tag only when the selected provider
+        // has no source declarations.
         let targets = answer.binding().targets();
         let modeled = |binder: &SemanticId| {
             selected_demand
@@ -1655,10 +1557,83 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
                 })
             }) || (package_targets.is_empty()
                 && (import_gap_only || targets.iter().all(|binder| modeled(binder).is_some()))));
-        let mut projection_evidence = ResolutionCompletion::Complete;
-        let type_projection = if recipe.namespace() == ResolutionNamespace::Type
-            && (owner_selected || source_less)
+        // Only the active packs can declare a source-less package's member. They
+        // are asked when the binding is complete or lacks only the import's
+        // confirmation; any other binding gap keeps the answer open on its own.
+        let pack_member =
+            source_less && (binding == ResolutionCompletion::Complete || import_gap_only);
+        let mut supplied = false;
+        // Without selected models no pack can declare the name.
+        let mut undeclared = self.language.operation.ready.model_authority().is_none();
+        let mut selected_owner = None;
+        // The import names the package. Which authority confirmed it does not
+        // limit which active packs may declare the member.
+        let package = if pack_member && let [binder] = targets {
+            if import_gap_only {
+                // An incomplete import may still identify one modeled package.
+                let paths = answer
+                    .projected_frontiers()
+                    .iter()
+                    .flat_map(|state| state.unindexed_external())
+                    .filter(|frontier| frontier.member.is_none())
+                    .map(|frontier| &frontier.provider_path)
+                    .collect::<BTreeSet<_>>();
+                paths
+                    .first()
+                    .filter(|_| paths.len() == 1 && frame.halves.len() == 1)
+                    .map(|path| path.to_string())
+            } else {
+                let provider =
+                    modeled(binder).expect("a complete source-less import has a modeled provider");
+                Some(provider.import_path.to_string())
+            }
+        } else {
+            None
+        };
+        if let Some(path) = &package
+            && let Some(authority) = self.language.operation.ready.model_authority()
+            && let Some(models) = authority.active_models()
         {
+            // A stop keeps the import's keyed incompleteness.
+            let stopped = || Read::Cancelled(binding.combine(&cancelled_completion()));
+            if self.language.cancellation.is_cancelled() || !self.language.session.scope_step() {
+                return Ok(stopped());
+            }
+            let Some(declaration) = self
+                .language
+                .operation
+                .ready
+                .typed_source()
+                .read_go_package_declaration(
+                    path,
+                    recipe.spelling(),
+                    &models.model_provider_selection(),
+                    self.language.cancellation,
+                )?
+            else {
+                return Ok(stopped());
+            };
+            use super::super::resolution_typed::GoPackageDeclaration;
+            supplied = matches!(
+                declaration,
+                GoPackageDeclaration::Type(_) | GoPackageDeclaration::Function(..)
+            );
+            undeclared = matches!(declaration, GoPackageDeclaration::Undeclared);
+            // Only a unique Type terminal establishes nominal identity, and
+            // only a complete import may record a witness.
+            if recipe.namespace() == ResolutionNamespace::Type
+                && let GoPackageDeclaration::Type(owner) = declaration
+            {
+                selected_owner = Some(owner);
+            }
+        }
+        // Witnesses wait for the provider's final completion: later export
+        // reads may stop, and the combined context completion may be open.
+        let mut pending_witnesses = Vec::new();
+        let mut pending_receipts = Vec::new();
+        let undeclared_type =
+            package.filter(|_| recipe.namespace() == ResolutionNamespace::Type && undeclared);
+        let type_projection = if selected_owner.is_some() || undeclared_type.is_some() {
             use crate::analyzer::resolution::{TypedFactPageVisitor, TypedFactRequest};
             use brokk_bifrost_core::analyzer::resolution_facts::BindingProjectionKind;
             let lexical = self.language.operation.ready.lexical_source();
@@ -1704,16 +1679,17 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
             // The visitor never stops early, so only cancellation ends the read
             // before it is exhausted.
             assert!(read.is_exhausted(), "{read:?}");
-            projection_evidence = read.evidence().clone();
             Some((
                 reference,
                 slots,
-                projection_evidence == ResolutionCompletion::Complete,
+                read.evidence() == &ResolutionCompletion::Complete,
             ))
         } else {
             None
         };
-        if let Some((owner, declaration, witnessable)) = selected_owner
+        let witnessable = !import_gap_only;
+        if let Some((owner, declaration)) =
+            selected_owner.map(|selected| (selected.member, selected.declaration))
             && let [binder] = answer.binding().targets()
             && let Some((reference, slots, true)) = &type_projection
             && !slots.is_empty()
@@ -1835,20 +1811,10 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
             }
         }
         // A package without source declarations has no export rows, so an
-        // empty export set proves nothing; with no selected owner, no active
-        // declaration provider supplies a unique owner for the member (none
-        // declares it, or the candidates are ambiguous), and the answer stays
-        // open. Only written types take this path; value members are #10184.
-        // An owner lookup runs only for a complete or import-incomplete
-        // binding; any other binding gap keeps the answer open on its own.
-        let unprovided_candidate = source_less
-            && exports.is_empty()
-            && !owner_selected
-            && (binding == ResolutionCompletion::Complete || import_gap_only);
-        let unprovided_reason = (unprovided_candidate
-            && type_projection
-                .as_ref()
-                .is_some_and(|(_, slots, complete)| *complete && !slots.is_empty()))
+        // empty export set proves nothing. Unless one active declaration
+        // provider supplies the member, whatever its kind, the answer stays
+        // open.
+        let unprovided_reason = (pack_member && exports.is_empty() && !supplied)
         .then(|| {
             self.language
                 .operation
@@ -1857,9 +1823,38 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
                 .named_unaudited_semantic(
                     CanonicalHasher::new(b"go-external-member-unprovided:v1").finish(),
                     brokk_bifrost_store_api::resolution::FrozenLabel::GoExternalMemberUnprovided,
-                    "no active declaration provider supplies a unique owner for this Go type",
+                    "no active declaration provider supplies a unique nominal type or function for this Go package member",
                 )
         });
+        // The written type still has a name. This identity says who owns a
+        // receiver of the type, not that the type exists or what it declares, so
+        // it leaves the answer open and records no witness. Packs that disagree
+        // about the name, or could not be read, name no owner.
+        if unprovided_reason.is_some()
+            && let Some(path) = undeclared_type
+            && let [binder] = answer.binding().targets()
+            && let Some((reference, slots, true)) = &type_projection
+        {
+            use crate::analyzer::resolution::{ExternalOwnerIdentity, ExternalOwnerLanguage};
+            let identities = &self.language.operation.ready.context_identities;
+            let external = identities.external_owner_semantic_for_language(
+                ExternalOwnerLanguage::Go,
+                &ExternalOwnerIdentity {
+                    provider_id: Arc::from(ExternalOwnerIdentity::UNINDEXED_IMPORT_PROVIDER),
+                    owner_fqn: Arc::from(format!("{path}.{}", recipe.spelling())),
+                },
+                &self.language.operation.ready.shared_names(),
+            );
+            for slot in slots {
+                identities.record_jvm_external_provider_type_identity(
+                    ExternalOwnerLanguage::Go,
+                    *reference,
+                    *slot,
+                    external,
+                    *binder,
+                );
+            }
+        }
         let completion = if let Some(reason) = unprovided_reason {
             binding.combine(&ResolutionCompletion::incomplete([
                 ResolutionIncompleteReason::UnsupportedSemantic(reason),
@@ -1869,16 +1864,6 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
         } else {
             binding.combine(&context_completion)
         };
-        // For an unprovided candidate, an incomplete projection read cannot
-        // decide whether the reference is a written type, so its gap stays
-        // with the answer and with the keyed evidence later reads of a
-        // retained base see.
-        let completion =
-            if !unprovided_candidate || projection_evidence == ResolutionCompletion::Complete {
-                completion
-            } else {
-                completion.combine(&projection_evidence)
-            };
         // Retain the actual import's obligation, or the inability to exclude
         // an import with an unknown local name. Proved non-imports keep the
         // base's existing discharge policy; provisional gaps do not key them.
@@ -2102,6 +2087,68 @@ impl<'request, 'store, 'input> super::demand_closure::DemandRules
 impl SelectedResolutionOperation<'_, '_> {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
+    pub fn go_resolve_reference_in_caller_for_test(
+        &self,
+        context_id: i64,
+        caller_path: &str,
+        start: usize,
+        end: usize,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<SemanticId>>> {
+        let Some(reference) = self.go_point_reference_at(caller_path, start, end, cancellation)?
+        else {
+            return Ok(None);
+        };
+        let GoPreparedImportContextOutcome::Ready(prepared) =
+            self.go_file_import_context(context_id, caller_path, cancellation)?
+        else {
+            return Ok(None);
+        };
+        let SelectedResolutionContextValidationOutcome::Ready(context) = self.prepare_context(
+            prepared.context,
+            cancellation,
+            &SelectedResolutionContextMetrics,
+        )?
+        else {
+            return Ok(None);
+        };
+        let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) =
+            self.ready.collect_blueprint(context, cancellation)?
+        else {
+            return Ok(None);
+        };
+        let lexical = self.ready.lexical_source();
+        let typed = self.ready.typed_source();
+        let session = ResolutionSession::unbounded();
+        self.with_go_forward_operation(
+            GoForwardOperationContext {
+                blueprint: &blueprint,
+                demand: prepared.demand,
+                caller_path,
+                lexical: &lexical,
+                typed: &typed,
+                cancellation,
+                session: &session,
+            },
+            None,
+            |forward| {
+                Ok(Some(
+                    forward
+                        .resolve_reference_with_metrics(
+                            reference,
+                            &mut ResolutionBatchMetrics::default(),
+                        )?
+                        .binding()
+                        .targets()
+                        .to_vec(),
+                ))
+            },
+        )
+        .map(|flow| flow.continue_value().flatten())
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn go_prepare_provider_for_test(
         &self,
         context_id: i64,
@@ -2119,7 +2166,10 @@ impl SelectedResolutionOperation<'_, '_> {
             .mount_for_path("go", provider_path)?
             .expect("provider")
             .ordinal();
-        let Some(role) = self.go_source_role_for_mount(context_id, provider, cancellation)? else {
+        let Some(role) = go_read_or!(
+            self.go_source_role_for_mount_read(context_id, provider, cancellation),
+            None
+        ) else {
             return Ok(None);
         };
         let session = ResolutionSession::unbounded();
@@ -2136,12 +2186,15 @@ impl SelectedResolutionOperation<'_, '_> {
             cancellation,
             demand: GoDemandContext {
                 context_id,
+                world: None,
+                caller_package_id: None,
                 import_packages: HashMap::default(),
                 context_completions: HashMap::default(),
                 import_name_completions: HashMap::default(),
                 modeled_imports: HashMap::default(),
             },
             caller,
+            caller_role: "go".to_owned(),
             remote_root_expansion: GoRemoteRootExpansion::CallerContextOnly,
             package_mounts: HashMap::default(),
             package_inventories: HashSet::default(),
@@ -2180,7 +2233,8 @@ impl SelectedResolutionOperation<'_, '_> {
             .unwrap()
             .ordinal();
         let role = self
-            .go_source_role_for_mount(context_id, caller, &CancellationToken::new())?
+            .go_source_role_for_mount_read(context_id, caller, &CancellationToken::new())
+            .expect("live test source-role read")
             .unwrap();
         let preparation = self.go_file_preparation_key(context_id, caller, caller_path, &role);
         assert!(self.go_prepared_contexts.get(&preparation).is_none());
@@ -2201,12 +2255,15 @@ impl SelectedResolutionOperation<'_, '_> {
             cancellation: &cancellation,
             demand: GoDemandContext {
                 context_id,
+                world: None,
+                caller_package_id: None,
                 import_packages: HashMap::default(),
                 context_completions: HashMap::default(),
                 import_name_completions: HashMap::default(),
                 modeled_imports: HashMap::default(),
             },
             caller,
+            caller_role: "go".to_owned(),
             remote_root_expansion: GoRemoteRootExpansion::CallerContextOnly,
             package_mounts: HashMap::default(),
             package_inventories: HashSet::default(),
@@ -2239,9 +2296,58 @@ impl SelectedResolutionOperation<'_, '_> {
         maximum_batch_size: usize,
         stager: &mut dyn FnMut(&FactReferenceBatchAnswer) -> Result<()>,
     ) -> Result<FactResolutionBatchSummary> {
-        self.with_go_forward_operation(context, None, |operation| {
-            operation.stage_all_reference_batches(maximum_batch_size, stager)
-        })
+        let mut staged_batches = 0usize;
+        let mut staged_references = 0usize;
+        let mut staged_completion = ResolutionCompletion::Complete;
+        let mut completed_summary: Option<FactResolutionBatchSummary> = None;
+        match self.with_go_forward_operation(context, None, |operation| {
+            let staged =
+                operation.stage_all_reference_batches(maximum_batch_size, &mut |batch| {
+                    stager(batch)?;
+                    staged_references = staged_references
+                        .checked_add(batch.answers().len())
+                        .expect("staged reference count must fit usize");
+                    staged_batches = staged_batches
+                        .checked_add(1)
+                        .expect("staged batch count must fit usize");
+                    staged_completion = staged_completion.combine(batch.completion());
+                    Ok(())
+                })?;
+            completed_summary = Some(staged.clone());
+            Ok(staged)
+        })? {
+            std::ops::ControlFlow::Continue(summary) => Ok(summary),
+            std::ops::ControlFlow::Break(GoForwardStop::Cancelled(completion)) => {
+                if let Some(mut staged) = completed_summary {
+                    staged.include_completion(&completion);
+                    staged.reference_enumeration_completion =
+                        staged.reference_enumeration_completion.combine(&completion);
+                    return Ok(staged);
+                }
+                let mut summary = FactResolutionBatchSummary::empty();
+                summary.batch_count = staged_batches;
+                summary.reference_count = staged_references;
+                summary.completion = staged_completion.combine(&completion);
+                summary.reference_enumeration_completion = completion;
+                Ok(summary)
+            }
+            std::ops::ControlFlow::Break(GoForwardStop::Unavailable) => {
+                let reason = self.ready.context_identities.named_unaudited_semantic(
+                    CanonicalHasher::new(b"21396-go-forward-admission-unavailable").finish(),
+                    brokk_bifrost_store_api::resolution::FrozenLabel::GoFileBuildSelectionUnavailable,
+                    "Go forward admission unavailable",
+                );
+                let incomplete = ResolutionCompletion::incomplete([
+                    crate::analyzer::resolution::ResolutionIncompleteReason::UnsupportedSemantic(
+                        reason,
+                    ),
+                ]);
+                let mut summary = FactResolutionBatchSummary::empty();
+                summary.completion = incomplete.clone();
+                summary.reference_enumeration_completion = incomplete;
+                Ok(summary)
+            }
+        }
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2288,6 +2394,7 @@ impl SelectedResolutionOperation<'_, '_> {
             cancellation: &cancellation,
             demand,
             caller,
+            caller_role: "go".to_owned(),
             remote_root_expansion: GoRemoteRootExpansion::CallerContextOnly,
             package_mounts: HashMap::default(),
             package_inventories: HashSet::default(),
@@ -2345,7 +2452,7 @@ impl SelectedResolutionOperation<'_, '_> {
         context: GoForwardOperationContext<'_>,
         artifacts: Option<&mut crate::analyzer::resolution::ForwardCandidateArtifactCache>,
         run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<std::ops::ControlFlow<GoForwardStop, T>> {
         self.with_go_forward_operation_inner(
             context,
             artifacts,
@@ -2358,7 +2465,7 @@ impl SelectedResolutionOperation<'_, '_> {
         &self,
         context: GoForwardOperationContext<'_>,
         run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
-    ) -> Result<T> {
+    ) -> Result<std::ops::ControlFlow<GoForwardStop, T>> {
         self.with_go_forward_operation_inner(
             context,
             None,
@@ -2367,18 +2474,91 @@ impl SelectedResolutionOperation<'_, '_> {
         )
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn with_go_forward_operation_inner<T>(
         &self,
         context: GoForwardOperationContext<'_>,
         artifacts: Option<&mut crate::analyzer::resolution::ForwardCandidateArtifactCache>,
         remote_root_expansion: GoRemoteRootExpansion,
         run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
-    ) -> Result<T> {
-        let caller = self
+    ) -> Result<std::ops::ControlFlow<GoForwardStop, T>> {
+        let effective = self.go_effective_cancellation(context.cancellation);
+        if effective.is_cancelled() {
+            return Ok(std::ops::ControlFlow::Break(GoForwardStop::Cancelled(
+                crate::analyzer::resolution::cancelled_completion(),
+            )));
+        }
+        let GoForwardOperationContext {
+            blueprint,
+            demand,
+            caller_path,
+            lexical,
+            typed,
+            session,
+            ..
+        } = context;
+        let context = GoForwardOperationContext {
+            blueprint,
+            demand,
+            caller_path,
+            lexical,
+            typed,
+            session,
+            cancellation: &effective,
+        };
+        self.with_go_forward_operation_inner_effective(
+            context,
+            artifacts,
+            remote_root_expansion,
+            run,
+        )
+    }
+
+    pub(super) fn with_go_forward_operation_effective<T>(
+        &self,
+        context: GoForwardOperationContext<'_>,
+        run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
+    ) -> Result<std::ops::ControlFlow<GoForwardStop, T>> {
+        self.with_go_forward_operation_inner_effective(
+            context,
+            None,
+            GoRemoteRootExpansion::FollowDemandedMounts,
+            run,
+        )
+    }
+
+    pub(super) fn with_go_reverse_confirmation_operation_effective<T>(
+        &self,
+        context: GoForwardOperationContext<'_>,
+        run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
+    ) -> Result<std::ops::ControlFlow<GoForwardStop, T>> {
+        self.with_go_forward_operation_inner_effective(
+            context,
+            None,
+            GoRemoteRootExpansion::CallerContextOnly,
+            run,
+        )
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn with_go_forward_operation_inner_effective<T>(
+        &self,
+        mut context: GoForwardOperationContext<'_>,
+        artifacts: Option<&mut crate::analyzer::resolution::ForwardCandidateArtifactCache>,
+        remote_root_expansion: GoRemoteRootExpansion,
+        run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
+    ) -> Result<std::ops::ControlFlow<GoForwardStop, T>> {
+        let effective = context.cancellation;
+        if effective.is_cancelled() {
+            return Ok(std::ops::ControlFlow::Break(GoForwardStop::Cancelled(
+                crate::analyzer::resolution::cancelled_completion(),
+            )));
+        }
+        let Some(caller) = self
             .mount_table()
             .mount_for_path("go", context.caller_path)?
-            .expect("located Go reference has a selected caller mount");
+        else {
+            return Ok(std::ops::ControlFlow::Break(GoForwardStop::Unavailable));
+        };
         assert_eq!(caller.semantic_language(), Language::Go);
         let paths = self.ready.lexical_source();
         let base = super::concrete_fact_blueprint(context.blueprint)?.path_fragment_source(
@@ -2405,6 +2585,9 @@ impl SelectedResolutionOperation<'_, '_> {
             .copied()
             .collect::<HashSet<_>>();
         let lookup = |definition: SemanticId| {
+            if context.cancellation.is_cancelled() {
+                return Err(StoreError::cancelled("Go forward lookup cancelled"));
+            }
             let Some(ordinal) = definition.ordinal() else {
                 return Ok(None);
             };
@@ -2427,12 +2610,19 @@ impl SelectedResolutionOperation<'_, '_> {
                     None => {
                         let derived: Option<super::go_named::GoPreparedContextKey> =
                             (|| -> Result<Option<super::go_named::GoPreparedContextKey>> {
-                                let Some(role) = self.go_source_role_for_mount(
+                                let Some(role) = (match self.go_source_role_for_mount_read(
                                     context_id,
                                     mount,
                                     context.cancellation,
-                                )?
-                                else {
+                                ) {
+                                    Ok(role) => role,
+                                    Err(super::go_world::GoReadError::Cancelled) => {
+                                        return Err(StoreError::cancelled("Go lookup cancelled"));
+                                    }
+                                    Err(super::go_world::GoReadError::Store(error)) => {
+                                        return Err(error);
+                                    }
+                                }) else {
                                     return Ok(None);
                                 };
                                 let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
@@ -2443,6 +2633,9 @@ impl SelectedResolutionOperation<'_, '_> {
                                     &role,
                                 )))
                             })()?;
+                        if context.cancellation.is_cancelled() {
+                            return Err(StoreError::cancelled("Go forward lookup cancelled"));
+                        }
                         go_import_lookup_keys
                             .borrow_mut()
                             .insert(definition, (derivation.0, derivation.1, derived.clone()));
@@ -2455,50 +2648,89 @@ impl SelectedResolutionOperation<'_, '_> {
             };
             Ok(go_import_publications.borrow().get(&key).cloned().flatten())
         };
-        let source = ClosedForwardSource::new(
-            &base,
-            &paths,
-            &arena,
-            context.session,
-            crate::analyzer::resolution::CALLER_ENVIRONMENT,
-        )
-        .with_go_import_lookup(&lookup)
-        .with_package_inventory_rows(
-            &self.ready.go_package_inventory_complete,
-            &self.ready.go_package_inventory_fragments,
-        );
         let caller_record = self
             .ready
             .inventory
             .mount_record_by_ordinal(caller.ordinal())?;
-        let caller_version = super::go_context::go_placement_file_version(
+        let Some(caller_version) = super::go_context::go_placement_file_version(
             self.ready.inventory.connection(),
             &caller_record,
         )?
-        .expect("a prepared Go caller has a selected placement");
-        let caller_role = self.go_source_role_for_mount(
-            context.demand.context_id,
-            caller.ordinal(),
-            context.cancellation,
-        )?;
-        let caller_package = if let Some(role) = caller_role {
-            let selected_role = match role.as_str() {
-                "go" => Some("go"),
-                "test" => Some("test"),
-                "xtest" => Some("xtest"),
-                "ignored" => None,
-                _ => unreachable!("a prepared caller has a selected Go source role: {role}"),
-            };
-            Some((
-                self.go_selected_package_id(context.demand.context_id, caller_version, &role)?
-                    .expect("a prepared Go caller has one selected package variant"),
-                selected_role,
+        else {
+            return Ok(std::ops::ControlFlow::Break(GoForwardStop::Unavailable));
+        };
+        let existing_world = self
+            .ready
+            .go_definition_contexts
+            .borrow()
+            .active_world
+            .clone();
+        let caller_role = go_read_or!(
+            self.go_source_role_for_mount_read(
+                context.demand.context_id,
+                caller.ordinal(),
+                context.cancellation,
+            ),
+            std::ops::ControlFlow::Break(GoForwardStop::Cancelled(
+                crate::analyzer::resolution::cancelled_completion()
             ))
+        );
+        let admission = if let Some(role) = caller_role.as_deref() {
+            self.go_caller_admission(
+                context.demand.context_id,
+                caller.ordinal(),
+                caller_version,
+                role,
+                context.cancellation,
+            )?
         } else {
-            assert!(
-                context.cancellation.is_cancelled(),
-                "a prepared Go caller has a selected source role"
-            );
+            super::go_named::GoCallerAdmission::Unavailable
+        };
+        let static_role = match caller_role.as_deref() {
+            Some("go") => Some("go"),
+            Some("cgo") => Some("cgo"),
+            Some("test") => Some("test"),
+            Some("xtest") => Some("xtest"),
+            _ => None,
+        };
+        let (caller_package, selected_world, partial) = match admission {
+            super::go_named::GoCallerAdmission::Placed {
+                package_id,
+                selection,
+                ..
+            } => (Some((package_id, static_role)), Some(selection), false),
+            super::go_named::GoCallerAdmission::PartialInventoryTest { package_id }
+            | super::go_named::GoCallerAdmission::IgnoredCaller { package_id } => {
+                (Some((package_id, static_role)), None, true)
+            }
+            super::go_named::GoCallerAdmission::Unavailable => {
+                return Ok(std::ops::ControlFlow::Break(GoForwardStop::Unavailable));
+            }
+            super::go_named::GoCallerAdmission::Cancelled => {
+                return Ok(std::ops::ControlFlow::Break(GoForwardStop::Cancelled(
+                    crate::analyzer::resolution::cancelled_completion(),
+                )));
+            }
+        };
+        if effective.is_cancelled() {
+            return Ok(std::ops::ControlFlow::Break(GoForwardStop::Cancelled(
+                crate::analyzer::resolution::cancelled_completion(),
+            )));
+        }
+        context.demand.world = selected_world.as_ref().map(|world| world.world);
+        context.demand.caller_package_id = selected_world
+            .as_ref()
+            .and(caller_package.map(|(package, _)| package));
+        let _partial_guard = partial.then(|| {
+            self.enter_go_partial_inventory_scope(
+                context.demand.context_id,
+                caller_package.expect("partial caller has package").0,
+                caller.ordinal(),
+            )
+        });
+        let _world_guard = if existing_world.is_none() {
+            selected_world.map(|world| self.enter_go_world(world))
+        } else {
             None
         };
         struct ActivePackageGuard<'a> {
@@ -2516,6 +2748,18 @@ impl SelectedResolutionOperation<'_, '_> {
                 caller_package.map(|(package, role)| (context.demand.context_id, package, role)),
             ),
         };
+        let source = ClosedForwardSource::new(
+            &base,
+            &paths,
+            &arena,
+            context.session,
+            crate::analyzer::resolution::CALLER_ENVIRONMENT,
+        )
+        .with_go_import_lookup(&lookup)
+        .with_package_inventory_rows(
+            &self.ready.go_package_inventory_complete,
+            &self.ready.go_package_inventory_fragments,
+        );
         let base_context_mounts = context.demand.context_completions.keys().copied().collect();
         let mut language = GoDemandState {
             operation: self,
@@ -2529,6 +2773,7 @@ impl SelectedResolutionOperation<'_, '_> {
             cancellation: context.cancellation,
             demand: context.demand,
             caller: caller.ordinal(),
+            caller_role: caller_role.expect("admitted Go caller has a role"),
             remote_root_expansion,
             package_mounts: HashMap::default(),
             package_inventories: HashSet::default(),
@@ -2537,26 +2782,58 @@ impl SelectedResolutionOperation<'_, '_> {
             base_context_mounts,
             receipts: GoReceiptStore::default(),
         };
-        self.with_shared_forward_operation(
-            GoRules {
-                language: &mut language,
-                contexts: Vec::new(),
-                preparation: None,
-                prepared: HashMap::default(),
-            },
-            &arena,
-            &paths,
-            &source,
-            super::concrete_fact_blueprint(context.blueprint)?,
-            context.lexical,
-            context.typed,
-            &crate::analyzer::resolution::fact_resolution::NOOP_LEXICAL_ANSWER_FINALIZER,
-            None,
-            context.cancellation,
-            context.session,
-            artifacts,
-            run,
-        )
+        // The caller-file artifact cache has no build-world key. Keep its
+        // existing production reuse, but never admit test or unknown worlds.
+        let artifacts = if matches!(
+            language.demand.world,
+            Some(crate::analyzer::resolution::go_external_authority::GoBuildWorld::Production)
+        ) {
+            artifacts
+        } else {
+            None
+        };
+        let blueprint = super::concrete_fact_blueprint(context.blueprint)?;
+        let mut result = None;
+        let stopped = context
+            .session
+            .with_call_cancellation(effective, || {
+                result = Some(self.with_shared_forward_operation(
+                    GoRules {
+                        language: &mut language,
+                        contexts: Vec::new(),
+                        preparation: None,
+                        prepared: HashMap::default(),
+                    },
+                    &arena,
+                    &paths,
+                    &source,
+                    blueprint,
+                    context.lexical,
+                    context.typed,
+                    &crate::analyzer::resolution::fact_resolution::NOOP_LEXICAL_ANSWER_FINALIZER,
+                    None,
+                    context.cancellation,
+                    context.session,
+                    artifacts,
+                    run,
+                ));
+            })
+            .is_err();
+        let value = match result.expect("forward callback was executed") {
+            Ok(value) => value,
+            Err(error) if error.is_cancelled() => {
+                return Ok(std::ops::ControlFlow::Break(GoForwardStop::Cancelled(
+                    crate::analyzer::resolution::cancelled_completion(),
+                )));
+            }
+            Err(error) => return Err(error),
+        };
+        if stopped || effective.is_cancelled() {
+            return Ok(std::ops::ControlFlow::Break(GoForwardStop::Cancelled(
+                crate::analyzer::resolution::cancelled_completion(),
+            )));
+        }
+        Ok(std::ops::ControlFlow::Continue(value))
     }
 }
 

@@ -251,6 +251,8 @@ struct TypeFlowRootProduct {
     work: CodeQueryTypeFlowWork,
     solver_work: SolverWork,
     semantic_work: SemanticWork,
+    construction_receipt:
+        Arc<brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceipt>,
     reads: Vec<ReadKey>,
     channels: ReadChannels,
 }
@@ -337,6 +339,7 @@ impl TypeFlowRootProduct {
             work,
             solver_work,
             semantic_work,
+            construction_receipt: brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceiptBuilder::default().finish(),
             reads: Vec::new(),
             channels: ReadChannels::default(),
         }
@@ -685,7 +688,7 @@ impl TypeFlowRootProduct {
         // keys on replay without a semantic-lane charge, so admit only the output.
         let (bytes, entries) = self.output_census().totals();
         SemanticWork {
-            owned_text_bytes: bytes,
+            owned_text_bytes: bytes.saturating_add(self.construction_receipt.heap_bytes()),
             nested_entries: entries,
             ..Default::default()
         }
@@ -697,6 +700,7 @@ impl brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedBytes for Ty
         self.output_census()
             .total()
             .saturating_add(self.provenance_census().total())
+            .saturating_add(self.construction_receipt.heap_bytes())
     }
 }
 
@@ -734,6 +738,8 @@ type QueryFieldSlotInputs = (
 struct QueryFieldSlots {
     index: Arc<FieldSlotIndex>,
     channels: ReadChannels,
+    construction_receipt:
+        Arc<brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceipt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1547,7 +1553,7 @@ impl TypeFlowQueryState {
                 return None;
             }
             Some(CachedTypeFlowAnalysis::Owned(result)) => {
-                return self.replay_owned_root(workspace, procedure, result);
+                return self.replay_owned_root(workspace, procedure, result, semantic_budget);
             }
             Some(result) => {
                 if matches!(result, CachedTypeFlowAnalysis::FindingFreeRows(_)) {
@@ -1712,7 +1718,7 @@ impl TypeFlowQueryState {
         };
         match self.cache.get(&cache_key).cloned() {
             Some(CachedTypeFlowAnalysis::Owned(result)) => {
-                return self.replay_owned_root(workspace, procedure, result);
+                return self.replay_owned_root(workspace, procedure, result, semantic_budget);
             }
             Some(CachedTypeFlowAnalysis::Failed(refusal)) => {
                 self.replay_root_refusal(workspace, procedure, &refusal);
@@ -1831,6 +1837,7 @@ impl TypeFlowQueryState {
             };
             let query_field_slots = match self.field_slots.get(&field_slot_key).cloned() {
                 Some(Ok(index)) => {
+                    semantic_budget.record_construction_receipt(&index.construction_receipt);
                     crate::analyzer::replay_query_read_receipt(
                         workspace.analyzer(),
                         std::iter::empty(),
@@ -1856,6 +1863,7 @@ impl TypeFlowQueryState {
                         .as_ref()
                         .expect("partition selected before field slots")
                         .field_slot_indexes();
+                    let construction_snapshot = field_slot_budget.replay_snapshot();
                     let (acquired, receipt) =
                         brokk_bifrost_analysis::analyzer::capture_subsumed_query_read_receipt(
                             workspace.analyzer(),
@@ -1877,6 +1885,8 @@ impl TypeFlowQueryState {
                     // The prepass has finished using its procedure handles. Keep
                     // cumulative work and peaks, but release its admissions before
                     // folding the independently bounded child into the query.
+                    let construction_receipt =
+                        field_slot_budget.construction_receipt_since(&construction_snapshot);
                     field_slot_budget.release_resident();
                     semantic_budget.absorb_root_work(field_slot_budget);
                     match acquired {
@@ -1927,6 +1937,7 @@ impl TypeFlowQueryState {
                             let cached = QueryFieldSlots {
                                 index,
                                 channels: receipt.channels,
+                                construction_receipt,
                             };
                             self.field_slots.insert(field_slot_key, Ok(cached.clone()));
                             cached
@@ -2018,6 +2029,7 @@ impl TypeFlowQueryState {
         // Each root gets a fresh ledger, independent of the parent's live census.
         let mut child_budget =
             SemanticBudget::new_child(self.allotment.semantic(), &semantic_budget.scope_snapshot());
+        let construction_snapshot = child_budget.replay_snapshot();
         #[cfg(test)]
         let solve_store_failures = self.solve_store_failures.clone();
         let (product, reads) = capture_query_reads(workspace.analyzer(), || {
@@ -2111,6 +2123,7 @@ impl TypeFlowQueryState {
                     // The root Result owns store-failure refusal. This pure
                     // projection performs no store read after that boundary.
                     if !persistent_store_failed
+                    && !child_budget.is_construction_receipt_unproven_since(&construction_snapshot)
                     && result.persistence_status() == TypeFlowRootPersistenceStatus::Eligible
                     && result.findings.is_empty()
                     // Constructor-origin evidence is request-local:
@@ -2151,13 +2164,15 @@ impl TypeFlowQueryState {
                             return None;
                         }
                     }
-                    let product = TypeFlowRootProduct::new(
+                    let mut product = TypeFlowRootProduct::new(
                         workspace,
                         procedure,
                         result,
                         projected_rows,
                         child_budget.used(),
                     );
+                    product.construction_receipt =
+                        child_budget.construction_receipt_since(&construction_snapshot);
                     debug_assert_eq!(product.work.solves, 1);
                     debug_assert!(
                         product.persistence_status != TypeFlowRootPersistenceStatus::Eligible
@@ -2169,6 +2184,8 @@ impl TypeFlowQueryState {
                 }
                 Err(error) => {
                     let semantic_work = child_budget.used();
+                    let construction_receipt =
+                        child_budget.construction_receipt_since(&construction_snapshot);
                     child_budget.release_resident();
                     semantic_budget.absorb_root_work(child_budget);
                     let code = match &error {
@@ -2211,6 +2228,7 @@ impl TypeFlowQueryState {
                         },
                         solver_work: solver_budget.used(),
                         semantic_work,
+                        construction_receipt,
                         reads: Vec::new(),
                         channels: ReadChannels::default(),
                     };
@@ -2226,6 +2244,7 @@ impl TypeFlowQueryState {
         // permit unpublished so a live follower can retry as leader.
         if let Some(permit) = memo_permit
             && !cancellation.is_cancelled()
+            && !product.construction_receipt.unproven
             && !product.channels.reuse_refused
             && product
                 .failure
@@ -2268,6 +2287,7 @@ impl TypeFlowQueryState {
                 });
             }
             RootProductSource::Memo => {
+                budget.record_construction_receipt(&product.construction_receipt);
                 crate::analyzer::replay_query_read_receipt(
                     workspace.analyzer(),
                     product.reads.iter().cloned(),
@@ -2332,7 +2352,9 @@ impl TypeFlowQueryState {
         workspace: &WorkspaceAnalyzer,
         procedure: &SemanticProcedureValue,
         result: QueryRootProduct,
+        budget: &mut SemanticBudget,
     ) -> Option<CachedTypeFlowAnalysis> {
+        budget.record_construction_receipt(&result.product.construction_receipt);
         crate::analyzer::replay_query_read_receipt(
             workspace.analyzer(),
             result.product.reads.iter().cloned(),
@@ -5998,6 +6020,7 @@ mod tests {
                 work: Default::default(),
                 solver_work: Default::default(),
                 semantic_work: Default::default(),
+                construction_receipt: brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceiptBuilder::default().finish(),
                 reads: Vec::new(),
                 channels: Default::default(),
             });
@@ -6743,6 +6766,80 @@ mod tests {
                 )
             )
         };
+        // A cold physical origin must remain paid on a query-local root hit.
+        for capacity in [99, 100] {
+            let memory = brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::new(
+                capacity, None,
+            );
+            let outer = memory.begin_scope_peak();
+            let capture = memory.begin_scope_peak();
+            let scratch = memory.try_reserve(100);
+            if capacity == 99 {
+                assert!(scratch.is_err());
+                continue;
+            }
+            drop(scratch.unwrap());
+            let _held = memory.try_reserve(40).unwrap();
+            let receipt = capture.finalize_construction_receipt();
+            drop(capture);
+            let mut producer = TypeFlowQueryState::default();
+            let mut product = solve(&mut producer, &roots[0]);
+            drop(producer);
+            Arc::get_mut(&mut product).unwrap().construction_receipt = receipt;
+            let owned = super::QueryRootProduct {
+                product,
+                _owner: Arc::new(()),
+            };
+            let mut consumer = TypeFlowQueryState::default();
+            let mut budget = SemanticBudget::default().with_execution_memory(memory);
+            assert!(
+                consumer
+                    .replay_owned_root(&workspace, &roots[0], owned, &mut budget)
+                    .is_some()
+            );
+            assert_eq!(outer.additional_bytes(), 100);
+        }
+        // A cold field-slot acquisition and a query-local reuse share origins.
+        {
+            let memory =
+                brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+            let outer = memory.begin_scope_peak();
+            let mut budget = SemanticBudget::default().with_execution_memory(memory.clone());
+            let mut state = TypeFlowQueryState::default();
+            state.select_summary_partition(&workspace);
+            let active_pack = brokk_bifrost_flow_lib::engine::engine()
+                .active_semantic_model_pack_digest(&snapshot);
+            assert!(
+                state
+                    .query_field_slots(
+                        &workspace,
+                        &roots[0],
+                        &mut budget,
+                        &cancellation,
+                        snapshot.clone(),
+                        active_pack
+                    )
+                    .is_some()
+            );
+            assert_eq!(state.work.field_slot_builds, 1);
+            let cold_peak = outer.additional_bytes();
+            assert!(cold_peak >= 4);
+            let _held = memory.try_reserve(cold_peak / 4).unwrap();
+            assert!(
+                state
+                    .query_field_slots(
+                        &workspace,
+                        &roots[0],
+                        &mut budget,
+                        &cancellation,
+                        snapshot.clone(),
+                        active_pack
+                    )
+                    .is_some()
+            );
+            assert_eq!(state.work.field_slot_builds, 1);
+            assert_eq!(outer.additional_bytes(), cold_peak);
+        }
         // Install a verdict-only product into the real root memo, then verify
         // that the memo-hit path replays the complete evidence to its consumer.
         {
@@ -6759,11 +6856,29 @@ mod tests {
             let carried = ReuseVerdict::ExecutionDependent(ExecutionCause::RequestPinned);
             channels.explicit_verdict = cap;
             channels.verdict_causes = carried.cause_bit();
+            let mut receipt = brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceiptBuilder::default();
+            for (key_fingerprint, construction_peak) in [([1; 32], 100), ([2; 32], 90)] {
+                receipt.record(
+                    brokk_bifrost_core::execution_memory_budget::ArtifactReceiptEntry {
+                        key_fingerprint,
+                        construction_peak,
+                        live_offset_bytes: 0,
+                    },
+                );
+            }
+            receipt.record_self(
+                brokk_bifrost_core::execution_memory_budget::SelfPeakReceiptEntry {
+                    origin_id: 999,
+                    construction_peak: 30,
+                    live_offset_bytes: 0,
+                },
+            );
+            Arc::get_mut(&mut product).unwrap().construction_receipt = receipt.finish();
             let memo = TypeFlowRootMemo::default();
             let mut consumer = TypeFlowQueryState::default();
             consumer.set_root_memo(Some(memo.clone()));
             let key = super::TypeFlowRootMemoKey {
-                root: root_key,
+                root: root_key.clone(),
                 allotment: consumer.allotment,
                 workspace_content: *workspace
                     .analyzer()
@@ -6781,6 +6896,37 @@ mod tests {
                 panic!("new memo must grant a leader permit");
             };
             permit.publish_complete(product);
+            // Exercise both the shared memo and the query-owned root replay with
+            // a previously observed dependency and nonzero live memory.
+            let memory =
+                brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+            let peak = memory.begin_scope_peak();
+            memory.record_scoped_artifact_peak([1; 32], 100);
+            let _live = memory.try_reserve(20).unwrap();
+            let mut budget = SemanticBudget::default().with_execution_memory(memory.clone());
+            let mut overlap_consumer = TypeFlowQueryState::default();
+            overlap_consumer.set_root_memo(Some(memo.clone()));
+            let super::RootProductAcquisition::Applied(Some(CachedTypeFlowAnalysis::Owned(owned))) =
+                overlap_consumer.acquire_root_memo(
+                    &workspace,
+                    &root_key,
+                    &roots[0],
+                    &mut budget,
+                    &cancellation,
+                )
+            else {
+                panic!("shared memo must replay the product");
+            };
+            assert_eq!(peak.additional_bytes(), 110);
+            let _intervening = memory.try_reserve(80).unwrap();
+            let nested = memory.begin_scope_peak();
+            assert!(
+                overlap_consumer
+                    .replay_owned_root(&workspace, &roots[0], owned, &mut budget)
+                    .is_some()
+            );
+            assert_eq!(peak.additional_bytes(), 110);
+            assert_eq!(nested.additional_bytes(), 100);
             let (replayed, reads) =
                 capture_query_reads(workspace.analyzer(), || solve(&mut consumer, &roots[0]));
             assert_eq!(consumer.work.root_memo_hits, 1);
@@ -6877,6 +7023,120 @@ mod tests {
                 assert_eq!(
                     consumer.work.incomplete_roots,
                     u64::from(!produced.complete)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: H3 type-flow root products escaped into shared memo"
+    )]
+    fn type_flow_root_memo_respects_real_artifact_retention_refusal() {
+        use super::super::semantic::SemanticQueryContext;
+        use super::{CachedTypeFlowAnalysis, TypeFlowRootMemo};
+        use brokk_bifrost_core::{
+            execution_memory_budget::ExecutionMemoryBudget, retention_budget::RetentionBudget,
+        };
+        use std::sync::Arc;
+
+        for (capacity, refused) in [(1, true), (1 << 30, false)] {
+            let project = InlineTestProject::with_language(Language::Python)
+                .with_git()
+                .file(
+                    "app.py",
+                    "from callee import make\ndef first():\n    return make()\n",
+                )
+                .file(
+                    "callee.py",
+                    "class Item:\n    pass\ndef make():\n    return Item()\n",
+                )
+                .build();
+            let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+                project.project_dyn(),
+                AnalyzerConfig::default(),
+                &RetentionBudget::for_test_capacity(capacity),
+            )
+            .unwrap();
+            let mut context = SemanticQueryContext::new(&workspace, None, Default::default());
+            let reference = context
+                .procedure_references(&project.file("app.py"))
+                .into_iter()
+                .find(|r| {
+                    r.locator
+                        .declaration()
+                        .segments()
+                        .last()
+                        .is_some_and(|s| s.name() == Some("first"))
+                })
+                .unwrap();
+            let root = context.resolve_procedure_reference(&reference).unwrap();
+            let memo = TypeFlowRootMemo::default();
+            let solve = |state: &mut TypeFlowQueryState| {
+                state.set_root_memo(Some(memo.clone()));
+                let memory = ExecutionMemoryBudget::unlimited();
+                let scope = memory.begin_scope_peak();
+                let mut budget = SemanticBudget::default().with_execution_memory(memory);
+                let result = state.solve_live(
+                    &workspace,
+                    &root,
+                    &mut budget,
+                    CodeQueryValueFlowLimits::default(),
+                    &CancellationToken::default(),
+                    SemanticModelInput::capture(workspace.analyzer()),
+                );
+                let Some(CachedTypeFlowAnalysis::Owned(result)) = result else {
+                    panic!("root solve: {:?}", state.take_diagnostics());
+                };
+                (
+                    result.product,
+                    scope.additional_bytes(),
+                    scope.replay_unproven(),
+                )
+            };
+            let mut producer = TypeFlowQueryState::default();
+            let (product, _, marked) = solve(&mut producer);
+            assert!(product.findings.is_empty());
+            assert_eq!(
+                product.persistence_status,
+                brokk_bifrost_flow_api::type_flow::result::TypeFlowRootPersistenceStatus::Eligible
+            );
+            assert_eq!(product.construction_receipt.unproven, refused);
+            assert_eq!(marked, refused);
+            assert!(
+                product
+                    .construction_receipt
+                    .entries
+                    .iter()
+                    .any(|entry| entry.construction_peak > 0)
+            );
+            let mut consumer = TypeFlowQueryState::default();
+            let (replayed, peak, replay_marked) = solve(&mut consumer);
+            assert_eq!(replay_marked, refused);
+            if refused {
+                assert_eq!(consumer.work.root_memo_hits, 0);
+                assert!(!Arc::ptr_eq(&product, &replayed));
+                let connection =
+                    rusqlite::Connection::open(workspace.persisted_store_path().unwrap()).unwrap();
+                let count: i64 = connection
+                    .query_row(
+                        "SELECT count(*) FROM class_set_finding_free_root_results",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 0);
+            } else {
+                assert_eq!(consumer.work.root_memo_hits, 1);
+                assert!(Arc::ptr_eq(&product, &replayed));
+                assert!(
+                    peak >= product
+                        .construction_receipt
+                        .entries
+                        .iter()
+                        .map(|entry| entry.construction_peak as usize)
+                        .max()
+                        .unwrap_or(0)
                 );
             }
         }
@@ -7198,6 +7458,7 @@ mod tests {
             work: Default::default(),
             solver_work: Default::default(),
             semantic_work: Default::default(),
+            construction_receipt: brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceiptBuilder::default().finish(),
             reads: Vec::new(),
             channels: brokk_bifrost_core::analyzer::memo_attribution::ReadChannels::default(),
         });

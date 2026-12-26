@@ -569,7 +569,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
  UNION
  SELECT parent.summary_id, inline.module_path,
         cr_module_candidate(parent.module_dir, parent.path_dir, declaration.module_name, declaration.path_attribute, ''),
-        cr_module_candidate(parent.module_dir, parent.path_dir, declaration.module_name, declaration.path_attribute, '')
+        cr_module_candidate(parent.module_dir, parent.path_dir, declaration.module_name, declaration.path_attribute, '/')
  FROM container_dirs AS parent
  CROSS JOIN ancestors AS below ON below.summary_id=parent.summary_id
  CROSS JOIN main.resolution_unit_summary_containers AS child
@@ -620,7 +620,7 @@ changed(rel_path, base_blob, new_blob) AS MATERIALIZED (
         json_insert(parent.paths, '$[#]', declaration.path_attribute), parent.chain,
         parent.summary_id, parent.root_module,
         cr_module_candidate(parent.module_dir, parent.path_dir, declaration.module_name, declaration.path_attribute, ''),
-        cr_module_candidate(parent.module_dir, parent.path_dir, declaration.module_name, declaration.path_attribute, '')
+        cr_module_candidate(parent.module_dir, parent.path_dir, declaration.module_name, declaration.path_attribute, '/')
  FROM scope_chain AS parent
  CROSS JOIN source_rust_module_scopes AS scope
   ON scope.blob_id=parent.blob_id AND scope.parent_ordinal=parent.ordinal

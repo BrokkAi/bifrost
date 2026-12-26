@@ -326,6 +326,106 @@ fn rust_prelude_calls_are_named_and_complete() {
     }
 }
 
+#[hardwon("#16739: a prelude item under an unindexed glob was proven std")]
+#[test]
+fn rust_prelude_items_under_unindexed_glob_are_unproven() {
+    const CALLS: &str = "pub fn probe() { let _ = Vec::<u8>::new(); let _ = String::new(); let _ = Box::new(1); let _ = Some(1); let _ = Ok::<i32, ()>(1); drop(1); }";
+    const TYPES: [&str; 3] = [
+        "std.vec.Vec.new",
+        "std.string.String.new",
+        "std.boxed.Box.new",
+    ];
+    const VALUES: [&str; 3] = [
+        "std.option.Option.Some",
+        "std.result.Result.Ok",
+        "std.mem.drop",
+    ];
+    let query = CodeQuery::from_sexp(r#"(dispatch-targets (language rust (call)))"#)
+        .expect("parse dispatch-targets");
+    let run_dispatch = |lib_rs: &str| {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"facade\"]\n\n[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next = \"1\"\nfacade = { path = \"facade\" }\n\n[features]\nmaybe = []\n",
+            )
+            .file("src/lib.rs", lib_rs)
+            .file(
+                "facade/Cargo.toml",
+                "[package]\nname = \"facade\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next = \"1\"\n",
+            )
+            .file(
+                "facade/src/lib.rs",
+                "pub mod open { pub use ext::*; }\npub mod closed { pub struct Local; }\n",
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        execute_code_query_detailed_eager_index_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+        )
+    };
+
+    for (label, source) in [
+        ("direct glob", format!("use ext::*;\n{CALLS}\n")),
+        (
+            "parent glob through super",
+            format!("use ext::*;\nmod tests {{ use super::*; {CALLS} }}\n"),
+        ),
+        (
+            "cfg-gated glob",
+            format!("#[cfg(feature = \"maybe\")] use ext::*;\n{CALLS}\n"),
+        ),
+        // #16825: the glob is open only in the indexed dependency.
+        (
+            "indexed facade re-exporting an unindexed glob",
+            format!("use facade::open::*;\n{CALLS}\n"),
+        ),
+    ] {
+        let result = run_dispatch(&source);
+        let rendered = format!("{:?}", result.result.results);
+        for target in TYPES.iter().chain(&VALUES) {
+            assert!(
+                !rendered.contains(target),
+                "{label}: {target} in {rendered}"
+            );
+        }
+        assert!(
+            has_semantic_analysis_partial_diagnostic(&result),
+            "{label}: held prelude items must report SemanticAnalysisPartial: {:?}",
+            result.result.diagnostics
+        );
+    }
+
+    for (label, source) in [
+        (
+            "glob in a child module",
+            format!("mod other {{ use ext::*; }}\n{CALLS}\n"),
+        ),
+        (
+            "closed workspace globs",
+            format!(
+                "mod local {{ pub fn helper() {{}} }}\nuse local::*;\nuse facade::closed::*;\n{CALLS}\n"
+            ),
+        ),
+        (
+            "explicit imports outrank the glob",
+            format!("use ext::*;\nuse std::{{boxed::Box, string::String, vec::Vec}};\n{CALLS}\n"),
+        ),
+    ] {
+        let result = run_dispatch(&source);
+        let rendered = format!("{:?}", result.result.results);
+        for target in TYPES {
+            assert!(
+                rendered.contains(target),
+                "{label}: missing {target} in {rendered}"
+            );
+        }
+    }
+}
+
 #[hardwon("#14989: lexical bindings shadow prelude call names")]
 #[test]
 fn rust_shadowed_prelude_name_is_not_named_as_std() {

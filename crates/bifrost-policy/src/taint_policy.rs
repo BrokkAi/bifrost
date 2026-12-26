@@ -121,7 +121,6 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     ActivatedProcedureSummary, ActiveSemanticModelShard, CompiledProcedureSummary,
     CompiledSummaryEffect, ProcedureSummaryMatch, ProcedureSummaryTargetKey,
     ResolvedActiveSemanticModels, SemanticModelMatchDisposition,
-    UnmaterializedExternalSummaryCallShapeBinding,
 };
 use brokk_bifrost_analysis::analyzer::usages::call_shape::call_shapes_in_file;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::{
@@ -135,8 +134,9 @@ use brokk_bifrost_flow_api::dataflow::budget::{
 };
 use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
 use brokk_bifrost_flow_api::dataflow::reusable_summary::{
-    CuratedCallModel, ExternalSemanticSummarySet, ExternalSummaryTarget, SummaryEffect,
-    SummaryEffectKey, SummaryEvidence, SummaryExit, SummaryExitKind, SummaryPort, SummaryTransfer,
+    CuratedCallModel, ExternalSemanticSummarySet, ExternalSummaryCallSlot, ExternalSummaryTarget,
+    SummaryEffect, SummaryEffectKey, SummaryEvidence, SummaryExit, SummaryExitKind, SummaryPort,
+    SummaryTransfer,
 };
 use brokk_bifrost_flow_api::dataflow::summary_key::{
     ExternalSummaryCompatibilityKey, ExternalSummaryModelId, SummaryBehaviorKey,
@@ -248,6 +248,9 @@ pub(crate) enum TaintPolicyCompileError {
     SemanticProvider(String),
     SemanticOperational(brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError),
     SemanticUnavailable(String),
+    /// The file of a selected site has no semantic artifact. Binding refuses
+    /// the site and goes on with every other file.
+    FileNotLowered(String),
     CandidateLocatorRefusal(brokk_bifrost_analysis::analyzer::semantic::CandidateLocatorRefusal),
     ProcedureLocalLocatorRefusal(
         brokk_bifrost_analysis::analyzer::semantic::ProcedureLocalLocatorError,
@@ -278,7 +281,9 @@ impl TaintPolicyCompileError {
     pub(crate) fn semantic_provider(
         error: brokk_bifrost_analysis::analyzer::semantic::SemanticProviderError,
     ) -> Self {
-        if error.execution_cause().is_some() {
+        if error.is_file_scoped() {
+            Self::FileNotLowered(error.to_string())
+        } else if error.execution_cause().is_some() {
             Self::SemanticOperational(error)
         } else {
             Self::SemanticProvider(error.to_string())
@@ -299,7 +304,7 @@ impl fmt::Display for TaintPolicyCompileError {
             Self::SemanticOperational(error) => {
                 write!(formatter, "taint semantic provider failed: {error}")
             }
-            Self::SemanticProvider(message) => {
+            Self::SemanticProvider(message) | Self::FileNotLowered(message) => {
                 write!(formatter, "taint semantic provider failed: {message}")
             }
             Self::CandidateLocatorRefusal(refusal) => write!(formatter, "{refusal}"),
@@ -1222,8 +1227,13 @@ fn empty_selection_diagnostics(
 /// in the message so a corpus report says which site could not be named rather
 /// than only that some site could not be.
 fn refusal_messages(refused: &[RefusedCallSite]) -> Vec<RefusalNotice> {
+    let mut files_not_lowered = HashSet::new();
     refused
         .iter()
+        .filter(|refusal| {
+            !matches!(refusal.reason, RefusalReason::FileNotLowered { .. })
+                || files_not_lowered.insert(&refusal.file)
+        })
         .map(|refusal| {
             // The message names a workspace-relative file, so it renders the
             // path with POSIX separators regardless of the host: a diagnostic
@@ -1246,6 +1256,9 @@ fn refusal_messages(refused: &[RefusedCallSite]) -> Vec<RefusalNotice> {
                      single call",
                     ranges.len(),
                 ),
+                RefusalReason::FileNotLowered { detail } => {
+                    output_diagnostic::file_not_lowered_message(&file, detail)
+                }
                 RefusalReason::NoSemanticCallSite => format!(
                     "taint semantic binding refused one site: the selector row at {site} \
                      does not identify a semantic call site"
@@ -1325,6 +1338,7 @@ fn refusal_reason_may_be_content(reason: &RefusalReason) -> bool {
         RefusalReason::UnprovenFieldOperand { .. }
         | RefusalReason::AmbiguousCallSite(_)
         | RefusalReason::NoSemanticCallSite
+        | RefusalReason::FileNotLowered { .. }
         | RefusalReason::UnidentifiedFormal { .. }
         | RefusalReason::MissingOperand { .. }
         | RefusalReason::UnsupportedReturnProjection { .. } => false,
@@ -1417,7 +1431,9 @@ fn missing_operand_has_lowering_gap(
         relevant_subject
             && matches!(
                 gap.capability,
-                SemanticCapability::Values | SemanticCapability::Calls
+                SemanticCapability::Values
+                    | SemanticCapability::Calls
+                    | SemanticCapability::NormalControlFlow
             )
             && matches!(
                 gap.kind,
@@ -3299,6 +3315,8 @@ enum RefusalReason {
     AmbiguousCallSite(Vec<ByteRange<usize>>),
     /// The selected row has no semantic call to bind (#4919).
     NoSemanticCallSite,
+    /// The selected row's file has no semantic artifact.
+    FileNotLowered { detail: String },
     /// The selected value has no observation at a program point (#4919).
     NoValueObservation,
     /// The field operand has no unique proven initializer value.
@@ -3880,10 +3898,6 @@ struct DiscoveredValueFlow {
     /// endpoint (#2289).
     procedures: HashSet<DurableProcedureKey>,
     external_targets: Vec<ExactExternalProcedureTarget>,
-    /// Canonical identities of fully-qualified external callees that never
-    /// materialize to an artifact, kept separate from `external_targets` so the
-    /// materialized-external binding path is unchanged (#1978).
-    unmaterialized_external_targets: Vec<UnmaterializedExternalTarget>,
     call_coverage: HashMap<DurableCallSiteKey, CallSiteCoverage>,
     dispatch_boundaries: Vec<DispatchBoundary>,
 }
@@ -3916,7 +3930,6 @@ fn retain_fallback_discovery(discovery: &DiscoveredValueFlow, heap: &mut Retaine
     heap.vec(&discovery.intrinsic_format_result_calls);
     heap.hash_set(&discovery.procedures);
     heap.vec(&discovery.external_targets);
-    heap.vec(&discovery.unmaterialized_external_targets);
     heap.map(&discovery.call_coverage);
     heap.vec(&discovery.dispatch_boundaries);
     for key in &discovery.procedures {
@@ -3972,9 +3985,6 @@ fn retain_fallback_discovery(discovery: &DiscoveredValueFlow, heap: &mut Retaine
     }
     for target in &discovery.external_targets {
         target.retained_artifacts(&mut walker);
-    }
-    for target in &discovery.unmaterialized_external_targets {
-        target.retained_heap(&mut walker);
     }
     for boundary in &discovery.dispatch_boundaries {
         boundary.retained_artifacts(&mut walker);
@@ -8293,10 +8303,16 @@ impl<'a> TaintPolicyCompiler<'a> {
         if let Some(changed) = range {
             self.examined_procedures.clear();
             for changed in changed {
-                let artifact = self
-                    .selectors
-                    .materialize(&changed.file)
-                    .map_err(taint_selector_error)?;
+                let artifact = match self.selectors.materialize(&changed.file) {
+                    Ok(artifact) => artifact,
+                    Err(super::selector_compiler::PolicySelectorSessionError::FileNotLowered(
+                        detail,
+                    )) => {
+                        self.refuse_file_not_lowered(&changed.file, detail);
+                        continue;
+                    }
+                    Err(error) => return Err(taint_selector_error(error)),
+                };
                 let mut ranges = Vec::new();
                 for procedure in artifact.procedures() {
                     self.selectors
@@ -8550,8 +8566,10 @@ impl<'a> TaintPolicyCompiler<'a> {
                         "engine icfg ({reason}) binds every endpoint; the changed range did not narrow it"
                     )]));
                     // The sinks are the first endpoints bound, so the sliced
-                    // pass's refusals and notes are all there are.
-                    self.refused_sites.clear();
+                    // pass's refusals and notes are all there are. The whole
+                    // pass does not read a changed file without a sink row, so
+                    // a file that was not lowered keeps its refusal.
+                    self.keep_only_unlowered_file_refusals();
                     self.selectors.truncate_incomplete_taint_selectors(0);
                     self.range_widened.clear();
                     all_sinks = {
@@ -8644,6 +8662,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                     RefusalReason::UndecidedSelectorCall => "undecided_selector_call",
                     RefusalReason::AmbiguousCallSite(_) => "ambiguous_call_site",
                     RefusalReason::NoSemanticCallSite => "no_semantic_call_site",
+                    RefusalReason::FileNotLowered { .. } => "file_not_lowered",
                     RefusalReason::NoValueObservation
                     | RefusalReason::UnprovenFieldOperand { .. }
                     | RefusalReason::SelectedPatternProofStopped { .. } => "no_value_observation",
@@ -8676,7 +8695,10 @@ impl<'a> TaintPolicyCompiler<'a> {
             {
                 self.discarded_source_inventory = Some(inventory);
             }
-            self.refused_sites = prior_refusals;
+            // No frontier can enter a file without an artifact, so nothing else
+            // would report it.
+            self.keep_only_unlowered_file_refusals();
+            self.refused_sites.extend(prior_refusals);
             self.selectors.truncate_incomplete_taint_selectors(0);
             self.selectors
                 .extend_incomplete_taint_selectors(prior_incomplete);
@@ -8794,6 +8816,14 @@ impl<'a> TaintPolicyCompiler<'a> {
                 &PolicyPort::MatchedValue,
                 TaintSelectorEffect::FindingReducing,
             )? {
+                let procedure = match self.resolve_execution_root_declaration(&selected) {
+                    Ok(procedure) => procedure,
+                    Err(TaintPolicyCompileError::FileNotLowered(detail)) => {
+                        self.refuse_row_of_unlowered_file(&selected.file, detail)?;
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
                 if selected.proof != ProofStatus::Proven
                     || selected.completeness != EvidenceCompleteness::Complete
                 {
@@ -8801,7 +8831,6 @@ impl<'a> TaintPolicyCompiler<'a> {
                         "execution-root selection is not proven and complete".to_owned(),
                     ));
                 }
-                let procedure = self.resolve_execution_root_declaration(&selected)?;
                 execution_roots.push(procedure.durable_key());
                 execution_procedures.push(procedure);
             }
@@ -8815,12 +8844,15 @@ impl<'a> TaintPolicyCompiler<'a> {
                 &entry_point.definition.bind,
                 TaintSelectorEffect::FindingReducing,
             )? {
-                for resolved in self.resolve_entry_point_parameter_values(
-                    selected,
-                    &entry_point.definition.bind,
-                    &entry_point.identity,
-                    &mut skipped_declarations,
-                )? {
+                let resolved = self.values_or_refuse_file(selected, |compiler, selected| {
+                    compiler.resolve_entry_point_parameter_values(
+                        selected,
+                        &entry_point.definition.bind,
+                        &entry_point.identity,
+                        &mut skipped_declarations,
+                    )
+                })?;
+                for resolved in resolved {
                     // One declaration can surface as several selector rows
                     // (a definition node and its binding occurrence); they
                     // name one formal port and must bind it once.
@@ -12093,6 +12125,74 @@ impl<'a> TaintPolicyCompiler<'a> {
             .collect())
     }
 
+    /// Record that `file` has no semantic artifact, so its rows bind nothing.
+    /// No analyzed region can hold a procedure of the file, so the refusal
+    /// names none. A call into the file is an open boundary of its own region.
+    /// The refusal names no row either, so all rows of one file refuse alike
+    /// and `refusal_messages` stores one record for them.
+    fn refuse_file_not_lowered(&mut self, file: &ProjectFile, detail: String) {
+        self.refused_sites.push(RefusedCallSite {
+            file: file.clone(),
+            span: 0..0,
+            reason: RefusalReason::FileNotLowered { detail },
+            impact: PolicyDiagnosticImpact::RunIncomplete,
+            procedures: Vec::new(),
+            cause: UNCERTIFIED_REFUSAL_CAUSE,
+        });
+    }
+
+    /// Drop the row refusals of a binding pass that is discarded. A file
+    /// without an artifact stays refused, because no later pass has to read it.
+    fn keep_only_unlowered_file_refusals(&mut self) {
+        self.refused_sites
+            .retain(|refused| matches!(refused.reason, RefusalReason::FileNotLowered { .. }));
+    }
+
+    /// Refuse a row of `file` whose resolution stopped on some file that could
+    /// not be lowered. The row is skipped only when that file is its own. An
+    /// error about another file, or about rows stored beside an intact
+    /// artifact, says nothing about `file` and still ends the compile.
+    fn refuse_row_of_unlowered_file(
+        &mut self,
+        file: &ProjectFile,
+        detail: String,
+    ) -> Result<(), TaintPolicyCompileError> {
+        match self.selectors.materialize(file) {
+            Ok(_) => Err(TaintPolicyCompileError::SemanticProvider(detail)),
+            Err(super::selector_compiler::PolicySelectorSessionError::FileNotLowered(detail)) => {
+                self.refuse_file_not_lowered(file, detail);
+                Ok(())
+            }
+            Err(error) => Err(taint_selector_error(error)),
+        }
+    }
+
+    /// The values of one selected row, or none when its file has no semantic
+    /// artifact.
+    fn values_or_refuse_file(
+        &mut self,
+        selection: SelectedSite,
+        resolve: impl FnOnce(
+            &mut Self,
+            SelectedSite,
+        ) -> Result<Vec<ResolvedTaintValue>, TaintPolicyCompileError>,
+    ) -> Result<Vec<ResolvedTaintValue>, TaintPolicyCompileError> {
+        let file = selection.file.clone();
+        // A matched value is read through the oracle, which would lower the
+        // file again.
+        if let Some(detail) = self.selectors.known_unlowered(&file) {
+            self.refuse_file_not_lowered(&file, detail);
+            return Ok(Vec::new());
+        }
+        match resolve(self, selection) {
+            Err(TaintPolicyCompileError::FileNotLowered(detail)) => {
+                self.refuse_row_of_unlowered_file(&file, detail)?;
+                Ok(Vec::new())
+            }
+            result => result,
+        }
+    }
+
     /// Materialize the selected row's file and classify its semantic call sites.
     fn selected_semantic_calls(
         &mut self,
@@ -12119,10 +12219,14 @@ impl<'a> TaintPolicyCompiler<'a> {
             // file's materialization needs.
             self.initializer_use_index = None;
         }
-        let artifact = self
-            .selectors
-            .materialize(&selection.file)
-            .map_err(taint_selector_error)?;
+        let artifact = match self.selectors.materialize(&selection.file) {
+            Ok(artifact) => artifact,
+            Err(super::selector_compiler::PolicySelectorSessionError::FileNotLowered(detail)) => {
+                self.refuse_file_not_lowered(&selection.file, detail);
+                return Ok(SelectedCallSites::FileNotLowered);
+            }
+            Err(error) => return Err(taint_selector_error(error)),
+        };
         let lookup = procedures_in_artifact(&artifact, usize::MAX, self.selectors.cancellation());
         match lookup.status {
             ProcedureRangeLookupStatus::Complete => {}
@@ -12509,6 +12613,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         let _cpu = crate::phase_cpu::Scope::new(crate::phase_cpu::Phase::Selector);
         let (reason, procedures) = match calls {
             SelectedCallSites::One(sites) => return Some(sites),
+            SelectedCallSites::FileNotLowered => return None,
             SelectedCallSites::Missing => (RefusalReason::NoSemanticCallSite, Vec::new()),
             SelectedCallSites::Ambiguous { ranges, procedures } => {
                 (RefusalReason::AmbiguousCallSite(ranges), procedures)
@@ -12545,7 +12650,8 @@ impl<'a> TaintPolicyCompiler<'a> {
                     .assert_valid_identity();
                 self.authored_selector_summary = true;
             }
-            return (self.matched_values)(self, selection);
+            let resolve = self.matched_values;
+            return self.values_or_refuse_file(selection, resolve);
         }
         // A field-write selector with a call port is refused before binding by
         // `static_binding_gaps` (#8305).
@@ -13201,6 +13307,7 @@ impl<'a> TaintPolicyCompiler<'a> {
                 RefusalReason::MissingOperand { .. }
                     | RefusalReason::UnknownArgumentWidth { .. }
                     | RefusalReason::NoSemanticCallSite
+                    | RefusalReason::FileNotLowered { .. }
                     | RefusalReason::NoValueObservation
                     | RefusalReason::SelectedPatternProofStopped { .. }
             )
@@ -15264,24 +15371,12 @@ impl<'a> TaintPolicyCompiler<'a> {
         let intrinsic_format_result_calls = provider.take_intrinsic_format_result_calls();
 
         let mut seen_external_targets = HashSet::new();
-        let mut seen_unmaterialized_targets = HashSet::new();
         let mut external_targets = Vec::new();
-        let mut unmaterialized_external_targets = Vec::new();
         for boundary in &discovered.boundaries {
             if let Some(target) = boundary.exact_external_target()
                 && seen_external_targets.insert(target.clone())
             {
                 external_targets.push(target.clone());
-            }
-            if let Some(target) = boundary.unmaterialized_external_target()
-                && seen_unmaterialized_targets.insert(target.clone())
-            {
-                unmaterialized_external_targets.push(target.clone());
-            }
-            if let Some(target) = boundary.executed_external_target()
-                && seen_unmaterialized_targets.insert(target.clone())
-            {
-                unmaterialized_external_targets.push(target.clone());
             }
         }
         let procedures = discovered
@@ -15305,7 +15400,6 @@ impl<'a> TaintPolicyCompiler<'a> {
             intrinsic_format_result_calls,
             procedures,
             external_targets,
-            unmaterialized_external_targets,
             call_coverage: discovered.coverage.into_iter().collect(),
             dispatch_boundaries: discovered.boundaries,
         })
@@ -15653,6 +15747,77 @@ impl<'a> TaintPolicyCompiler<'a> {
         true
     }
 
+    /// The globals of `plan` that their language proves no unmodeled call can
+    /// write. Only paranoid modeling lets such a call write globals at all.
+    fn call_unwritable_globals(
+        &self,
+        plan: &ValueFlowPlan,
+    ) -> Vec<brokk_bifrost_analysis::analyzer::semantic::AbstractLocation> {
+        if plan.unmodeled_call_behavior()
+            != brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior::Paranoid
+        {
+            return Vec::new();
+        }
+        let workspace = self.selectors.workspace();
+        // A slot names its reader's procedure or, when the whole file shares
+        // it, any procedure of the file can answer for it.
+        let mut by_procedure: Vec<(&ProcedureHandle, Vec<_>)> = Vec::new();
+        for location in plan.unmodeled_call_globals() {
+            let brokk_bifrost_analysis::analyzer::semantic::AccessPathRoot::Static(root) =
+                location.path().root()
+            else {
+                continue;
+            };
+            let in_file = || {
+                std::iter::once(plan.root())
+                    .chain(plan.mounted_procedures())
+                    .filter(|procedure| procedure.artifact().key() == root.scope().key())
+            };
+            let Some(procedure) = in_file()
+                .find(|procedure| {
+                    procedure.semantics().locator().declaration() == root.locator().declaration()
+                })
+                .or_else(|| in_file().next())
+            else {
+                continue;
+            };
+            match by_procedure
+                .iter_mut()
+                .find(|(owner, _)| *owner == procedure)
+            {
+                Some((_, locations)) => locations.push(location),
+                None => by_procedure.push((procedure, vec![location])),
+            }
+        }
+        by_procedure
+            .into_iter()
+            .flat_map(|(procedure, locations)| {
+                let language = procedure.artifact().key().language().language();
+                let proved =
+                    brokk_bifrost_analysis::analyzer::languages::language_support_for_hook(
+                        language,
+                        "call_unwritable_globals",
+                    )
+                    .map(|support| {
+                        support.call_unwritable_globals(
+                            workspace,
+                            procedure,
+                            &locations,
+                            self.selectors.cancellation(),
+                        )
+                    })
+                    .unwrap_or_else(|| vec![false; locations.len()]);
+                assert_eq!(proved.len(), locations.len(), "one answer per location");
+                locations
+                    .into_iter()
+                    .zip(proved)
+                    .filter(|(_, proved)| *proved)
+                    .map(|(location, _)| location.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_value_flow_plan(
         &mut self,
@@ -15680,15 +15845,18 @@ impl<'a> TaintPolicyCompiler<'a> {
             returned_callables,
             unmodeled_callbacks,
             external_targets,
-            unmaterialized_external_targets,
             call_coverage,
             dispatch_boundaries,
             ..
         } = discovery;
+        let unmaterialized_external_occurrences =
+            brokk_bifrost_flow_lib::semantic_summary::unmaterialized_external_call_occurrences(
+                &dispatch_boundaries,
+            );
         let mut stale = StaleSummaryTargets::default();
         let external_summaries = self.bind_external_summaries(
             &external_targets,
-            &unmaterialized_external_targets,
+            &unmaterialized_external_occurrences,
             root.artifact().key(),
             call_behavior,
             &mut stale,
@@ -15774,6 +15942,8 @@ impl<'a> TaintPolicyCompiler<'a> {
             .with_guard_projection_mode(guard_mode)
             .with_returned_callable_captures(returned_callables)
             .map_err(|error| TaintPolicyCompileError::Plan(error.to_string()))?;
+        let unwritable = self.call_unwritable_globals(&plan);
+        let plan = plan.with_call_unwritable_globals(unwritable);
 
         Ok((
             plan,
@@ -15807,7 +15977,7 @@ impl<'a> TaintPolicyCompiler<'a> {
     fn bind_external_summaries(
         &self,
         targets: &[ExactExternalProcedureTarget],
-        unmaterialized: &[UnmaterializedExternalTarget],
+        occurrences: &[brokk_bifrost_flow_lib::semantic_summary::UnmaterializedExternalCallOccurrence],
         root_artifact: &SemanticArtifactKey,
         call_behavior: brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior,
         stale: &mut StaleSummaryTargets,
@@ -15815,6 +15985,10 @@ impl<'a> TaintPolicyCompiler<'a> {
         let Some(active) = self.active_semantic_models.clone() else {
             return Ok(None);
         };
+        let unmaterialized = occurrences
+            .iter()
+            .map(|occurrence| &occurrence.target)
+            .collect::<Vec<_>>();
         let adjustment_calls = targets
             .iter()
             .filter_map(|target| {
@@ -15912,6 +16086,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         families.sort_unstable_by_key(|family| family.order);
         let mut lowered = Vec::new();
         let mut unmaterialized_bindings = Vec::new();
+        let mut unmaterialized_summaries = Vec::new();
         for family in families {
             // An open family read leaves this family's targets unbound.
             let Ok(payload) = active.procedure_summary_family(
@@ -16027,8 +16202,7 @@ impl<'a> TaintPolicyCompiler<'a> {
         // artifact path or parameter-typed symbol, and anchor the lowered summary
         // to the boundary's synthetic locator so it applies at solve time. The
         // materialized-external binding above is untouched.
-        let mut unmaterialized_families = HashMap::<usize, SelectedSummaryFamily>::new();
-        for target in unmaterialized {
+        let unmaterialized_families = brokk_bifrost_flow_lib::semantic_summary::select_admitted_unmaterialized_summary_families(&active, occurrences, |target| {
             let matched = self.admit_summary_match(if target.is_possible_runtime_target() {
                 active.procedure_summaries_for_possible_ruby_singleton(target)
             } else {
@@ -16037,30 +16211,8 @@ impl<'a> TaintPolicyCompiler<'a> {
             if summary_refused_for_stale_membership(&matched) {
                 stale.unmaterialized.insert(target.clone());
             }
-            let Some(selected) = select_unmaterialized_flow_summary(&matched)? else {
-                continue;
-            };
-            let family = match unmaterialized_families.entry(Arc::as_ptr(&selected.shard) as usize)
-            {
-                std::collections::hash_map::Entry::Occupied(family) => family.into_mut(),
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    // An open shard order cannot place the family. Its targets
-                    // keep their call boundaries, as an incomplete selection does.
-                    let Ok(order) = active.procedure_summary_shard_order(&selected.shard) else {
-                        continue;
-                    };
-                    slot.insert(SelectedSummaryFamily {
-                        order,
-                        shard: Arc::clone(&selected.shard),
-                        language: selected.shard.manifest.language.clone(),
-                        root_ids: HashSet::new(),
-                    })
-                }
-            };
-            family.root_ids.insert(selected.record.id.clone());
-        }
-        let mut unmaterialized_families = unmaterialized_families.into_values().collect::<Vec<_>>();
-        unmaterialized_families.sort_unstable_by_key(|family| family.order);
+            matched
+        }).map_err(|error| TaintPolicyCompileError::Model(error.to_string()))?;
         for family in unmaterialized_families {
             // An open family read leaves this family's targets unbound.
             let Ok(payload) = active.procedure_summary_family(
@@ -16073,166 +16225,22 @@ impl<'a> TaintPolicyCompiler<'a> {
                 .iter()
                 .map(|record| self.admit_summary_record(&family.shard, record))
                 .collect::<Vec<_>>();
-            let by_id = payload
-                .iter()
-                .map(|summary| (summary.id.as_str(), summary))
-                .collect::<HashMap<_, _>>();
-            let mut pending = family.root_ids.into_iter().collect::<Vec<_>>();
-            pending.sort_unstable_by(|left, right| right.cmp(left));
-            let mut selected_ids = HashSet::new();
-            while let Some(id) = pending.pop() {
-                if !selected_ids.insert(id.clone()) {
-                    continue;
-                }
-                let summary = by_id.get(id.as_str()).ok_or_else(|| {
-                    TaintPolicyCompileError::Model(format!(
-                        "activated procedure-summary dependency `{id}` is missing from its payload"
-                    ))
-                })?;
-                for effect in &summary.effects {
-                    match effect {
-                        CompiledSummaryEffect::Call { callee, .. } => pending.push(callee.clone()),
-                        CompiledSummaryEffect::AmbiguousCall { candidates, .. } => {
-                            pending.extend(candidates.iter().cloned());
-                        }
-                        CompiledSummaryEffect::Allocation { .. }
-                        | CompiledSummaryEffect::Escape { .. }
-                        | CompiledSummaryEffect::UnknownCall { .. }
-                        | CompiledSummaryEffect::UnknownCallBoundary { .. }
-                        | CompiledSummaryEffect::Sanitize { .. } => {}
-                    }
-                }
-            }
-            let summaries = payload
-                .iter()
-                .filter(|summary| selected_ids.contains(&summary.id))
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut bindings = Vec::with_capacity(summaries.len());
-            let mut bindings_by_summary_target = BTreeMap::<
-                ExternalSummaryTarget,
-                Vec<UnmaterializedExternalSummaryCallShapeBinding>,
-            >::new();
-            for summary in &summaries {
-                // Re-match this closure summary at every resolver-owned actual
-                // arity. Each lowered record gets one stable internal identity
-                // beneath the declaration's shared formal call shape; exact
-                // actual-arity locators become query-scoped aliases only after
-                // the active matcher confirms this record wins that shape.
-                let binding_error = || {
-                    TaintPolicyCompileError::Model(format!(
-                        "unmaterialized procedure summary `{}` dependency closure lacks one external target identity",
-                        summary.id
-                    ))
-                };
-                let Some((_owner, member)) = brokk_bifrost_analysis::analyzer::semantic::authored_procedure_target_identity_for_pack(
-                    &family.shard.manifest.language, family.shard.manifest.schema_version, &summary.target.path,
-                    &summary.target.symbol,
-                ) else {
-                    return Err(binding_error());
-                };
-                // No owner prefilter: the active matcher also selects a
-                // summary authored under a declaration alias of the resolved
-                // owner (`std.io.StdoutLock` for `std.io.stdio.StdoutLock`,
-                // #9903). The re-match below and the call-shape binding prove
-                // the owner, so an exact spelling test here drops the target
-                // that selected this summary.
-                let candidates = unmaterialized.iter().filter(|target| {
-                    target.language().semantic_pack_label() == family.language
-                        && target.has_receiver() == summary.target.has_receiver
-                        && member == target.member()
-                });
-                let mut applicable = Vec::new();
-                for target in candidates {
-                    let matched =
-                        self.admit_summary_match(if target.is_possible_runtime_target() {
-                            active.procedure_summaries_for_possible_ruby_singleton(target)
-                        } else {
-                            active.procedure_summaries_for_external_target(target)
-                        });
-                    let Some(selected) = select_unmaterialized_flow_summary(&matched)? else {
-                        continue;
-                    };
-                    if Arc::ptr_eq(&selected.shard, &family.shard)
-                        && selected.record.model_id == summary.model_id
-                        && selected.record.id == summary.id
-                    {
-                        let binding = selected
-                            .bind_unmaterialized_call_shape(target)
-                            .ok_or_else(binding_error)?;
-                        applicable.push((target, binding));
-                    }
-                }
-                // Calls with the same resolver-owned target locator share one
-                // semantic alias even when their argument value IDs differ.
-                dedup_unmaterialized_bindings(&mut applicable);
-                let Some((target, first_binding)) = applicable.first() else {
-                    return Err(binding_error());
-                };
-                let receiver = summary
-                    .target
-                    .has_receiver
-                    .then_some(ExactProcedureSummaryReceiver);
-                let parameters = (0..summary.target.parameter_count)
-                    .map(ExactProcedureSummaryParameter::new)
-                    .collect();
-                let formal_locator = first_binding.formal_locator().clone();
-                let summary_locator = ExternalSummaryTarget::internal_summary_locator(
-                    &formal_locator,
-                    &summary.model_id,
-                )
-                .expect("validated external model id yields one internal procedure locator");
-                let summary_target = ExternalSummaryTarget::from_locator(&summary_locator)
-                    .expect("internal external-summary identity is a procedure locator");
-                bindings.push(ExactProcedureSummaryTargetBinding::new(
-                    summary.id.clone(),
-                    summary.target.clone(),
-                    target.provenance_artifact_key(root_artifact),
-                    summary_locator,
-                    ExactProcedureSummaryBoundary::new(receiver, parameters),
-                ));
-                let retained = bindings_by_summary_target
-                    .entry(summary_target)
-                    .or_default();
-                for (_target, binding) in applicable {
-                    debug_assert_eq!(binding.formal_locator(), &formal_locator);
-                    retained.push(binding);
-                }
-            }
-            let record_ids = summary_record_ids_by_target(&bindings)?;
-            let set = bind_compiled_procedure_summaries(&summaries, bindings, compatibility)
-                .map_err(|error| TaintPolicyCompileError::Model(error.to_string()))?;
-            for (summary_target, summary) in set.entries() {
-                let record_id = record_ids.get(summary_target).ok_or_else(|| {
-                    TaintPolicyCompileError::Model(
-                        "lowered procedure summary lost its selected record ID".to_owned(),
-                    )
-                })?;
+            let lowered_family = brokk_bifrost_flow_lib::semantic_summary::lower_unmaterialized_summary_family_by_formal_locator(
+                &payload, family.root_ids.iter().map(String::as_str), &family.shard, &family.admitted, root_artifact, compatibility,
+            ).map_err(|error| TaintPolicyCompileError::Model(error.to_string()))?;
+            for item in lowered_family {
                 let receipt = self.receipt_for_lowered_summary(
                     &family.shard,
                     &family.shard.manifest.semantic_sha256,
-                    record_id,
-                    summary,
+                    &item.record_id,
+                    &item.summary,
                 )?;
                 let summary = match receipt {
-                    Some(receipt) => summary.clone().with_model_receipt(receipt),
-                    None => summary.clone(),
+                    Some(receipt) => item.summary.with_model_receipt(receipt),
+                    None => item.summary,
                 };
-                let bindings = bindings_by_summary_target
-                    .get(summary_target)
-                    .ok_or_else(|| {
-                    TaintPolicyCompileError::Model(format!(
-                        "lowered procedure summary at `{}:{:?}` lacks resolver-owned target aliases",
-                        summary_target.path().as_str(),
-                        summary_target.declaration()
-                    ))
-                })?;
-                unmaterialized_bindings.extend(
-                    bindings
-                        .iter()
-                        .cloned()
-                        .map(|binding| (binding, summary.clone())),
-                );
+                unmaterialized_bindings.extend(item.authorizations);
+                unmaterialized_summaries.push(summary);
             }
         }
 
@@ -16274,8 +16282,9 @@ impl<'a> TaintPolicyCompiler<'a> {
         if lowered.is_empty() && unmaterialized_bindings.is_empty() {
             return Ok(None);
         }
-        ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+        ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
             lowered,
+            unmaterialized_summaries,
             unmaterialized_bindings,
             compatibility,
         )
@@ -16290,13 +16299,8 @@ pub(crate) fn exact_python_external_resolution_calls(
     boundaries: &[DispatchBoundary],
     summaries: Option<&ExternalSemanticSummarySet>,
 ) -> Vec<CallSiteHandle> {
-    let mut calls = HashMap::<DurableCallSiteKey, CallSiteHandle>::new();
+    let mut calls = HashMap::<DurableCallSiteKey, (CallSiteHandle, Vec<&DispatchBoundary>)>::new();
     for boundary in boundaries {
-        if !is_exact_python_constructor_boundary(boundary)
-            && !is_exact_python_modeled_receiver_method_boundary(boundary, summaries)
-        {
-            continue;
-        }
         for call in boundary
             .provenance
             .iter()
@@ -16305,51 +16309,53 @@ pub(crate) fn exact_python_external_resolution_calls(
                 _ => None,
             })
         {
-            calls.insert(call.durable_key(), call.clone());
+            calls
+                .entry(call.durable_key())
+                .or_insert_with(|| (call.clone(), Vec::new()))
+                .1
+                .push(boundary);
         }
     }
 
     calls
         .into_values()
-        .filter(|call| {
-            let call_boundaries = boundaries
+        .filter_map(|(call, call_boundaries)| {
+            let constructor_proofs = call_boundaries
                 .iter()
-                .filter(|boundary| {
-                    boundary.provenance.iter().any(|provenance| {
-                        matches!(provenance.owner(), OracleRelationOwner::Dispatch(owner) if owner == call)
-                    })
-                })
+                .map(|boundary| is_exact_python_constructor_boundary(boundary, &call, summaries))
                 .collect::<Vec<_>>();
-            let exact_constructor = call_boundaries
-                .iter()
-                .all(|boundary| is_exact_python_constructor_boundary(boundary));
+            let exact_constructor = constructor_proofs.iter().all(Option::is_some);
+            let exact_constructor_summary_bound = exact_constructor
+                && constructor_proofs.contains(&Some(ExactPythonConstructorProof::SummaryBound));
             let exact_modeled_method = call_boundaries.iter().all(|boundary| {
-                is_exact_python_modeled_receiver_method_boundary(boundary, summaries)
+                is_exact_python_modeled_receiver_method_boundary(boundary, &call, summaries)
             });
-            if call_boundaries.is_empty() || !(exact_constructor || exact_modeled_method) {
-                return false;
+            if !(exact_constructor || exact_modeled_method) {
+                return None;
             }
             let Some(CallSiteCoverage {
-                dispatch: DispatchStatus::Resolved {
-                    status,
-                    coverage: candidate_coverage,
-                },
+                dispatch:
+                    DispatchStatus::Resolved {
+                        status,
+                        coverage: candidate_coverage,
+                    },
                 has_uncovered_boundary,
                 truncated: false,
                 bindings,
                 ..
             }) = coverage.get(&call.durable_key())
             else {
-                return false;
+                return None;
             };
             if !status.is_complete()
                 || *candidate_coverage != CandidateCoverage::Exhaustive
                 || !bindings.is_empty()
-                || (*has_uncovered_boundary && !exact_modeled_method)
+                || (*has_uncovered_boundary
+                    && !(exact_modeled_method || exact_constructor_summary_bound))
             {
-                return false;
+                return None;
             }
-            true
+            Some(call)
         })
         .collect()
 }
@@ -16427,6 +16433,7 @@ pub(crate) fn exact_intrinsic_resolution_calls(
 
 fn is_exact_python_modeled_receiver_method_boundary(
     boundary: &DispatchBoundary,
+    call: &CallSiteHandle,
     summaries: Option<&ExternalSemanticSummarySet>,
 ) -> bool {
     let Some(identity) = boundary.external_callee_identity() else {
@@ -16444,50 +16451,61 @@ fn is_exact_python_modeled_receiver_method_boundary(
         && matches!(&boundary.kind, DispatchBoundaryKind::External(Some(locator)) if locator == target.locator())
         && matches!(&boundary.proof, ProofStatus::Proven)
         && summaries
-            .and_then(|summaries| summaries.summary_for(target.locator()))
-            .is_some_and(|summary| summary.completeness().is_complete())
+            .and_then(|summaries| {
+                summaries.summary_for_call_target(
+                    call,
+                    ExternalSummaryCallSlot::Declared,
+                    target.locator(),
+                )
+            })
+            .is_some_and(|(summary, _)| summary.completeness().is_complete())
 }
 
-fn is_exact_python_constructor_boundary(boundary: &DispatchBoundary) -> bool {
-    let Some(identity) = boundary.external_callee_identity() else {
-        return false;
-    };
-    let Some(target) = boundary.unmaterialized_external_target() else {
-        return false;
-    };
-    identity.language() == Language::Python
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExactPythonConstructorProof {
+    DispatchComplete,
+    SummaryBound,
+}
+
+fn is_exact_python_constructor_boundary(
+    boundary: &DispatchBoundary,
+    call: &CallSiteHandle,
+    summaries: Option<&ExternalSemanticSummarySet>,
+) -> Option<ExactPythonConstructorProof> {
+    let identity = boundary.external_callee_identity()?;
+    let target = boundary.unmaterialized_external_target()?;
+    if !(identity.language() == Language::Python
         && target.language() == SemanticLanguage::Standard(Language::Python)
         && target.has_resolver_owned_call_shape()
         && target.has_receiver()
         && target.member() == "__init__"
         && target.owner_fqn() == format!("{}.{}", identity.owner_fqn(), identity.member())
         && matches!(&boundary.kind, DispatchBoundaryKind::External(Some(locator)) if locator == target.locator())
-        && matches!(&boundary.proof, ProofStatus::Proven)
-        && matches!(&boundary.completeness, EvidenceCompleteness::Complete)
-}
-
-fn dedup_unmaterialized_bindings<T>(
-    bindings: &mut Vec<(T, UnmaterializedExternalSummaryCallShapeBinding)>,
-) {
-    bindings.sort_unstable_by(|left, right| {
-        left.1
-            .actual_locator()
-            .cmp(right.1.actual_locator())
-            .then_with(|| {
-                right
-                    .1
-                    .possible_runtime_target
-                    .cmp(&left.1.possible_runtime_target)
+        && matches!(&boundary.proof, ProofStatus::Proven))
+    {
+        return None;
+    }
+    if matches!(&boundary.completeness, EvidenceCompleteness::Complete) {
+        return Some(ExactPythonConstructorProof::DispatchComplete);
+    }
+    if !target.is_possible_runtime_target()
+        && summaries
+            .and_then(|summaries| summaries.summary_for_call_target(call, ExternalSummaryCallSlot::Declared, target.locator()))
+            .is_some_and(|(summary, shape)| {
+                summary.completeness().is_complete()
+                    && shape.authority == brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryShapeAuthority::ResolverValidated
             })
-    });
-    bindings.dedup_by(|left, right| left.1.actual_locator() == right.1.actual_locator());
+    {
+        return Some(ExactPythonConstructorProof::SummaryBound);
+    }
+    None
 }
 
 fn select_unmaterialized_flow_summary(
     matched: &ProcedureSummaryMatch,
 ) -> Result<Option<&ActivatedProcedureSummary>, TaintPolicyCompileError> {
     if matched.applicability
-        == brokk_bifrost_analysis::analyzer::semantic_model::ProcedureSummaryApplicability::Incomplete
+        != brokk_bifrost_analysis::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
     {
         // Keep the unresolved call boundary and any partial findings. An
         // existing model with incomplete applicability cannot close it.
@@ -16507,7 +16525,7 @@ fn select_unmaterialized_flow_summary(
                         .to_owned(),
                 ));
             };
-            Ok(Some(selected))
+            Ok(brokk_bifrost_analysis::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&selected.record, selected.actual_to_formal.as_deref()).then_some(selected))
         }
         SemanticModelMatchDisposition::Conflict => {
             // Several activated summaries collapse to the same unmaterialized
@@ -16529,24 +16547,12 @@ fn select_unmaterialized_flow_summary(
                         .to_owned(),
                 ));
             }
-            let identical = rest
-                .iter()
-                .all(|other| unmaterialized_flow_claims_agree(&other.record, &first.record));
+            let identical = brokk_bifrost_analysis::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&first.record, first.actual_to_formal.as_deref()) && rest.iter().all(|other| {
+                brokk_bifrost_analysis::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&other.record, other.actual_to_formal.as_deref()) && brokk_bifrost_analysis::analyzer::semantic_model::activated_procedure_summary_flow_claims_agree(other, first)
+            });
             Ok(identical.then_some(first))
         }
     }
-}
-
-fn unmaterialized_flow_claims_agree(
-    left: &CompiledProcedureSummary,
-    right: &CompiledProcedureSummary,
-) -> bool {
-    left.completeness == right.completeness
-        && left.covers_overrides == right.covers_overrides
-        && left.normal_result_count == right.normal_result_count
-        && left.locations == right.locations
-        && left.transfers == right.transfers
-        && left.effects == right.effects
 }
 
 #[cfg(test)]
@@ -19557,7 +19563,20 @@ impl UnitSlice for OutputUnitSlice<'_> {
 
     fn encode(&self, prefix: &Self::Prefix) -> PolicyUnitProduct {
         PolicyUnitProduct::Output(
-            serde_json::to_string(prefix).expect("validated Output product is JSON"),
+            crate::units::encode_with_shapes(
+                prefix,
+                &[
+                    crate::units::compact_json_shape(&prefix.semantic)
+                        .expect("semantic work serializes"),
+                    crate::units::compact_json_shape(&prefix.solver)
+                        .expect("solver work serializes"),
+                ],
+                &[
+                    crate::units::max_semantic_budget_replay_shape(),
+                    crate::units::max_solver_work_shape(),
+                ],
+            )
+            .expect("validated Output product is JSON"),
         )
     }
 
@@ -20500,7 +20519,7 @@ impl<'a> FrontierEndpointBinder<'a> {
     pub(crate) fn external_summaries(
         &self,
         targets: &[ExactExternalProcedureTarget],
-        unmaterialized: &[UnmaterializedExternalTarget],
+        unmaterialized: &[brokk_bifrost_flow_lib::semantic_summary::UnmaterializedExternalCallOccurrence],
         artifact: &SemanticArtifactKey,
         call_behavior: brokk_bifrost_flow_api::dataflow::call_model::UnmodeledCallBehavior,
     ) -> Result<Option<ExternalSemanticSummarySet>, TaintPolicyCompileError> {
@@ -27179,6 +27198,7 @@ fn prepared_compile_failure_payload(failure: TaintPolicyCompileFailure) -> Taint
         }
         TaintPolicyCompileError::MissingSelector(_)
         | TaintPolicyCompileError::SemanticProvider(_)
+        | TaintPolicyCompileError::FileNotLowered(_)
         | TaintPolicyCompileError::Model(_)
         | TaintPolicyCompileError::Plan(_) => None,
         TaintPolicyCompileError::EmptyCompiledEndpoints(_) => {
@@ -27326,6 +27346,8 @@ fn taint_endpoint_kind(
 
 /// What one selector row names in the semantic model.
 enum SelectedCallSites {
+    /// The row's file has no semantic artifact. The refusal is recorded.
+    FileNotLowered,
     /// No semantic call matches the row; it may still name a literal source.
     Missing,
     /// One source call site. The vector holds every semantic call site that
@@ -27349,13 +27371,39 @@ enum SelectedCallSites {
     },
 }
 
+/// Whether a row inside a call's source range names that call: it must overlap
+/// the callee. A row beside the callee is an operand, or tokens an opaque macro
+/// captured, and says nothing about the enclosing call's own ports (#22842).
+pub(crate) fn row_names_enclosing_call(
+    procedure: &ProcedureHandle,
+    call: &brokk_bifrost_analysis::analyzer::semantic::SemanticCallSite,
+    call_range: &ByteRange<usize>,
+    row: &ByteRange<usize>,
+) -> bool {
+    if call_range.start > row.start || call_range.end < row.end {
+        return false;
+    }
+    let semantics = procedure.semantics();
+    let callee = semantics
+        .value(call.callee)
+        .expect("validated semantic call has a callee");
+    let callee_span = semantics
+        .source_mapping(callee.source)
+        .expect("validated semantic value has a source mapping")
+        .locator
+        .anchor()
+        .span();
+    (callee_span.start_byte() as usize) < row.end && row.start < callee_span.end_byte() as usize
+}
+
 /// Bind one selector row to the semantic call sites it identifies.
 ///
 /// The primary identity is exact source-anchor equality between the selector
 /// row and a call site's own anchor; this is what binds Ruby calls with and
 /// without parentheses, whose structural rows and semantic call anchors share
 /// one node (#1953). A call whose anchor strictly encloses the row is a
-/// secondary candidate for adapters whose rows sit inside the call expression.
+/// secondary candidate for adapters whose rows sit inside the call expression,
+/// when the row reaches that call's callee (`row_names_enclosing_call`).
 /// No candidate is a per-row refusal, unless a literal source can bind it.
 ///
 /// Equal-rank candidates are not automatically an ambiguity (#2308). A call
@@ -27373,13 +27421,10 @@ enum SelectedCallSites {
 /// ambiguity: the row's evidence names no single call, and binding refuses it
 /// rather than guess.
 fn select_call(procedures: &[ProcedureHandle], selection: &SelectedSite) -> SelectedCallSites {
-    let selected_call_span = selection
-        .call_binding
-        .as_ref()
-        .map_or(&selection.span, |binding| {
-            binding.assert_valid_identity();
-            &binding.call_span
-        });
+    if let Some(binding) = &selection.call_binding {
+        binding.assert_valid_identity();
+    }
+    let selected_call_span = selection.call_span.as_ref().unwrap_or(&selection.span);
     let mut candidates = Vec::new();
     for procedure in procedures {
         for call in procedure.semantics().call_sites() {
@@ -27390,9 +27435,7 @@ fn select_call(procedures: &[ProcedureHandle], selection: &SelectedSite) -> Sele
             let span = mapping.locator.anchor().span();
             let call_range = span.start_byte() as usize..span.end_byte() as usize;
             let exact = call_range == *selected_call_span;
-            let enclosing = call_range.start <= selected_call_span.start
-                && call_range.end >= selected_call_span.end;
-            if exact || enclosing {
+            if exact || row_names_enclosing_call(procedure, call, &call_range, selected_call_span) {
                 let handle = procedure
                     .call_site_handle(call.id)
                     .expect("validated semantic call has a scoped handle");
@@ -29764,6 +29807,9 @@ fn taint_selector_error(
         }
         super::selector_compiler::PolicySelectorSessionError::Unavailable(detail) => {
             TaintPolicyCompileError::SemanticUnavailable(detail)
+        }
+        super::selector_compiler::PolicySelectorSessionError::FileNotLowered(detail) => {
+            TaintPolicyCompileError::FileNotLowered(detail)
         }
         super::selector_compiler::PolicySelectorSessionError::Provider(detail) => {
             TaintPolicyCompileError::SemanticProvider(detail)
@@ -32158,6 +32204,36 @@ pub fn input() -> &'static str { query_value() }
             operational_open: false,
             composition_execution_unstable: false,
             composition_budget_stopped: false,
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: output unit byte bounds must not depend on physical work")]
+    fn output_product_read_bound_is_telemetry_invariant() {
+        let original = no_clause_output_product();
+        let mut maximal = original.clone();
+        maximal.semantic = crate::units::max_semantic_budget_replay_value();
+        maximal.solver = crate::units::max_solver_work_value();
+        let encode = |product: &super::OutputUnitProduct| {
+            crate::units::encode_with_shapes(
+                product,
+                &[
+                    crate::units::compact_json_shape(&product.semantic).unwrap(),
+                    crate::units::compact_json_shape(&product.solver).unwrap(),
+                ],
+                &[
+                    crate::units::max_semantic_budget_replay_shape(),
+                    crate::units::max_solver_work_shape(),
+                ],
+            )
+            .unwrap()
+        };
+        let left = encode(&original);
+        let right = encode(&maximal);
+        assert_eq!(left.product_read_bytes, right.product_read_bytes);
+        for value in [left, right] {
+            assert_eq!(value.json.capacity(), value.json.len());
+            assert!(value.json.len() <= value.product_read_bytes);
         }
     }
 
@@ -36297,6 +36373,7 @@ fn run(input: String) {
             selected_source_entries: None,
             file: file.clone(),
             span: call_range.clone(),
+            call_span: None,
             proof: ProofStatus::Proven,
             completeness: EvidenceCompleteness::Complete,
             result_contract: None,
@@ -45170,12 +45247,12 @@ pub fn handler(Query(file_name): Query<u8>) -> ! {
     }
 }
 "#;
-        let (_project, workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", SOURCE)]);
+        let (_project, mut workspace) = workspace(&[("Cargo.toml", CARGO), ("src/lib.rs", SOURCE)]);
         let activation = activate_poem_pack(&workspace);
         let _scope =
             brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
                 workspace.analyzer(),
-                activation,
+                activation.clone(),
             );
         let file = ProjectFile::new(workspace.analyzer().project().root(), "src/lib.rs");
         let cancellation = CancellationToken::default();
@@ -45201,6 +45278,13 @@ pub fn handler(Query(file_name): Query<u8>) -> ! {
         // while keeping artifact generation valid (source returns Unavailable, not InvalidIdentity).
         std::fs::remove_file(workspace.analyzer().project().root().join("src/lib.rs"))
             .expect("remove src/lib.rs on disk");
+        drop(_scope);
+        workspace.clear_retained_file_states_for_test(Language::Rust);
+        let _scope =
+            brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::with_semantic_model_input(
+                workspace.analyzer(),
+                activation,
+            );
 
         let shared_cache = DiscoveryMaterializationCache::new(
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
@@ -45901,5 +45985,250 @@ mod issue_21673_entry_notice_tests {
                 .iter()
                 .all(|n| n.impact == PolicyDiagnosticImpact::RunIncomplete)
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22842: a call captured by an opaque macro bound to the macro call, so a hidden flow reported a complete clean run"
+    )]
+    fn issue_22842_opaque_macro_tokens_do_not_name_the_macro_call() {
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+
+        use crate::PolicyRunCompletion;
+
+        const PRELUDE: &str = r#"macro_rules! my { ($e:expr) => { $e }; }
+macro_rules! second { ($a:expr, $b:expr) => { { let _ = $a; $b } }; }
+macro_rules! emit { ($e:expr) => { sink($e) }; }
+pub fn source() -> String { String::new() }
+pub fn sink(_value: String) {}
+pub fn keep(_value: ()) {}
+pub struct R;
+pub fn acquire() -> R { R }
+pub fn other() -> R { R }
+pub fn release(_r: &R) {}
+"#;
+        const TYPESTATE: &str = r#"(policy :schema-version 1 :id "test.22842" :name "n" :message "m" :severity warning
+  :analysis (analysis :type typestate :mode may
+    :subjects (subject-set :entries [(subject :id a
+      :selector (rql :schema-version 1 (language rust (call :callee (name "acquire"))))
+      :subject return-value)])
+    :uncertainty (uncertainty :escape inconclusive)
+    :automaton (automaton :states [open closed violated] :initial open
+      :accepting-states [closed] :error-states [violated]
+      :events [(event :id close :calls (calls
+        :selector (rql :schema-version 1 (language rust (call :callee (name "release"))))
+        :subject (argument :index 0) :phase after-normal-return))]
+      :transitions [(transition :from open :on close :to closed)
+                    (transition :from closed :on close :to violated)]
+      :terminal-expectations [])))"#;
+        let taint = |sink: &str| {
+            format!(
+                r#"(policy :schema-version 1 :id "test.22842" :name "n" :message "m" :severity warning
+  :analysis (analysis :type taint :mode may
+    :call-modeling (call-modeling :unmodeled optimistic)
+    :sources (endpoint-set :entries [(source :id s :display-name "s" :categories [input.user]
+      :selector (rql :schema-version 1 (language rust (call :callee (name "source"))))
+      :bind return-value :labels [t])])
+    :sinks (endpoint-set :entries [(sink :id k :display-name "k" :categories [data.sensitive]
+      :selector (rql :schema-version 1 (language rust (call :callee (name "{sink}"))))
+      :dangerous-operand (argument :index 0) :accepts [t])])))"#
+            )
+        };
+        const UNBOUND: &str = "does not identify a";
+        let written = |policy: &str, callee: &str| {
+            let call = format!(r#"(call :callee (name "{callee}"))"#);
+            assert_eq!(policy.matches(&call).count(), 1);
+            policy.replace(
+                &call,
+                &format!("(call-arguments (call-argument-groups (call-shape {call})))"),
+            )
+        };
+        let call_input = taint("sink").replace(
+            r#"(call :callee (name "sink"))"#,
+            r#"(call-input :parameter-name "_value" (call-sites-to :proof proven (enclosing-decl (function (name "sink")))))"#,
+        );
+        // `refusal` is the notice that keeps the run incomplete; a control has none.
+        for (name, policy, body, findings, refusal) in [
+            // The captured calls have no call site of their own.
+            (
+                "both captured",
+                taint("sink").as_str(),
+                "my!(sink(source()));",
+                0,
+                UNBOUND,
+            ),
+            (
+                "source discarded",
+                &taint("sink"),
+                "let x = second!(source(), String::new()); sink(x);",
+                0,
+                UNBOUND,
+            ),
+            (
+                "subject discarded",
+                TYPESTATE,
+                "let r = second!(acquire(), other()); release(&r); release(&r);",
+                0,
+                UNBOUND,
+            ),
+            // The row names the macro, whose operand was never lowered.
+            (
+                "macro is the sink",
+                &taint("emit"),
+                "let s = source(); emit!(s);",
+                0,
+                "the call's lowering leaves an unanswered gap",
+            ),
+            ("direct flow", &taint("sink"), "sink(source());", 1, ""),
+            (
+                "argument row",
+                &written(&taint("sink"), "sink"),
+                "sink(source());",
+                1,
+                "",
+            ),
+            (
+                "nested argument row",
+                &written(&taint("sink"), "sink"),
+                "keep(sink(source()));",
+                1,
+                "",
+            ),
+            ("call input row", &call_input, "sink(source());", 1, ""),
+            (
+                "captured argument row",
+                &written(&taint("sink"), "sink"),
+                "my!(sink(source()));",
+                0,
+                UNBOUND,
+            ),
+            (
+                "captured call input row",
+                &call_input,
+                "my!(sink(source()));",
+                0,
+                UNBOUND,
+            ),
+            (
+                "protocol argument row",
+                &written(TYPESTATE, "release"),
+                "let r = acquire(); release(&r); release(&r);",
+                1,
+                "",
+            ),
+            (
+                "captured protocol argument row",
+                &written(TYPESTATE, "release"),
+                "let r = acquire(); my!(release(&r)); my!(release(&r));",
+                0,
+                UNBOUND,
+            ),
+            (
+                "direct protocol",
+                TYPESTATE,
+                "let r = acquire(); release(&r); release(&r);",
+                1,
+                "",
+            ),
+            (
+                "benign macro",
+                &taint("sink"),
+                "my!(1 + 2); let _s = source(); } pub fn g() { sink(String::new());",
+                0,
+                "",
+            ),
+        ] {
+            let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+                .file("src/lib.rs", format!("{PRELUDE}pub fn f() {{ {body} }}\n"))
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            crate::test_support::ensure_test_semantic_ir(&workspace);
+            let outcome = crate::evaluate_policy_source(
+                project.root(),
+                crate::PolicySourceIdentity::new("test:22842.rqlp"),
+                policy,
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::new(),
+                &crate::PolicyEvaluationOptions::new(
+                    crate::PolicyEvaluationDate::from_ymd(2026, 12, 24).unwrap(),
+                ),
+                None,
+                &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+            )
+            .unwrap();
+            let [run] = outcome.report().runs() else {
+                panic!("one policy produces one run");
+            };
+            assert_eq!(
+                (
+                    *run.completion() == PolicyRunCompletion::Complete,
+                    run.findings().len()
+                ),
+                (refusal.is_empty(), findings),
+                "{name}: {run:#?}"
+            );
+            assert!(
+                refusal.is_empty()
+                    || run.diagnostics().iter().any(|diagnostic| {
+                        diagnostic.impact() == PolicyDiagnosticImpact::RunIncomplete
+                            && diagnostic.message().contains(refusal)
+                    }),
+                "{name}: {run:#?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22842: two subjects passed to one call shared one verdict at the call"
+    )]
+    fn issue_22842_operand_subjects_keep_their_own_verdicts() {
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+
+        const SOURCE: &str = "class R:\n    pass\ndef pair(a, b):\n    pass\ndef run():\n    x = R()\n    y = R()\n    pair(x, y)\n";
+        const POLICY: &str = r#"(policy :schema-version 1 :id "test.22842" :name "n" :message "m" :severity warning
+  :analysis (analysis :type typestate :mode may
+    :subjects (subject-set :entries [(subject :id a
+      :selector (rql :schema-version 1 (language python
+        (call-arguments (call-argument-groups (call-shape (call :callee (name "pair")))))))
+      :subject matched-value)])
+    :uncertainty (uncertainty :escape inconclusive)
+    :automaton (automaton :states [open violated] :initial open
+      :accepting-states [open] :error-states [violated]
+      :events [(event :id close :calls (calls
+        :selector (rql :schema-version 1 (language python (call :callee (name "release"))))
+        :subject (argument :index 0) :phase after-normal-return))]
+      :transitions [(transition :from open :on close :to violated)]
+      :terminal-expectations [])))"#;
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("app.py", SOURCE)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let outcome = crate::evaluate_policy_source(
+            project.root(),
+            crate::PolicySourceIdentity::new("test:22842.rqlp"),
+            POLICY,
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &crate::PolicyEvaluationOptions::new(
+                crate::PolicyEvaluationDate::from_ymd(2026, 12, 24).unwrap(),
+            ),
+            None,
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let [run] = outcome.report().runs() else {
+            panic!("one policy produces one run");
+        };
+        let verdicts = run.subjects().expect("typestate subject verdicts");
+        let mut subjects: Vec<_> = (verdicts.entries.iter())
+            .map(|entry| {
+                let span = entry.location.byte_span().expect("source span");
+                &SOURCE[span.start() as usize..span.end() as usize]
+            })
+            .collect();
+        subjects.sort_unstable();
+        assert_eq!(subjects, ["x", "y"], "{verdicts:#?}");
     }
 }

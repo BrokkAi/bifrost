@@ -40,7 +40,21 @@ use crate::analyzer::semantic::ids::SourceSpan;
 
 use crate::analyzer::semantic::ids::ValueId;
 
+use crate::analyzer::semantic::ids::CallSiteId;
+
+use crate::analyzer::semantic::ir::CallArgumentExpansion;
+
 use crate::analyzer::semantic::ir::CaptureSource;
+
+use crate::analyzer::semantic::ir::DeferredMemberSelection;
+
+use crate::analyzer::semantic::MemberReceiverPreparation;
+
+use crate::analyzer::semantic::ir::PointerOriginKind;
+
+use crate::analyzer::semantic::ir::SemanticPlace;
+
+use crate::analyzer::semantic::ir::ValueFlowKind;
 
 use crate::analyzer::semantic::ir::EvidenceCompleteness;
 
@@ -215,7 +229,9 @@ impl PropertyReadRecord {
 }
 
 /// Whether a reaching store is uniquely established or one of several may
-/// definitions.
+/// definitions. `Exact` holds for the read as a whole: a read or store that can
+/// name more than one object has only `May` relations, even when each object
+/// has a single reaching store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PropertyReachCertainty {
     Exact,
@@ -1178,6 +1194,9 @@ pub fn derive_property_reaching(
 struct PropertyEventProjection {
     stores: Vec<PropertyStoreRecord>,
     reads: Vec<PropertyReadRecord>,
+    /// Events that project to more than one location. Each such access touches
+    /// only one of them, so no single location's rows can certify it.
+    multi_location_events: HashSet<(ProgramPointId, u32)>,
     incomplete_reasons: Vec<PropertyReachingIncompleteReason>,
 }
 
@@ -1296,9 +1315,29 @@ fn project_property_relations<'a>(
             _ => {}
         }
     }
+    let mut event_locations = HashMap::new();
+    let multi_location_events = stores
+        .iter()
+        .map(|store| ((store.point.id(), store.event_index), &store.location))
+        .chain(
+            reads
+                .iter()
+                .map(|read| ((read.point.id(), read.event_index), &read.location)),
+        )
+        .filter(|(event, location)| {
+            *event_locations.entry(*event).or_insert(*location) != *location
+        })
+        .map(|(event, _)| event)
+        .collect::<HashSet<_>>();
+    // A store that may write another location instead cannot overwrite this one.
+    for store in &mut stores {
+        store.strong_update &=
+            !multi_location_events.contains(&(store.point.id(), store.event_index));
+    }
     PropertyEventProjection {
         stores,
         reads,
+        multi_location_events,
         incomplete_reasons,
     }
 }
@@ -1425,6 +1464,7 @@ where
         stores,
         reads,
         evaluations,
+        &projection.multi_location_events,
         property_coverage,
         incomplete_reasons,
         evaluation_incomplete_reasons,
@@ -1437,7 +1477,8 @@ where
 ///
 /// Projection uses the same durable identities as aggregate analysis. The
 /// receiver and its alias closure scope candidate blockers before the shared
-/// CFG kernel assigns reaching rows.
+/// CFG kernel assigns reaching rows. A read that can name several objects keeps
+/// one record for each of their locations.
 pub fn derive_selected_property_reaching_over_graph<G>(
     snapshot: &ValueFlowSnapshot,
     graph: &G,
@@ -1476,25 +1517,30 @@ where
     let read_projection_complete = !input_truncated && !projection_cancelled;
     let read_events = property_read_event_indices(&procedure, point);
     let mut incomplete_reasons = Vec::new();
-    let selected_read = match select_property_read_event(point, &read_events) {
-        Ok(event_index) => projection
-            .reads
-            .iter()
-            .find(|read| read.point.id() == point && read.event_index == event_index)
-            .cloned()
-            .or_else(|| {
-                if read_projection_complete {
-                    incomplete_reasons
-                        .push(PropertyReachingIncompleteReason::SelectedReadMissing { point });
+    let selected_reads = match select_property_read_event(point, &read_events) {
+        Ok(event_index) => {
+            let mut selected = Vec::<PropertyReadRecord>::new();
+            for read in projection
+                .reads
+                .iter()
+                .filter(|read| read.point.id() == point && read.event_index == event_index)
+            {
+                if selected.iter().all(|kept| kept.location != read.location) {
+                    selected.push(read.clone());
                 }
-                None
-            }),
+            }
+            if selected.is_empty() && read_projection_complete {
+                incomplete_reasons
+                    .push(PropertyReachingIncompleteReason::SelectedReadMissing { point });
+            }
+            selected
+        }
         Err(reason) => {
             incomplete_reasons.push(*reason);
-            None
+            Vec::new()
         }
     };
-    let selected_read_missing = selected_read.is_none();
+    let selected_read_missing = selected_reads.is_empty();
     if selected_read_missing {
         incomplete_reasons.extend(selected_point_endpoint_reasons(
             snapshot,
@@ -1519,7 +1565,7 @@ where
     }
 
     if input_truncated || cancelled {
-        let reads = selected_read.into_iter().collect::<Vec<_>>();
+        let reads = selected_reads;
         let stores = projection
             .stores
             .into_iter()
@@ -1557,6 +1603,7 @@ where
             stores,
             reads,
             Vec::new(),
+            &projection.multi_location_events,
             coverage,
             incomplete_reasons,
             Vec::new(),
@@ -1565,18 +1612,22 @@ where
         );
     }
 
-    let (stores, reads, coverage, scoped_event_keys) = if let Some(read) = selected_read {
+    let (stores, coverage, scoped_event_keys) = if !selected_read_missing {
         let stores = projection
             .stores
             .iter()
-            .filter(|store| store.location == read.location)
+            .filter(|store| {
+                selected_reads
+                    .iter()
+                    .any(|read| store.location == read.location)
+            })
             .cloned()
             .collect::<Vec<_>>();
         let (scope_reasons, scoped_event_keys) = selected_property_scope_reasons(
             snapshot,
             relations,
             relation_limit,
-            &read,
+            &selected_reads,
             &projection.stores,
             cancellation,
         );
@@ -1589,7 +1640,7 @@ where
                 relations,
                 relation_limit,
                 stores.iter().map(|store| &store.location),
-                std::iter::once(&read.location),
+                selected_reads.iter().map(|read| &read.location),
                 cancellation,
             )
         };
@@ -1601,7 +1652,7 @@ where
                 coverage,
             ));
         }
-        (stores, vec![read], coverage, scoped_event_keys)
+        (stores, coverage, scoped_event_keys)
     } else {
         let coverage = if relation_limit < relations.len() || snapshot.coverage().is_truncated() {
             CandidateCoverage::Truncated
@@ -1611,7 +1662,7 @@ where
         incomplete_reasons.push(PropertyReachingIncompleteReason::CandidateCoverage(
             coverage,
         ));
-        (Vec::new(), Vec::new(), coverage, HashSet::new())
+        (Vec::new(), coverage, HashSet::new())
     };
 
     for reason in projection.incomplete_reasons {
@@ -1627,8 +1678,9 @@ where
         graph,
         entry,
         stores,
-        reads,
+        selected_reads,
         Vec::new(),
+        &projection.multi_location_events,
         coverage,
         incomplete_reasons,
         Vec::new(),
@@ -1876,29 +1928,29 @@ fn selected_path_relation(
     }
 }
 
+/// Collect the blockers of one selected read event. `selected_reads` holds one
+/// record per location the read can name, all for the same event.
 fn selected_property_scope_reasons(
     snapshot: &ValueFlowSnapshot,
     relations: &[ValueFlowRelation],
     relation_limit: usize,
-    selected_read: &PropertyReadRecord,
+    selected_reads: &[PropertyReadRecord],
     projected_stores: &[PropertyStoreRecord],
     cancellation: &CancellationToken,
 ) -> (
     Vec<PropertyReachingIncompleteReason>,
     HashSet<(ProgramPointId, u32)>,
 ) {
-    let ownership = crate::analyzer::semantic::workspace_oracle::MemoryInterferenceOwnership::new(
-        snapshot.procedure(),
-    );
-    let (mut reasons, mut scoped_event_keys) = selected_property_coordinate_reasons(
-        snapshot,
-        relations,
-        relation_limit,
-        selected_read,
-        projected_stores,
-        &ownership,
-        cancellation,
-    );
+    let selected_read = selected_reads
+        .first()
+        .expect("a selected read has at least one location");
+    let mut reasons = Vec::new();
+    let mut locations = selected_reads
+        .iter()
+        .map(|read| read.location.clone())
+        .collect::<Vec<_>>();
+    // A followed prefix store leaves the cell the source names as a second
+    // coordinate whose blockers also apply.
     for relation in relations.iter().take(relation_limit).filter(|relation| {
         relation.point.id() == selected_read.point.id()
             && relation.event_index == selected_read.event_index
@@ -1915,32 +1967,33 @@ fn selected_property_scope_reasons(
                 original,
                 &mut reasons,
             )
+            && !locations.contains(&location)
         {
-            let mut read = selected_read.clone();
-            read.location = location;
-            let (original_reasons, keys) = selected_property_coordinate_reasons(
-                snapshot,
-                relations,
-                relation_limit,
-                &read,
-                projected_stores,
-                &ownership,
-                cancellation,
-            );
-            reasons.extend(original_reasons);
-            scoped_event_keys.extend(keys);
+            locations.push(location);
         }
     }
+    let (coordinate_reasons, scoped_event_keys) = selected_property_coordinate_reasons(
+        snapshot,
+        relations,
+        relation_limit,
+        selected_read,
+        &locations,
+        projected_stores,
+        cancellation,
+    );
+    reasons.extend(coordinate_reasons);
     (reasons, scoped_event_keys)
 }
 
+/// Scan the relations once for every coordinate in `locations`. A relation that
+/// blocks several of them is reported once.
 fn selected_property_coordinate_reasons(
     snapshot: &ValueFlowSnapshot,
     relations: &[ValueFlowRelation],
     relation_limit: usize,
     selected_read: &PropertyReadRecord,
+    locations: &[PropertyLocationIdentity],
     projected_stores: &[PropertyStoreRecord],
-    ownership: &crate::analyzer::semantic::workspace_oracle::MemoryInterferenceOwnership<'_>,
     cancellation: &CancellationToken,
 ) -> (
     Vec<PropertyReachingIncompleteReason>,
@@ -1952,9 +2005,18 @@ fn selected_property_coordinate_reasons(
     scoped_event_keys.insert((selected_read.point.id(), selected_read.event_index));
     for store in projected_stores
         .iter()
-        .filter(|store| store.location == selected_read.location)
+        .filter(|store| locations.contains(&store.location))
     {
         scoped_event_keys.insert((store.point.id(), store.event_index));
+    }
+
+    let ownership =
+        crate::analyzer::semantic::workspace_oracle::MemoryInterferenceOwnership::new(procedure);
+    let mut receivers = Vec::new();
+    for location in locations {
+        if !receivers.contains(&&location.receiver) {
+            receivers.push(&location.receiver);
+        }
     }
 
     // A selected load can observe a different shared value after suspension.
@@ -1990,34 +2052,35 @@ fn selected_property_coordinate_reasons(
                 if event.effect == SemanticEffect::MemoryInterference {
                     let event_index = u32::try_from(index).expect("validated event index");
                     scoped_event_keys.insert((point.id, event_index));
-                    reasons.push(PropertyReachingIncompleteReason::SelectedRuntimeAccess {
-                        point: point.id,
-                        event_index,
-                        source: event.source,
-                        source_locator: None,
-                        receiver: Some(selected_read.location.receiver.clone()),
-                    });
+                    reasons.extend(receivers.iter().map(|receiver| {
+                        PropertyReachingIncompleteReason::SelectedRuntimeAccess {
+                            point: point.id,
+                            event_index,
+                            source: event.source,
+                            source_locator: None,
+                            receiver: Some((*receiver).clone()),
+                        }
+                    }));
                 }
             }
         }
     }
 
-    let selected_aliases = closed_local_allocation_aliases(
-        snapshot,
-        relations,
-        &selected_read.location.receiver,
-        cancellation,
-    );
-    if cancellation.is_cancelled() {
-        reasons.push(PropertyReachingIncompleteReason::Cancelled);
-        return (reasons, scoped_event_keys);
-    }
-    if selected_aliases.is_none() {
-        reasons.push(
-            PropertyReachingIncompleteReason::SelectedAliasClosureUnavailable {
-                receiver: selected_read.location.receiver.clone(),
-            },
-        );
+    let mut selected_aliases = HashMap::new();
+    for receiver in receivers {
+        let aliases = closed_local_allocation_aliases(snapshot, relations, receiver, cancellation);
+        if cancellation.is_cancelled() {
+            reasons.push(PropertyReachingIncompleteReason::Cancelled);
+            return (reasons, scoped_event_keys);
+        }
+        if aliases.is_none() {
+            reasons.push(
+                PropertyReachingIncompleteReason::SelectedAliasClosureUnavailable {
+                    receiver: receiver.clone(),
+                },
+            );
+        }
+        selected_aliases.insert(receiver, aliases);
     }
 
     let mut canonical_operations = CanonicalMemoryOperationKeys::new();
@@ -2099,60 +2162,70 @@ fn selected_property_coordinate_reasons(
             continue;
         };
 
-        let path_relation = selected_path_relation(location, &selected_read.location);
-        if access_kind == MemoryAccessKind::Property
-            || path_relation == SelectedPathRelation::Unknown
-        {
+        let mut runtime_access = access_kind == MemoryAccessKind::Property;
+        let mut in_scope = false;
+        let mut names_selected_cell = false;
+        let mut names_ancestor_cell = false;
+        let mut receiver_aliases = None;
+        for selected in locations {
+            if access_kind == MemoryAccessKind::Property {
+                break;
+            }
+            let path_relation = selected_path_relation(location, selected);
+            if path_relation == SelectedPathRelation::Unknown {
+                runtime_access = true;
+                continue;
+            }
+            if receiver != selected.receiver {
+                // A selected receiver with a closed local alias component
+                // cannot be stored into another object or published across a
+                // procedure boundary. Another relation is disjoint from it when
+                // its receiver names a separate procedure-local allocation
+                // whose only cross-object publication is storage into closed
+                // local allocations, and whose exact value aliases do not
+                // intersect the selected component.
+                let receiver_aliases = receiver_aliases.get_or_insert_with(|| {
+                    closed_container_allocation_aliases(
+                        snapshot,
+                        relations,
+                        &receiver,
+                        cancellation,
+                        &mut HashSet::new(),
+                    )
+                });
+                if cancellation.is_cancelled() {
+                    reasons.push(PropertyReachingIncompleteReason::Cancelled);
+                    return (reasons, scoped_event_keys);
+                }
+                match (&selected_aliases[&selected.receiver], receiver_aliases) {
+                    (Some(selected_aliases), Some(receiver_aliases))
+                        if receiver_aliases.is_disjoint(selected_aliases) =>
+                    {
+                        continue;
+                    }
+                    (Some(_), Some(_)) => {}
+                    _ => {
+                        runtime_access = true;
+                        continue;
+                    }
+                }
+            }
+            in_scope = true;
+            names_selected_cell |= path_relation == SelectedPathRelation::Exact;
+            names_ancestor_cell |= path_relation == SelectedPathRelation::Ancestor;
+        }
+        if runtime_access {
             scoped_event_keys.insert((relation.point.id(), relation.event_index));
             reasons.push(PropertyReachingIncompleteReason::SelectedRuntimeAccess {
                 point: relation.point.id(),
                 event_index: relation.event_index,
                 source,
-                source_locator,
+                source_locator: source_locator.clone(),
                 receiver: Some(receiver),
             });
-            continue;
         }
-
-        if receiver != selected_read.location.receiver {
-            // A selected receiver with a closed local alias component cannot
-            // be stored into another object or published across a procedure
-            // boundary. Another relation is disjoint from it when its receiver
-            // names a separate procedure-local allocation whose only
-            // cross-object publication is storage into closed local
-            // allocations, and whose exact value aliases do not intersect the
-            // selected component.
-            let mut visiting = HashSet::new();
-            let receiver_aliases = closed_container_allocation_aliases(
-                snapshot,
-                relations,
-                &receiver,
-                cancellation,
-                &mut visiting,
-            );
-            if cancellation.is_cancelled() {
-                reasons.push(PropertyReachingIncompleteReason::Cancelled);
-                return (reasons, scoped_event_keys);
-            }
-            match (selected_aliases.as_ref(), receiver_aliases) {
-                (Some(selected_aliases), Some(receiver_aliases))
-                    if receiver_aliases.is_disjoint(selected_aliases) =>
-                {
-                    continue;
-                }
-                (Some(_), Some(_)) => {}
-                _ => {
-                    scoped_event_keys.insert((relation.point.id(), relation.event_index));
-                    reasons.push(PropertyReachingIncompleteReason::SelectedRuntimeAccess {
-                        point: relation.point.id(),
-                        event_index: relation.event_index,
-                        source,
-                        source_locator,
-                        receiver: Some(receiver),
-                    });
-                    continue;
-                }
-            }
+        if !in_scope {
+            continue;
         }
 
         if (is_store && endpoint_value(&relation.source).is_none())
@@ -2175,12 +2248,12 @@ fn selected_property_coordinate_reasons(
             );
         }
 
-        if path_relation == SelectedPathRelation::Exact {
+        if names_selected_cell {
             // A projection failure cannot remove this key from the selected
             // dependency set merely because no public store record survived.
             scoped_event_keys.insert((relation.point.id(), relation.event_index));
         }
-        if is_store && path_relation == SelectedPathRelation::Ancestor {
+        if is_store && names_ancestor_cell {
             let mut projection_reasons = Vec::new();
             let projected_location = project_location(
                 procedure,
@@ -2197,10 +2270,6 @@ fn selected_property_coordinate_reasons(
                 source_locator: source_locator.clone(),
                 location: projected_location,
             });
-            continue;
-        }
-        if path_relation == SelectedPathRelation::Disjoint {
-            continue;
         }
     }
 
@@ -2345,6 +2414,7 @@ fn derive_property_reaching_from_records<G>(
     mut stores: Vec<PropertyStoreRecord>,
     mut reads: Vec<PropertyReadRecord>,
     evaluations: Vec<EvaluationRelationRecord>,
+    multi_location_events: &HashSet<(ProgramPointId, u32)>,
     property_coverage: CandidateCoverage,
     mut incomplete_reasons: Vec<PropertyReachingIncompleteReason>,
     evaluation_incomplete_reasons: Vec<PropertyReachingIncompleteReason>,
@@ -2481,7 +2551,8 @@ where
             }
             candidates.sort_unstable();
             candidates.dedup();
-            let unique_candidate = candidates.len() == 1;
+            let unique_candidate = candidates.len() == 1
+                && !multi_location_events.contains(&(read.point.id(), read.event_index));
             for index in candidates {
                 if cancellation.is_cancelled() {
                     incomplete_reasons.push(PropertyReachingIncompleteReason::Cancelled);
@@ -2502,6 +2573,7 @@ where
                 }
                 let store = &stores[index];
                 let exact = unique_candidate
+                    && !multi_location_events.contains(&(store.point.id(), store.event_index))
                     && dominance.as_ref().is_some_and(|dominator| {
                         dominator.dominates(graph, store.point.id(), read.point.id())
                     })
@@ -2590,6 +2662,16 @@ fn property_candidate_coverage<'store, 'read>(
     }) {
         return CandidateCoverage::Open;
     }
+    // A read whose slot may change without a store row is as open as a store:
+    // finding no establishment for it would be a false absence.
+    if tracked_field_may_change_in_place(
+        snapshot,
+        relations,
+        stores.iter().chain(&reads).copied(),
+        cancellation,
+    ) {
+        return CandidateCoverage::Open;
+    }
     let mut receivers = stores
         .into_iter()
         .map(|location| location.receiver.clone())
@@ -2605,6 +2687,221 @@ fn property_candidate_coverage<'store, 'read>(
     } else {
         CandidateCoverage::Open
     }
+}
+
+/// Whether a use of a field may write the field's own slot without a store
+/// relation: its address is taken, it is passed by reference, or it is the
+/// receiver of a method that the language lets update the receiver in place.
+/// The uses are read from the IR; a value copied into a binding is a separate
+/// slot and ends the walk.
+///
+/// Go takes a field's address without loading the field, so there is no load
+/// relation to match here. Its container is then an address-taken local, which
+/// Go lowering keeps in a shared cell, so storing the container there already
+/// opens coverage in [`closed_local_allocation_aliases`].
+fn tracked_field_may_change_in_place<'a>(
+    snapshot: &ValueFlowSnapshot,
+    relations: &[ValueFlowRelation],
+    tracked: impl Iterator<Item = &'a PropertyLocationIdentity>,
+    cancellation: &CancellationToken,
+) -> bool {
+    let mut tracked_by_receiver: HashMap<_, HashSet<_>> = HashMap::new();
+    for location in tracked {
+        tracked_by_receiver
+            .entry(&location.receiver)
+            .or_default()
+            .insert(location);
+    }
+    if tracked_by_receiver.is_empty() {
+        return false;
+    }
+    let procedure = snapshot.procedure();
+    let semantics = procedure.semantics();
+    let knowledge = crate::analyzer::semantic::languages::language_knowledge(
+        procedure.artifact().key().language().language(),
+    );
+    let receiver_is_place =
+        knowledge.is_some_and(|knowledge| knowledge.method_receiver_may_be_updated_in_place());
+    let unclassified_argument_is_place = knowledge
+        .is_some_and(|knowledge| knowledge.unclassified_call_argument_may_update_in_place());
+
+    let mut forwards: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    let mut pending = Vec::new();
+    for event in semantics.points().iter().flat_map(|point| &point.events) {
+        if cancellation.is_cancelled() {
+            return true;
+        }
+        match event.effect {
+            SemanticEffect::ValueFlow {
+                kind: ValueFlowKind::AddressOf,
+                source,
+                ..
+            } => pending.push(source),
+            SemanticEffect::Assignment {
+                target,
+                value: source,
+            }
+            | SemanticEffect::ValueFlow {
+                kind: ValueFlowKind::Local,
+                source,
+                target,
+            } if !is_binding_id(procedure, target) => {
+                forwards.entry(target).or_default().push(source);
+            }
+            _ => {}
+        }
+    }
+    let mut places = semantics
+        .pointer_origins()
+        .iter()
+        .filter_map(|origin| match origin.kind {
+            PointerOriginKind::StackPlace {
+                place: SemanticPlace::MemoryLocation(location),
+            } => Some(location),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let keeps_receiver_slot = calls_that_keep_their_receiver_slot(snapshot);
+    for call in semantics.call_sites() {
+        if cancellation.is_cancelled() {
+            return true;
+        }
+        if receiver_is_place {
+            pending.extend(call.receiver);
+        }
+        if unclassified_argument_is_place {
+            pending.extend(
+                call.arguments
+                    .iter()
+                    .filter(|argument| argument.expansion == CallArgumentExpansion::Unclassified)
+                    .map(|argument| argument.value),
+            );
+        }
+        if let Some(DeferredMemberSelection {
+            receiver_place: Some(SemanticPlace::MemoryLocation(location)),
+            receiver_pointer_depth: None | Some(0),
+            ..
+        }) = call.member_selection.as_deref()
+            && keeps_receiver_slot.get(&call.id) != Some(&true)
+        {
+            places.push(*location);
+        }
+    }
+    let mut updated_values = HashSet::new();
+    while let Some(value) = pending.pop() {
+        if updated_values.insert(value)
+            && let Some(sources) = forwards.get(&value)
+        {
+            pending.extend(sources.iter().copied());
+        }
+    }
+    if updated_values.is_empty() && places.is_empty() {
+        return false;
+    }
+    // Lowering may record a by-reference argument, such as a conditional
+    // `ref`, as a gap. Such a place may be any field.
+    if unclassified_argument_is_place
+        && semantics.logical_gaps().any(|logical| {
+            matches!(logical.subject(), SemanticGapSubject::Value(value)
+                if updated_values.contains(&value))
+                && logical.base.impacts.contains(SemanticGapImpact::Aliasing)
+                && !snapshot.gap_is_discharged(logical.key())
+        })
+    {
+        return true;
+    }
+
+    let location_kind = |location| {
+        &semantics
+            .memory_location(location)
+            .expect("a validated semantic row names a retained memory location")
+            .kind
+    };
+    let place_kinds = places
+        .into_iter()
+        .map(location_kind)
+        .collect::<HashSet<_>>();
+    for relation in relations {
+        if cancellation.is_cancelled() {
+            return true;
+        }
+        if relation.kind != ValueFlowRelationKind::MemoryLoad {
+            continue;
+        }
+        let SemanticEffect::MemoryLoad {
+            location, result, ..
+        } = relation_event(procedure, relation).effect
+        else {
+            continue;
+        };
+        if !place_kinds.contains(location_kind(location)) && !updated_values.contains(&result) {
+            continue;
+        }
+        let Some(updated) = endpoint_location(&relation.source) else {
+            continue;
+        };
+        let Ok(receiver) = updated.object().identity().durable_identity() else {
+            return true;
+        };
+        if tracked_by_receiver.get(&receiver).is_some_and(|tracked| {
+            tracked
+                .iter()
+                .any(|tracked| property_locations_nest(updated.path().selectors(), tracked))
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether each deferred member call leaves alone the slot its receiver is read
+/// from: the receiver is copied, or is a pointer or interface value. Every
+/// preparation recorded for a call must agree. A call without a known one may
+/// write the slot; dispatch publishes none for an interface declared in the
+/// workspace. Only deferred calls have entries, so other procedures do no work.
+fn calls_that_keep_their_receiver_slot(snapshot: &ValueFlowSnapshot) -> HashMap<CallSiteId, bool> {
+    let mut keeps_slot = HashMap::new();
+    for receiver in snapshot.member_receivers() {
+        let keeps = match receiver.preparation() {
+            None | Some(MemberReceiverPreparation::AddressOfPlace) => false,
+            Some(
+                MemberReceiverPreparation::Reference
+                | MemberReceiverPreparation::ByValue
+                | MemberReceiverPreparation::CopyValue
+                | MemberReceiverPreparation::CopyPointee,
+            ) => true,
+        };
+        *keeps_slot.entry(receiver.call().id()).or_insert(true) &= keeps;
+    }
+    keeps_slot
+}
+
+/// Whether two locations under one receiver are equal or one contains the
+/// other. Index values that are not both constant can name one element.
+fn property_locations_nest(
+    selectors: &[AccessSelector],
+    property: &PropertyLocationIdentity,
+) -> bool {
+    property.access_path.iter().zip(selectors).all(|pair| match pair {
+        (PropertyAccessSelector::Field(member), AccessSelector::Field(field)) => {
+            field.locator() == member
+        }
+        (
+            PropertyAccessSelector::IndexConstant(left),
+            AccessSelector::Index(IndexSelector::Constant(right)),
+        ) => left == right,
+        (
+            PropertyAccessSelector::IndexConstant(_)
+            | PropertyAccessSelector::IndexExact(_)
+            | PropertyAccessSelector::IndexAny,
+            AccessSelector::Index(_),
+        ) => true,
+        _ => false,
+    }) && selectors
+        .get(property.access_path.len())
+        .is_none_or(|selector| {
+            matches!(selector, AccessSelector::Field(field) if field.locator() == &property.member)
+        })
 }
 
 /// Follow one allocation's exact procedure-local value aliases through

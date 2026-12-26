@@ -418,8 +418,9 @@ fn output_projections() -> [Projection; 13] {
     ]
 }
 
-// BindingOpen and Pending select exactly these three gap kinds; GapNames,
-// Uncertain, ForeignConflict, SurfaceInventories and Ambiguity select subsets.
+// BindingOpen and Pending select exactly these three gap kinds; Uncertain,
+// ForeignConflict, SurfaceInventories and Ambiguity select subsets. GapNames
+// also selects the public and damaged conditional_binding evidence.
 // Reuse the structural evidence computation while excluding point-only gaps.
 // Canonical evidence slots 3/4 identify the zero module owner; slot 5 means
 // no binder scope. Presence survives only if some module evidence survives.

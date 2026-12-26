@@ -52,6 +52,16 @@ pub(super) fn input_digest(conn: &Connection, snapshot: &WorkspaceSnapshotId) ->
             hash.field("configuration", row.get::<_, String>(1)?.as_bytes());
         }
     }
+    if super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang) {
+        super::workspace_inputs::visit_selected_unavailable_configuration(
+            conn,
+            snapshot,
+            |path, cause| {
+                hash.field("unavailable_path", path.as_bytes());
+                hash.field("unavailable_cause", cause.as_str().as_bytes());
+            },
+        )?;
+    }
     Ok(hash.finish())
 }
 
@@ -438,6 +448,69 @@ pub(in crate::analyzer::store) mod tests {
         rust_source_listing_derivation_identity,
     };
     use super::{RustFeatureCertificate, certificate};
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable Rust configuration changes discovery identity"
+    )]
+    fn unavailable_configuration_changes_feature_input_digest() {
+        use crate::analyzer::Language;
+        use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+        use brokk_bifrost_core::attribution::{StatementObserver, observe_statements};
+        use std::sync::{Arc, Mutex};
+        struct Seen(Mutex<Vec<String>>);
+        impl StatementObserver for Seen {
+            fn statement(&self, sql: &str) {
+                self.0.lock().unwrap().push(sql.to_owned());
+            }
+        }
+        struct OptIn;
+        impl StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+        }
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let snapshot = super::WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId(0),
+            revision: 1,
+        };
+        let baseline = super::input_digest(&conn, &snapshot).unwrap();
+        conn.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs \
+             (workspace_id,lang,generation,rel_path,cause,valid_from) \
+             VALUES(?1,'rust',0,'Cargo.toml','oversized',1)",
+            [snapshot.workspace_id.as_str()],
+        )
+        .unwrap();
+        let seen = Arc::new(Seen(Mutex::new(Vec::new())));
+        let guard = observe_statements(seen.clone());
+        assert_eq!(super::input_digest(&conn, &snapshot).unwrap(), baseline);
+        drop(guard);
+        assert!(
+            seen.0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|sql| !sql.contains("workspace_unavailable_configuration_inputs"))
+        );
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Rust, &OptIn);
+        let oversized = super::input_digest(&conn, &snapshot).unwrap();
+        assert_ne!(oversized, baseline);
+        conn.execute(
+            "UPDATE workspace_unavailable_configuration_inputs SET cause='read_unavailable'",
+            [],
+        )
+        .unwrap();
+        assert_ne!(super::input_digest(&conn, &snapshot).unwrap(), oversized);
+        conn.execute("DELETE FROM workspace_unavailable_configuration_inputs", [])
+            .unwrap();
+        assert_eq!(super::input_digest(&conn, &snapshot).unwrap(), baseline);
+    }
+
     use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
     pub(in crate::analyzer::store) fn seed_summary(
         conn: &rusqlite::Connection,

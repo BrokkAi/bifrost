@@ -2067,6 +2067,7 @@ namespace fast = ns::detail;
 "#;
         #[test]
         fn cpp_changed_source_facts_replace_stale_generation() {
+            use brokk_bifrost_analysis::IAnalyzer;
             let fixture = InlineTestProject::with_language(Language::Cpp)
                 .file("types.cpp", "struct Original {};")
                 .build();
@@ -2092,15 +2093,8 @@ namespace fast = ns::detail;
                 unit
             };
 
-            // A separate immutable content image keeps the updated source at
-            // the same coordinates while the checkout still holds the original.
-            let updated = analyzer.clone_with_project(
-                crate::engine_tests::declaration_candidates::image_project_at(
-                    fixture.root(),
-                    &[("types.cpp", "struct Updated {};")],
-                ),
-            );
-
+            file.write("struct Updated {};").unwrap();
+            let updated = analyzer.update(&BTreeSet::from([file.clone()]));
             let updated_units = updated.declarations(&file);
             let updated_unit = updated_units
                 .iter()
@@ -2116,7 +2110,7 @@ namespace fast = ns::detail;
             {
                 let scope = AnalyzerQueryScope::new(&updated);
                 let source = CppSource::declaration_source_facts(&updated, scope.token(), &file)
-                    .expect("updated C++ source facts must stay in memory after the disk revert");
+                    .expect("updated C++ source facts must reflect the changed generation");
                 let names: BTreeSet<_> = source
                     .declaration_units
                     .values()

@@ -149,6 +149,8 @@ pub enum PythonWorkspaceRootUnknownCause {
     InvalidToml,
     InvalidTomlShape,
     InvalidSetupSyntax,
+    DynamicSetupArguments,
+    UnsupportedPackagingShape,
 }
 
 use std::path::PathBuf;

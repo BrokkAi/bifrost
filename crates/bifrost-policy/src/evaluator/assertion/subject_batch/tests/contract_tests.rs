@@ -529,3 +529,112 @@ fn subject_product_is_never_reused_across_consumer_options() {
     }
     assert_eq!(executions.load(Ordering::SeqCst), keys.len());
 }
+
+#[test]
+#[hardwon("#21670: unproven semantic peaks must not enter shared query batches")]
+fn subject_batch_does_not_reuse_unproven_memory_peak() {
+    use brokk_bifrost_analysis::analyzer::reuse_verdict::ExecutionCause;
+    use brokk_bifrost_analysis::analyzer::semantic::service::on_before_stored_semantic_hydration;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let source = |id: &str| {
+        format!(
+            r#"(policy
+      :id "test.{id}" :name "Shared match" :message "Match" :severity warning
+      :analysis (analysis :type match
+        :selector (rql (language rust (call :callee (name "target"))))))"#
+        )
+    };
+    let first = crate::test_support::load_match_policy(&source("first"));
+    let second = crate::test_support::load_match_policy(&source("second"));
+    let project = InlineTestProject::with_language(Language::Rust)
+        .with_git()
+        .file(
+            "Case.rs",
+            "pub fn case() { let mut a = 1; let b = 2; a = b; std::hint::black_box(a); }\n",
+        )
+        .build();
+    let cancellation = brokk_bifrost_core::cancellation::CancellationToken::default();
+    let builder = WorkspaceAnalyzer::build_persisted_with_budget(
+        project.project_dyn(),
+        AnalyzerConfig::default(),
+        &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1),
+    )
+    .unwrap();
+    assert!(matches!(
+        builder
+            .ensure_semantic_ir_for_languages(&[Language::Rust], &cancellation, &cancellation)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::semantic_ir_backfill::SemanticIrEnsureOutcome::Ready(_)
+    ));
+    drop(builder);
+    let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+        project.project_dyn(),
+        AnalyzerConfig::default(),
+        &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1),
+    )
+    .unwrap();
+    let budget = PolicyBudget::default();
+    let mut batch =
+        SubjectQueryBatch::new(workspace.analyzer(), [&first, &second].into_iter(), &budget);
+    let query =
+        CodeQuery::from_sexp("(language rust (assignment-relations (procedure-of (callable))))")
+            .unwrap();
+    // Exercise the batch directly with the actual semantic query's identity.
+    batch.repeated.insert((
+        query.to_canonical_json().to_string(),
+        false,
+        false,
+        None,
+        budget.query_limits().max_pipeline_rows,
+    ));
+    let shared = batch
+        .query_units(
+            &query,
+            workspace.analyzer(),
+            Some(&workspace),
+            budget.query_limits(),
+            false,
+            false,
+        )
+        .unwrap();
+    let executions = AtomicUsize::new(0);
+    let memory = ExecutionMemoryBudget::unlimited();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let entered = Rc::new(Cell::new(false));
+    let entered_hook = entered.clone();
+    on_before_stored_semantic_hydration(move || {
+        entered_hook.set(true);
+    });
+    let execute = || {
+        executions.fetch_add(1, Ordering::SeqCst);
+        execute_code_query_unit(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            budget.query_limits(),
+            None,
+            CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(memory.clone()),
+        )
+    };
+    let first_rows = shared.execute(None, workspace.analyzer(), None, &memory, execute);
+    assert!(
+        entered.get(),
+        "the stored hydration hook must run inside the query"
+    );
+    assert!(!first_rows.rows.is_empty());
+    assert!(matches!(
+        first_rows.completion,
+        CodeQueryCompletion::Complete
+    ));
+    assert_eq!(
+        first_rows.reuse,
+        ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused)
+    );
+    let second_rows = shared.execute(None, workspace.analyzer(), None, &memory, execute);
+    assert!(!second_rows.rows.is_empty());
+    assert_eq!(executions.load(Ordering::SeqCst), 2);
+}

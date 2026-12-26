@@ -1,7 +1,8 @@
 //! Shared tree-backed project reads for immutable revision images.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod bounded_listing;
+use bounded_listing::OverlayTrie;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -9,9 +10,10 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use brokk_bifrost_core::analyzer::model::{Language, ProjectFile};
 use brokk_bifrost_core::analyzer::project::{
-    AsProject, BifrostIgnoreMatcher, ExactAbsenceAuthority, FileSetProject, ImmutableTreeIdentity,
+    AsProject, BifrostIgnoreMatcher, BudgetedEquivalenceSlot, DirectoryEntryKind,
+    ExactAbsenceAuthority, FileSetProject, ImmutableTreeIdentity, ListingComponentEquivalenceIndex,
     Project, ProjectCoverage, ProjectViewStamp, SharedWorkspaceFileListing, WorkspaceFileOmission,
-    WorkspaceFileOmissionReason,
+    WorkspaceFileOmissionReason, direct_negative_path_may_alias,
 };
 use brokk_bifrost_core::analyzer::project_reads::{
     ProjectReadSlot, PublishedInventoryReads, capture_exact_path_inventory_reads,
@@ -32,7 +34,9 @@ use crate::analyzer::workspace::{
 
 const MAX_TREE_DEPTH: usize = 256;
 
-/// Return the case-fold plus NFD key bounded images use for collision checks.
+/// Return the case-fold plus NFD key of one committed path, for detecting two
+/// committed paths that fold to the same name. This is an equality key, not a
+/// negative proof: absence proofs use the component equivalence index.
 pub fn folded_path_key(path: &str) -> String {
     brokk_bifrost_rust::cargo_routes::rust_omission_path_key(path)
 }
@@ -131,7 +135,7 @@ fn visible_paths(files: &FileSetProject) -> std::io::Result<BTreeSet<PathBuf>> {
 /// An immutable selected view's folded membership and the inventory read that
 /// produced it. A failed listing cannot certify absence.
 struct FoldedVisibleIndex {
-    paths: std::collections::HashSet<String>,
+    paths: OverlayTrie,
     receipt: PublishedInventoryReads,
     receipt_root_bytes: usize,
 }
@@ -139,10 +143,7 @@ struct FoldedVisibleIndex {
 impl RetainedBytes for FoldedVisibleIndex {
     fn retained_bytes(&self) -> usize {
         let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
-        heap.hash_set(&self.paths);
-        for path in &self.paths {
-            heap.add_allocation(path.capacity());
-        }
+        self.paths.charge(&mut heap);
         // One inventory read owns a small vector and one root path. The fixed
         // allowance covers the receipt and vector/control allocations.
         std::mem::size_of::<Self>()
@@ -153,6 +154,9 @@ impl RetainedBytes for FoldedVisibleIndex {
 }
 
 struct FoldedIndexRegion {
+    tree_equivalence: bounded_listing::TreeEquivalenceCache,
+    tree_equivalence_backoff: AtomicUsize,
+    tree_equivalence_filling: AtomicBool,
     entries: BudgetRegion<u8, FoldedVisibleIndex>,
     budget: RetentionBudget,
     // Oversized immutable values cannot fit; transient pressure gets periodic retries.
@@ -174,6 +178,220 @@ enum FoldedOwnerState {
     Disabled,
 }
 
+/// A bounded-tree subtree with no entry any named-entry census could report.
+/// Only clean subtrees are retained: a positive answer is cheap to find again
+/// and never worth a byte of the budget.
+pub(crate) struct CleanSubtreeEntry;
+
+impl RetainedBytes for CleanSubtreeEntry {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<(Oid, [u8; 32])>()
+    }
+}
+
+/// The byte-budgeted census of clean subtrees one object database serves.
+pub(crate) struct BoundedNameCensusRegion {
+    pub(crate) entries: BudgetRegion<(Oid, [u8; 32]), CleanSubtreeEntry>,
+    budget: RetentionBudget,
+}
+
+#[derive(Default)]
+enum CensusOwnerState {
+    #[default]
+    Empty,
+    Single(Weak<BoundedNameCensusRegion>),
+    Disabled,
+}
+
+/// The first of `len` rows, sorted by `Path::cmp`, that does not sort below
+/// `prefix`. The rows at or below any prefix are contiguous from there.
+fn sorted_rows_lower_bound<'a>(
+    len: usize,
+    row: &impl Fn(usize) -> &'a Path,
+    prefix: &Path,
+) -> usize {
+    let (mut low, mut high) = (0, len);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        if row(mid) < prefix {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    low
+}
+
+/// Some sorted row equals `prefix` or lies below it.
+fn sorted_rows_start_with<'a>(len: usize, row: &impl Fn(usize) -> &'a Path, prefix: &Path) -> bool {
+    let at = sorted_rows_lower_bound(len, row, prefix);
+    at < len && row(at).starts_with(prefix)
+}
+
+/// Whether `slash_rel_path` equals a sorted row or lies below one, or, when
+/// `include_below` holds, is a directory above one. Each probe costs
+/// O(depth * log rows) in every retention state. It decides nothing about
+/// aliases of the rows.
+fn sorted_rows_exact_hide<'a>(
+    len: usize,
+    row: impl Fn(usize) -> &'a Path,
+    slash_rel_path: &str,
+    include_below: bool,
+) -> bool {
+    // Slice prefixes directly from `slash_rel_path` instead of pushing
+    // components onto a `PathBuf`, so a nested drive-shaped component like
+    // `missing/b:source.rs` stays a normal component on Windows.
+    for (end, _) in slash_rel_path
+        .match_indices('/')
+        .chain(std::iter::once((slash_rel_path.len(), "")))
+    {
+        let prefix = Path::new(&slash_rel_path[..end]);
+        let at = sorted_rows_lower_bound(len, &row, prefix);
+        if at < len && row(at) == prefix {
+            return true;
+        }
+    }
+    include_below && sorted_rows_start_with(len, &row, Path::new(slash_rel_path))
+}
+
+/// Whether `slash_rel_path` may name one of the sorted `rows`, or an ancestor
+/// of one when `include_below` holds. A row at or above the probe hides it, as
+/// does any row naming a component that may alias one of the probe's
+/// components on the way. The exact check costs O(depth * log rows); the alias
+/// check uses the lazily retained equivalence index when the budget admits it
+/// and compares the rows directly otherwise.
+fn sorted_rows_hide<'a>(
+    len: usize,
+    row: impl Fn(usize) -> &'a Path,
+    equivalence: &BudgetedEquivalenceSlot,
+    slash_rel_path: &str,
+    include_below: bool,
+) -> bool {
+    let target = Path::new(slash_rel_path);
+    if len == 0 {
+        return direct_negative_path_may_alias(std::iter::empty(), target, |_| false);
+    }
+    if sorted_rows_exact_hide(len, &row, slash_rel_path, include_below) {
+        return true;
+    }
+    let starts = |prefix: &Path| sorted_rows_start_with(len, &row, prefix);
+    equivalence.negative_path_may_alias(
+        target,
+        starts,
+        || ListingComponentEquivalenceIndex::new((0..len).map(&row)),
+        || direct_negative_path_may_alias((0..len).map(&row), target, starts),
+    )
+}
+
+/// The non-bounded explicit omission rows of one image, sorted once so each
+/// absence proof costs O(depth * log rows) and the image retains four bytes
+/// per row. The alias index over the rows is built on the first proof that
+/// needs it and is charged to the retention budget.
+struct ExplicitOmissionGate {
+    /// A row that hides every probe, or whose path cannot be indexed.
+    refuse_all: bool,
+    /// Positions of the `BoundedTree` rows, which answer through their resolver.
+    bounded: Vec<usize>,
+    /// Positions of the path-bearing rows, sorted by path.
+    rows: Box<[u32]>,
+    equivalence: BudgetedEquivalenceSlot,
+}
+
+impl ExplicitOmissionGate {
+    /// Index `omissions`; `tree_selection_marker` marks a subset image, whose
+    /// root `NotSelected` row is its own selection and hides nothing here.
+    fn new(omissions: &[WorkspaceFileOmission], tree_selection_marker: bool) -> Self {
+        let refusing = || Self {
+            refuse_all: true,
+            bounded: Vec::new(),
+            rows: Box::default(),
+            equivalence: BudgetedEquivalenceSlot::default(),
+        };
+        let mut bounded = Vec::new();
+        let mut rows: Vec<u32> = Vec::new();
+        for (index, omission) in omissions.iter().enumerate() {
+            if tree_selection_marker
+                && omission.reason == WorkspaceFileOmissionReason::NotSelected
+                && omission.path.as_os_str().is_empty()
+            {
+                continue;
+            }
+            if omission.reason == WorkspaceFileOmissionReason::BoundedTree {
+                bounded.push(index);
+                continue;
+            }
+            if matches!(
+                omission.reason,
+                WorkspaceFileOmissionReason::Unknown
+                    | WorkspaceFileOmissionReason::NotSelected
+                    | WorkspaceFileOmissionReason::NonUtf8GitPath
+            ) {
+                return refusing();
+            }
+            // A row that is not a plain relative path cannot be placed in the
+            // index, so it may hide any probe. Raw non-UTF-8 components stay
+            // in the sorted `Path` index so the shared equivalence helpers
+            // scope their uncertainty to the component's own directory.
+            let mut components = omission.path.components().peekable();
+            let plain = components.peek().is_some()
+                && components.all(
+                    |component| matches!(component, Component::Normal(name) if !name.is_empty()),
+                );
+            let Some(position) = plain.then(|| u32::try_from(index).ok()).flatten() else {
+                return refusing();
+            };
+            rows.push(position);
+        }
+        rows.sort_by(|&a, &b| omissions[a as usize].path.cmp(&omissions[b as usize].path));
+        Self {
+            refuse_all: false,
+            bounded,
+            rows: rows.into_boxed_slice(),
+            equivalence: BudgetedEquivalenceSlot::default(),
+        }
+    }
+
+    /// Whether a path row hides `slash_rel_path`, a component of it, or an alias.
+    fn hides(&self, omissions: &[WorkspaceFileOmission], slash_rel_path: &str) -> bool {
+        self.refuse_all
+            || sorted_rows_hide(
+                self.rows.len(),
+                |at| omissions[self.rows[at] as usize].path.as_path(),
+                &self.equivalence,
+                slash_rel_path,
+                false,
+            )
+    }
+}
+
+/// The regular files a `TreeScope::Subset` excluded, sorted by path. A probe
+/// at or under one of them, or equal to a directory above one, may name that
+/// file. Aliases of these rows need no check here: they are tree entries, so
+/// `RevisionPathAuthority::decide` already refuses a probe that may alias one
+/// of them through the shared component equivalence index.
+#[derive(Default)]
+struct SubsetOmitted {
+    paths: Box<[PathBuf]>,
+}
+
+impl SubsetOmitted {
+    fn new(mut paths: Vec<PathBuf>) -> Self {
+        paths.sort();
+        Self {
+            paths: paths.into_boxed_slice(),
+        }
+    }
+
+    fn hides(&self, slash_rel_path: &str, include_below: bool) -> bool {
+        sorted_rows_exact_hide(
+            self.paths.len(),
+            |at| self.paths[at].as_path(),
+            slash_rel_path,
+            include_below,
+        )
+    }
+}
+
 struct FoldedFillGuard<'a>(&'a AtomicBool);
 impl Drop for FoldedFillGuard<'_> {
     fn drop(&mut self) {
@@ -181,6 +399,15 @@ impl Drop for FoldedFillGuard<'_> {
     }
 }
 impl FoldedIndexRegion {
+    fn tree_cache(&self) -> bounded_listing::BoundedTreeCache<'_> {
+        bounded_listing::BoundedTreeCache {
+            region: &self.tree_equivalence,
+            budget: &self.budget,
+            retired: &self.retired,
+            backoff: &self.tree_equivalence_backoff,
+            filling: &self.tree_equivalence_filling,
+        }
+    }
     // Do not wait: a project-read callback can re-enter on this or another
     // thread. Contenders use the old scan without allocating another index.
     fn try_fill(&self) -> Option<FoldedFillGuard<'_>> {
@@ -252,23 +479,227 @@ fn explicit_absence_slash_path(rel_path: &Path) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("/"))
 }
 
+/// Index `files` by raw exact component with alias summaries per directory.
+fn visible_files_trie(files: &BTreeSet<ProjectFile>, mut note_file: impl FnMut()) -> OverlayTrie {
+    let mut trie = OverlayTrie::default();
+    for file in files {
+        note_file();
+        trie.insert_path(file.rel_path(), true);
+    }
+    trie.finish();
+    trie
+}
+
+/// Whether a missing explicit path equals, or may alias, a visible file.
+fn visible_collision(index: &OverlayTrie, slash: &str) -> bool {
+    index.contains_or_aliases(&slash.split('/').collect::<Vec<_>>())
+}
+
+/// The unindexed form of [`visible_collision`]: compare the visible files
+/// component by component, without building an index.
+fn scan_visible_collision(files: &BTreeSet<ProjectFile>, root: &Path, slash: &str) -> bool {
+    let target = Path::new(slash);
+    let exact = |prefix: &Path| {
+        files
+            .range(ProjectFile::new(root.to_path_buf(), prefix)..)
+            .next()
+            .is_some_and(|file| file.rel_path().starts_with(prefix))
+    };
+    files.contains(&ProjectFile::new(root.to_path_buf(), target))
+        || brokk_bifrost_core::analyzer::project::direct_negative_path_may_alias(
+            files.iter().map(|file| file.rel_path()),
+            target,
+            exact,
+        )
+}
+
+/// Which distinct names one directory holds among those a batch asks about:
+/// none, only the one named child, or anything else. Two witnesses answer
+/// every "is there an entry other than this child" question.
+#[derive(Clone, Copy, Default)]
+enum SeenEntry {
+    #[default]
+    None,
+    OnlyExact(usize),
+    Multiple,
+}
+
+impl SeenEntry {
+    /// Record an entry that is the demanded child `exact`, or none of them.
+    fn record(&mut self, exact: Option<usize>) {
+        *self = match (*self, exact) {
+            (Self::None, Some(child)) => Self::OnlyExact(child),
+            (Self::OnlyExact(prev), Some(child)) if prev == child => Self::OnlyExact(prev),
+            _ => Self::Multiple,
+        };
+    }
+
+    fn has_other_than(self, child: usize) -> bool {
+        match self {
+            Self::None => false,
+            Self::OnlyExact(prev) => prev != child,
+            Self::Multiple => true,
+        }
+    }
+}
+
+#[derive(Default)]
+struct DemandNode {
+    children: HashMap<String, usize>,
+    /// The distinct visible entry names that fold to the key of a demanded
+    /// child without a short-name form. Holds only demanded keys.
+    folded_seen: HashMap<String, SeenEntry>,
+    /// Every distinct entry name of this directory among the visible files.
+    entry_seen: SeenEntry,
+    /// The same for entries that may alias anything: uncertain names and
+    /// 8.3 short-name candidates.
+    wildcard_seen: SeenEntry,
+    /// A visible file path has this node's path as a prefix.
+    exists: bool,
+    /// A visible file is exactly this node's path.
+    exact_file_hit: bool,
+    /// This node's own name is an 8.3 short-name candidate.
+    short: bool,
+}
+
+/// [`visible_collision`] for a fixed batch of paths, answered in one pass over
+/// the visible files while retaining state proportional to the batch only.
+/// It agrees with the visible-file index on every path: a directory's entries
+/// that matter to a probe are its aliases, uncertain or short names, and
+/// whether it holds any other entry at all.
+struct DemandedCollisions {
+    nodes: Vec<DemandNode>,
+}
+
+impl DemandedCollisions {
+    fn new<'a>(slashes: impl Iterator<Item = &'a str>) -> Self {
+        use brokk_bifrost_core::analyzer::project::{
+            PathComponentEquivalence, path_component_equivalence,
+        };
+        let mut nodes = vec![DemandNode::default()];
+        for slash in slashes {
+            let mut at = 0usize;
+            for part in slash.split('/') {
+                let class = path_component_equivalence(std::ffi::OsStr::new(part));
+                let child = match nodes[at].children.get(part).copied() {
+                    Some(child) => child,
+                    None => {
+                        let child = nodes.len();
+                        nodes.push(DemandNode {
+                            short: matches!(
+                                class,
+                                PathComponentEquivalence::Known {
+                                    short_name_candidate: true,
+                                    ..
+                                }
+                            ),
+                            ..DemandNode::default()
+                        });
+                        nodes[at].children.insert(part.to_owned(), child);
+                        if let PathComponentEquivalence::Known {
+                            key,
+                            short_name_candidate: false,
+                        } = &class
+                        {
+                            nodes[at].folded_seen.entry(key.clone()).or_default();
+                        }
+                        child
+                    }
+                };
+                // Nothing below an uncertain component is ever consulted.
+                if matches!(class, PathComponentEquivalence::Uncertain) {
+                    break;
+                }
+                at = child;
+            }
+        }
+        Self { nodes }
+    }
+
+    /// Account for one visible file.
+    fn scan(&mut self, rel_path: &Path) {
+        use brokk_bifrost_core::analyzer::project::{
+            PathComponentEquivalence, path_component_equivalence,
+        };
+        let mut at = 0usize;
+        let mut components = rel_path.components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else {
+                break;
+            };
+            let exact = name
+                .to_str()
+                .and_then(|name| self.nodes[at].children.get(name).copied());
+            self.nodes[at].entry_seen.record(exact);
+            match path_component_equivalence(name) {
+                PathComponentEquivalence::Uncertain
+                | PathComponentEquivalence::Known {
+                    short_name_candidate: true,
+                    ..
+                } => self.nodes[at].wildcard_seen.record(exact),
+                PathComponentEquivalence::Known { key, .. } => {
+                    if let Some(seen) = self.nodes[at].folded_seen.get_mut(&key) {
+                        seen.record(exact);
+                    }
+                }
+            }
+            let Some(child) = exact else {
+                break;
+            };
+            self.nodes[child].exists = true;
+            if components.peek().is_none() {
+                self.nodes[child].exact_file_hit = true;
+            }
+            at = child;
+        }
+    }
+
+    /// Whether `slash`, one of the demanded paths, equals or may alias a
+    /// scanned file.
+    fn collides(&self, slash: &str) -> bool {
+        use brokk_bifrost_core::analyzer::project::{
+            PathComponentEquivalence, path_component_equivalence,
+        };
+        let mut at = 0usize;
+        for part in slash.split('/') {
+            let PathComponentEquivalence::Known { key, .. } =
+                path_component_equivalence(std::ffi::OsStr::new(part))
+            else {
+                return true;
+            };
+            let child = self.nodes[at].children[part];
+            let node = &self.nodes[child];
+            let parent = &self.nodes[at];
+            if parent
+                .folded_seen
+                .get(&key)
+                .is_some_and(|seen| seen.has_other_than(child))
+                || parent.wildcard_seen.has_other_than(child)
+                || (node.short && parent.entry_seen.has_other_than(child))
+            {
+                return true;
+            }
+            if !node.exists {
+                return false;
+            }
+            at = child;
+        }
+        self.nodes[at].exact_file_hit
+    }
+}
+
 fn build_folded_visible_index(
     files: &BTreeSet<ProjectFile>,
     receipt: PublishedInventoryReads,
     root: &Path,
 ) -> FoldedVisibleIndex {
-    let paths = files
-        .iter()
-        .map(|file| {
-            #[cfg(test)]
-            FOLDED_INDEX_WORK.with(|work| {
-                let (built, queried) = work.get();
-                work.set((built + 1, queried));
-            });
-            let slash = file.rel_path().to_string_lossy().replace('\\', "/");
-            brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&slash)
-        })
-        .collect();
+    let paths = visible_files_trie(files, || {
+        #[cfg(test)]
+        FOLDED_INDEX_WORK.with(|work| {
+            let (built, queried) = work.get();
+            work.set((built + 1, queried));
+        });
+    });
     FoldedVisibleIndex {
         paths,
         receipt,
@@ -278,44 +709,89 @@ fn build_folded_visible_index(
     }
 }
 
-/// The immediate children reported by the file set and the pinned tree.
-/// Construct this for each image's own selected files, including explicit
-/// source views, while sharing the pinned tree evidence they inherit.
+/// The immediate children reported by the file set, the pinned tree and the
+/// listing's symlink omissions, each with its kind. Construct this for each
+/// image's own selected files, including explicit source views, while sharing
+/// the pinned tree evidence they inherit.
 fn directory_index(
     visible: &BTreeSet<PathBuf>,
     inventory: Option<&RevisionPathInventory>,
-) -> HashMap<PathBuf, HashSet<PathBuf>> {
+    omissions: &[WorkspaceFileOmission],
+) -> HashMap<PathBuf, HashMap<PathBuf, DirectoryEntryKind>> {
+    use WorkspaceFileOmissionReason::{
+        DanglingSymlink, Symlink, SymlinkToDirectory, UnreadableSymlink,
+    };
     use brokk_bifrost_core::git_file::RevisionEntryMode as Mode;
 
-    let mut entries: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
-    for file in visible {
-        let mut child = file.as_path();
+    /// List every ancestor of `path` as a directory of its own parent. An
+    /// ancestor already listed has installed the rest.
+    fn install_ancestors(
+        entries: &mut HashMap<PathBuf, HashMap<PathBuf, DirectoryEntryKind>>,
+        path: &Path,
+    ) {
+        use std::collections::hash_map::Entry;
+        let mut child = path;
         while let Some(parent) = child.parent() {
-            if !entries
+            match entries
                 .entry(parent.to_path_buf())
                 .or_default()
-                .insert(child.to_path_buf())
+                .entry(child.to_path_buf())
             {
-                // The previously inserted child already installed its parents.
-                break;
+                Entry::Vacant(slot) => {
+                    slot.insert(DirectoryEntryKind::Directory);
+                }
+                Entry::Occupied(_) => break,
             }
             child = parent;
         }
     }
+
+    let mut entries: HashMap<PathBuf, HashMap<PathBuf, DirectoryEntryKind>> = HashMap::new();
+    for file in visible {
+        if let Some(parent) = file.parent() {
+            entries
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(file.clone(), DirectoryEntryKind::File);
+            install_ancestors(&mut entries, parent);
+        }
+    }
     if let Some(inventory) = inventory {
         for (path, mode) in &inventory.nodes {
-            if matches!(
-                mode,
-                Mode::Directory | Mode::Symlink | Mode::Gitlink | Mode::Other(_) | Mode::Unknown(_)
-            ) {
-                let path = PathBuf::from(path);
-                if let Some(parent) = path.parent() {
-                    entries
-                        .entry(parent.to_path_buf())
-                        .or_default()
-                        .insert(path.clone());
-                }
+            // A regular file is listed only when the file set admits it.
+            let kind = match mode {
+                Mode::Regular | Mode::Executable => continue,
+                Mode::Directory => DirectoryEntryKind::Directory,
+                Mode::Symlink => DirectoryEntryKind::Symlink,
+                Mode::Gitlink => DirectoryEntryKind::Gitlink,
+                Mode::Other(_) => DirectoryEntryKind::Other,
+                Mode::Unknown(_) => DirectoryEntryKind::Unknown,
+            };
+            let path = PathBuf::from(path);
+            if let Some(parent) = path.parent() {
+                entries
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .insert(path.clone(), kind);
             }
+        }
+    }
+    // A capture of a disk workspace records its links as omissions rather than
+    // tree nodes. A readable file link is also supplied as a file; it stays a
+    // link here, as a live listing reports it.
+    for omission in omissions {
+        if !matches!(
+            omission.reason,
+            Symlink | SymlinkToDirectory | DanglingSymlink | UnreadableSymlink
+        ) {
+            continue;
+        }
+        if let Some(parent) = omission.path.parent() {
+            entries
+                .entry(parent.to_path_buf())
+                .or_default()
+                .insert(omission.path.clone(), DirectoryEntryKind::Symlink);
+            install_ancestors(&mut entries, parent);
         }
     }
     entries
@@ -501,6 +977,7 @@ pub struct RevisionObjectDatabase {
     git_dir: PathBuf,
     alternate_object_dirs: Vec<PathBuf>,
     idle: Mutex<Vec<Repository>>,
+    bounded_name_census: Mutex<CensusOwnerState>,
     idle_limit: usize,
     writable: bool,
     // Declared after the pooled handles so they close before the directory is removed.
@@ -518,6 +995,57 @@ pub enum BlobReadOutcome {
 }
 
 impl RevisionObjectDatabase {
+    /// Charge the bounded-name census to `budget`. Like the folded index, the
+    /// census has one owner: a second budget disables it rather than guess
+    /// which one owns the readers, and a disabled census still answers exactly,
+    /// from each walk's own memo.
+    pub fn adopt_retention_budget(&self, budget: &RetentionBudget) -> Option<Arc<dyn Send + Sync>> {
+        let (answer, retire) = {
+            let mut slot = self
+                .bounded_name_census
+                .lock()
+                .expect("bounded census mutex poisoned");
+            let previous = match &*slot {
+                CensusOwnerState::Single(previous) => previous.upgrade(),
+                CensusOwnerState::Empty | CensusOwnerState::Disabled => None,
+            };
+            if matches!(*slot, CensusOwnerState::Disabled) {
+                (None, None)
+            } else if let Some(old) = previous {
+                if old.budget.ptr_eq(budget) {
+                    (Some(old), None)
+                } else {
+                    *slot = CensusOwnerState::Disabled;
+                    (None, Some(old))
+                }
+            } else {
+                let region = Arc::new(BoundedNameCensusRegion {
+                    entries: budget.region("analysis.revision_bounded_name_census", None),
+                    budget: budget.clone(),
+                });
+                *slot = CensusOwnerState::Single(Arc::downgrade(&region));
+                (Some(region), None)
+            }
+        };
+        // Eviction can call back into project code; the lock is released.
+        if let Some(retire) = retire {
+            retire.entries.invalidate_all();
+            drop(retire);
+        }
+        answer.map(|region| region as Arc<dyn Send + Sync>)
+    }
+
+    pub(crate) fn bounded_name_census_region(&self) -> Option<Arc<BoundedNameCensusRegion>> {
+        match &*self
+            .bounded_name_census
+            .lock()
+            .expect("bounded census mutex poisoned")
+        {
+            CensusOwnerState::Single(region) => region.upgrade(),
+            CensusOwnerState::Empty | CensusOwnerState::Disabled => None,
+        }
+    }
+
     /// `alternate_object_dirs` must be the same trusted set the request's own
     /// repository handle carries (`DiffRepository::alternate_object_dirs`).
     ///
@@ -533,6 +1061,7 @@ impl RevisionObjectDatabase {
             git_dir: repo.path().to_path_buf(),
             alternate_object_dirs: alternate_object_dirs.to_vec(),
             idle: Mutex::new(Vec::new()),
+            bounded_name_census: Mutex::new(CensusOwnerState::Empty),
             idle_limit: std::thread::available_parallelism().map_or(4, |n| n.get().clamp(4, 32)),
             writable: false,
             _owned_dir: None,
@@ -913,6 +1442,7 @@ struct BoundedPointLookup {
 /// tree lookup before an indeterminate answer when the tree is readable.
 #[derive(Clone)]
 struct RevisionPathAuthority {
+    equivalence: Arc<brokk_bifrost_core::analyzer::project::BudgetedEquivalenceSlot>,
     /// Whole-tree evidence; `None` for a bounded image.
     inventory: Option<Arc<RevisionPathInventory>>,
     /// The image's admitted files, slash-separated.
@@ -930,13 +1460,7 @@ struct RevisionPathAuthority {
     bounded: Option<BoundedPointLookup>,
     subset: bool,
     capture_omissions: BTreeSet<PathBuf>,
-    /// Folded keys of the regular files a `TreeScope::Subset` excluded. A
-    /// probe at or under one of them may name that file.
-    subset_omitted_keys: HashSet<String>,
-    /// Folded keys of the directories above those files. A probe equal to one
-    /// may name that directory; a probe below it names a sibling the tree
-    /// still decides.
-    subset_omitted_dir_keys: HashSet<String>,
+    subset_omitted: Arc<SubsetOmitted>,
     /// Regular `.bifrost/*` configuration documents present in the full pinned
     /// tree, readable independently of `TreeScope::Subset` source admission.
     pinned_config_paths: BTreeSet<String>,
@@ -977,7 +1501,10 @@ impl RevisionPathAuthority {
                 .any(|path| has_strict_ancestor(&overlay_present, path)),
             "contradictory frozen overlay file/descendant entries"
         );
+        let equivalence =
+            Arc::new(brokk_bifrost_core::analyzer::project::BudgetedEquivalenceSlot::default());
         Self {
+            equivalence,
             inventory,
             admitted,
             root,
@@ -987,10 +1514,27 @@ impl RevisionPathAuthority {
             bounded,
             subset: false,
             capture_omissions: BTreeSet::new(),
-            subset_omitted_keys: HashSet::new(),
-            subset_omitted_dir_keys: HashSet::new(),
+            subset_omitted: Arc::new(SubsetOmitted::default()),
             pinned_config_paths: BTreeSet::new(),
         }
+    }
+
+    fn equivalence_paths(&self) -> impl Iterator<Item = &Path> {
+        self.inventory
+            .iter()
+            .flat_map(|i| i.nodes.keys().map(Path::new))
+            .chain(self.admitted.iter().map(Path::new))
+            .chain(self.overlay_present.iter().map(Path::new))
+            .chain(self.pinned_config_paths.iter().map(Path::new))
+            .chain(self.capture_omissions.iter().map(PathBuf::as_path))
+            .filter(|path| {
+                let RevisionCoordinate::Exact(slash) = revision_coordinate(path) else {
+                    return true;
+                };
+                !self.overlay_absent.contains(&slash)
+                    && !has_strict_ancestor(&self.overlay_absent, &slash)
+                    && !has_strict_ancestor(&self.overlay_present, &slash)
+            })
     }
 
     /// Whether the image explicitly admits `slash`: a member of the file set
@@ -1005,12 +1549,100 @@ impl RevisionPathAuthority {
         self.blob_ids.oid_for(&file).is_some()
     }
 
+    fn bounded_overlay_may_alias(
+        &self,
+        slash: &str,
+        tree_cache: Option<bounded_listing::BoundedTreeCache<'_>>,
+    ) -> Result<bool, brokk_bifrost_core::analyzer::project::ListingUnknown> {
+        if self.inventory.is_none()
+            && let Some(lookup) = &self.bounded
+        {
+            return bounded_listing::tree_path_has_aliasing_entry(
+                &lookup.objects,
+                lookup.tree,
+                |p| self.overlay_absent.contains(p) || self.overlay_present.contains(p),
+                (!self.overlay_absent.is_empty()).then_some(
+                    &(|p: &str| {
+                        self.overlay_absent.contains(p)
+                            || has_strict_ancestor(&self.overlay_absent, p)
+                    }) as &dyn Fn(&str) -> bool,
+                ),
+                slash,
+                tree_cache,
+            );
+        }
+        Ok(false)
+    }
+
     /// The view answer for one workspace-relative coordinate, or the typed
     /// listing failure of a bounded point lookup. Callers without an error
     /// channel map the failure to `Indeterminate`.
     fn decide(
         &self,
         rel: &Path,
+        tree_cache: Option<bounded_listing::BoundedTreeCache<'_>>,
+    ) -> Result<RevisionPathVerdict, brokk_bifrost_core::analyzer::project::ListingUnknown> {
+        let verdict = self.decide_exact(rel, tree_cache)?;
+        if !matches!(verdict, RevisionPathVerdict::Absent) {
+            return Ok(verdict);
+        }
+        let RevisionCoordinate::Exact(slash) = revision_coordinate(rel) else {
+            return Ok(RevisionPathVerdict::Indeterminate);
+        };
+        let coord = Path::new(&slash);
+        if let Some(inventory) = &self.inventory
+            && inventory
+                .uncertain
+                .iter()
+                .any(|path| path.as_os_str().is_empty() || coord.starts_with(path))
+        {
+            return Ok(RevisionPathVerdict::Indeterminate);
+        }
+        let exact = |prefix: &Path| {
+            let RevisionCoordinate::Exact(slash) = revision_coordinate(prefix) else {
+                return false;
+            };
+            let s = slash.as_str();
+            if self.overlay_absent.contains(s)
+                || has_strict_ancestor(&self.overlay_absent, s)
+                || has_strict_ancestor(&self.overlay_present, s)
+            {
+                return false;
+            }
+            self.inventory
+                .as_ref()
+                .is_some_and(|i| i.nodes.contains_key(s))
+                || self.admitted.contains(s)
+                || self.overlay_present.contains(s)
+                || self.pinned_config_paths.contains(s)
+                || has_admitted_below(&self.pinned_config_paths, &self.admitted, s)
+                || has_admitted_below(&self.overlay_present, &self.admitted, s)
+        };
+        if self.equivalence.negative_path_may_alias(
+            coord,
+            exact,
+            || {
+                brokk_bifrost_core::analyzer::project::ListingComponentEquivalenceIndex::new(
+                    self.equivalence_paths(),
+                )
+            },
+            || {
+                brokk_bifrost_core::analyzer::project::direct_negative_path_may_alias(
+                    self.equivalence_paths(),
+                    coord,
+                    exact,
+                )
+            },
+        ) {
+            return Ok(RevisionPathVerdict::Indeterminate);
+        }
+        Ok(verdict)
+    }
+
+    fn decide_exact(
+        &self,
+        rel: &Path,
+        tree_cache: Option<bounded_listing::BoundedTreeCache<'_>>,
     ) -> Result<RevisionPathVerdict, brokk_bifrost_core::analyzer::project::ListingUnknown> {
         let slash = match revision_coordinate(rel) {
             RevisionCoordinate::Exact(slash) => slash,
@@ -1031,6 +1663,9 @@ impl RevisionPathAuthority {
         let mut cursor = slash.as_str();
         loop {
             if self.overlay_absent.contains(cursor) {
+                if self.bounded_overlay_may_alias(&slash, tree_cache)? {
+                    return Ok(RevisionPathVerdict::Indeterminate);
+                }
                 return Ok(RevisionPathVerdict::Absent);
             }
             let Some((parent, _)) = cursor.rsplit_once('/') else {
@@ -1044,6 +1679,9 @@ impl RevisionPathAuthority {
             return Ok(RevisionPathVerdict::File);
         }
         if has_strict_ancestor(&self.overlay_present, &slash) {
+            if self.bounded_overlay_may_alias(&slash, tree_cache)? {
+                return Ok(RevisionPathVerdict::Indeterminate);
+            }
             return Ok(RevisionPathVerdict::Absent);
         }
         // Admitted membership. A known omitted regular file never becomes an
@@ -1082,8 +1720,14 @@ impl RevisionPathAuthority {
                     let entry = bounded_listing::lookup_exact_tree(
                         &lookup.objects,
                         lookup.tree,
-                        |path| self.overlay_absent.contains(path),
+                        (!self.overlay_absent.is_empty()).then_some(
+                            &(|path: &str| {
+                                self.overlay_absent.contains(path)
+                                    || has_strict_ancestor(&self.overlay_absent, path)
+                            }) as &dyn Fn(&str) -> bool,
+                        ),
                         &slash,
+                        tree_cache,
                     )?;
                     Ok(match entry {
                         // An unmaterialized regular path of a bounded view is
@@ -1109,9 +1753,10 @@ impl RevisionPathAuthority {
     fn kind_of(
         &self,
         rel: &Path,
+        tree_cache: Option<bounded_listing::BoundedTreeCache<'_>>,
     ) -> brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind {
         use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
-        self.decide(rel)
+        self.decide(rel, tree_cache)
             .map_or(WorkspacePathKind::Indeterminate, RevisionPathVerdict::kind)
     }
 }
@@ -1212,8 +1857,9 @@ pub struct RevisionImageProject {
     paths: RevisionPathAuthority,
     files: FileSetProject,
     folded_visible_paths: Mutex<FoldedOwnerState>,
+    explicit_omission_gate: ExplicitOmissionGate,
     exact_absence_authority: ExactAbsenceAuthority,
-    directory_entries: HashMap<PathBuf, HashSet<PathBuf>>,
+    directory_entries: HashMap<PathBuf, HashMap<PathBuf, DirectoryEntryKind>>,
     omissions: Arc<Vec<WorkspaceFileOmission>>,
     non_utf8_omission_parents: Arc<BTreeSet<String>>,
     objects: Arc<RevisionObjectDatabase>,
@@ -1250,11 +1896,13 @@ impl Project for RevisionImageProject {
                 .lock()
                 .expect("folded index budget poisoned");
             let previous = match &*slot {
-                FoldedOwnerState::Disabled => return None,
+                FoldedOwnerState::Disabled => None,
                 FoldedOwnerState::Single(previous) => previous.upgrade(),
                 FoldedOwnerState::Empty => None,
             };
-            if let Some(old) = previous {
+            if matches!(*slot, FoldedOwnerState::Disabled) {
+                (None, None)
+            } else if let Some(old) = previous {
                 if old.budget.ptr_eq(budget) {
                     (Some(old), None)
                 } else {
@@ -1266,6 +1914,10 @@ impl Project for RevisionImageProject {
                 }
             } else {
                 let region = Arc::new(FoldedIndexRegion {
+                    tree_equivalence: budget
+                        .region("analysis.revision_bounded_tree_equivalence", None),
+                    tree_equivalence_backoff: AtomicUsize::new(0),
+                    tree_equivalence_filling: AtomicBool::new(false),
                     entries: budget.region("analysis.revision_folded_visible_paths", Some(1)),
                     budget: budget.clone(),
                     point_oversized: AtomicBool::new(false),
@@ -1284,8 +1936,40 @@ impl Project for RevisionImageProject {
         // Destruction and budget eviction can call back into project code.
         if let Some(region) = retire {
             region.entries.invalidate_all();
+            region.tree_equivalence.invalidate_all();
         }
-        answer.map(|region| region as Arc<dyn Send + Sync>)
+        let paths_lease = self
+            .paths
+            .equivalence
+            .adopt_retention_budget(budget, "analysis.revision_path_equivalence");
+        let omission_lease = self
+            .explicit_omission_gate
+            .equivalence
+            .adopt_retention_budget(budget, "analysis.revision_omission_equivalence");
+        let files_lease = self.files.adopt_retention_budget(budget);
+        let build_lease = self
+            .explicit_build
+            .as_ref()
+            .and_then(|(project, _)| project.adopt_retention_budget(budget));
+        let census_lease = self.objects.adopt_retention_budget(budget);
+        if answer.is_none()
+            && paths_lease.is_none()
+            && omission_lease.is_none()
+            && files_lease.is_none()
+            && build_lease.is_none()
+            && census_lease.is_none()
+        {
+            None
+        } else {
+            Some(Arc::new((
+                answer,
+                paths_lease,
+                omission_lease,
+                files_lease,
+                build_lease,
+                census_lease,
+            )))
+        }
     }
 
     fn exact_absence_authority(&self) -> Option<ExactAbsenceAuthority> {
@@ -1298,7 +1982,12 @@ impl Project for RevisionImageProject {
 
     fn selected_configuration_lists_path(&self, path: &Path) -> bool {
         matches!(
-            self.paths.kind_of(path),
+            self.paths.kind_of(
+                path,
+                self.folded_region()
+                    .as_deref()
+                    .map(FoldedIndexRegion::tree_cache)
+            ),
             brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::File
         )
     }
@@ -1434,8 +2123,11 @@ impl Project for RevisionImageProject {
     /// The file set's entries plus the tree's other children (symlinks,
     /// gitlinks, directories with no listed file), as a disk listing reports omitted entries too: a symlink
     /// among a directory's members is never invisible to a caller that checks
-    /// every child.
-    fn directory_entries(&self, parent: &Path) -> std::io::Result<BTreeSet<ProjectFile>> {
+    /// every child. Each entry carries its Git tree node kind.
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> std::io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
         let _project_read = self
             .project_read_slot()
             .map(|slot| slot.directory(self.as_project(), parent));
@@ -1443,7 +2135,7 @@ impl Project for RevisionImageProject {
             .indexed_directory(parent)?
             .into_iter()
             .flatten()
-            .map(|path| ProjectFile::new(self.root(), path))
+            .map(|(path, kind)| (ProjectFile::new(self.root(), path), *kind))
             .collect())
     }
 
@@ -1454,7 +2146,7 @@ impl Project for RevisionImageProject {
             .map(|slot| slot.directory(self.as_project(), parent));
         let entries = self.indexed_directory(parent)?;
         Ok(file.root() == self.root()
-            && entries.is_some_and(|entries| entries.contains(file.rel_path())))
+            && entries.is_some_and(|entries| entries.contains_key(file.rel_path())))
     }
 
     fn all_files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
@@ -1474,6 +2166,11 @@ impl Project for RevisionImageProject {
                 Arc::clone(&self.omissions),
             ),
         )
+    }
+
+    // authoritative_files defaults to all_files; reuse its listing and omissions.
+    fn authoritative_files_with_omissions(&self) -> std::io::Result<SharedWorkspaceFileListing> {
+        self.all_files_with_omissions()
     }
 
     /// The revision's analyzable files, less what its own `.bifrostignore`
@@ -1609,7 +2306,12 @@ impl Project for RevisionImageProject {
             workspace_rel: rel_path.to_owned(),
             // Immutable evidence has no live checkout spelling to report.
             observed_root: None,
-            kind: self.paths.kind_of(rel_path),
+            kind: self.paths.kind_of(
+                rel_path,
+                self.folded_region()
+                    .as_deref()
+                    .map(FoldedIndexRegion::tree_cache),
+            ),
         }
     }
 
@@ -1629,7 +2331,12 @@ impl Project for RevisionImageProject {
             .map_err(|_| revision_refusal(absolute))?;
         let kind = self
             .paths
-            .decide(rel)
+            .decide(
+                rel,
+                self.folded_region()
+                    .as_deref()
+                    .map(FoldedIndexRegion::tree_cache),
+            )
             .map_err(|unknown| std::io::Error::other(unknown.reason))?
             .kind();
         Ok(
@@ -1730,6 +2437,14 @@ impl Project for RevisionImageProject {
             .unwrap_or_else(|| Err(revision_refusal(file.rel_path())))
     }
 
+    fn read_disk_bytes_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        self.tree_bytes_limited(file, max_bytes)
+    }
+
     fn persistence_root(&self) -> Option<&Path> {
         self.explicit_persistence_root
             .as_deref()
@@ -1825,7 +2540,10 @@ impl Project for RevisionImageProject {
 }
 
 impl RevisionImageProject {
-    fn indexed_directory(&self, parent: &Path) -> std::io::Result<Option<&HashSet<PathBuf>>> {
+    fn indexed_directory(
+        &self,
+        parent: &Path,
+    ) -> std::io::Result<Option<&HashMap<PathBuf, DirectoryEntryKind>>> {
         if parent.to_str().is_none() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1864,38 +2582,25 @@ impl RevisionImageProject {
 
     /// Prove absence from the pinned tree for an explicitly selected path.
     /// Explicit sources override ignore rules, but not omissions, symlinks or
-    /// case-fold collisions.
+    /// paths that may alias a visible file.
     pub(crate) fn unproven_explicit_paths(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
         if paths.is_empty() {
             return Vec::new();
         }
         let region = self.folded_region();
         if let Some(index) = region.as_ref().and_then(|owner| owner.entries.get(&0)) {
             self.replay_folded_inventory(&index.receipt);
-            return paths
-                .iter()
-                .filter(|path| {
-                    self.probe_explicit_path_absence_with_files(path, |key| {
-                        Some(Self::folded_index_contains(&index.paths, key))
-                    }) != ProjectPathAbsence::ProvenAbsent
-                })
-                .cloned()
-                .collect();
+            return self.unproven_with_index(paths, |slash| {
+                Some(Self::folded_index_contains(&index.paths, slash))
+            });
         }
         let guard = region.as_ref().and_then(|owner| owner.try_fill());
         if let (Some(owner), Some(_guard)) = (region.as_ref(), guard.as_ref()) {
             if let Some(index) = owner.entries.get(&0) {
                 self.replay_folded_inventory(&index.receipt);
-                return paths
-                    .iter()
-                    .filter(|path| {
-                        self.probe_explicit_path_absence_with_files(path, |key| {
-                            Some(Self::folded_index_contains(&index.paths, key))
-                        }) != ProjectPathAbsence::ProvenAbsent
-                    })
-                    .cloned()
-                    .collect();
+                return self.unproven_with_index(paths, |slash| {
+                    Some(Self::folded_index_contains(&index.paths, slash))
+                });
             }
             #[cfg(test)]
             owner.before_fill();
@@ -1905,66 +2610,43 @@ impl RevisionImageProject {
             };
             let index = owner.admit(build_folded_visible_index(&files, receipt, self.root()));
             owner.note_admission(&index);
-            return paths
-                .iter()
-                .filter(|path| {
-                    self.probe_explicit_path_absence_with_files(path, |key| {
-                        Some(Self::folded_index_contains(&index.paths, key))
-                    }) != ProjectPathAbsence::ProvenAbsent
-                })
-                .cloned()
-                .collect();
+            return self.unproven_with_index(paths, |slash| {
+                Some(Self::folded_index_contains(&index.paths, slash))
+            });
         }
         let Ok(files) = self.files.all_files() else {
             return paths.to_vec();
         };
         if region.is_none() {
-            // No shared owner: retain the original linear batch algorithm.
-            let folded: std::collections::HashSet<_> = files
-                .iter()
-                .map(|file| {
-                    let path = file.rel_path().to_string_lossy().replace('\\', "/");
-                    brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&path)
-                })
-                .collect();
-            return paths
-                .iter()
-                .filter(|path| {
-                    self.probe_explicit_path_absence_with_files(path, |key| {
-                        Some(folded.contains(key))
-                    }) != ProjectPathAbsence::ProvenAbsent
-                })
-                .cloned()
-                .collect();
+            // No shared owner: index the visible files for this batch only.
+            let index = visible_files_trie(&files, || {});
+            return self.unproven_with_index(paths, |slash| Some(visible_collision(&index, slash)));
         }
-        // A competing or re-entrant fill owns the claim. Index only requested
-        // folded keys, then scan the inventory once; this stays O(files + paths)
-        // without waiting or building a second full-file index.
-        let mut demanded = std::collections::HashMap::<String, bool>::new();
-        for path in paths {
-            #[cfg(test)]
-            CONTENDED_BATCH_WORK.with(|work| {
-                let (paths, files, evaluated) = work.get();
-                work.set((paths + 1, files, evaluated));
-            });
-            if let Some(slash) = explicit_absence_slash_path(path) {
-                demanded
-                    .entry(brokk_bifrost_rust::cargo_routes::rust_omission_path_key(
-                        &slash,
-                    ))
-                    .or_insert(false);
-            }
-        }
-        for file in &files {
-            #[cfg(test)]
-            CONTENDED_BATCH_WORK.with(|work| {
-                let (paths, files, evaluated) = work.get();
-                work.set((paths, files + 1, evaluated));
-            });
-            let path = file.rel_path().to_string_lossy().replace('\\', "/");
-            let key = brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&path);
-            if let Some(present) = demanded.get_mut(&key) {
-                *present = true;
+        // A competing or re-entrant fill owns the claim. Answer the batch with
+        // state proportional to the batch, never a second full-file index: one
+        // pass over the files and one O(depth) query per path, so it stays
+        // O(files + paths) whatever the names are. Nothing is scanned when no
+        // path can be probed.
+        let slashes: Vec<Option<String>> = paths
+            .iter()
+            .map(|path| {
+                #[cfg(test)]
+                CONTENDED_BATCH_WORK.with(|work| {
+                    let (paths, files, evaluated) = work.get();
+                    work.set((paths + 1, files, evaluated));
+                });
+                explicit_absence_slash_path(path)
+            })
+            .collect();
+        let mut demanded = DemandedCollisions::new(slashes.iter().flatten().map(String::as_str));
+        if slashes.iter().any(Option::is_some) {
+            for file in &files {
+                #[cfg(test)]
+                CONTENDED_BATCH_WORK.with(|work| {
+                    let (paths, files, evaluated) = work.get();
+                    work.set((paths, files + 1, evaluated));
+                });
+                demanded.scan(file.rel_path());
             }
         }
         paths
@@ -1975,7 +2657,26 @@ impl RevisionImageProject {
                     let (paths, files, evaluated) = work.get();
                     work.set((paths, files, evaluated + 1));
                 });
-                self.probe_explicit_path_absence_with_files(path, |key| demanded.get(key).copied())
+                self.probe_explicit_path_absence_with_files(path, |slash| {
+                    Some(demanded.collides(slash))
+                }) != brokk_bifrost_core::analyzer::project::ProjectPathAbsence::ProvenAbsent
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// The `paths` whose absence the pinned tree, the omissions and the
+    /// `collision` answer do not prove.
+    fn unproven_with_index(
+        &self,
+        paths: &[PathBuf],
+        collision: impl Fn(&str) -> Option<bool>,
+    ) -> Vec<PathBuf> {
+        use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
+        paths
+            .iter()
+            .filter(|path| {
+                self.probe_explicit_path_absence_with_files(path, &collision)
                     != ProjectPathAbsence::ProvenAbsent
             })
             .cloned()
@@ -2003,20 +2704,18 @@ impl RevisionImageProject {
         }
     }
 
-    fn folded_index_contains(index: &std::collections::HashSet<String>, key: &str) -> bool {
+    fn folded_index_contains(index: &OverlayTrie, slash: &str) -> bool {
         #[cfg(test)]
         FOLDED_INDEX_WORK.with(|work| {
             let (built, queried) = work.get();
             work.set((built, queried + 1));
         });
-        index.contains(key)
+        visible_collision(index, slash)
     }
 
-    fn scan_folded_files(files: &BTreeSet<ProjectFile>, key: &str) -> bool {
-        files.iter().any(|file| {
-            let path = file.rel_path().to_string_lossy().replace('\\', "/");
-            brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&path) == key
-        })
+    /// The unindexed form of [`visible_collision`].
+    fn scan_folded_files(&self, files: &BTreeSet<ProjectFile>, slash: &str) -> bool {
+        scan_visible_collision(files, self.files.root(), slash)
     }
 
     fn probe_explicit_path_absence(
@@ -2031,17 +2730,17 @@ impl RevisionImageProject {
         rel_path: &Path,
         windowed: bool,
     ) -> brokk_bifrost_core::analyzer::project::ProjectPathAbsence {
-        self.probe_explicit_path_absence_with_files_impl(rel_path, windowed, |key| {
+        self.probe_explicit_path_absence_with_files_impl(rel_path, windowed, |slash| {
             let Some(owner) = self.folded_region() else {
                 return self
                     .files
                     .all_files()
                     .ok()
-                    .map(|files| Self::scan_folded_files(&files, key));
+                    .map(|files| self.scan_folded_files(&files, slash));
             };
             if let Some(index) = owner.entries.get(&0) {
                 self.replay_folded_inventory(&index.receipt);
-                return Some(Self::folded_index_contains(&index.paths, key));
+                return Some(Self::folded_index_contains(&index.paths, slash));
             }
             // The minimum fixed payload cannot fit; do not build a candidate.
             let minimum = std::mem::size_of::<FoldedVisibleIndex>()
@@ -2055,25 +2754,25 @@ impl RevisionImageProject {
                     .files
                     .all_files()
                     .ok()
-                    .map(|files| Self::scan_folded_files(&files, key));
+                    .map(|files| self.scan_folded_files(&files, slash));
             }
             if !owner.retry_due() {
                 return self
                     .files
                     .all_files()
                     .ok()
-                    .map(|files| Self::scan_folded_files(&files, key));
+                    .map(|files| self.scan_folded_files(&files, slash));
             }
             let Some(_guard) = owner.try_fill() else {
                 return self
                     .files
                     .all_files()
                     .ok()
-                    .map(|files| Self::scan_folded_files(&files, key));
+                    .map(|files| self.scan_folded_files(&files, slash));
             };
             if let Some(index) = owner.entries.get(&0) {
                 self.replay_folded_inventory(&index.receipt);
-                return Some(Self::folded_index_contains(&index.paths, key));
+                return Some(Self::folded_index_contains(&index.paths, slash));
             }
             if owner.retired.load(Ordering::SeqCst) || owner.point_oversized.load(Ordering::Relaxed)
             {
@@ -2081,7 +2780,7 @@ impl RevisionImageProject {
                     .files
                     .all_files()
                     .ok()
-                    .map(|files| Self::scan_folded_files(&files, key));
+                    .map(|files| self.scan_folded_files(&files, slash));
             }
             #[cfg(test)]
             owner.before_fill();
@@ -2092,9 +2791,9 @@ impl RevisionImageProject {
             owner.note_admission(&admitted);
             match admitted {
                 BudgetedValue::Retained(index) => {
-                    Some(Self::folded_index_contains(&index.paths, key))
+                    Some(Self::folded_index_contains(&index.paths, slash))
                 }
-                BudgetedValue::RequestOwned { .. } => Some(Self::scan_folded_files(&files, key)),
+                BudgetedValue::RequestOwned { .. } => Some(self.scan_folded_files(&files, slash)),
             }
         })
     }
@@ -2117,7 +2816,6 @@ impl RevisionImageProject {
         let Some(slash_rel_path) = explicit_absence_slash_path(rel_path) else {
             return ProjectPathAbsence::PresentOrUnproven;
         };
-        let target_key = brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&slash_rel_path);
 
         let _path_read = self
             .project_read_slot()
@@ -2126,7 +2824,15 @@ impl RevisionImageProject {
         // Authoritative exact absence from the pinned revision decision; the
         // folded-collision and omission checks below supply the additional
         // proof this stronger hook requires.
-        if !matches!(self.paths.decide(rel_path), Ok(RevisionPathVerdict::Absent)) {
+        if !matches!(
+            self.paths.decide(
+                rel_path,
+                self.folded_region()
+                    .as_deref()
+                    .map(FoldedIndexRegion::tree_cache)
+            ),
+            Ok(RevisionPathVerdict::Absent)
+        ) {
             return ProjectPathAbsence::PresentOrUnproven;
         }
 
@@ -2139,13 +2845,14 @@ impl RevisionImageProject {
                 .iter()
                 .any(|omission| omission.reason == WorkspaceFileOmissionReason::BoundedTree);
         let (collision, captured) = if certifiable {
-            let (result, captured) = capture_exact_path_inventory_reads(|| collision(&target_key));
+            let (result, captured) =
+                capture_exact_path_inventory_reads(|| collision(&slash_rel_path));
             (result, Some(captured))
         } else {
-            (collision(&target_key), None)
+            (collision(&slash_rel_path), None)
         };
-        let proven = collision == Some(false)
-            && self.explicit_omissions_allow_absence(&slash_rel_path, &target_key);
+        let proven =
+            collision == Some(false) && self.explicit_omissions_allow_absence(&slash_rel_path);
         if windowed
             && !certifiable
             && let Some(read) = _path_read.as_ref()
@@ -2167,49 +2874,28 @@ impl RevisionImageProject {
         ProjectPathAbsence::ProvenAbsent
     }
 
-    fn explicit_omissions_allow_absence(&self, slash_rel_path: &str, target_key: &str) -> bool {
-        if self.tree_selection_marker
-            && (self.paths.subset_omitted_dir_keys.contains(target_key)
-                || Path::new(target_key).ancestors().any(|prefix| {
-                    self.paths
-                        .subset_omitted_keys
-                        .contains(prefix.to_string_lossy().as_ref())
-                }))
-        {
+    /// Whether the explicit omission rows allow proving `slash_rel_path`
+    /// absent: no row may hide it or an ancestor of it, and no row names a
+    /// path that may be an alias of one of its components.
+    fn explicit_omissions_allow_absence(&self, slash_rel_path: &str) -> bool {
+        if self.tree_selection_marker && self.paths.subset_omitted.hides(slash_rel_path, true) {
             return false;
         }
-        for omission in self.omissions.iter() {
-            if self.tree_selection_marker
-                && omission.reason == WorkspaceFileOmissionReason::NotSelected
-                && omission.path.as_os_str().is_empty()
-            {
-                continue;
-            }
-            if omission.reason == WorkspaceFileOmissionReason::BoundedTree {
-                let Some(resolver) = omission.bounded.as_ref().and_then(|b| b.resolver()) else {
-                    return false;
-                };
-                match resolver.omitted_files(&[slash_rel_path]) {
-                    Ok(found) if found.is_empty() => continue,
-                    Ok(_) | Err(_) => return false,
-                }
-            }
-            if matches!(
-                omission.reason,
-                WorkspaceFileOmissionReason::Unknown
-                    | WorkspaceFileOmissionReason::NotSelected
-                    | WorkspaceFileOmissionReason::NonUtf8GitPath
-            ) {
+        let gate = &self.explicit_omission_gate;
+        if gate.hides(&self.omissions, slash_rel_path) {
+            return false;
+        }
+        for &index in &gate.bounded {
+            let Some(resolver) = self.omissions[index]
+                .bounded
+                .as_ref()
+                .and_then(|b| b.resolver())
+            else {
                 return false;
-            }
-            let omission_rel = omission.path.to_string_lossy().replace('\\', "/");
-            if omission_rel.is_empty() {
-                return false;
-            }
-            let omission_key =
-                brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&omission_rel);
-            if Path::new(target_key).starts_with(Path::new(&omission_key)) {
-                return false;
+            };
+            match resolver.omitted_files(&[slash_rel_path]) {
+                Ok(found) if found.is_empty() => continue,
+                Ok(_) | Err(_) => return false,
             }
         }
         true
@@ -2344,23 +3030,33 @@ impl RevisionImageProject {
         paths.capture_omissions = capture_paths;
         paths.pinned_config_paths = pinned_config_blobs.keys().cloned().collect();
         paths.subset = matches!(scope, TreeScope::Subset(_));
-        let folded_key = |path: &Path| {
-            let slash = brokk_bifrost_core::path_utils::workspace_relative_slash_path(path);
-            brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&slash)
-        };
         if tree_selection_marker {
-            paths.subset_omitted_keys = unadmitted_regular
-                .iter()
-                .map(|path| folded_key(path))
-                .collect();
-            paths.subset_omitted_dir_keys = unadmitted_regular
-                .iter()
-                .flat_map(|path| path.ancestors().skip(1))
-                .filter(|path| !path.as_os_str().is_empty())
-                .map(folded_key)
-                .collect();
+            // `from_tree` is the only constructor of a subset image. Its
+            // excluded files are entries of the pinned tree inventory and it
+            // carries no frozen overlay, so `RevisionPathAuthority::decide`
+            // sees every row and every alias of one; `SubsetOmitted` only
+            // adds the exact and ancestor test for the rows themselves.
+            assert!(
+                paths.inventory.is_some(),
+                "a subset image decides from its tree inventory"
+            );
+            debug_assert!(
+                paths.overlay_present.is_empty() && paths.overlay_absent.is_empty(),
+                "a subset image has no frozen overlay"
+            );
+            debug_assert!(
+                unadmitted_regular.iter().all(|row| {
+                    let slash = brokk_bifrost_core::path_utils::workspace_relative_slash_path(row);
+                    paths
+                        .inventory
+                        .as_ref()
+                        .is_some_and(|inventory| inventory.nodes.contains_key(&slash))
+                }),
+                "an excluded file is absent from the tree inventory: {unadmitted_regular:?}"
+            );
+            paths.subset_omitted = Arc::new(SubsetOmitted::new(unadmitted_regular));
         }
-        let directory_entries = directory_index(&visible, paths.inventory.as_deref());
+        let directory_entries = directory_index(&visible, paths.inventory.as_deref(), &omissions);
         let non_utf8_omission_parents = Arc::new(non_utf8_omission_parents(&omissions));
         // Both scopes account for every entry that could hide a selected
         // source: the walk keeps each real hiding row and each build or
@@ -2374,6 +3070,7 @@ impl RevisionImageProject {
             paths,
             files,
             folded_visible_paths: Mutex::new(FoldedOwnerState::Empty),
+            explicit_omission_gate: ExplicitOmissionGate::new(&omissions, tree_selection_marker),
             exact_absence_authority: ExactAbsenceAuthority::immutable(),
             directory_entries,
             omissions: Arc::new(omissions),
@@ -2406,6 +3103,11 @@ impl RevisionImageProject {
     /// [`Self::from_tree`]. A gitlink's `Unknown` reason and a filtered file's
     /// `NotSupplied` reason are recorded in every case.
     ///
+    /// Without a filter, each `SymlinkToDirectory` row's `directory_entries`
+    /// is certified against the complete raw committed tree, before
+    /// `.bifrostignore` applies, as a live listing certifies its links. A
+    /// filtered call, like [`Self::from_tree`], leaves every row uncertified.
+    ///
     /// The tree's own `.bifrostignore` is applied because `tree_scope` is
     /// `None`, and `subset` is false so a regular tree entry the image does not
     /// admit answers `Indeterminate`, never `Absent`.
@@ -2419,6 +3121,22 @@ impl RevisionImageProject {
     ) -> std::io::Result<Self> {
         let (inventory, mut blobs, mut omissions, _) =
             RevisionPathInventory::from_tree_oid(&objects, tree_oid, &TreeScope::Whole)?;
+        // A whole-tree walk puts every regular entry in `blobs`, every other
+        // entry in `omissions`, and every directory it could not list in
+        // `uncertain`, so the unfiltered inventory is complete. A filter
+        // removes files, so a filtered image stays uncertified.
+        if path_filter.is_none()
+            && omissions
+                .iter()
+                .any(|o| o.reason == WorkspaceFileOmissionReason::SymlinkToDirectory)
+        {
+            let files: Vec<PathBuf> = blobs.keys().cloned().collect();
+            brokk_bifrost_core::analyzer::project::certify_directory_link_entries(
+                &files,
+                &mut omissions,
+                &inventory.uncertain,
+            );
+        }
         if let Some(accept) = path_filter {
             let omitted: Vec<PathBuf> = blobs
                 .keys()
@@ -2472,7 +3190,7 @@ impl RevisionImageProject {
             &objects,
         );
         paths.pinned_config_paths = pinned_config_blobs.keys().cloned().collect();
-        let directory_entries = directory_index(&visible, paths.inventory.as_deref());
+        let directory_entries = directory_index(&visible, paths.inventory.as_deref(), &omissions);
         let non_utf8_omission_parents = Arc::new(non_utf8_omission_parents(&omissions));
         Ok(Self {
             tree_oid,
@@ -2481,6 +3199,7 @@ impl RevisionImageProject {
             paths,
             files,
             folded_visible_paths: Mutex::new(FoldedOwnerState::Empty),
+            explicit_omission_gate: ExplicitOmissionGate::new(&omissions, false),
             exact_absence_authority: ExactAbsenceAuthority::immutable(),
             directory_entries,
             omissions: Arc::new(omissions),
@@ -2708,7 +3427,7 @@ impl RevisionImageProject {
         // them into the path authority would let a root listing omission
         // override the verified selected blobs; an unadmitted tree file is
         // already Indeterminate through the bounded lookup.
-        let directory_entries = directory_index(&visible, paths.inventory.as_deref());
+        let directory_entries = directory_index(&visible, paths.inventory.as_deref(), &omissions);
         let non_utf8_omission_parents = Arc::new(non_utf8_omission_parents(&omissions));
         Ok(Self {
             tree_oid,
@@ -2717,6 +3436,7 @@ impl RevisionImageProject {
             paths,
             files,
             folded_visible_paths: Mutex::new(FoldedOwnerState::Empty),
+            explicit_omission_gate: ExplicitOmissionGate::new(&omissions, false),
             exact_absence_authority: ExactAbsenceAuthority::immutable(),
             directory_entries,
             omissions: Arc::new(omissions),
@@ -2867,7 +3587,11 @@ impl RevisionImageProject {
                 || requested_paths.contains(omission.path.as_path())
                 || unselected_omission_is_relevant(omission, &present)
             {
-                omissions.push(omission.clone());
+                // A certified link's entries hold only against the complete
+                // raw omission slice, which this selection drops.
+                let mut omission = omission.clone();
+                omission.directory_entries = None;
+                omissions.push(omission);
             }
         }
         omissions.extend(additional_omissions.iter().cloned());
@@ -2895,7 +3619,8 @@ impl RevisionImageProject {
             .map_err(std::io::Error::other)?
             .map_err(std::io::Error::other)?;
         let coverage = files.coverage();
-        let directory_entries = directory_index(&visible, self.paths.inventory.as_deref());
+        let directory_entries =
+            directory_index(&visible, self.paths.inventory.as_deref(), &omissions);
         Ok(Self {
             tree_oid: self.tree_oid,
             project_reads: ProjectReadSlot::default(),
@@ -2903,6 +3628,7 @@ impl RevisionImageProject {
             paths: self.paths.clone(),
             files,
             folded_visible_paths: Mutex::new(FoldedOwnerState::Empty),
+            explicit_omission_gate: ExplicitOmissionGate::new(&omissions, false),
             exact_absence_authority: ExactAbsenceAuthority::immutable(),
             directory_entries,
             omissions: Arc::new(omissions),
@@ -3018,7 +3744,12 @@ impl RevisionImageProject {
         {
             return Some(revision_refusal(file.rel_path()));
         }
-        match self.paths.decide(file.rel_path()) {
+        match self.paths.decide(
+            file.rel_path(),
+            self.folded_region()
+                .as_deref()
+                .map(FoldedIndexRegion::tree_cache),
+        ) {
             Ok(RevisionPathVerdict::File) => None,
             Ok(RevisionPathVerdict::Absent) => Some(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -3233,13 +3964,12 @@ mod tree_project_tests {
         project: &RevisionImageProject,
         path: &Path,
     ) -> brokk_bifrost_core::analyzer::project::ProjectPathAbsence {
-        project.probe_explicit_path_absence_with_files(path, |key| {
-            project.files.all_files().ok().map(|files| {
-                files.iter().any(|file| {
-                    let slash = file.rel_path().to_string_lossy().replace('\\', "/");
-                    brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&slash) == key
-                })
-            })
+        project.probe_explicit_path_absence_with_files(path, |slash| {
+            project
+                .files
+                .all_files()
+                .ok()
+                .map(|files| project.scan_folded_files(&files, slash))
         })
     }
 
@@ -3251,19 +3981,12 @@ mod tree_project_tests {
         let Ok(files) = project.files.all_files() else {
             return paths.to_vec();
         };
-        let folded: std::collections::HashSet<_> = files
-            .iter()
-            .map(|file| {
-                let path = file.rel_path().to_string_lossy().replace('\\', "/");
-                brokk_bifrost_rust::cargo_routes::rust_omission_path_key(&path)
-            })
-            .collect();
         paths
             .iter()
             .filter(|path| {
-                project
-                    .probe_explicit_path_absence_with_files(path, |key| Some(folded.contains(key)))
-                    != ProjectPathAbsence::ProvenAbsent
+                project.probe_explicit_path_absence_with_files(path, |slash| {
+                    Some(project.scan_folded_files(&files, slash))
+                }) != ProjectPathAbsence::ProvenAbsent
             })
             .cloned()
             .collect()
@@ -3458,15 +4181,10 @@ mod tree_project_tests {
             .is_some_and(|owner| owner.entries.get(&0).is_some())
     }
 
-    fn folded_contains(project: &RevisionImageProject, key: &str) -> bool {
+    fn folded_contains(project: &RevisionImageProject, slash: &str) -> bool {
         let _ = project.unproven_explicit_paths(&[PathBuf::from("missing.rs")]);
         let owner = project.folded_region().expect("region lease");
-        owner
-            .entries
-            .get(&0)
-            .expect("admitted index")
-            .paths
-            .contains(key)
+        visible_collision(&owner.entries.get(&0).expect("admitted index").paths, slash)
     }
 
     #[test]
@@ -3519,9 +4237,12 @@ mod tree_project_tests {
             None,
         )
         .unwrap();
-        let owned_key =
-            brokk_bifrost_rust::cargo_routes::rust_omission_path_key(".bifrost/cache/Foo.rs");
-        assert!(with_owned.paths.subset_omitted_keys.contains(&owned_key));
+        assert!(
+            with_owned
+                .paths
+                .subset_omitted
+                .hides(".bifrost/cache/Foo.rs", false)
+        );
         assert!(
             !with_owned
                 .all_files()
@@ -3555,9 +4276,7 @@ mod tree_project_tests {
             subset.probe_selected_path_absence(Path::new("missing.rs")),
             SelectedPathAbsence::Absent
         );
-        assert!(subset.paths.subset_omitted_keys.contains(
-            &brokk_bifrost_rust::cargo_routes::rust_omission_path_key("RawMode.rs")
-        ));
+        assert!(subset.paths.subset_omitted.hides("RawMode.rs", false));
         for path in [
             "other.rs",
             "other.rs/child",
@@ -3571,15 +4290,16 @@ mod tree_project_tests {
                 "{path}"
             );
         }
-        // A missing sibling under an excluded file's directory is still
-        // decided by the pinned tree.
-        for path in ["Dir/missing.rs", "dir/missing.rs"] {
-            assert_eq!(
-                subset.probe_exact_path_absence(Path::new(path)),
-                ProjectPathAbsence::ProvenAbsent,
-                "{path}"
-            );
-        }
+        // An exact directory can prove its missing sibling; a differently
+        // spelled ancestor may alias it on a case-insensitive volume.
+        assert_eq!(
+            subset.probe_exact_path_absence(Path::new("Dir/missing.rs")),
+            ProjectPathAbsence::ProvenAbsent
+        );
+        assert_eq!(
+            subset.probe_exact_path_absence(Path::new("dir/missing.rs")),
+            ProjectPathAbsence::PresentOrUnproven
+        );
         let all_sources: Vec<_> = ["Dir/file.rs", "Keep.rs", "Other.rs", "RawMode.rs"]
             .into_iter()
             .map(PathBuf::from)
@@ -3619,6 +4339,1177 @@ mod tree_project_tests {
             selected.probe_exact_path_absence(Path::new("missing.rs")),
             ProjectPathAbsence::PresentOrUnproven
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: whole and bounded revision views cannot prove portable alias paths absent"
+    )]
+    fn revision_views_keep_aliasing_path_misses_incomplete() {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"content").unwrap();
+        let nested = db
+            .write_object(
+                ObjectType::Tree,
+                &tree_entry("100644", "caf\u{e9}.rs".as_bytes(), blob),
+            )
+            .unwrap();
+        let middle = db
+            .write_object(ObjectType::Tree, &tree_entry("40000", b"nested", nested))
+            .unwrap();
+        let tree = db
+            .write_object(ObjectType::Tree, &tree_entry("40000", b"src", middle))
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let whole = RevisionImageProject::from_tree(
+            Arc::clone(&db),
+            tree.into(),
+            root.path().to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let bounded = RevisionImageProject::from_bounded_tree(
+            Arc::clone(&db),
+            tree.into(),
+            root.path().to_path_buf(),
+            vec![(PathBuf::from("src/nested/caf\u{e9}.rs"), blob)],
+            vec![WorkspaceFileOmission {
+                directory_entries: None,
+                link_target: None,
+                path: PathBuf::new(),
+                reason: WorkspaceFileOmissionReason::BoundedTree,
+                bounded: Some(Arc::new(
+                    brokk_bifrost_core::analyzer::project::BoundedTreeOmission::new(
+                        tree,
+                        vec!["src/nested/caf\u{e9}.rs".to_owned()],
+                    ),
+                )),
+            }],
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        let whole = Arc::new(whole);
+        let scoped = whole
+            .for_explicit_sources(&[PathBuf::from("src/nested/caf\u{e9}.rs")])
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &whole.paths.equivalence,
+            &scoped.paths.equivalence
+        ));
+        for view in [whole.as_ref(), &bounded] {
+            for path in [
+                "SRC/nested/missing.rs",
+                "src/nested/cafe\u{301}.rs",
+                "src/nested/FOO~1.RS",
+            ] {
+                assert_eq!(
+                    view.lookup_literal(Path::new(path)).1,
+                    WorkspacePathKind::Indeterminate,
+                    "{path}"
+                );
+            }
+            assert_eq!(
+                view.lookup_literal(Path::new("src/nested/missing.rs")).1,
+                WorkspacePathKind::Absent
+            );
+            assert_eq!(
+                view.observe_rel_path(Path::new("./src/nested/missing.rs"))
+                    .kind,
+                WorkspacePathKind::Absent
+            );
+            assert_eq!(
+                view.observe_rel_path(Path::new("./SRC/nested/missing.rs"))
+                    .kind,
+                WorkspacePathKind::Indeterminate
+            );
+            assert_eq!(
+                view.lookup_literal(Path::new("src/nested/caf\u{e9}.rs")).1,
+                WorkspacePathKind::File
+            );
+        }
+        // Verify leading CurDir normalization on the cached equivalence path as well.
+        let budget =
+            brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1_000_000);
+        let _lease = whole.adopt_retention_budget(&budget);
+        assert_eq!(
+            whole
+                .observe_rel_path(Path::new("./src/nested/missing.rs"))
+                .kind,
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(
+            whole
+                .observe_rel_path(Path::new("./SRC/nested/missing.rs"))
+                .kind,
+            WorkspacePathKind::Indeterminate
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: opaque full-tree siblings prevent false absence below a file"
+    )]
+    fn revision_opaque_root_sibling_prevents_nested_absence() {
+        use brokk_bifrost_core::analyzer::project::BoundedTreeOmission;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"content").unwrap();
+        let mut raw = tree_entry("100644", b"bad\xff", blob);
+        raw.extend(tree_entry("100644", b"config", blob));
+        let tree = db.write_object(ObjectType::Tree, &raw).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let whole = RevisionImageProject::from_tree(
+            Arc::clone(&db),
+            tree.into(),
+            root.path().to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let omission = WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::BoundedTree,
+            bounded: Some(Arc::new(BoundedTreeOmission::new(
+                tree,
+                vec!["config".to_owned()],
+            ))),
+        };
+        let bounded = RevisionImageProject::from_bounded_tree(
+            db,
+            tree.into(),
+            root.path().to_path_buf(),
+            vec![(PathBuf::from("config"), blob)],
+            vec![omission],
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        for image in [&whole, &bounded] {
+            assert_eq!(
+                image.lookup_literal(Path::new("config/child")).1,
+                WorkspacePathKind::Indeterminate
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: unreadable bounded leaf trees cannot be treated as directories"
+    )]
+    fn bounded_missing_leaf_tree_is_indeterminate() {
+        use brokk_bifrost_core::analyzer::project::BoundedTreeOmission;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let missing = Oid::from_str("1111111111111111111111111111111111111111").unwrap();
+        let tree = db
+            .write_object(ObjectType::Tree, &tree_entry("40000", b"missing", missing))
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let omission = WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::BoundedTree,
+            bounded: Some(Arc::new(BoundedTreeOmission::new(tree, Vec::new()))),
+        };
+        let image = RevisionImageProject::from_bounded_tree(
+            db,
+            tree.into(),
+            root.path().to_path_buf(),
+            Vec::new(),
+            vec![omission],
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            image.lookup_literal(Path::new("missing")).1,
+            WorkspacePathKind::Indeterminate
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: deleted bounded children do not erase uncertain query components"
+    )]
+    fn deleted_overlay_uncertain_component_matches_whole_image() {
+        use brokk_bifrost_core::analyzer::project::BoundedTreeOmission;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"content").unwrap();
+        let child = db
+            .write_object(ObjectType::Tree, &tree_entry("100644", b"only.rs", blob))
+            .unwrap();
+        let tree = db
+            .write_object(ObjectType::Tree, &tree_entry("40000", b"src", child))
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let mut whole = RevisionImageProject::from_tree(
+            Arc::clone(&db),
+            tree.into(),
+            root.path().to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        whole.paths.overlay_absent.insert("src/only.rs".to_owned());
+        let omission = WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::BoundedTree,
+            bounded: Some(Arc::new(BoundedTreeOmission::with_overlay(
+                tree,
+                Vec::new(),
+                Vec::new(),
+                vec!["src/only.rs".to_owned()],
+            ))),
+        };
+        let bounded = RevisionImageProject::from_bounded_tree(
+            db,
+            tree.into(),
+            root.path().to_path_buf(),
+            Vec::new(),
+            vec![omission],
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        for image in [&whole, &bounded] {
+            assert_eq!(
+                image.lookup_literal(Path::new("src/\u{0130}")).1,
+                WorkspacePathKind::Indeterminate
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: deleted overlay entries cannot create alias candidates"
+    )]
+    fn deleted_overlay_aliases_do_not_block_negative_proofs() {
+        use brokk_bifrost_core::analyzer::project::BoundedTreeOmission;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        for remaining_alias in [false, true] {
+            let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+            let blob = db.write_blob(b"content").unwrap();
+            let mut raw = Vec::new();
+            if remaining_alias {
+                raw.extend(tree_entry("100644", b"FOO.rs", blob));
+            }
+            raw.extend(tree_entry("100644", b"Foo.rs", blob));
+            let tree = db.write_object(ObjectType::Tree, &raw).unwrap();
+            let root = tempfile::tempdir().unwrap();
+            let mut whole = RevisionImageProject::from_tree(
+                Arc::clone(&db),
+                tree.into(),
+                root.path().to_path_buf(),
+                TreeScope::Whole,
+                HostExternalContext::default(),
+                Vec::new(),
+                None,
+            )
+            .unwrap();
+            whole.paths.overlay_absent.insert("Foo.rs".to_owned());
+            let omission = WorkspaceFileOmission {
+                directory_entries: None,
+                link_target: None,
+                path: PathBuf::new(),
+                reason: WorkspaceFileOmissionReason::BoundedTree,
+                bounded: Some(Arc::new(BoundedTreeOmission::with_overlay(
+                    tree,
+                    Vec::new(),
+                    Vec::new(),
+                    vec!["Foo.rs".to_owned()],
+                ))),
+            };
+            let bounded = RevisionImageProject::from_bounded_tree(
+                db,
+                tree.into(),
+                root.path().to_path_buf(),
+                Vec::new(),
+                vec![omission],
+                HostExternalContext::default(),
+                None,
+            )
+            .unwrap();
+            let expected = if remaining_alias {
+                WorkspacePathKind::Indeterminate
+            } else {
+                WorkspacePathKind::Absent
+            };
+            for image in [&whole, &bounded] {
+                assert_eq!(image.lookup_literal(Path::new("foo.rs")).1, expected);
+                assert_eq!(image.lookup_literal(Path::new("Foo.rs/child")).1, expected);
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: bounded overlays must check aliases in the base tree"
+    )]
+    fn bounded_overlay_negative_proofs_check_base_siblings() {
+        use brokk_bifrost_core::analyzer::project::BoundedTreeOmission;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"content").unwrap();
+        let a = db
+            .write_object(ObjectType::Tree, &tree_entry("100644", b"a.rs", blob))
+            .unwrap();
+        let b = db
+            .write_object(ObjectType::Tree, &tree_entry("100644", b"b.rs", blob))
+            .unwrap();
+        let mut raw = tree_entry("40000", b"DIR", b);
+        raw.extend(tree_entry("40000", b"Dir", a));
+        raw.extend(tree_entry("40000", b"SRC", b));
+        raw.extend(tree_entry("40000", b"clean", a));
+        raw.extend(tree_entry("40000", b"src", a));
+        let tree = db.write_object(ObjectType::Tree, &raw).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let omission = WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::BoundedTree,
+            bounded: Some(Arc::new(BoundedTreeOmission::with_overlay(
+                tree,
+                Vec::new(),
+                vec!["src".to_string()],
+                vec!["Dir".to_string(), "clean".to_string()],
+            ))),
+        };
+        let image = RevisionImageProject::from_bounded_tree(
+            db,
+            tree.into(),
+            root.path().to_path_buf(),
+            vec![(PathBuf::from("src"), blob)],
+            vec![omission],
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            image.lookup_literal(Path::new("Dir/child.rs")).1,
+            WorkspacePathKind::Indeterminate
+        );
+        assert_eq!(
+            image.lookup_literal(Path::new("clean/child.rs")).1,
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(
+            image.lookup_literal(Path::new("src/missing.rs")).1,
+            WorkspacePathKind::Indeterminate
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: repeated bounded misses reuse immutable tree summaries"
+    )]
+    fn bounded_tree_equivalence_cache_reuses_immutable_tree_summaries() {
+        use brokk_bifrost_core::analyzer::project::BoundedTreeOmission;
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"content").unwrap();
+        let nested = db
+            .write_object(
+                ObjectType::Tree,
+                &tree_entry("100644", "caf\u{e9}.rs".as_bytes(), blob),
+            )
+            .unwrap();
+        let mut raw = Vec::new();
+        for i in 0..64 {
+            raw.extend(tree_entry(
+                "100644",
+                format!("file{i:02}.rs").as_bytes(),
+                blob,
+            ));
+        }
+        raw.extend(tree_entry("40000", b"src", nested));
+        let tree = db.write_object(ObjectType::Tree, &raw).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let make = || {
+            RevisionImageProject::from_bounded_tree(
+                Arc::clone(&db),
+                tree.into(),
+                root.path().to_path_buf(),
+                vec![(PathBuf::from("src/caf\u{e9}.rs"), blob)],
+                vec![WorkspaceFileOmission {
+                    directory_entries: None,
+                    link_target: None,
+                    path: PathBuf::new(),
+                    reason: WorkspaceFileOmissionReason::BoundedTree,
+                    bounded: Some(Arc::new(BoundedTreeOmission::new(
+                        tree,
+                        vec!["src/caf\u{e9}.rs".to_owned()],
+                    ))),
+                }],
+                HostExternalContext::default(),
+                None,
+            )
+            .unwrap()
+        };
+        let project = Arc::new(make());
+        let scoped = project
+            .for_explicit_sources(&[PathBuf::from("src/caf\u{e9}.rs")])
+            .unwrap();
+        assert!(Arc::ptr_eq(
+            &project.paths.equivalence,
+            &scoped.paths.equivalence
+        ));
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let lease = project.adopt_retention_budget(&budget).unwrap();
+        bounded_listing::BOUNDED_TREE_EQUIVALENCE_BUILDS.with(|n| n.set(0));
+        assert_eq!(
+            project.lookup_literal(Path::new("src/caf\u{e9}.rs")).1,
+            WorkspacePathKind::File
+        );
+        assert_eq!(
+            bounded_listing::BOUNDED_TREE_EQUIVALENCE_BUILDS.with(|n| n.get()),
+            0
+        );
+        for i in 0..20 {
+            assert_eq!(
+                project
+                    .lookup_literal(Path::new(&format!("src/missing{i}.rs")))
+                    .1,
+                WorkspacePathKind::Absent
+            );
+            assert_eq!(
+                project
+                    .lookup_literal(Path::new(&format!("missing{i}.rs")))
+                    .1,
+                WorkspacePathKind::Absent
+            );
+        }
+        assert_eq!(
+            bounded_listing::BOUNDED_TREE_EQUIVALENCE_BUILDS.with(|n| n.get()),
+            2
+        );
+        let owner = project.folded_region().unwrap();
+        owner.tree_equivalence.invalidate_all();
+        assert_eq!(
+            project.lookup_literal(Path::new("src/missing-again.rs")).1,
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(
+            bounded_listing::BOUNDED_TREE_EQUIVALENCE_BUILDS.with(|n| n.get()),
+            4
+        );
+        let second = RetentionBudget::for_test_capacity(1_000_000);
+        assert!(project.adopt_retention_budget(&second).is_none());
+        assert_eq!(budget.accounted_bytes(), 0);
+        assert_eq!(second.accounted_bytes(), 0);
+        assert!(matches!(
+            bounded_listing::lookup_exact_tree(
+                &db,
+                tree,
+                None,
+                "src/retired.rs",
+                Some(owner.tree_cache())
+            )
+            .unwrap(),
+            bounded_listing::ExactTreeEntry::Absent
+        ));
+        assert_eq!(
+            project.lookup_literal(Path::new("src/retired.rs")).1,
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(budget.accounted_bytes(), 0);
+        drop(owner);
+        drop(lease);
+        assert_eq!(budget.accounted_bytes(), 0);
+        let unadopted = make();
+        assert_eq!(
+            unadopted.lookup_literal(Path::new("src/missing.rs")).1,
+            WorkspacePathKind::Absent
+        );
+        let zero = RetentionBudget::for_test_capacity(0);
+        let _lease = unadopted.adopt_retention_budget(&zero).unwrap();
+        bounded_listing::BOUNDED_TREE_EQUIVALENCE_BUILDS.with(|n| n.set(0));
+        assert_eq!(
+            unadopted.lookup_literal(Path::new("src/missing.rs")).1,
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(zero.accounted_bytes(), 0);
+        assert_eq!(
+            bounded_listing::BOUNDED_TREE_EQUIVALENCE_BUILDS.with(|n| n.get()),
+            0
+        );
+    }
+
+    /// Explicit-path absence over a tree whose names exercise every alias
+    /// class the shared component equivalence knows: case, trailing dot and
+    /// space, 8.3 short names, NFC/NFD, ancestor directories and omission rows.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22400: a whole-path case-fold key proved absence of trailing-dot, 8.3 and ancestor aliases of visible files and omission rows"
+    )]
+    fn explicit_absence_refuses_component_aliases_in_every_batch_mode() {
+        use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"content").unwrap();
+        let tree_of = |entries: Vec<u8>| db.write_object(ObjectType::Tree, &entries).unwrap();
+        let dots = tree_of(tree_entry("100644", b"a.rs", blob));
+        let nested = tree_of(tree_entry("100644", b"File.rs", blob));
+        let short = tree_of(tree_entry("100644", b"FILE~1.RS", blob));
+        let mut raw = tree_entry("100644", b"Alpha.rs", blob);
+        raw.extend(tree_entry("40000", b"dots", dots));
+        raw.extend(tree_entry("40000", b"nested", nested));
+        raw.extend(tree_entry("40000", b"short", short));
+        raw.extend(tree_entry("100644", "\u{e9}.rs".as_bytes(), blob));
+        let tree = tree_of(raw);
+        let root = tempfile::tempdir().unwrap();
+        let omission = |path: &str| WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::from(path),
+            reason: WorkspaceFileOmissionReason::NotSupplied,
+            bounded: None,
+        };
+        let whole = |omissions: Vec<WorkspaceFileOmission>| {
+            RevisionImageProject::from_tree(
+                Arc::clone(&db),
+                tree.into(),
+                root.path().to_path_buf(),
+                TreeScope::Whole,
+                HostExternalContext::default(),
+                omissions,
+                None,
+            )
+            .unwrap()
+        };
+        let subset = RevisionImageProject::from_tree(
+            Arc::clone(&db),
+            tree.into(),
+            root.path().to_path_buf(),
+            TreeScope::Subset(Arc::new(BTreeSet::from([PathBuf::from("Alpha.rs")]))),
+            HostExternalContext::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        let omissions = || {
+            vec![
+                omission("Generated"),
+                omission("nested/Hidden.rs"),
+                omission("src/gen/Hidden.rs"),
+            ]
+        };
+        // (probe, proven absent) on the whole-tree image.
+        let whole_table: &[(&str, bool)] = &[
+            ("missing.rs", true),
+            ("nested/missing.rs", true),
+            ("dots/b.rs", true),
+            ("other/a.rs", true),
+            ("generatedness/x.rs", true),
+            ("nested/other.rs", true),
+            ("alpha.rs", false),
+            ("Alpha.rs.", false),
+            ("Alpha.rs ", false),
+            ("dots/a.rs.", false),
+            ("dots/A.rs ", false),
+            ("short/other.rs", false),
+            ("short/FILE~1.RS", false),
+            ("NESTED/file.rs", false),
+            ("nested/FILE.rs", false),
+            ("e\u{301}.rs", false),
+            ("\u{e9}.rs", false),
+            ("generated/x.rs", false),
+            ("Generated/x.rs", false),
+            ("Generated", false),
+            ("GENERA~1/x.rs", false),
+            ("src/gen/Hidden.rs", false),
+            ("src/gen/hidden.rs", false),
+            ("nested/hidden.rs", false),
+            ("nested/Hidden.rs/x.rs", false),
+            ("src/gen/other.rs", false),
+            ("src/GEN/other.rs", false),
+            ("src/gen", false),
+            ("missing_dir/\u{130}.rs", true),
+            ("\u{130}.rs", false),
+        ];
+        // The subset image excludes everything but `Alpha.rs`; a probe below an
+        // excluded directory that aliases nothing is still decided by the tree.
+        let subset_table: &[(&str, bool)] = &[
+            ("missing.rs", true),
+            ("dots/b.rs", true),
+            ("nested/other.rs", true),
+            ("nested/file.rs", false),
+            ("nested/File.rs", false),
+            ("nested", false),
+            ("NESTED/x.rs", false),
+            ("short/other.rs", false),
+            ("dots/a.rs.", false),
+            ("e\u{301}.rs", false),
+            ("missing_dir/\u{130}.rs", true),
+            ("\u{130}.rs", false),
+        ];
+        let check = |label: &str, project: &RevisionImageProject, table: &[(&str, bool)]| {
+            let probes: Vec<PathBuf> = table.iter().map(|(path, _)| PathBuf::from(path)).collect();
+            let expected: Vec<PathBuf> = table
+                .iter()
+                .filter(|(_, absent)| !absent)
+                .map(|(path, _)| PathBuf::from(path))
+                .collect();
+            for (path, absent) in table {
+                let want = if *absent {
+                    ProjectPathAbsence::ProvenAbsent
+                } else {
+                    ProjectPathAbsence::PresentOrUnproven
+                };
+                assert_eq!(
+                    project.probe_explicit_path_absence(Path::new(path)),
+                    want,
+                    "{label} point {path:?}"
+                );
+                assert_eq!(
+                    scanned_explicit_absence(project, Path::new(path)),
+                    want,
+                    "{label} scan {path:?}"
+                );
+            }
+            assert_eq!(
+                project.unproven_explicit_paths(&probes),
+                expected,
+                "{label} batch"
+            );
+            assert_eq!(
+                scanned_explicit_batch(project, &probes),
+                expected,
+                "{label} scanned batch"
+            );
+        };
+        // No shared owner: the batch indexes the visible files for itself.
+        let plain = whole(omissions());
+        check("no region", &plain, whole_table);
+        // A retained index: the first batch fills it, later probes reuse it.
+        let retained = whole(omissions());
+        let budget = RetentionBudget::for_tests();
+        let _lease = retained.adopt_retention_budget(&budget).unwrap();
+        check("retained index", &retained, whole_table);
+        assert!(cached_folded_index(&retained));
+        check("retained index again", &retained, whole_table);
+        let _subset_lease = subset.adopt_retention_budget(&budget).unwrap();
+        check("subset", &subset, subset_table);
+        // An image with no files: only an uncertain first component refuses.
+        let empty_tree = tree_of(Vec::new());
+        let empty = RevisionImageProject::from_tree(
+            Arc::clone(&db),
+            empty_tree.into(),
+            root.path().to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            Vec::new(),
+            None,
+        )
+        .unwrap();
+        check(
+            "empty",
+            &empty,
+            &[
+                ("x.rs", true),
+                ("missing_dir/\u{130}.rs", true),
+                ("\u{130}.rs", false),
+            ],
+        );
+    }
+
+    /// The component index agrees with the alias classes it is built from.
+    #[test]
+    fn component_index_probes_follow_the_equivalence_classes() {
+        let index = |paths: &[&str]| {
+            let mut trie = OverlayTrie::default();
+            for path in paths {
+                trie.insert(path, true);
+            }
+            trie.finish();
+            trie
+        };
+        let parts = |path: &'static str| path.split('/').collect::<Vec<_>>();
+        // Omission rows: a probe is hidden at, below or beside an alias of a row.
+        let omissions = not_supplied_rows(&["Generated", "src/gen/Hidden.rs"]);
+        let rows = ExplicitOmissionGate::new(&omissions, false);
+        for (path, hidden) in [
+            ("generated/x.rs", true),
+            ("Generated/x.rs", true),
+            ("Generated", true),
+            ("generatedness/x.rs", false),
+            ("GENERA~1/x.rs", true),
+            ("Generated./x.rs", true),
+            ("src/gen/Hidden.rs", true),
+            ("src/gen/hidden.rs", true),
+            ("src/gen/other.rs", false),
+            ("src/GEN/other.rs", true),
+            ("src/gen", false),
+            ("src", false),
+            ("src/other/x.rs", false),
+            ("src/\u{130}.rs", true),
+            ("other/x.rs", false),
+        ] {
+            assert_eq!(rows.hides(&omissions, path), hidden, "{path}");
+        }
+        // Excluded subset files decide only equality and containment: their
+        // aliases are tree entries that `RevisionPathAuthority::decide` refuses.
+        let excluded = SubsetOmitted::new(vec![
+            PathBuf::from("Generated"),
+            PathBuf::from("src/gen/Hidden.rs"),
+        ]);
+        for (path, hidden, hidden_above) in [
+            ("Generated/x.rs", true, true),
+            ("Generated", true, true),
+            ("generated/x.rs", false, false),
+            ("src/gen/Hidden.rs", true, true),
+            ("src/gen/Hidden.rs/x", true, true),
+            ("src/gen/other.rs", false, false),
+            ("src/gen", false, true),
+            ("src", false, true),
+            ("other/x.rs", false, false),
+        ] {
+            assert_eq!(excluded.hides(path, false), hidden, "{path}");
+            assert_eq!(excluded.hides(path, true), hidden_above, "{path} above");
+        }
+        // Visible files: equality and aliasing collide; a probe below a file or
+        // beside an unaliased entry does not.
+        let files = index(&["a/b.rs", "a/c.rs", "d/e~1.rs"]);
+        for (path, collides) in [
+            ("a/b.rs", true),
+            ("a/B.rs", true),
+            ("a/b.rs.", true),
+            ("A/z.rs", true),
+            ("a/z.rs", false),
+            ("a/b.rs/x", false),
+            ("a", false),
+            ("b/x.rs", false),
+            ("d/anything.rs", true),
+        ] {
+            assert_eq!(files.contains_or_aliases(&parts(path)), collides, "{path}");
+        }
+        assert!(!SubsetOmitted::default().hides("a/b", true));
+        assert!(!OverlayTrie::default().contains_or_aliases(&parts("a/b")));
+    }
+
+    fn not_supplied_rows(paths: &[&str]) -> Vec<WorkspaceFileOmission> {
+        paths
+            .iter()
+            .map(|path| WorkspaceFileOmission {
+                path: PathBuf::from(path),
+                reason: WorkspaceFileOmissionReason::NotSupplied,
+                link_target: None,
+                bounded: None,
+                directory_entries: None,
+            })
+            .collect()
+    }
+
+    /// `(probe, hidden by the explicit omission rows)`.
+    const OMISSION_PROBES: &[(&str, bool)] = &[
+        ("a/x.rs", true),
+        ("a/y.rs", false),
+        ("a/x.rs/z", true),
+        ("a-b/x.rs", true),
+        ("a-b/y.rs", false),
+        ("a.b/x.rs", true),
+        ("a.b/y.rs", false),
+        ("a0/x.rs", true),
+        ("a0/y.rs", false),
+        ("a", false),
+        ("a-b", false),
+        ("a1/x.rs", false),
+        ("A/y.rs", true),
+        ("a/X.RS", true),
+        ("a/x.rs.", true),
+        ("a/x.rs ", true),
+        ("A~1/y.rs", true),
+        ("e\u{301}/y.rs", true),
+        ("\u{130}.rs", true),
+        ("missing_dir/\u{130}.rs", false),
+        ("generated/x.rs", true),
+        ("generatedness/x.rs", false),
+        ("src/foo.rs/x", true),
+        ("src/foo.rs", true),
+        ("src/other.rs", false),
+        ("missing/b:source.rs", false),
+        ("generated/b:source.rs", true),
+        ("pkg/b:dir/other.rs", false),
+        ("pkg/B:DIR/file.rs", true),
+        ("pkg/b:dir/FILE.RS", true),
+        ("pkg/b:dir", false),
+    ];
+    const OMISSION_ROWS: &[&str] = &[
+        "a/x.rs",
+        "a-b/x.rs",
+        "a.b/x.rs",
+        "a0/x.rs",
+        "\u{e9}/x.rs",
+        "generated",
+        "src/foo.rs",
+        "pkg/b:dir/file.rs",
+    ];
+
+    /// The sorted rows plus the retained alias index answer exactly as the
+    /// unbudgeted direct comparison does, in every retention state.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22400: omission rows are a compact sorted list and a budgeted index, not an unbudgeted trie"
+    )]
+    fn omission_rows_answer_the_same_in_every_retention_state() {
+        let omissions = not_supplied_rows(OMISSION_ROWS);
+        let gate = ExplicitOmissionGate::new(&omissions, false);
+        let empty_gate = ExplicitOmissionGate::new(&[], false);
+        let check = |label: &str| {
+            for (path, hidden) in OMISSION_PROBES {
+                assert_eq!(gate.hides(&omissions, path), *hidden, "{label} {path}");
+            }
+            // No rows hide nothing, except where the first component is uncertain.
+            assert!(!empty_gate.hides(&[], "a/x.rs"), "{label}");
+            assert!(!empty_gate.hides(&[], "missing/b:source.rs"), "{label}");
+            assert!(empty_gate.hides(&[], "\u{130}.rs"), "{label}");
+            assert!(!empty_gate.hides(&[], "missing_dir/\u{130}.rs"), "{label}");
+        };
+        check("unbudgeted");
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let lease = gate
+            .equivalence
+            .adopt_retention_budget(&budget, "test.gate")
+            .unwrap();
+        check("warm");
+        assert!(budget.accounted_bytes() > 0, "the warm index is charged");
+        drop(lease);
+        check("evicted");
+        let zero = RetentionBudget::for_test_capacity(0);
+        let _refused = gate.equivalence.adopt_retention_budget(&zero, "test.gate");
+        check("refused");
+        assert_eq!(zero.accounted_bytes(), 0);
+    }
+
+    /// An excluded-file probe reads O(depth * log rows) rows in every state;
+    /// it never scans the rows, whatever the retention budget holds.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22400: subset excluded rows are probed by binary search, never scanned per probe"
+    )]
+    fn subset_excluded_rows_are_probed_without_scanning() {
+        let rows: Vec<PathBuf> = (0..50_000)
+            .map(|n| PathBuf::from(format!("dir{}/file{n}.rs", n % 100)))
+            .collect();
+        let excluded = SubsetOmitted::new(rows);
+        let reads = std::cell::Cell::new(0usize);
+        let counted = |at: usize| {
+            reads.set(reads.get() + 1);
+            excluded.paths[at].as_path()
+        };
+        let len = excluded.paths.len();
+        for (probe, include_below, hidden) in [
+            ("dir7/file7.rs", false, true),
+            ("dir7/file7.rs/x", false, true),
+            ("dir7", true, true),
+            ("dir7", false, false),
+            ("dir7/other.rs", false, false),
+            ("missing/a/b/c.rs", true, false),
+        ] {
+            reads.set(0);
+            assert_eq!(
+                sorted_rows_exact_hide(len, counted, probe, include_below),
+                hidden,
+                "{probe}"
+            );
+            // Four path components at most, each a bounded binary search.
+            assert!(reads.get() < 4 * 20, "{probe} read {} rows", reads.get());
+        }
+    }
+
+    /// An image builds no omission index at construction or adoption; the
+    /// first absence proof that needs one charges the budget, and dropping the
+    /// lease releases it without changing any answer.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22400: omission alias indexes are lazy and charged to the retention budget"
+    )]
+    fn omission_equivalence_is_lazy_budgeted_and_evictable() {
+        let probes = ["other.rs", "OTHER.rs", "missing.rs", "other.rs/child"];
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"content").unwrap();
+        let mut raw = tree_entry("100644", b"Keep.rs", blob);
+        raw.extend(tree_entry("100644", b"other.rs", blob));
+        let tree = db.write_object(ObjectType::Tree, &raw).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let subset = RevisionImageProject::from_tree(
+            db,
+            tree.into(),
+            root.path().to_path_buf(),
+            TreeScope::Subset(Arc::new(BTreeSet::from([PathBuf::from("Keep.rs")]))),
+            HostExternalContext::default(),
+            not_supplied_rows(&["gen/a.rs"]),
+            None,
+        )
+        .unwrap();
+        let answers = |project: &RevisionImageProject| {
+            probes.map(|probe| {
+                project.probe_explicit_path_absence(Path::new(probe))
+                    == brokk_bifrost_core::analyzer::project::ProjectPathAbsence::ProvenAbsent
+            })
+        };
+        let expected = [false, false, true, false];
+        assert_eq!(answers(&subset), expected);
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let lease = subset.adopt_retention_budget(&budget).unwrap();
+        let adopted = budget.accounted_bytes();
+        assert_eq!(adopted, 0, "adoption alone indexes nothing");
+        assert_eq!(answers(&subset), expected);
+        assert!(
+            budget.accounted_bytes() > adopted,
+            "the first proof charges the alias indexes"
+        );
+        drop(lease);
+        assert_eq!(budget.accounted_bytes(), 0);
+        assert_eq!(answers(&subset), expected);
+        let zero = RetentionBudget::for_test_capacity(0);
+        let _refused = subset.adopt_retention_budget(&zero);
+        assert_eq!(answers(&subset), expected);
+        assert_eq!(zero.accounted_bytes(), 0);
+    }
+
+    /// The three forms of the visible-file collision answer agree: the index,
+    /// the batch-sized pass and the unindexed scan.
+    #[test]
+    fn visible_collision_forms_agree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let listings: [&[&str]; 3] = [
+            &[
+                "src/A~1/x.rs",
+                "src/A~1/y.rs",
+                "src/foo.rs",
+                "src/sub/b.rs",
+                "src/SUB2/c.rs",
+                "docs/Readme.md",
+                "docs/e\u{301}.md",
+                "top.rs",
+                "dir/\u{130}x.rs",
+                "plain/one.rs",
+                "case/foo/a.rs",
+                "pkg/b:dir/file.rs",
+            ],
+            &[],
+            &["case/foo/a.rs", "case/FOO/b.rs"],
+        ];
+        let probes = [
+            "src/A~1/x.rs",
+            "src/a~1/Y.rs",
+            "src/A~1/z.rs",
+            "src/A~1",
+            "src/A~2/x.rs",
+            "src",
+            "SRC/foo.rs",
+            "src/foo.rs",
+            "src/Foo.rs",
+            "src/FOO~1.rs",
+            "src/foo.rs/x",
+            "src/foo.rs.",
+            "src/SUB/a.rs",
+            "src/sub/a.rs",
+            "src/sub/B.rs",
+            "src/sub/b.rs",
+            "src/sub",
+            "docs/\u{e9}.md",
+            "docs/E\u{301}.md",
+            "docs/readme.md",
+            "docs/other.md",
+            "top.rs",
+            "TOP.rs",
+            "top.rs/x",
+            "dir/\u{130}x.rs",
+            "dir/other.rs",
+            "missing_dir/\u{130}.rs",
+            "\u{130}.rs",
+            "plain/two.rs",
+            "plain/ONE.rs",
+            "nomatch/x.rs",
+            "nomatch",
+            "case/foo/x.rs",
+            "case/FOO/y.rs",
+            "case/Foo/z.rs",
+            "pkg/b:dir/file.rs",
+            "pkg/b:dir/other.rs",
+            "pkg/B:DIR/file.rs",
+            "pkg/b:dir/FILE.RS",
+        ];
+        for listing in listings {
+            let files: BTreeSet<ProjectFile> = listing
+                .iter()
+                .map(|path| ProjectFile::new(root.clone(), PathBuf::from(path)))
+                .collect();
+            let index = visible_files_trie(&files, || {});
+            let mut batch = DemandedCollisions::new(probes.iter().copied());
+            for file in &files {
+                batch.scan(file.rel_path());
+            }
+            for probe in probes {
+                let scanned = scan_visible_collision(&files, &root, probe);
+                assert_eq!(visible_collision(&index, probe), scanned, "{probe} index");
+                assert_eq!(batch.collides(probe), scanned, "{probe} batch");
+                // A batch of one asks about the same directories.
+                let mut single = DemandedCollisions::new([probe].into_iter());
+                for file in &files {
+                    single.scan(file.rel_path());
+                }
+                assert_eq!(single.collides(probe), scanned, "{probe} single");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22400: visible-file index preserves raw non-UTF-8 and literal-backslash components across retention states"
+    )]
+    fn visible_files_trie_preserves_raw_unix_components() {
+        use brokk_bifrost_core::analyzer::project::ProjectPathAbsence;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let non_utf8_child = PathBuf::from(OsString::from_vec(b"docs/raw\xff.rs".to_vec()));
+        let non_utf8_root = PathBuf::from(OsString::from_vec(b"raw\xff/child.rs".to_vec()));
+        let literal_backslash = PathBuf::from("docs/a\\b.rs");
+
+        // 1. All visible-collision forms agree on non-UTF-8 and literal-backslash entries.
+        let sub_files: BTreeSet<ProjectFile> = [
+            ProjectFile::new(root.clone(), non_utf8_child.clone()),
+            ProjectFile::new(root.clone(), PathBuf::from("docs/keep.rs")),
+            ProjectFile::new(root.clone(), literal_backslash.clone()),
+        ]
+        .into_iter()
+        .collect();
+        let sub_index = visible_files_trie(&sub_files, || {});
+        let sub_probes = [
+            ("docs/new.rs", true),
+            ("docs/keep.rs", true),
+            ("docs", false),
+            ("other/new.rs", false),
+            ("docs/a/b.rs", true),
+        ];
+        let mut sub_batch = DemandedCollisions::new(sub_probes.iter().map(|(p, _)| *p));
+        for file in &sub_files {
+            sub_batch.scan(file.rel_path());
+        }
+        for (probe, expected) in sub_probes {
+            let scanned = scan_visible_collision(&sub_files, &root, probe);
+            assert_eq!(scanned, expected, "sub scanned {probe}");
+            assert_eq!(
+                visible_collision(&sub_index, probe),
+                expected,
+                "sub index {probe}"
+            );
+            assert_eq!(sub_batch.collides(probe), expected, "sub batch {probe}");
+        }
+
+        // Literal backslash without a non-UTF-8 sibling must not be split into a directory.
+        let bs_files: BTreeSet<ProjectFile> = [ProjectFile::new(root.clone(), literal_backslash)]
+            .into_iter()
+            .collect();
+        let bs_index = visible_files_trie(&bs_files, || {});
+        for (probe, expected) in [
+            ("docs/a/b.rs", false),
+            ("docs/A\\B.rs", true),
+            ("docs/other.rs", false),
+        ] {
+            let scanned = scan_visible_collision(&bs_files, &root, probe);
+            assert_eq!(scanned, expected, "backslash scanned {probe}");
+            assert_eq!(
+                visible_collision(&bs_index, probe),
+                expected,
+                "backslash index {probe}"
+            );
+        }
+
+        // Non-UTF-8 component at the workspace root refuses all root siblings.
+        let root_files: BTreeSet<ProjectFile> = [ProjectFile::new(root.clone(), non_utf8_root)]
+            .into_iter()
+            .collect();
+        let root_index = visible_files_trie(&root_files, || {});
+        assert!(scan_visible_collision(&root_files, &root, "other/new.rs"));
+        assert!(visible_collision(&root_index, "other/new.rs"));
+
+        // 2. End-to-end bounded image answers identically across unbudgeted, warm,
+        // evicted, and refused retention states.
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"fn f() {}\n").unwrap();
+        let tree = db.write_object(ObjectType::Tree, &[]).unwrap();
+        let record = brokk_bifrost_core::analyzer::project::BoundedTreeOmission::new(
+            tree,
+            Vec::<String>::new(),
+        );
+        let resolver = bounded_listing::GitTreeResolver::open(
+            Arc::clone(&db),
+            bounded_listing::BoundedSets {
+                tree,
+                materialized: Arc::clone(record.materialized()),
+                overlay_present: Arc::clone(record.overlay_present()),
+                overlay_absent: Arc::clone(record.overlay_absent()),
+                digest: record.digest(),
+            },
+        )
+        .unwrap();
+        let bounded = RevisionImageProject::from_bounded_tree(
+            Arc::clone(&db),
+            tree.into(),
+            root,
+            vec![(non_utf8_child, blob)],
+            vec![WorkspaceFileOmission {
+                directory_entries: None,
+                link_target: None,
+                path: PathBuf::new(),
+                reason: WorkspaceFileOmissionReason::BoundedTree,
+                bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
+            }],
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap();
+        let check = |label: &str| {
+            let docs_new = Path::new("docs/new.rs");
+            let other_new = Path::new("other/new.rs");
+            assert_eq!(
+                bounded.probe_explicit_path_absence(docs_new),
+                ProjectPathAbsence::PresentOrUnproven,
+                "{label} docs/new.rs"
+            );
+            assert_eq!(
+                bounded.probe_explicit_path_absence(other_new),
+                ProjectPathAbsence::ProvenAbsent,
+                "{label} other/new.rs"
+            );
+            assert_eq!(
+                bounded
+                    .unproven_explicit_paths(&[docs_new.to_path_buf(), other_new.to_path_buf(),]),
+                vec![docs_new.to_path_buf()],
+                "{label} batch"
+            );
+        };
+        check("unbudgeted");
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let lease = bounded.adopt_retention_budget(&budget).unwrap();
+        check("warm");
+        drop(lease);
+        check("evicted");
+        let zero = RetentionBudget::for_test_capacity(0);
+        let _refused = bounded.adopt_retention_budget(&zero);
+        check("refused");
     }
 
     #[test]
@@ -3695,12 +5586,12 @@ mod tree_project_tests {
         assert!(authority.same_window(&whole.exact_absence_authority().unwrap()));
         assert!(!authority.same_window(&selected.exact_absence_authority().unwrap()));
         assert!(!authority.same_window(&subset.exact_absence_authority().unwrap()));
-        let alpha = brokk_bifrost_rust::cargo_routes::rust_omission_path_key("alpha.rs");
-        assert!(folded_contains(&whole, &alpha));
-        assert!(!folded_contains(&selected, &alpha));
-        assert!(!folded_contains(&filtered, &alpha));
-        assert!(folded_contains(&subset, &alpha));
-        assert!(folded_contains(&bounded, &alpha));
+        let alpha = "alpha.rs";
+        assert!(folded_contains(&whole, alpha));
+        assert!(!folded_contains(&selected, alpha));
+        assert!(!folded_contains(&filtered, alpha));
+        assert!(folded_contains(&subset, alpha));
+        assert!(folded_contains(&bounded, alpha));
 
         #[cfg_attr(not(unix), expect(unused_mut))]
         let mut probes: Vec<PathBuf> = [
@@ -3712,6 +5603,11 @@ mod tree_project_tests {
             "nested/file.rs",
             "NESTED/file.rs",
             "nested/missing.rs",
+            "Alpha.rs.",
+            "Alpha.rs ",
+            "nested/File.rs.",
+            "NESTED",
+            "GENERA~1/child.rs",
             "missing.rs",
             "generated/child.rs",
             "generatedness/child.rs",
@@ -4017,6 +5913,7 @@ mod tree_project_tests {
         assert!(!cached_folded_index(&project));
         assert_eq!(refused.accounted_bytes(), 0);
         drop(refused_lease);
+        assert_eq!(refused.accounted_bytes(), 0);
         assert!(project.folded_region().is_none());
     }
 
@@ -4181,6 +6078,7 @@ mod tree_project_tests {
         assert_eq!(second.accounted_bytes(), 0);
         assert_eq!(project.probe_explicit_path_absence(missing), expected);
         drop((lease, same, owner));
+        assert_eq!(first.accounted_bytes(), 0);
         assert!(project.adopt_retention_budget(&first).is_none());
         assert!(project.adopt_retention_budget(&second).is_none());
     }
@@ -4306,6 +6204,9 @@ mod tree_project_tests {
                 "e\u{301}.rs",
                 "É.rs",
                 "FILE-000.rs",
+                "file-001.rs.",
+                "file-002.rs ",
+                "FILE~1.RS",
                 "nested/missing.rs",
                 "../outside",
                 "",
@@ -4502,6 +6403,30 @@ mod tree_project_tests {
             {
                 Err(ListingUnknown {
                     reason: "not implemented by test resolver".to_owned(),
+                }
+                .into())
+            }
+            fn any_omitted_named_entry(
+                &self,
+                _: &[&str],
+                _: &[&str],
+                _: &brokk_bifrost_core::CancellationToken,
+            ) -> Result<bool, brokk_bifrost_core::analyzer::project::ConfigurationListingError>
+            {
+                Err(ListingUnknown {
+                    reason: "test resolver has no named-entry census".into(),
+                }
+                .into())
+            }
+            fn dirs_with_omitted_direct_files(
+                &self,
+                _: &[&str],
+                _: &dyn Fn(&str) -> bool,
+                _: &brokk_bifrost_core::CancellationToken,
+            ) -> Result<Vec<String>, brokk_bifrost_core::analyzer::project::ConfigurationListingError>
+            {
+                Err(ListingUnknown {
+                    reason: "test resolver has no direct-entry census".into(),
                 }
                 .into())
             }
@@ -4723,6 +6648,375 @@ mod tree_project_tests {
             project.directory_entries(Path::new("")).unwrap_err().kind(),
             std::io::ErrorKind::InvalidData
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22544: live and revision directory entries disagreed on how a link is classified"
+    )]
+    fn directory_entries_classify_links_as_a_live_workspace_does() {
+        use crate::revision_input::tree_builder::SavedDiskCapture;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap().join("workspace");
+        let outside = base.path().canonicalize().unwrap().join("outside");
+        fs::create_dir_all(root.join("examples/real")).unwrap();
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("examples/real/main.rs"), b"fn main() {}\n").unwrap();
+        fs::write(root.join("examples/plain.rs"), b"fn main() {}\n").unwrap();
+        fs::write(root.join("shared/main.rs"), b"fn main() {}\n").unwrap();
+        fs::write(root.join("README.md"), b"readme\n").unwrap();
+        for (target, name) in [
+            ("../shared", "inside"),
+            ("missing", "dangling"),
+            ("..", "loop"),
+            ("../README.md", "link_file"),
+        ] {
+            std::os::unix::fs::symlink(target, root.join("examples").join(name)).unwrap();
+        }
+        std::os::unix::fs::symlink(&outside, root.join("examples/outside")).unwrap();
+        // A directory holding only a link has no listed file below it.
+        fs::create_dir_all(root.join("solo")).unwrap();
+        std::os::unix::fs::symlink("../shared", root.join("solo/only_link")).unwrap();
+
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let capture = SavedDiskCapture::capture(&root, &db, u64::MAX).unwrap();
+        let image = RevisionImageProject::from_tree(
+            db,
+            capture.tree_oid,
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            capture.omissions,
+            None,
+        )
+        .unwrap();
+        let live = FilesystemProject::new(&root).unwrap();
+
+        let expected = live.directory_entries(Path::new("examples")).unwrap();
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|(_, kind)| **kind == DirectoryEntryKind::Symlink)
+                .count(),
+            5,
+            "{expected:?}"
+        );
+        assert_eq!(
+            image.directory_entries(Path::new("examples")).unwrap(),
+            expected
+        );
+        let solo = ProjectFile::new(&root, "solo");
+        let only_link = ProjectFile::new(&root, "solo/only_link");
+        assert_eq!(
+            image.directory_entries(Path::new("")).unwrap().get(&solo),
+            Some(&DirectoryEntryKind::Directory)
+        );
+        assert_eq!(
+            image.directory_entries(Path::new("solo")).unwrap(),
+            BTreeMap::from([(only_link.clone(), DirectoryEntryKind::Symlink)])
+        );
+        assert!(image.has_exact_directory_entry(&only_link).unwrap());
+        assert_eq!(
+            live.directory_entries(Path::new("solo")).unwrap(),
+            image.directory_entries(Path::new("solo")).unwrap()
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22544: a file set and a revision image listed omission-only directories differently"
+    )]
+    fn file_set_and_revision_image_list_the_same_directory_entries() {
+        let omission = |path: &str, reason| WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::from(path),
+            reason,
+            bounded: None,
+        };
+        let omissions = vec![
+            omission(
+                "examples/inside",
+                WorkspaceFileOmissionReason::SymlinkToDirectory,
+            ),
+            omission(
+                "examples/link_file.rs",
+                WorkspaceFileOmissionReason::Symlink,
+            ),
+            omission(
+                "solo/only_link",
+                WorkspaceFileOmissionReason::DanglingSymlink,
+            ),
+        ];
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let blob = db.write_blob(b"fn main() {}\n").unwrap();
+        let examples = db
+            .write_object(
+                ObjectType::Tree,
+                &[
+                    tree_entry("100644", b"link_file.rs", blob),
+                    tree_entry("100644", b"plain.rs", blob),
+                ]
+                .concat(),
+            )
+            .unwrap();
+        let tree = db
+            .write_object(
+                ObjectType::Tree,
+                &tree_entry("40000", b"examples", examples),
+            )
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let image = RevisionImageProject::from_tree(
+            db,
+            tree.into(),
+            root.path().to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            omissions.clone(),
+            None,
+        )
+        .unwrap();
+        let files = FileSetProject::from_listing(
+            image.root(),
+            [
+                PathBuf::from("examples/link_file.rs"),
+                PathBuf::from("examples/plain.rs"),
+            ],
+            omissions,
+        );
+        for parent in ["", "examples", "solo"] {
+            assert_eq!(
+                image.directory_entries(Path::new(parent)).unwrap(),
+                files.directory_entries(Path::new(parent)).unwrap(),
+                "{parent:?}"
+            );
+        }
+        assert_eq!(
+            image.directory_entries(Path::new("solo")).unwrap(),
+            BTreeMap::from([(
+                ProjectFile::new(image.root(), "solo/only_link"),
+                DirectoryEntryKind::Symlink
+            )])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22544: ignored untracked links were listed, so live and revision entries disagreed"
+    )]
+    fn directory_entries_apply_git_ignore_rules_to_links_alike() {
+        use crate::revision_input::tree_builder::SavedDiskCapture;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        use brokk_bifrost_core::contained_read::ContainedRoot;
+
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().canonicalize().unwrap().join("workspace");
+        fs::create_dir_all(root.join("examples")).unwrap();
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join("shared/main.rs"), b"fn main() {}\n").unwrap();
+        fs::write(root.join("examples/plain.rs"), b"fn main() {}\n").unwrap();
+        for link in [
+            "examples/ignored_link",
+            "examples/tracked_link",
+            "examples/fresh_link",
+            "ignored_dir/inner_link",
+        ] {
+            std::os::unix::fs::symlink("../shared", root.join(link)).unwrap();
+        }
+        let repo = git2::Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("examples/tracked_link")).unwrap();
+        index.write().unwrap();
+        // Ignoring a tracked link does not hide it.
+        fs::write(
+            root.join(".gitignore"),
+            b"examples/ignored_link\nexamples/tracked_link\nignored_dir/\n",
+        )
+        .unwrap();
+
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let capture = SavedDiskCapture::capture(&root, &db, u64::MAX).unwrap();
+        let image = RevisionImageProject::from_tree(
+            db,
+            capture.tree_oid,
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            capture.omissions,
+            None,
+        )
+        .unwrap();
+        let held = Arc::new(ContainedRoot::open(&root).unwrap());
+        let projects: [(&str, Box<dyn Project>); 3] = [
+            (
+                "filesystem",
+                Box::new(FilesystemProject::new(&root).unwrap()),
+            ),
+            (
+                "held",
+                Box::new(FilesystemProject::new_with_contained_root(held).unwrap()),
+            ),
+            ("image", Box::new(image)),
+        ];
+        let examples = BTreeMap::from([
+            (
+                ProjectFile::new(&root, "examples/plain.rs"),
+                DirectoryEntryKind::File,
+            ),
+            (
+                ProjectFile::new(&root, "examples/tracked_link"),
+                DirectoryEntryKind::Symlink,
+            ),
+            (
+                ProjectFile::new(&root, "examples/fresh_link"),
+                DirectoryEntryKind::Symlink,
+            ),
+        ]);
+        for (label, project) in &projects {
+            assert_eq!(
+                project.directory_entries(Path::new("examples")).unwrap(),
+                examples,
+                "{label}"
+            );
+            assert!(
+                !project
+                    .directory_entries(Path::new("ignored_dir"))
+                    .map(|entries| {
+                        entries.contains_key(&ProjectFile::new(&root, "ignored_dir/inner_link"))
+                    })
+                    .unwrap_or(false),
+                "{label}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22400: non-UTF-8 capture omissions stay scoped to their parent directory in absence proofs"
+    )]
+    fn non_utf8_capture_omission_hides_only_its_own_directory() {
+        use crate::revision_input::tree_builder::SavedDiskCapture;
+        use brokk_bifrost_core::analyzer::project::SelectedPathAbsence;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::create_dir_all(root.path().join("docs")).unwrap();
+        fs::write(root.path().join("src/lib.rs"), b"pub fn f() {}").unwrap();
+        let raw_name = std::ffi::OsString::from_vec(b"bad\xff.txt".to_vec());
+        match fs::write(root.path().join("docs").join(raw_name), b"raw name") {
+            Ok(()) => {}
+            // APFS refuses non-UTF-8 names with EILSEQ (#10379).
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
+            Err(error) => panic!("non-UTF-8 name: {error:?}"),
+        }
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let capture = SavedDiskCapture::capture(root.path(), &db, u64::MAX).unwrap();
+        assert!(capture.omissions.iter().any(|omission| {
+            omission.reason == WorkspaceFileOmissionReason::NonUtf8Name
+                && omission.path.starts_with("docs")
+        }));
+        // The capture also records an `Unknown` row for the same unsafe path,
+        // which hides every probe by design. The `NonUtf8Name` row alone is
+        // what other producers record, and is the one scoped to its parent.
+        assert!(capture.omissions.iter().any(|omission| {
+            omission.reason == WorkspaceFileOmissionReason::Unknown
+                && omission.path.starts_with("docs")
+        }));
+        let omissions: Vec<WorkspaceFileOmission> = capture
+            .omissions
+            .iter()
+            .filter(|omission| omission.reason == WorkspaceFileOmissionReason::NonUtf8Name)
+            .cloned()
+            .collect();
+        let full = RevisionImageProject::from_tree(
+            Arc::clone(&db),
+            capture.tree_oid,
+            root.path().to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            capture.omissions.clone(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            full.probe_selected_path_absence(Path::new("src/new.rs")),
+            SelectedPathAbsence::Unknown
+        );
+        let project = RevisionImageProject::from_tree(
+            db,
+            capture.tree_oid,
+            root.path().to_path_buf(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            omissions.clone(),
+            None,
+        )
+        .unwrap();
+        let table = [
+            ("src/new.rs", SelectedPathAbsence::Absent),
+            ("docs/other.rs", SelectedPathAbsence::Unknown),
+            ("docs/sub/a.rs", SelectedPathAbsence::Unknown),
+            ("DOCS/other.rs", SelectedPathAbsence::Unknown),
+        ];
+        let check = |label: &str| {
+            for (path, expected) in table {
+                assert_eq!(
+                    project.probe_selected_path_absence(Path::new(path)),
+                    expected,
+                    "{label} {path}"
+                );
+            }
+        };
+        check("unbudgeted");
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        let lease = project.adopt_retention_budget(&budget);
+        check("budgeted");
+        drop(lease);
+        check("evicted");
+        let zero = RetentionBudget::for_test_capacity(0);
+        let _refused = project.adopt_retention_budget(&zero);
+        check("refused");
+
+        // A root-level raw name hides every probe's own directory only when it
+        // is the probe's ancestor; malformed rows hide everything.
+        let gate = ExplicitOmissionGate::new(&omissions, false);
+        assert!(!gate.refuse_all);
+        assert!(!gate.hides(&omissions, "src/new.rs"));
+        assert!(gate.hides(&omissions, "docs/other.rs"));
+        let root_level = not_supplied_rows_raw(&[b"sibling\xff.rs"]);
+        let gate = ExplicitOmissionGate::new(&root_level, false);
+        assert!(!gate.refuse_all);
+        assert!(gate.hides(&root_level, "src/new.rs"));
+        for malformed in ["", "./a", "../a", "/a"] {
+            let rows = not_supplied_rows(&[malformed]);
+            let gate = ExplicitOmissionGate::new(&rows, false);
+            assert!(gate.refuse_all, "{malformed:?}");
+            assert!(gate.hides(&rows, "src/new.rs"), "{malformed:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    fn not_supplied_rows_raw(paths: &[&[u8]]) -> Vec<WorkspaceFileOmission> {
+        use std::os::unix::ffi::OsStringExt;
+        paths
+            .iter()
+            .map(|path| WorkspaceFileOmission {
+                path: PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())),
+                reason: WorkspaceFileOmissionReason::NonUtf8Name,
+                link_target: None,
+                bounded: None,
+                directory_entries: None,
+            })
+            .collect()
     }
 
     #[cfg(unix)]
@@ -5153,6 +7447,49 @@ mod tree_project_tests {
     }
 
     #[test]
+    fn limited_disk_bytes_refuse_an_oversized_blob_before_materializing_it() {
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let body = b"fn main() {}\n";
+        let blob = db.write_blob(body).unwrap();
+        let tree = db
+            .write_object(ObjectType::Tree, &tree_entry("100644", b"main.rs", blob))
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let project = RevisionImageProject::from_tree(
+            db,
+            tree.into(),
+            root.clone(),
+            TreeScope::Whole,
+            HostExternalContext::default(),
+            Vec::new(),
+            Some(root.clone()),
+        )
+        .unwrap();
+        let main = ProjectFile::new(root.clone(), "main.rs");
+        let materializations = || FULL_BLOB_MATERIALIZATION_COUNT.with(std::cell::Cell::get);
+        let before = materializations();
+        assert_eq!(
+            project
+                .read_disk_bytes_limited(&main, body.len() - 1)
+                .unwrap(),
+            None
+        );
+        assert_eq!(materializations(), before, "an oversized blob was read");
+        assert_eq!(
+            project.read_disk_bytes_limited(&main, body.len()).unwrap(),
+            Some(body.to_vec())
+        );
+        let hidden = ProjectFile::new(root, "absent.rs");
+        assert_eq!(
+            project
+                .read_disk_bytes_limited(&hidden, body.len())
+                .is_err(),
+            project.read_disk_bytes(&hidden).is_err()
+        );
+    }
+
+    #[test]
     fn tree_inventory_refuses_hostile_components_and_deep_trees() {
         assert_eq!(
             safe_tree_entry_path("pkg/inner/file.rs").unwrap(),
@@ -5389,7 +7726,7 @@ mod tree_project_tests {
     fn scan_directory_entries(
         project: &RevisionImageProject,
         parent: &Path,
-    ) -> std::io::Result<BTreeSet<ProjectFile>> {
+    ) -> std::io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
         let _read = project
             .project_read_slot()
             .map(|slot| slot.directory(project, parent));
@@ -5419,19 +7756,21 @@ mod tree_project_tests {
                     .nodes
                     .range(prefix.clone()..)
                     .take_while(|(path, _)| path.starts_with(&prefix))
-                    .filter(|(path, mode)| {
-                        !path[prefix.len()..].contains('/')
-                            && matches!(
-                                mode,
-                                Mode::Directory
-                                    | Mode::Symlink
-                                    | Mode::Gitlink
-                                    | Mode::Other(_)
-                                    | Mode::Unknown(_)
+                    .filter_map(|(path, mode)| {
+                        let kind = match mode {
+                            Mode::Regular | Mode::Executable => return None,
+                            Mode::Directory => DirectoryEntryKind::Directory,
+                            Mode::Symlink => DirectoryEntryKind::Symlink,
+                            Mode::Gitlink => DirectoryEntryKind::Gitlink,
+                            Mode::Other(_) => DirectoryEntryKind::Other,
+                            Mode::Unknown(_) => DirectoryEntryKind::Unknown,
+                        };
+                        (!path[prefix.len()..].contains('/')).then(|| {
+                            (
+                                ProjectFile::new(project.root().to_path_buf(), PathBuf::from(path)),
+                                kind,
                             )
-                    })
-                    .map(|(path, _)| {
-                        ProjectFile::new(project.root().to_path_buf(), PathBuf::from(path))
+                        })
                     }),
             );
         }
@@ -5538,7 +7877,7 @@ mod tree_project_tests {
     ) {
         let parent = file.rel_path().parent().expect("file parent");
         let expected = scan_directory_entries(project, parent)
-            .map(|entries| entries.contains(file))
+            .map(|entries| entries.contains_key(file))
             .map_err(|e| (e.kind(), e.to_string()));
         let before = std::mem::take(&mut *tape.0.lock().unwrap());
         assert_eq!(
@@ -6010,7 +8349,9 @@ mod tree_project_tests {
         )
         .unwrap();
         let live = FilesystemProject::new(&root).unwrap();
-        for project in [&whole as &dyn Project, &subset, &revision] {
+        // `from_tree` and subsets stay conservative; the unfiltered committed
+        // tree certifies the same entries the live listing does.
+        for project in [&whole as &dyn Project, &subset] {
             let listing = project.all_files_with_omissions().unwrap();
             let row = listing
                 .omissions()
@@ -6019,16 +8360,18 @@ mod tree_project_tests {
                 .unwrap();
             assert!(row.directory_entries.is_none());
         }
-        let listing = live.all_files_with_omissions().unwrap();
-        let row = listing
-            .omissions()
-            .iter()
-            .find(|o| o.path == Path::new("link"))
-            .unwrap();
-        assert_eq!(
-            row.directory_entries.as_deref(),
-            Some([PathBuf::from("alias.py"), PathBuf::from("file.py")].as_slice())
-        );
+        for project in [&revision as &dyn Project, &live] {
+            let listing = project.all_files_with_omissions().unwrap();
+            let row = listing
+                .omissions()
+                .iter()
+                .find(|o| o.path == Path::new("link"))
+                .unwrap();
+            assert_eq!(
+                row.directory_entries.as_deref(),
+                Some([PathBuf::from("alias.py"), PathBuf::from("file.py")].as_slice())
+            );
+        }
     }
 
     #[test]
@@ -6566,5 +8909,163 @@ mod tree_project_tests {
                 .unwrap(),
             None
         );
+    }
+
+    /// An unfiltered committed-tree image over `raw` root tree entries.
+    fn committed_tree_image(
+        db: &Arc<RevisionObjectDatabase>,
+        root: &TempDir,
+        raw: &[u8],
+        path_filter: Option<&dyn Fn(&Path) -> bool>,
+    ) -> RevisionImageProject {
+        let tree = db.write_object(ObjectType::Tree, raw).unwrap();
+        RevisionImageProject::from_revision_tree(
+            Arc::clone(db),
+            tree.into(),
+            root.path().to_path_buf(),
+            path_filter,
+            HostExternalContext::default(),
+            None,
+        )
+        .unwrap()
+    }
+
+    fn link_entries(project: &dyn Project, link: &str) -> Option<Vec<PathBuf>> {
+        let listing = project.all_files_with_omissions().unwrap();
+        let row = listing
+            .omissions()
+            .iter()
+            .find(|o| o.path == Path::new(link))
+            .unwrap_or_else(|| panic!("{link}: {:?}", listing.omissions()));
+        row.directory_entries.as_deref().map(<[PathBuf]>::to_vec)
+    }
+
+    #[test]
+    fn committed_directory_link_certifies_raw_tree_entries() {
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let dir = TempDir::new().unwrap();
+        let log = db.write_blob(b"log\n").unwrap();
+        let go = db.write_blob(b"package main\n").unwrap();
+        let rules = db.write_blob(b"ignored.go\n").unwrap();
+        let data = db
+            .write_object(ObjectType::Tree, &{
+                let mut raw = tree_entry("100644", b"a.log", log);
+                raw.extend(tree_entry("100644", b"b.log", log));
+                raw
+            })
+            .unwrap();
+        let data2 = db
+            .write_object(ObjectType::Tree, &tree_entry("100644", b"ignored.go", go))
+            .unwrap();
+        let root_with_link = |target: &[u8]| {
+            let link = db.write_blob(target).unwrap();
+            let mut raw = tree_entry("100644", b".bifrostignore", rules);
+            raw.extend(tree_entry("40000", b"data", data));
+            raw.extend(tree_entry("40000", b"data2", data2));
+            raw.extend(tree_entry("120000", b"link", link));
+            raw.extend(tree_entry("100644", b"main.go", go));
+            raw
+        };
+        let logs = committed_tree_image(&db, &dir, &root_with_link(b"./data"), None);
+        assert_eq!(
+            link_entries(&logs, "link"),
+            Some(vec![PathBuf::from("a.log"), PathBuf::from("b.log")])
+        );
+        // Certification lists the link's entries; it never admits a read
+        // through the link.
+        let through = ProjectFile::new(logs.root().to_path_buf(), "link/a.log");
+        assert!(!logs.all_files().unwrap().contains(&through));
+        assert!(logs.read_file_snapshot(&through).is_err());
+
+        // The certificate is taken over the raw tree, before `.bifrostignore`:
+        // an ignored tracked Go file below the target is still listed.
+        let ignored = committed_tree_image(&db, &dir, &root_with_link(b"./data2"), None);
+        assert_eq!(
+            link_entries(&ignored, "link"),
+            Some(vec![PathBuf::from("ignored.go")])
+        );
+        assert!(
+            ignored
+                .is_bifrostignored(Path::new("data2/ignored.go"))
+                .unwrap()
+        );
+        assert_ne!(logs.view_stamp(), ignored.view_stamp());
+
+        // A filtered image and an explicit-source subset stay uncertified.
+        let go_only = |path: &Path| path.extension().is_some_and(|e| e == "go");
+        let filtered = committed_tree_image(&db, &dir, &root_with_link(b"./data"), Some(&go_only));
+        assert_eq!(link_entries(&filtered, "link"), None);
+        let scoped = Arc::new(logs)
+            .for_explicit_sources(&[PathBuf::from("main.go"), PathBuf::from("link")])
+            .unwrap();
+        assert_eq!(link_entries(&scoped, "link"), None);
+    }
+
+    #[test]
+    fn committed_directory_link_fails_closed_on_uncertain_targets() {
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let dir = TempDir::new().unwrap();
+        let log = db.write_blob(b"log\n").unwrap();
+        let tree = |raw: Vec<u8>| db.write_object(ObjectType::Tree, &raw).unwrap();
+        let ok = tree(tree_entry("100644", b"c.log", log));
+        let good = db.write_blob(b"ok").unwrap();
+        let data_link = db.write_blob(b"data").unwrap();
+        let bad = tree(tree_entry("100644", b"x\xff.log", log));
+        let data_with = |name: &[u8], target: &[u8]| {
+            let mut raw = tree_entry("100644", b"a.log", log);
+            raw.extend(tree_entry("120000", name, db.write_blob(target).unwrap()));
+            tree(raw)
+        };
+        // Each root holds `link` and a control `good -> ok` that certifies.
+        let root = |bad_dir: bool, data: Oid, link: Oid| {
+            let mut raw = Vec::new();
+            if bad_dir {
+                raw.extend(tree_entry("40000", b"bad", bad));
+            }
+            raw.extend(tree_entry("40000", b"data", data));
+            raw.extend(tree_entry("120000", b"good", good));
+            raw.extend(tree_entry("120000", b"link", link));
+            raw.extend(tree_entry("40000", b"ok", ok));
+            raw
+        };
+        let plain = tree(tree_entry("100644", b"a.log", log));
+        let cases = [
+            (
+                "cyclic",
+                root(false, data_with(b"loop", b"../data"), data_link),
+            ),
+            (
+                "escaping",
+                root(false, data_with(b"out", b"../../outside"), data_link),
+            ),
+            (
+                "uncertain nested",
+                root(true, data_with(b"inner", b"../bad"), data_link),
+            ),
+            (
+                "dangling",
+                root(false, plain, db.write_blob(b"missing").unwrap()),
+            ),
+        ];
+        for (name, raw) in cases {
+            let image = committed_tree_image(&db, &dir, &raw, None);
+            assert_eq!(link_entries(&image, "link"), None, "{name}");
+            assert_eq!(
+                link_entries(&image, "good"),
+                Some(vec![PathBuf::from("c.log")]),
+                "{name}"
+            );
+        }
+
+        // A gitlink anywhere vetoes every certificate.
+        let mut raw = root(false, plain, data_link);
+        assert_eq!(
+            link_entries(&committed_tree_image(&db, &dir, &raw, None), "link"),
+            Some(vec![PathBuf::from("a.log")])
+        );
+        raw.extend(tree_entry("160000", b"sub", log));
+        let image = committed_tree_image(&db, &dir, &raw, None);
+        assert_eq!(link_entries(&image, "link"), None);
+        assert_eq!(link_entries(&image, "good"), None);
     }
 }

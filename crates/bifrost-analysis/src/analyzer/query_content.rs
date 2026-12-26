@@ -1087,18 +1087,6 @@ pub(crate) mod tests {
         ) -> &dyn crate::analyzer::semantic::ProgramSemanticsProvider {
             self
         }
-        fn clone_with_project(
-            &self,
-            _: std::sync::Arc<dyn crate::Project>,
-        ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
-            unimplemented!()
-        }
-        fn clone_for_index_warm(
-            &self,
-            _: std::sync::Arc<dyn crate::Project>,
-        ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
-            unimplemented!()
-        }
         fn import_analysis_provider(&self) -> Option<&dyn crate::analyzer::ImportAnalysisProvider> {
             None
         }

@@ -865,13 +865,16 @@ pub fn discover_workspace_semantic_models_in_project(
         ));
         entries.truncate(options.max_files);
     }
-    for entry in entries {
+    for (entry, kind) in entries {
         let relative = entry.rel_path();
         let Some(format) = source_format_for_path(relative) else {
             continue;
         };
         let display_path = portable_relative_path(relative);
-        if project.path_kind(relative) != WorkspacePathKind::File {
+        // A link is never followed, even to a contained regular file.
+        if kind != brokk_bifrost_core::analyzer::project::DirectoryEntryKind::File
+            || project.path_kind(relative) != WorkspacePathKind::File
+        {
             report.complete = false;
             report.diagnostics.push(error(
                 "workspace.invalid_file",
@@ -1292,5 +1295,50 @@ pub fn payload_kind_name(kind: crate::analyzer::semantic_model::PayloadKind) -> 
         crate::analyzer::semantic_model::PayloadKind::DeclarationFacts => "declaration_facts",
         crate::analyzer::semantic_model::PayloadKind::GeneratorRules => "generator_rules",
         crate::analyzer::semantic_model::PayloadKind::ProcedureSummaries => "procedure_summaries",
+    }
+}
+
+#[cfg(all(test, unix))]
+mod workspace_rule_link_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22544: a contained link to a rule file was followed as if it were the file"
+    )]
+    fn a_contained_link_to_a_rule_file_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let directory = root.join(WORKSPACE_SEMANTIC_MODEL_DIRECTORY);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("real.yaml"), "rules: []\n").unwrap();
+        std::os::unix::fs::symlink("real.yaml", directory.join("link.yaml")).unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+
+        let report = discover_workspace_semantic_models_in_project(
+            &project,
+            WorkspaceSemanticModelOptions::default(),
+        );
+
+        assert!(!report.complete, "{report:?}");
+        let link = format!("{WORKSPACE_SEMANTIC_MODEL_DIRECTORY}/link.yaml");
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "workspace.invalid_file"
+                    && diagnostic.path == link),
+            "{report:?}"
+        );
+        let real = format!("{WORKSPACE_SEMANTIC_MODEL_DIRECTORY}/real.yaml");
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == "workspace.invalid_file"
+                    && diagnostic.path == real),
+            "{report:?}"
+        );
     }
 }

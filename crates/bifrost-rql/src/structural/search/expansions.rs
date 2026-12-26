@@ -357,8 +357,14 @@ pub(super) fn call_declaration_expansions(
         }]);
         let mut paths: Vec<CallPathNode> = Vec::new();
         let mut emitted = HashSet::default();
-        let mut visited = HashSet::from_iter([declaration.unit.clone()]);
-        if depth_probe.enabled {
+        let mut visited = HashSet::default();
+        let is_subrange_root = projection
+            .as_ref()
+            .is_some_and(|projection| projection.is_subrange_root);
+        if !is_subrange_root {
+            visited.insert(declaration.unit.clone());
+        }
+        if depth_probe.enabled && !is_subrange_root {
             depth_probe
                 .members
                 .insert(declaration.unit.clone(), (declaration.clone(), 0));
@@ -379,76 +385,144 @@ pub(super) fn call_declaration_expansions(
                     true,
                 );
             }
-            let relation_diagnostic_start = diagnostics.len();
-            // This exact call's omitted-candidate diagnostics are converted
-            // below into the author's explicit declared-subset evidence.
-            let subset_proof = declared_non_exhaustive.then(GapCapture::declared_subset_omissions);
-            let result = cached_call_relation(
-                analyzer,
-                token,
-                &work.unit,
-                incoming,
-                cache,
-                budget,
-                limits,
-                cancellation,
-                diagnostics,
-                cache_profile,
-            );
-            if declared_non_exhaustive {
-                reclassify_declared_subset_omissions(&mut diagnostics[relation_diagnostic_start..]);
-            } else if filter.proof == Some(UsageProof::Proven) {
-                mark_proven_call_ambiguity_incomplete(&result, diagnostics);
-            }
-            drop(subset_proof);
-            depth_probe.observe_relation(&result, incoming, filter.proof);
-            if let Some(projection) = projection.as_deref_mut() {
-                // Read retained relation gaps on every memo hit, independently of
-                // diagnostic deduplication for an earlier source root.
-                projection.observe_relation(&result, incoming);
-            }
-            exhausted |= result.truncated || result.cancelled;
-            let certified = if let Some(projection) = projection.as_deref_mut() {
-                let prefix = work.path_tail.map_or_else(Vec::new, |tail| {
-                    parent_path_values(tail, work.depth, |id| {
-                        (paths[id].via.clone(), paths[id].parent)
-                    })
-                });
-                let owner_scope =
-                    brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::for_advisory_read(
-                        analyzer,
-                    );
-                let owner = if work.depth == 0 {
-                    Some(declaration.clone())
+            let scoped_root = work.depth == 0
+                && !incoming
+                && projection.as_ref().is_some_and(|p| p.is_subrange_root);
+            let (result, certified) = if scoped_root {
+                let projection = projection.as_deref_mut().expect("scoped projection");
+                if budget
+                    .call_declarations
+                    .saturating_add(budget.call_sites)
+                    .saturating_add(budget.call_terminals)
+                    >= limits.max_call_answers
+                {
+                    push_spent_budget_diagnostic(diagnostics, budget, limits, 5);
+                    let result = CallRelationResult {
+                        truncated: true,
+                        ..Default::default()
+                    };
+                    depth_probe.observe_relation(&result, false, filter.proof);
+                    projection.observe_relation(&result, false);
+                    exhausted = true;
+                    (result, None)
                 } else {
-                    indexed.get(analyzer, &work.unit)
-                };
-                if owner.is_none() {
-                    let gaps = owner_scope.captured_read_incompleteness();
-                    if gaps.is_empty() {
-                        projection.missing_owner();
-                    }
-                    for gap in gaps {
-                        projection.missing_owner_cause(
-                            gap.execution_cause()
-                                .unwrap_or(DiagnosticExecutionCause::Provider),
-                        );
-                    }
-                }
-                owner.map(|owner| {
-                    projection.visit(
+                    let certified = projection.visit(
                         analyzer,
-                        &owner,
-                        &prefix,
+                        declaration,
+                        &[],
                         cache,
                         budget,
                         limits,
                         cancellation,
                         diagnostics,
-                    )
-                })
+                    );
+                    let mut sites: Vec<_> = certified
+                        .values()
+                        .filter(|site| site.0.callee.is_callable())
+                        .map(|site| site.0.clone())
+                        .collect();
+                    sites.sort_by_cached_key(|site| {
+                        (
+                            site.callee.fq_name(),
+                            site.callee.declaration_id().to_string(),
+                            rel_path_string(&site.file),
+                            site.range.start_byte,
+                            site.range.end_byte,
+                            site.callee.declaration_id().to_string(),
+                        )
+                    });
+                    let result = super::relations::admit_call_relation(
+                        CallRelationResult {
+                            sites,
+                            ..Default::default()
+                        },
+                        budget,
+                        limits,
+                        diagnostics,
+                    );
+                    depth_probe.observe_relation(&result, false, filter.proof);
+                    if result.truncated || result.cancelled {
+                        projection.observe_relation(&result, false);
+                    }
+                    exhausted |= result.truncated || result.cancelled || projection.is_truncated();
+                    (result, Some(certified))
+                }
             } else {
-                None
+                let relation_diagnostic_start = diagnostics.len();
+                // This exact call's omitted-candidate diagnostics are converted
+                // below into the author's explicit declared-subset evidence.
+                let subset_proof =
+                    declared_non_exhaustive.then(GapCapture::declared_subset_omissions);
+                let result = cached_call_relation(
+                    analyzer,
+                    token,
+                    &work.unit,
+                    incoming,
+                    cache,
+                    budget,
+                    limits,
+                    cancellation,
+                    diagnostics,
+                    cache_profile,
+                );
+                if declared_non_exhaustive {
+                    reclassify_declared_subset_omissions(
+                        &mut diagnostics[relation_diagnostic_start..],
+                    );
+                } else if filter.proof == Some(UsageProof::Proven) {
+                    mark_proven_call_ambiguity_incomplete(&result, diagnostics);
+                }
+                drop(subset_proof);
+                depth_probe.observe_relation(&result, incoming, filter.proof);
+                if let Some(projection) = projection.as_deref_mut() {
+                    // Read retained relation gaps on every memo hit, independently of
+                    // diagnostic deduplication for an earlier source root.
+                    projection.observe_relation(&result, incoming);
+                }
+                exhausted |= result.truncated || result.cancelled;
+                let certified = if let Some(projection) = projection.as_deref_mut() {
+                    let prefix = work.path_tail.map_or_else(Vec::new, |tail| {
+                        parent_path_values(tail, work.depth, |id| {
+                            (paths[id].via.clone(), paths[id].parent)
+                        })
+                    });
+                    let owner_scope =
+                        brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::for_advisory_read(
+                            analyzer,
+                        );
+                    let owner = if work.depth == 0 {
+                        Some(declaration.clone())
+                    } else {
+                        indexed.get(analyzer, &work.unit)
+                    };
+                    if owner.is_none() {
+                        let gaps = owner_scope.captured_read_incompleteness();
+                        if gaps.is_empty() {
+                            projection.missing_owner();
+                        }
+                        for gap in gaps {
+                            projection.missing_owner_cause(
+                                gap.execution_cause()
+                                    .unwrap_or(DiagnosticExecutionCause::Provider),
+                            );
+                        }
+                    }
+                    owner.map(|owner| {
+                        projection.visit(
+                            analyzer,
+                            &owner,
+                            &prefix,
+                            cache,
+                            budget,
+                            limits,
+                            cancellation,
+                            diagnostics,
+                        )
+                    })
+                } else {
+                    None
+                };
+                (result, certified)
             };
             let mut sites = result
                 .sites

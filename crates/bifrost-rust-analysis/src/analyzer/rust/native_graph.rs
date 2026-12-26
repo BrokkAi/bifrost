@@ -153,31 +153,74 @@ impl NativeWorkspaceGraphProvider for RustNativeWorkspaceGraphProvider {
                 "selected Rust analyzer is unavailable".into(),
             ));
         };
-        Ok(
-            match build_rust_native_workspace_graph_for_files(
+        Ok(build_rust_native_workspace_graph_for_files(
+            rust,
+            admitted_callers,
+            brokk_bifrost_resolution::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
+            cancellation,
+        )?
+        .into_projection())
+    }
+
+    /// The dead-code proof counts reference edges into declarations that are
+    /// not members: `dead_code_needs_precise_scan` sends every member elsewhere
+    /// and `dead_code_vetoes` withholds every trait-impl member. Implicit
+    /// callers describe only trait-impl members, so this projection does not
+    /// read them, and a file whose impl headers cannot be resolved says nothing
+    /// about the proof (#20930).
+    fn project_dead_code(
+        &self,
+        analyzer: &dyn IAnalyzer,
+        admitted_callers: &[ProjectFile],
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedWorkspaceUsageGraphProjectionOutcome> {
+        let Some(rust) = resolve_analyzer::<RustAnalyzer>(analyzer) else {
+            return Ok(SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(
+                "selected Rust analyzer is unavailable".into(),
+            ));
+        };
+        let generation = rust.project().analysis_generation();
+        let outcome = with_rust_graph_operation(rust, cancellation, |mut operation| {
+            let _frame = rust.operation_read_frame(&*operation)?;
+            let staged = match stage_rust_graph(
                 rust,
+                &mut *operation,
+                generation,
                 admitted_callers,
                 brokk_bifrost_resolution::resolution::batch::MAX_REFERENCE_SEEDS_PER_BATCH,
                 cancellation,
+                &mut || {},
             )? {
-                RustNativeWorkspaceGraphOutcome::Complete(graph) => {
-                    SelectedWorkspaceUsageGraphProjectionOutcome::Complete(graph)
-                }
-                RustNativeWorkspaceGraphOutcome::Incomplete(graph) => {
-                    SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph)
-                }
-                RustNativeWorkspaceGraphOutcome::Cancelled => {
-                    SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled
-                }
-                RustNativeWorkspaceGraphOutcome::Stale(reason) => {
-                    debug_assert!(!reason.is_empty());
-                    SelectedWorkspaceUsageGraphProjectionOutcome::Stale
-                }
-                RustNativeWorkspaceGraphOutcome::Unavailable(reason) => {
-                    SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(reason)
-                }
-            },
-        )
+                Ok(staged) => staged,
+                Err(outcome) => return Ok(outcome),
+            };
+            match staged.finish(&mut *operation, generation, cancellation)? {
+                Ok(projection) => rust_graph_outcome(rust, projection, generation, cancellation),
+                Err(outcome) => Ok(outcome),
+            }
+        })?;
+        Ok(match outcome {
+            Ok(outcome) | Err(outcome) => outcome.into_projection(),
+        })
+    }
+}
+
+impl RustNativeWorkspaceGraphOutcome {
+    fn into_projection(self) -> SelectedWorkspaceUsageGraphProjectionOutcome {
+        match self {
+            Self::Complete(graph) => SelectedWorkspaceUsageGraphProjectionOutcome::Complete(graph),
+            Self::Incomplete(graph) => {
+                SelectedWorkspaceUsageGraphProjectionOutcome::Incomplete(graph)
+            }
+            Self::Cancelled => SelectedWorkspaceUsageGraphProjectionOutcome::Cancelled,
+            Self::Stale(reason) => {
+                debug_assert!(!reason.is_empty());
+                SelectedWorkspaceUsageGraphProjectionOutcome::Stale
+            }
+            Self::Unavailable(reason) => {
+                SelectedWorkspaceUsageGraphProjectionOutcome::Unavailable(reason)
+            }
+        }
     }
 }
 
@@ -268,25 +311,43 @@ pub(super) fn with_rust_graph_operation<T>(
     Ok(Ok(run(operation)?))
 }
 
-/// Fold admitted files once through the canonical edge projector and shared
-/// graph reducer inside `operation`.
-fn project_rust_graph_in_operation(
+/// The reference edges of one Rust graph request, before the reducer.
+struct StagedRustGraph {
+    admitted_callers: HashSet<ProjectFile>,
+    inventory_completeness:
+        brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness,
+    declarations: Vec<(
+        brokk_bifrost_core::analyzer::model::CodeUnit,
+        Vec<brokk_bifrost_core::analyzer::model::Range>,
+    )>,
+    rooted_rows:
+        Vec<brokk_bifrost_analysis::analyzer::structural::reference_edges::ReferenceEdgeRow>,
+    unresolved_names: std::collections::BTreeSet<String>,
+    unresolved_names_complete: bool,
+    withheld_references:
+        Vec<brokk_bifrost_resolution::resolution::reference_vocabulary::WithheldReference>,
+    reasons: Vec<EdgeIncompleteReason>,
+    reference_count: usize,
+    edge_count: usize,
+    batch_count: usize,
+    summary: brokk_bifrost_analysis::analyzer::resolution::FactResolutionBatchSummary,
+}
+
+/// Fold admitted files once through the canonical edge projector inside
+/// `operation`, whose read frame the caller holds.
+fn stage_rust_graph(
     rust: &RustAnalyzer,
-    mut operation: Box<dyn RustSelectedOperation<'_> + '_>,
+    operation: &mut dyn RustSelectedOperation<'_>,
     generation: u64,
     root_files: &[ProjectFile],
     maximum_batch_size: usize,
     cancellation: &CancellationToken,
     progress: &mut dyn FnMut(),
-) -> Result<RustNativeWorkspaceGraphOutcome> {
-    // Route questions asked by the projection borrow this operation's
-    // selection. The frame is a local, so it drops before the operation, which
-    // checks that no frame outlives it.
-    let _frame = rust.operation_read_frame(&*operation)?;
+) -> Result<std::result::Result<StagedRustGraph, RustNativeWorkspaceGraphOutcome>> {
     let mut admitted_callers = HashSet::default();
     for file in root_files {
         if cancellation.is_cancelled() {
-            return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
         }
         admitted_callers.insert(file.clone());
     }
@@ -296,7 +357,7 @@ fn project_rust_graph_in_operation(
     let mut seen_files = HashSet::default();
     for file in root_files {
         if cancellation.is_cancelled() {
-            return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
         }
         if seen_files.insert(file) {
             let Some(catalog) = WorkspaceUsageCatalog::build_for_files_with_cancellation(
@@ -304,7 +365,7 @@ fn project_rust_graph_in_operation(
                 std::slice::from_ref(file),
                 cancellation,
             ) else {
-                return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
+                return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
             };
             inventory_completeness
                 .partial_files
@@ -315,7 +376,7 @@ fn project_rust_graph_in_operation(
     let mut declarations = Vec::new();
     for unit in units {
         if cancellation.is_cancelled() {
-            return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
         }
         let ranges = rust.ranges(&unit);
         declarations.push((unit, ranges));
@@ -404,18 +465,61 @@ fn project_rust_graph_in_operation(
     )? {
         SelectedResolutionOperationOutcome::Native(staged) => staged.summary,
         SelectedResolutionOperationOutcome::Cancelled(_) => {
-            return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
         }
         SelectedResolutionOperationOutcome::Stale(reason) => {
-            return Ok(RustNativeWorkspaceGraphOutcome::Stale(format!(
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Stale(format!(
                 "{reason:?}"
-            )));
+            ))));
         }
         SelectedResolutionOperationOutcome::Unavailable(reason) => {
-            return Ok(RustNativeWorkspaceGraphOutcome::Unavailable(format!(
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Unavailable(format!(
                 "{reason:?}"
-            )));
+            ))));
         }
+    };
+    Ok(Ok(StagedRustGraph {
+        admitted_callers,
+        inventory_completeness,
+        declarations,
+        rooted_rows,
+        unresolved_names,
+        unresolved_names_complete,
+        withheld_references,
+        reasons,
+        reference_count,
+        edge_count,
+        batch_count,
+        summary,
+    }))
+}
+
+/// Project the staged graph and attach the implicit callers of its trait-impl
+/// methods inside `operation`.
+fn project_rust_graph_in_operation(
+    rust: &RustAnalyzer,
+    mut operation: Box<dyn RustSelectedOperation<'_> + '_>,
+    generation: u64,
+    root_files: &[ProjectFile],
+    maximum_batch_size: usize,
+    cancellation: &CancellationToken,
+    progress: &mut dyn FnMut(),
+) -> Result<RustNativeWorkspaceGraphOutcome> {
+    // Route questions asked by the projection borrow this operation's
+    // selection. The frame is a local, so it drops before the operation, which
+    // checks that no frame outlives it.
+    let _frame = rust.operation_read_frame(&*operation)?;
+    let mut staged = match stage_rust_graph(
+        rust,
+        &mut *operation,
+        generation,
+        root_files,
+        maximum_batch_size,
+        cancellation,
+        progress,
+    )? {
+        Ok(staged) => staged,
+        Err(outcome) => return Ok(outcome),
     };
     // Every impl header of the graph's files is read through this request's
     // own operation, before its final authority check: the graph opens no
@@ -423,76 +527,133 @@ fn project_rust_graph_in_operation(
     let Some((implicit_callers, implicit_incomplete)) = read_implicit_callers(
         rust,
         &mut *operation,
-        declarations.iter().map(|(unit, _)| unit.source().clone()),
+        staged
+            .declarations
+            .iter()
+            .map(|(unit, _)| unit.source().clone()),
         cancellation,
     )?
     else {
         return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
     };
     if implicit_incomplete {
-        unresolved_names_complete = false;
-        if !reasons.contains(&EdgeIncompleteReason::ForwardResolutionIncomplete) {
-            reasons.push(EdgeIncompleteReason::ForwardResolutionIncomplete);
+        staged.unresolved_names_complete = false;
+        if !staged
+            .reasons
+            .contains(&EdgeIncompleteReason::ForwardResolutionIncomplete)
+        {
+            staged
+                .reasons
+                .push(EdgeIncompleteReason::ForwardResolutionIncomplete);
         }
     }
-    let completion = summary
-        .completion()
-        .combine(summary.reference_enumeration_completion());
-    let summary = match operation.finish_native(summary, &completion, cancellation)? {
-        SelectedResolutionOperationOutcome::Native(summary) => summary,
-        SelectedResolutionOperationOutcome::Cancelled(_) => {
-            return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
-        }
-        SelectedResolutionOperationOutcome::Stale(reason) => {
-            return Ok(RustNativeWorkspaceGraphOutcome::Stale(format!(
-                "{reason:?}"
-            )));
-        }
-        SelectedResolutionOperationOutcome::Unavailable(reason) => {
-            return Ok(RustNativeWorkspaceGraphOutcome::Unavailable(format!(
-                "{reason:?}"
-            )));
-        }
+    let mut projection = match staged.finish(&mut *operation, generation, cancellation)? {
+        Ok(projection) => projection,
+        Err(outcome) => return Ok(outcome),
     };
-    if cancellation.is_cancelled() {
-        return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
-    }
-    assert_eq!(reference_count, summary.reference_count());
-    assert_eq!(batch_count, summary.batch_count());
-    if summary.reference_enumeration_completion() != &ResolutionCompletion::Complete
-        && !reasons.contains(&EdgeIncompleteReason::ReferenceEnumerationIncomplete)
-    {
-        reasons.push(EdgeIncompleteReason::ReferenceEnumerationIncomplete);
-    }
-    let completeness = if reasons.is_empty() {
-        EdgeCompleteness::Complete
-    } else {
-        EdgeCompleteness::Incomplete { reasons }
-    };
-    let Some(mut accumulator) = NativeWorkspaceUsageGraphAccumulator::new(
-        declarations,
-        inventory_completeness,
-        generation,
-        UsageEcosystem::Rust,
-        &admitted_callers,
-        cancellation,
-    ) else {
-        return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
-    };
-    if !accumulator.stage(&rooted_rows, cancellation) {
-        return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
-    }
-    if !accumulator.note_withheld_references(&withheld_references, cancellation) {
-        return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
-    }
-    if !accumulator.note_unresolved_names(
-        unresolved_names_complete.then_some(&unresolved_names),
-        cancellation,
-    ) {
-        return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
-    }
-    let mut projection = accumulator.finish(&completeness, &summary, edge_count, cancellation);
     attach_implicit_callers(rust, &mut projection, implicit_callers, cancellation)?;
+    rust_graph_outcome(rust, projection, generation, cancellation)
+}
+
+impl StagedRustGraph {
+    /// Check the operation's final authority and reduce the staged edges.
+    fn finish(
+        self,
+        operation: &mut dyn RustSelectedOperation<'_>,
+        generation: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<
+        std::result::Result<
+            SelectedWorkspaceUsageGraphProjectionOutcome,
+            RustNativeWorkspaceGraphOutcome,
+        >,
+    > {
+        let Self {
+            admitted_callers,
+            inventory_completeness,
+            declarations,
+            rooted_rows,
+            unresolved_names,
+            unresolved_names_complete,
+            withheld_references,
+            mut reasons,
+            reference_count,
+            edge_count,
+            batch_count,
+            summary,
+        } = self;
+        let completion = summary
+            .completion()
+            .combine(summary.reference_enumeration_completion());
+        let summary = match operation.finish_native(summary, &completion, cancellation)? {
+            SelectedResolutionOperationOutcome::Native(summary) => summary,
+            SelectedResolutionOperationOutcome::Cancelled(_) => {
+                return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
+            }
+            SelectedResolutionOperationOutcome::Stale(reason) => {
+                return Ok(Err(RustNativeWorkspaceGraphOutcome::Stale(format!(
+                    "{reason:?}"
+                ))));
+            }
+            SelectedResolutionOperationOutcome::Unavailable(reason) => {
+                return Ok(Err(RustNativeWorkspaceGraphOutcome::Unavailable(format!(
+                    "{reason:?}"
+                ))));
+            }
+        };
+        if cancellation.is_cancelled() {
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
+        }
+        assert_eq!(reference_count, summary.reference_count());
+        assert_eq!(batch_count, summary.batch_count());
+        if summary.reference_enumeration_completion() != &ResolutionCompletion::Complete
+            && !reasons.contains(&EdgeIncompleteReason::ReferenceEnumerationIncomplete)
+        {
+            reasons.push(EdgeIncompleteReason::ReferenceEnumerationIncomplete);
+        }
+        let completeness = if reasons.is_empty() {
+            EdgeCompleteness::Complete
+        } else {
+            EdgeCompleteness::Incomplete { reasons }
+        };
+        let Some(mut accumulator) = NativeWorkspaceUsageGraphAccumulator::new(
+            declarations,
+            inventory_completeness,
+            generation,
+            UsageEcosystem::Rust,
+            &admitted_callers,
+            cancellation,
+        ) else {
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
+        };
+        if !accumulator.stage(&rooted_rows, cancellation) {
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
+        }
+        if !accumulator.note_withheld_references(&withheld_references, cancellation) {
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
+        }
+        if !accumulator.note_unresolved_names(
+            unresolved_names_complete.then_some(&unresolved_names),
+            cancellation,
+        ) {
+            return Ok(Err(RustNativeWorkspaceGraphOutcome::Cancelled));
+        }
+        Ok(Ok(accumulator.finish(
+            &completeness,
+            &summary,
+            edge_count,
+            cancellation,
+        )))
+    }
+}
+
+/// The request's outcome once every read of the graph is done.
+fn rust_graph_outcome(
+    rust: &RustAnalyzer,
+    projection: SelectedWorkspaceUsageGraphProjectionOutcome,
+    generation: u64,
+    cancellation: &CancellationToken,
+) -> Result<RustNativeWorkspaceGraphOutcome> {
     if cancellation.is_cancelled() {
         return Ok(RustNativeWorkspaceGraphOutcome::Cancelled);
     }

@@ -331,6 +331,7 @@ mod tests {
     };
     use brokk_bifrost_analysis::analyzer::semantic::WorkspaceRelativePath;
     use brokk_bifrost_test_macros::hardwon;
+    use std::collections::HashSet;
 
     #[test]
     fn hash_domains_are_distinct_for_equal_bytes() {
@@ -502,6 +503,265 @@ mod tests {
             original.analysis_projection_hash(),
             renamed.analysis_projection_hash()
         );
+    }
+
+    #[test]
+    #[hardwon("#20869: model binding certainty rotated unchanged taint finding identities")]
+    fn analysis_projection_hashes_the_authored_locator_not_its_binding() {
+        use brokk_bifrost_rql_api::query::CodeQuery;
+
+        let policy = load_match_policy(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/policies/dynamic-eval.rqlp"
+        )));
+        let template = policy.resolved_selectors()[0].clone();
+        let schema = *template.as_query().expect("query selector").0;
+        let query = |filter: Value| {
+            let mut step = json!({"op": "resolved_call", "call_proof": "declared"});
+            step.as_object_mut()
+                .unwrap()
+                .extend(filter.as_object().unwrap().clone());
+            CodeQuery::from_json(&json!({
+                "schema_version": schema.version,
+                "languages": ["rust"],
+                "match": {"kind": "call"},
+                "steps": [{"op": "call_shape"}, {"op": "call_bindings"}, step],
+            }))
+            .expect("resolved-call query parses")
+        };
+        let hashes = |bound: CodeQuery, pre_binding: CodeQuery| {
+            let selector = ResolvedPolicySelector::try_new_with_pre_binding(
+                template.path.clone(),
+                schema,
+                bound,
+                pre_binding,
+                template.origin.clone(),
+                Vec::new(),
+            )
+            .expect("selector loads");
+            let dependency = dependency_with_revision(1, selector);
+            (
+                dependency.semantic_hash(),
+                dependency.analysis_projection_hash(),
+            )
+        };
+
+        // One authored locator, unbound and bound to an exact and to an
+        // approximate model record.
+        let qualified = json!({"resolves_to": {"qualified": "shared.name"}});
+        let bindings = [
+            qualified.clone(),
+            json!({"resolves_to": {"active_semantic_model": "member.exact"}}),
+            json!({"resolves_to": {"possible_semantic_model": "family.approximate"}}),
+        ]
+        .map(|bound| hashes(query(bound), query(qualified.clone())));
+        assert_eq!(
+            bindings.iter().map(|hash| hash.1).collect::<HashSet<_>>(),
+            HashSet::from([bindings[0].1])
+        );
+        assert_eq!(
+            bindings
+                .iter()
+                .map(|hash| hash.0)
+                .collect::<HashSet<_>>()
+                .len(),
+            bindings.len(),
+            "cached answers must still follow the binding"
+        );
+
+        // An author can also write each resolved form directly. Those are
+        // different policies, even with the same text.
+        let authored = [
+            qualified,
+            json!({"resolves_to": {"stable": "shared.name"}}),
+            json!({"resolves_to": {"active_semantic_model": "shared.name"}}),
+            json!({"resolves_to": {
+                "active_semantic_model": "shared.name", "callable_name": "core::name",
+            }}),
+            json!({"resolves_to": {"possible_semantic_model": "shared.name"}}),
+            json!({"resolves_to": {"workspace_declaration": "shared.name"}}),
+            json!({"resolves_to": {"qualified": "shared.name"}, "receiver_type": {
+                "assignable_to": {"stable": "shared.Type"}, "resolved_identities": [],
+            }}),
+            json!({"resolves_to": {"qualified": "shared.name"}, "receiver_type": {
+                "assignable_to": {"stable": "shared.Type"}, "resolved_identities": ["shared.Child"],
+            }}),
+        ];
+        let projections = authored
+            .iter()
+            .map(|filter| hashes(query(filter.clone()), query(filter.clone())).1)
+            .collect::<HashSet<_>>();
+        assert_eq!(projections.len(), authored.len());
+    }
+
+    /// Every route by which a selector becomes an endpoint dependency must
+    /// keep the query it had before binding: inline and file selectors,
+    /// `without-flow` sources, shared endpoint sets, match directories,
+    /// catalogs and typestate subjects.
+    #[test]
+    #[hardwon("#20869: model binding certainty rotated unchanged taint finding identities")]
+    fn registration_with_an_analyzer_keeps_the_deferred_analysis_projection() {
+        use crate::{
+            PolicyCategoryId, PolicyId, PolicyPort, PolicyRegistry, SchemaVersionOrigin,
+            SchemaVersionResolution, TaintCatalogDefinition, TaintCatalogRegistry, TaintEntryId,
+            TaintLabel, TaintSinkSpec,
+        };
+        use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, Language};
+        use brokk_bifrost_rql_api::query::CodeQuery;
+        use std::sync::Arc;
+
+        // The stable root gains `resolved_identities`; the qualified callee
+        // gains a declaration identity.
+        const FAMILY: &str = r#"(call-argument :formal-index 0
+          (resolved-call :resolves-to "Child.FamilySink" :proof exact
+            :receiver-type (assignable-to Base)
+            (language csharp (call-bindings (call-shape (call :callee (name "FamilySink")))))))"#;
+        // Binding also rewrites the stored canonical form of `:enclosing`.
+        const ENCLOSING: &str = r#"(references-of
+          :enclosing (call :qualifying-type (instantiated-type :identity (qualified "Base")))
+          (language csharp (enclosing-decl (method :name "FamilySink"))))"#;
+
+        let source = |id: &str, selector: &str| {
+            format!(
+                r#"(source :id {id} :display-name "{id}" :categories [input.user]
+                  :selector {selector} :bind matched-value :labels [untrusted])"#
+            )
+        };
+        let sink = |id: &str, selector: &str| {
+            format!(
+                r#"(sink :id {id} :display-name "{id}" :categories [data.sensitive]
+                  :selector {selector} :dangerous-operand matched-value :accepts [untrusted])"#
+            )
+        };
+        let inline = |query: &str| format!("(rql :schema-version 1 {query})");
+        let project = crate::inline_project::InlineTestProject::with_language(Language::CSharp)
+            .file(
+                "Family.cs",
+                "class Base { public virtual void FamilySink(string value) {} }\n\
+                 class Child : Base { public override void FamilySink(string value) {} }\n",
+            )
+            .file("policies/file.rql", FAMILY)
+            .file(
+                "policies/set.rqlp",
+                format!(
+                    "(endpoint-set-document :kind sinks :set (endpoint-set :entries [{}]))",
+                    sink("imported", &inline(FAMILY))
+                ),
+            )
+            .file(
+                "policies/endpoints/matched.rqlp",
+                format!(
+                    r#"(endpoint :schema-version 1 :id "test.matched" :name "M" :display-name "M"
+                      :role sink :categories [data.sensitive] :selector {}
+                      :binding matched-value :taint (sink-semantics :accepts [untrusted]))"#,
+                    inline(FAMILY)
+                ),
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+
+        let schema = SchemaVersionResolution {
+            version: 1,
+            origin: SchemaVersionOrigin::Explicit,
+        };
+        let mut catalogs = TaintCatalogRegistry::new_without_workspace(Default::default());
+        catalogs
+            .register(TaintCatalogDefinition {
+                schema_version: 1,
+                name: PolicyId::new("test.catalog").unwrap(),
+                version: 1,
+                categories: vec![PolicyCategoryId::new("data.sensitive").unwrap()],
+                sources: vec![],
+                sinks: vec![TaintSinkSpec {
+                    id: TaintEntryId::new("cataloged").unwrap(),
+                    display_name: "cataloged".into(),
+                    categories: vec![PolicyCategoryId::new("data.sensitive").unwrap()],
+                    selector: PolicySelector::Inline {
+                        schema,
+                        query: CodeQuery::from_sexp(FAMILY).unwrap(),
+                        resolved_locators: vec![],
+                    },
+                    dangerous_operand: PolicyPort::MatchedValue,
+                    accepts: vec![TaintLabel::new("untrusted").unwrap()],
+                    tags: vec![],
+                    impacts: vec![],
+                }],
+                sanitizers: vec![],
+                transforms: vec![],
+                external_models: vec![],
+            })
+            .unwrap();
+        let catalogs = Arc::new(catalogs);
+
+        let header = r#":schema-version 1 :name "N" :message "M" :severity warning"#;
+        let taint = format!(
+            r#"(policy :id "test.taint" {header} :analysis (analysis :type taint :mode may
+              :sources (endpoint-set :entries [{} {}])
+              :sinks (endpoint-set :entries [{}]
+                :include-files [(endpoint-set-file :path "policies/set.rqlp")]
+                :include-sets [(catalog :name test.catalog :version 1)]
+                :include-matches [(match-directory :path "policies/endpoints" :scope recursive
+                  :categories (all [data.sensitive]))])
+              :without-flow (without-flow :sources (endpoint-set :entries [{}]))))"#,
+            source("inline-type", &inline(ENCLOSING)),
+            source("inline-family", &inline(FAMILY)),
+            sink("file", r#"(rql-file :path "policies/file.rql")"#),
+            source("without", &inline(FAMILY)),
+        );
+        let typestate = format!(
+            r#"(policy :id "test.typestate" {header} :analysis (analysis :type typestate :mode may
+              :subjects (subject-set :entries [
+                (subject :id subject :selector {} :subject matched-value)])
+              :uncertainty (uncertainty :escape inconclusive)
+              :automaton (automaton :states [open violated] :initial open
+                :accepting-states [open] :error-states [violated]
+                :events [(event :id use :calls (calls
+                  :selector (rql (call)) :subject receiver :phase after-normal-return))]
+                :transitions [(transition :from open :on use :to violated)])))"#,
+            inline(FAMILY)
+        );
+
+        for (text, expected) in [(taint, 7), (typestate, 1)] {
+            let registry = || {
+                PolicyRegistry::new_for_workspace(
+                    project.root().to_path_buf(),
+                    catalogs.clone(),
+                    Default::default(),
+                )
+                .unwrap()
+            };
+            let mut deferred = registry();
+            let deferred = deferred
+                .register_policy_bytes_deferred("policies/p.rqlp".into(), text.as_bytes())
+                .unwrap()
+                .endpoint_dependencies();
+            let mut bound = registry();
+            let bound = bound
+                .register_policy_bytes_with_analyzer(
+                    "policies/p.rqlp".into(),
+                    text.as_bytes(),
+                    workspace.analyzer(),
+                )
+                .unwrap()
+                .endpoint_dependencies();
+            assert_eq!(deferred.len(), expected);
+            assert_eq!(bound.len(), expected);
+            for (deferred, bound) in deferred.iter().zip(bound) {
+                assert_eq!(deferred.identity(), bound.identity());
+                assert_ne!(
+                    deferred.semantic_hash(),
+                    bound.semantic_hash(),
+                    "the analyzer bound no locator of {:?}",
+                    bound.identity()
+                );
+                assert_eq!(
+                    deferred.analysis_projection_hash(),
+                    bound.analysis_projection_hash(),
+                    "{:?}",
+                    bound.identity()
+                );
+            }
+        }
     }
 
     #[test]

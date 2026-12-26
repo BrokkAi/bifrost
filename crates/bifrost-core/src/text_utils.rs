@@ -255,7 +255,7 @@ pub fn is_bare_identifier(name: &str, language: Language) -> bool {
             // https://doc.rust-lang.org/reference/identifiers.html
             // https://eel.is/c++draft/lex.name
             // tree-sitter-python 0.25.0 grammar.js:1165, brokk-tree-sitter-rust
-            // 0.24.8 grammar.js:1767 and brokk-tree-sitter-cpp 0.24.8
+            // 0.24.9 grammar.js:1771 and brokk-tree-sitter-cpp 0.24.8
             // src/grammar.json use XID. None is the language-neutral fallback.
             Language::Python | Language::Rust | Language::Cpp | Language::None => (
                 underscore || unicode_ident::is_xid_start(c),

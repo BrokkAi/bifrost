@@ -66,8 +66,6 @@ use brokk_bifrost_analysis::analyzer::usages::get_definition::call_sites::CallSy
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus;
 
-use brokk_bifrost_analysis::analyzer::usages::get_definition::ExactExternalCallProof;
-
 use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 
 use brokk_bifrost_core::analyzer::model::CodeUnit;
@@ -345,6 +343,10 @@ fn resolve_outgoing(
         scanned_source_bytes: source.len(),
         examined_candidates: 0,
     };
+    let effective_cancellation = go
+        .effective_query_cancellation(Some(cancellation))
+        .unwrap_or_else(|| cancellation.clone());
+    let cancellation = &effective_cancellation;
     let session = ResolutionSession::bounded(budget, Some(cancellation));
     let selected = (|| -> Result<SelectedResolutionOperationOutcome<CallRelationResult>> {
         let snapshots = go.inner.selected_workspace_snapshots();
@@ -406,17 +408,33 @@ fn resolve_outgoing(
         );
         operation.bind_go_context_publication(context.clone());
         let caller_path = brokk_bifrost_core::path_utils::rel_path_string(caller.source());
-        let mut selected_imports = operation.go_selected_external_imports(
+        let mut selected_imports = match operation.go_selected_external_imports(
             context.context_id,
             &caller_path,
             cancellation,
-        )?;
+        ) {
+            Ok(imports) => imports,
+            Err(error) if error.is_cancelled() => {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         let semantic_model_overlay = analyzer.semantic_model_overlay_read().published();
-        let unresolved_imports = operation.go_selected_unresolved_imports(
+        let unresolved_imports = match operation.go_selected_unresolved_imports(
             context.context_id,
             &caller_path,
             cancellation,
-        )?;
+        ) {
+            Ok(imports) => imports,
+            Err(error) if error.is_cancelled() => {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+                ));
+            }
+            Err(error) => return Err(error),
+        };
         crate::analyzer::go::native_points::append_model_backed_external_imports(
             unresolved_imports,
             semantic_model_overlay.as_deref(),
@@ -509,6 +527,19 @@ fn resolve_outgoing(
                 continue;
             }
             let Some(callee_range) = shape.report.outcome.callee_range else {
+                if matches!(
+                    callee_at_range(&tree, shape.report.outcome.range),
+                    Some(GoCallee::TypeLiteral)
+                ) {
+                    continue;
+                }
+                if invokes_function_literal(&tree, shape.report.outcome.range) {
+                    // The callee is the literal written here. Its body lies in
+                    // the caller's range and the resolver gives its references
+                    // the caller as owner, so this loop already reports every
+                    // call the literal makes.
+                    continue;
+                }
                 result.diagnostics.push(diagnostic(
                     "native_call_reference_unavailable",
                     CallRelationDiagnosticPayload::GoStructuredReferenceUnavailable
@@ -523,8 +554,34 @@ fn resolve_outgoing(
                 .push(index);
         }
         let file = caller.source().clone();
-        let mut selected_call_indices = HashSet::default();
-        let mut receiver_candidate_calls = Vec::new();
+
+        // A single callee token can have answers in several namespaces and batches.
+        struct CallAnswer {
+            site_kind: ResolutionSiteKind,
+            namespace: ResolutionNamespace,
+            binding: brokk_bifrost_resolution::resolution::model::ResolutionAnswer,
+            completion: ResolutionCompletion,
+            projected_targets: Vec<Option<CodeUnit>>,
+            canonical: HashMap<SemanticId, CallRelationCanonicalTarget>,
+            receivers: Vec<CallRelationReceiverDisposition>,
+            model_selection: Option<Box<ProjectedNativeModelMemberSelection>>,
+        }
+        impl CallAnswer {
+            fn complete(&self) -> bool {
+                self.completion == ResolutionCompletion::Complete
+                    && self.binding.completion() == &ResolutionCompletion::Complete
+            }
+            fn neutral(&self) -> bool {
+                self.complete() && self.binding.targets().is_empty()
+            }
+        }
+        #[derive(Default)]
+        struct SelectedCall {
+            missing_owner: bool,
+            owned: Vec<CallAnswer>,
+        }
+        // An entry with neither a missing owner nor an owned answer belongs to another caller.
+        let mut selected_call_indices = std::collections::BTreeMap::<usize, SelectedCall>::new();
         let mut files = HashSet::default();
         files.insert(file.clone());
         let staged = operation.stage_go_reference_edge_batches_in_files(
@@ -547,22 +604,15 @@ fn resolve_outgoing(
                     let Some(metadata) = answer.site_metadata() else {
                         continue;
                     };
-                    let Some(call_indices) = calls_by_callee
-                        .get(&(metadata.start_byte(), metadata.end_byte()))
+                    let Some(call_indices) =
+                        calls_by_callee.get(&(metadata.start_byte(), metadata.end_byte()))
                     else {
                         continue;
                     };
                     for &call_index in call_indices {
-                        if !selected_call_indices.insert(call_index) {
-                            continue;
-                        }
-                        let Some(owner) = projections[answer_index].reference_owner.as_ref()
-                        else {
-                            result.diagnostics.push(diagnostic(
-                                "native_call_owner_unavailable",
-                                CallRelationDiagnosticPayload::GoCanonicalOwnerUnavailable.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
-                                caller,
-                            ));
+                        let selected = selected_call_indices.entry(call_index).or_default();
+                        let Some(owner) = projections[answer_index].reference_owner.as_ref() else {
+                            selected.missing_owner = true;
                             continue;
                         };
                         if owner != caller {
@@ -578,169 +628,43 @@ fn resolve_outgoing(
                             .examined_candidates
                             .checked_add(binding.targets().len())
                             .expect("call candidate work fits usize");
-                        if metadata.site_kind() == ResolutionSiteKind::TypeReference
-                            && metadata.namespace() == ResolutionNamespace::Type
-                            && binding.completion() == &ResolutionCompletion::Complete
-                        {
-                            // A call-shaped Go conversion binds to a type, not
-                            // to a workspace callable.
-                            continue;
-                        }
                         let projected_targets = &projections[answer_index].binding_targets;
-                        let canonical = projections[answer_index].diagnostic_targets.iter()
-                            .map(|(id, target)| (*id, CallRelationCanonicalTarget::from_projection(target)))
+                        let canonical = projections[answer_index]
+                            .diagnostic_targets
+                            .iter()
+                            .map(|(id, target)| {
+                                (*id, CallRelationCanonicalTarget::from_projection(target))
+                            })
                             .collect::<brokk_bifrost_core::hash::HashMap<_, _>>();
-                        let project = |id| canonical.get(&id)
-                            .expect("every diagnostic semantic has a projection slot").clone();
-                        let mut callees = binding
-                            .targets()
-                            .iter()
-                            .zip(projected_targets)
-                            .filter_map(|(_, target)| {
-                                target
-                                    .as_ref()
-                                    .filter(|target| {
-                                        is_call_relation_binding(
-                                            Language::Go,
-                                            metadata.site_kind(),
-                                            metadata.namespace(),
-                                            target,
-                                        )
-                                    })
-                                    .cloned()
-                            })
-                            .map(|target| (target, UsageProof::Unproven))
-                            .collect::<Vec<_>>();
-                        callees.sort_by(|left, right| left.0.cmp(&right.0));
-                        callees.dedup();
-                        if callees.is_empty() {
-                            if let Some(site) = workspace_unqualified_call_site(
-                                analyzer,
-                                caller,
-                                &source,
-                                &tree,
-                                &shapes[call_index],
-                                &session,
-                                budget,
-                                cancellation,
-                            ) {
-                                result.sites.push(site);
-                                continue;
-                            }
-                            let model_selection = answer.answer().model_member_selection().and_then(|selection| brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::project_native_model_member_selection(selection, cancellation));
-                            let exact_external = exact_external_call(
-                                analyzer, go,
-                                caller,
-                                &source,
-                                &tree,
-                                &shapes[call_index],
-                                model_selection.as_deref(),
-                                &selected_imports,
-                                &session,
-                                budget,
-                                cancellation,
-                            );
-                            if exact_external.is_none() {
-                                if completion != ResolutionCompletion::Complete {
-                                    result.diagnostics.push(diagnostic(
-                                        "native_call_resolution_incomplete",
-                                        CallRelationDiagnosticPayload::GoIncomplete { completion: CallRelationCompletion::from_resolution(&completion, project), receivers: CallRelationReceiverDisposition::from_resolution(answer.callable_receiver_dispositions(), project) }.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
-                                        caller,
-                                    ));
-                                }
-                                receiver_candidate_calls.push((call_index, model_selection.is_none() && binding.targets().is_empty(), diagnostic(
-                                    "native_call_target_unavailable",
-                                    CallRelationDiagnosticPayload::GoNoWorkspaceTarget { site_kind: metadata.site_kind(), namespace: metadata.namespace(), targets: { let mut targets = binding.targets().iter().copied().map(project).collect::<Vec<_>>(); targets.sort(); targets }, completion: CallRelationCompletion::from_resolution(binding.completion(), project) }.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
-                                    caller,
-                                )));
-                            }
-                            // An exact external proof is a complete, known
-                            // non-workspace callee; omit it without an error.
-                            continue;
-                        }
-                        if projected_targets.iter().any(Option::is_none)
-                            || callees.len() < binding.targets().len()
-                        {
-                            result.diagnostics.push(diagnostic(
-                                "native_call_target_unavailable",
-                                CallRelationDiagnosticPayload::GoTargetUnavailable.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
-                                caller,
-                            ));
-                        }
-                        if completion != ResolutionCompletion::Complete {
-                            result.diagnostics.push(diagnostic(
-                                "native_call_resolution_incomplete",
-                                CallRelationDiagnosticPayload::GoIncomplete { completion: CallRelationCompletion::from_resolution(&completion, project), receivers: CallRelationReceiverDisposition::from_resolution(answer.callable_receiver_dispositions(), project) }.at(caller.source(), Some(shapes[call_index].report.outcome.range)),
-                                caller,
-                            ));
-                        }
-                        if binding.targets().len() > 1 {
-                            result.diagnostics.push(CallRelationDiagnostic::new(CallRelationDiagnosticCode::TargetsAmbiguous, CallRelationDiagnosticPayload::GoAmbiguous { targets: { let mut targets = callees.iter().map(|(unit, _)| unit.into()).collect::<Vec<CallRelationCanonicalTarget>>(); targets.sort(); targets } }.at(caller.source(), Some(shapes[call_index].report.outcome.range)), caller.fq_name().to_string()).with_count(binding.targets().len()));
-                        }
-                        let proof = if binding.targets().len() == 1
-                            && completion == ResolutionCompletion::Complete
-                            && projected_targets.len() == binding.targets().len()
-                            && projected_targets.iter().all(Option::is_some)
-                            && callees.len() == binding.targets().len()
-                        {
-                            UsageProof::Proven
-                        } else {
-                            UsageProof::Unproven
+                        let project = |id| {
+                            canonical
+                                .get(&id)
+                                .expect("every diagnostic semantic has a projection slot")
+                                .clone()
                         };
-                        if callees.len() > limits.max_candidates {
-                            result.truncated = true;
-                            result.diagnostics.push(CallRelationDiagnostic::new(CallRelationDiagnosticCode::CandidateLimit, CallRelationDiagnosticPayload::GoCandidateBound { limit: limits.max_candidates }.at(caller.source(), Some(shapes[call_index].report.outcome.range)), caller.fq_name().to_string()).with_count(callees.len().saturating_sub(limits.max_candidates)).with_limit(limits.max_candidates));
-                        }
-                        let shape = &shapes[call_index];
-                        let callee_range = shape
-                            .report
-                            .outcome
-                            .callee_range
-                            .expect("call candidates have a callee range");
-                        let call_wide_positions = shape.report.call_wide_positions();
-                        let arguments = shape
-                            .report
-                            .arguments
-                            .iter()
-                            .zip(&call_wide_positions)
-                            .map(|(argument, &(position, written_position))| CallArgument {
-                                range: argument.range,
-                                name: argument.name.clone(),
-                                position,
-                                written_position,
-                                formal_index: None,
-                                formal_name: None,
-                                variadic: false,
-                                spread: argument.spread,
-                            })
-                            .collect::<Vec<_>>();
-                        let site_start = result.sites.len();
-                        for (callee, _) in callees.into_iter().take(limits.max_candidates) {
-                            if !session.scope_step() || cancellation.is_cancelled() {
-                                break;
-                            }
-                            let (kind, receiver) = if callee.declaration_segment_count() > 1 {
-                                (CallSyntaxKind::Method, shape.report.outcome.receiver_range)
-                            } else {
-                                (CallSyntaxKind::Function, None)
-                            };
-                            result.sites.push(CallSite {
-                                file: file.clone(),
-                                range: shape.report.outcome.range,
-                                callee_range,
-                                caller: caller.clone(),
-                                callee,
-                                kind,
-                                proof,
-                                receiver,
-                                arguments: arguments.clone(),
-                            });
-                        }
-                        // A stop inside this call's candidates leaves it
-                        // partly recorded; only finished sites are kept.
-                        if session.is_stopped() {
-                            result.sites.truncate(site_start);
-                        }
+
+                        assert_eq!(
+                            binding.targets().len(),
+                            projected_targets.len(),
+                            "every binding target has a projection slot"
+                        );
+                        selected.owned.push(CallAnswer {
+                            site_kind: metadata.site_kind(),
+                            namespace: metadata.namespace(),
+                            binding: binding.clone(),
+                            completion,
+                            projected_targets: projected_targets.clone(),
+                            receivers: CallRelationReceiverDisposition::from_resolution(
+                                answer.callable_receiver_dispositions(),
+                                project,
+                            ),
+                            canonical,
+                            model_selection: answer.answer().model_member_selection().and_then(
+                                |selection| {
+                                    project_native_model_member_selection(selection, cancellation)
+                                },
+                            ),
+                        });
                     }
                 }
                 Ok(())
@@ -763,70 +687,368 @@ fn resolve_outgoing(
                 ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
             ));
         }
-        // The later phases would report unresolved calls that only a stop
-        // left unvisited, so a stopped session skips them. It still ends in
-        // `finish_native`, which revalidates the selection: kept sites must
-        // not come from a stale selection.
-        if !session.is_stopped() && !receiver_candidate_calls.is_empty() {
-            let prepared =
-                operation.go_file_import_context(context.context_id, &caller_path, cancellation)?;
-            for (call_index, unmodeled, unavailable) in receiver_candidate_calls {
+
+        'calls: for (&call_index, selected) in &mut selected_call_indices {
+            if cancellation.is_cancelled() {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+                ));
+            }
+            // A stopped session admits no more work; the calls already
+            // decided are kept as a partial result.
+            if session.is_stopped() {
+                break;
+            }
+            // An answer without an owner may belong to this caller, so another
+            // answer for the same token does not settle it.
+            if selected.missing_owner {
+                result.diagnostics.push(diagnostic(
+                    "native_call_owner_unavailable",
+                    CallRelationDiagnosticPayload::GoCanonicalOwnerUnavailable.at(
+                        caller.source(),
+                        Some(shapes[call_index].report.outcome.range),
+                    ),
+                    caller,
+                ));
+            }
+            if selected.owned.is_empty() {
+                continue;
+            }
+
+            // Complete empty answers contribute no targets. All other answers
+            // must name one and the same type before we can omit this call as
+            // a conversion; several types are an ambiguity to report.
+            let named = selected.owned.iter().position(|answer| !answer.neutral());
+            if let Some(named) = named
+                && let [type_id] = selected.owned[named].binding.targets()
+                && selected.owned.iter().all(|answer| {
+                    answer.neutral()
+                        || (answer.complete()
+                            && answer.binding.targets() == [*type_id]
+                            && match &answer.projected_targets[0] {
+                                Some(unit) => unit.is_class() || go.inner.is_type_alias(unit),
+                                None => {
+                                    predeclared_namespace(&*operation, *type_id)
+                                        == Some(ResolutionNamespace::Type)
+                                }
+                            })
+                })
+            {
+                continue;
+            }
+            let first = named.unwrap_or(0);
+            // Type parameters are lexical declarations without a workspace unit.
+            // Only consult the token when no competing binding could be hidden.
+            let targets = selected.owned[first].binding.targets();
+            let may_be_parameter = match targets {
+                [] => selected.owned[first].neutral(),
+                [id] if predeclared_namespace(&*operation, *id).is_none() => {
+                    selected.owned.iter().all(|answer| {
+                        answer.neutral()
+                            || (answer.complete()
+                                && answer.binding.targets() == targets
+                                && answer.projected_targets[0].is_none())
+                    })
+                }
+                _ => false,
+            };
+            if may_be_parameter
+                && !session.is_stopped()
+                && !result.cancelled
+                && let Some(token) =
+                    unqualified_callee_token(&tree, shapes[call_index].report.outcome.range)
+            {
+                let names_parameter = !cancellation.is_cancelled()
+                    && names_type_parameter(&mut *operation, &file, token, cancellation)?;
+                // A cancelled lookup answers false, which proves nothing.
+                if cancellation.is_cancelled() {
+                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                        ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]),
+                    ));
+                }
+                if names_parameter {
+                    continue;
+                }
+            }
+            // Every answer that names something is checked, since a later one
+            // may state a target or a gap that the first does not. Answers that
+            // disagree prove no target.
+            let mut answers = std::mem::take(&mut selected.owned);
+            if named.is_some() {
+                answers.retain(|answer| !answer.neutral());
+            } else {
+                answers.truncate(1);
+            }
+            let contested = answers.iter().any(|answer| {
+                !answer.complete() || answer.binding.targets() != answers[0].binding.targets()
+            }) && answers.len() > 1;
+            for CallAnswer {
+                site_kind,
+                namespace,
+                binding,
+                completion,
+                projected_targets,
+                canonical,
+                receivers,
+                model_selection,
+            } in answers
+            {
+                if session.is_stopped() {
+                    break 'calls;
+                }
+                let project = |id| {
+                    canonical
+                        .get(&id)
+                        .expect("every diagnostic semantic has a projection slot")
+                        .clone()
+                };
+                let mut callees = binding
+                    .targets()
+                    .iter()
+                    .zip(&projected_targets)
+                    .filter_map(|(_, target)| {
+                        target
+                            .as_ref()
+                            .filter(|target| {
+                                is_call_relation_binding(Language::Go, site_kind, namespace, target)
+                            })
+                            .cloned()
+                    })
+                    .map(|target| (target, UsageProof::Unproven))
+                    .collect::<Vec<_>>();
+                callees.sort_by(|left, right| left.0.cmp(&right.0));
+                callees.dedup();
+                if callees.is_empty() {
+                    if completion == ResolutionCompletion::Complete
+                        && binds_predeclared_function(&*operation, binding.targets())
+                    {
+                        // The language supplies this function, so the
+                        // call has no workspace callee. Calls in its
+                        // arguments are separate shapes.
+                        continue;
+                    }
+                    if let Some(site) = workspace_unqualified_call_site(
+                        analyzer,
+                        caller,
+                        &source,
+                        &tree,
+                        &shapes[call_index],
+                        &session,
+                        budget,
+                        cancellation,
+                    ) {
+                        result.sites.push(site);
+                        continue;
+                    }
+                    let external = external_call(
+                        analyzer,
+                        go,
+                        caller,
+                        &source,
+                        &tree,
+                        &shapes[call_index],
+                        model_selection.as_deref(),
+                        &selected_imports,
+                        &session,
+                        budget,
+                        cancellation,
+                    );
+                    if !matches!(external, Some(ExternalCall::Exact)) {
+                        if completion != ResolutionCompletion::Complete {
+                            result.diagnostics.push(diagnostic(
+                                "native_call_resolution_incomplete",
+                                CallRelationDiagnosticPayload::GoIncomplete {
+                                    completion: CallRelationCompletion::from_resolution(
+                                        &completion,
+                                        project,
+                                    ),
+                                    receivers,
+                                }
+                                .at(
+                                    caller.source(),
+                                    Some(shapes[call_index].report.outcome.range),
+                                ),
+                                caller,
+                            ));
+                        }
+                        // A stop may have left the callee unread, so
+                        // it is no evidence of a missing target.
+                        if session.is_stopped() {
+                            continue;
+                        }
+                        result.diagnostics.push(
+                            if let Some(ExternalCall::OpenReceiver(target)) = external {
+                                diagnostic(
+                                    "native_call_resolution_incomplete",
+                                    CallRelationDiagnosticPayload::GoExternalReceiver { target },
+                                    caller,
+                                )
+                            } else {
+                                diagnostic(
+                                    "native_call_target_unavailable",
+                                    CallRelationDiagnosticPayload::GoNoWorkspaceTarget {
+                                        site_kind,
+                                        namespace,
+                                        targets: {
+                                            let mut targets = binding
+                                                .targets()
+                                                .iter()
+                                                .copied()
+                                                .map(project)
+                                                .collect::<Vec<_>>();
+                                            targets.sort();
+                                            targets
+                                        },
+                                        completion: CallRelationCompletion::from_resolution(
+                                            binding.completion(),
+                                            project,
+                                        ),
+                                    }
+                                    .at(
+                                        caller.source(),
+                                        Some(shapes[call_index].report.outcome.range),
+                                    ),
+                                    caller,
+                                )
+                            },
+                        );
+                    }
+                    // An exact external proof is a complete, known
+                    // non-workspace callee; omit it without an error.
+                    continue;
+                }
+                if projected_targets.iter().any(Option::is_none)
+                    || callees.len() < binding.targets().len()
+                {
+                    result.diagnostics.push(diagnostic(
+                        "native_call_target_unavailable",
+                        CallRelationDiagnosticPayload::GoTargetUnavailable.at(
+                            caller.source(),
+                            Some(shapes[call_index].report.outcome.range),
+                        ),
+                        caller,
+                    ));
+                }
+                if completion != ResolutionCompletion::Complete {
+                    result.diagnostics.push(diagnostic(
+                        "native_call_resolution_incomplete",
+                        CallRelationDiagnosticPayload::GoIncomplete {
+                            completion: CallRelationCompletion::from_resolution(
+                                &completion,
+                                project,
+                            ),
+                            receivers,
+                        }
+                        .at(
+                            caller.source(),
+                            Some(shapes[call_index].report.outcome.range),
+                        ),
+                        caller,
+                    ));
+                }
+                if binding.targets().len() > 1 {
+                    result.diagnostics.push(
+                        CallRelationDiagnostic::new(
+                            CallRelationDiagnosticCode::TargetsAmbiguous,
+                            CallRelationDiagnosticPayload::GoAmbiguous {
+                                targets: {
+                                    let mut targets = callees
+                                        .iter()
+                                        .map(|(unit, _)| unit.into())
+                                        .collect::<Vec<CallRelationCanonicalTarget>>(
+                                    );
+                                    targets.sort();
+                                    targets
+                                },
+                            }
+                            .at(
+                                caller.source(),
+                                Some(shapes[call_index].report.outcome.range),
+                            ),
+                            caller.fq_name().to_string(),
+                        )
+                        .with_count(binding.targets().len()),
+                    );
+                }
+                let proof = if !contested
+                    && binding.targets().len() == 1
+                    && completion == ResolutionCompletion::Complete
+                    && projected_targets.len() == binding.targets().len()
+                    && projected_targets.iter().all(Option::is_some)
+                    && callees.len() == binding.targets().len()
+                {
+                    UsageProof::Proven
+                } else {
+                    UsageProof::Unproven
+                };
+                if callees.len() > limits.max_candidates {
+                    result.truncated = true;
+                    result.diagnostics.push(
+                        CallRelationDiagnostic::new(
+                            CallRelationDiagnosticCode::CandidateLimit,
+                            CallRelationDiagnosticPayload::GoCandidateBound {
+                                limit: limits.max_candidates,
+                            }
+                            .at(
+                                caller.source(),
+                                Some(shapes[call_index].report.outcome.range),
+                            ),
+                            caller.fq_name().to_string(),
+                        )
+                        .with_count(callees.len().saturating_sub(limits.max_candidates))
+                        .with_limit(limits.max_candidates),
+                    );
+                }
                 let shape = &shapes[call_index];
-                let range = shape
+                let callee_range = shape
                     .report
                     .outcome
                     .callee_range
-                    .expect("selected call has a callee range");
-                let site = ResolvedReferenceSite {
-                    path: caller_path.clone(),
-                    text: source[range.start_byte..range.end_byte].to_owned(),
-                    range,
-                    focus_start_byte: range.start_byte,
-                    focus_end_byte: range.end_byte,
-                };
-                let proof = if unmodeled {
-                    if let brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome::Ready(prepared) = &prepared {
-                        let answer = super::native_points::declared_external_receiver_call(
-                            operation, (**prepared).clone(), BoundedReceiverQuery {
-                                analyzer, file: caller.source(), source: &source, tree: Some(&tree),
-                                site: &site, budget: session.remaining_budget().expect("bounded outgoing session"), cancellation: Some(cancellation),
-                            },
-                        )?;
-                        // Each queued call consumes the outgoing request's remaining
-                        // allowance; do not reset the budget for the next call.
-                        let hook_work = answer.work();
-                        session.charge_work(&hook_work);
-                        match answer {
-                            BoundedResolution::Complete { value, .. } => value,
-                            BoundedResolution::Exceeded { limit, .. } => {
-                                // Completed nested work can fit exactly. The
-                                // refused step still stops the outgoing session.
-                                session.mark_exceeded(limit);
-                                break;
-                            }
-                            BoundedResolution::Unavailable { .. } => {
-                                result.truncated = true;
-                                None
-                            }
-                            BoundedResolution::Cancelled { .. } => {
-                                result.cancelled = true;
-                                break;
-                            }
-                        }
-                    } else { None }
-                } else {
-                    None
-                };
-                if let Some(proof) = proof {
-                    result.diagnostics.push(diagnostic(
-                        "native_call_resolution_incomplete",
-                        CallRelationDiagnosticPayload::GoExternalReceiver {
-                            target: proof.canonical_callee().to_string(),
-                        },
-                        caller,
-                    ));
-                } else {
-                    result.diagnostics.push(unavailable);
+                    .expect("call candidates have a callee range");
+                let call_wide_positions = shape.report.call_wide_positions();
+                let arguments = shape
+                    .report
+                    .arguments
+                    .iter()
+                    .zip(&call_wide_positions)
+                    .map(|(argument, &(position, written_position))| CallArgument {
+                        range: argument.range,
+                        name: argument.name.clone(),
+                        position,
+                        written_position,
+                        formal_index: None,
+                        formal_name: None,
+                        variadic: false,
+                        spread: argument.spread,
+                    })
+                    .collect::<Vec<_>>();
+                let site_start = result.sites.len();
+                for (callee, _) in callees.into_iter().take(limits.max_candidates) {
+                    if !session.scope_step() || cancellation.is_cancelled() {
+                        break;
+                    }
+                    let (kind, receiver) = if callee.declaration_segment_count() > 1 {
+                        (CallSyntaxKind::Method, shape.report.outcome.receiver_range)
+                    } else {
+                        (CallSyntaxKind::Function, None)
+                    };
+                    result.sites.push(CallSite {
+                        file: file.clone(),
+                        range: shape.report.outcome.range,
+                        callee_range,
+                        caller: caller.clone(),
+                        callee,
+                        kind,
+                        proof,
+                        receiver,
+                        arguments: arguments.clone(),
+                    });
+                }
+                // A stop inside this call's candidates leaves it
+                // partly recorded; only finished sites are kept.
+                if session.is_stopped() {
+                    result.sites.truncate(site_start);
+                    break 'calls;
                 }
             }
         }
@@ -835,9 +1057,24 @@ fn resolve_outgoing(
             if !stopped
                 && shape.report.outcome.coverage.is_exact()
                 && shape.report.outcome.callee_range.is_some()
-                && !selected_call_indices.contains(&index)
+                && !selected_call_indices.contains_key(&index)
             {
-                if exact_external_call(
+                // No answer names the token; a type parameter has no row.
+                if let Some(token) = unqualified_callee_token(&tree, shape.report.outcome.range) {
+                    let names_parameter =
+                        names_type_parameter(&mut *operation, &file, token, cancellation)?;
+                    if cancellation.is_cancelled() {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            ResolutionCompletion::incomplete([
+                                ResolutionIncompleteReason::Cancelled,
+                            ]),
+                        ));
+                    }
+                    if names_parameter {
+                        continue;
+                    }
+                }
+                if external_call(
                     analyzer,
                     go,
                     caller,
@@ -966,8 +1203,37 @@ fn resolve_outgoing(
     result
 }
 
+use brokk_bifrost_analysis::analyzer::languages::{SelectedLineOpenReason, SelectedLineOpenSite};
+use brokk_bifrost_analysis::analyzer::resolution::fact_reference_edges::{
+    FactReferenceEdgeDeclarationDomain, FactReferenceEdgeGap,
+};
+use brokk_bifrost_analysis::analyzer::resolution::{
+    FactReferenceBatchAnswer, FactReferenceEdgeBatch,
+};
+use brokk_bifrost_analysis::analyzer::store::StoreError;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::go_named::GoSelectedExternalImport;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::graph_stage::GraphSkippedCallers;
+use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::{
+    ProjectedNativeModelMemberSelection, SelectedNativeDefinition,
+    project_native_model_member_selection,
+};
+use brokk_bifrost_analysis::analyzer::store_bridge::go_graph::{
+    GoReferenceBatchProjection, GoSelectedStarts,
+};
+use brokk_bifrost_analysis::analyzer::structural::reference_edges::ReferenceEdgeRow;
+use brokk_bifrost_core::analyzer::model::{DeclarationKind, ProjectFile, Range};
+use brokk_bifrost_resolution::resolution::SemanticId;
+
+/// A call whose callee is outside the workspace.
+enum ExternalCall {
+    /// The callee is proved to be the only target.
+    Exact,
+    /// Only the receiver's written type names the callee.
+    OpenReceiver(String),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn exact_external_call(
+fn external_call(
     analyzer: &dyn IAnalyzer,
     go: &GoAnalyzer,
     caller: &CodeUnit,
@@ -979,13 +1245,42 @@ fn exact_external_call(
     session: &ResolutionSession,
     budget: ReceiverAnalysisBudget,
     cancellation: &CancellationToken,
-) -> Option<ExactExternalCallProof> {
-    let range = shape.report.outcome.callee_range?;
+) -> Option<ExternalCall> {
+    external_call_at(
+        analyzer,
+        go,
+        caller.source(),
+        source,
+        tree,
+        shape.report.outcome.callee_range?,
+        model_selection,
+        selected_imports,
+        session,
+        budget,
+        cancellation,
+    )
+}
+
+/// The external callee of a call of the callee token at `range`.
+#[allow(clippy::too_many_arguments)]
+fn external_call_at(
+    analyzer: &dyn IAnalyzer,
+    go: &GoAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &tree_sitter::Tree,
+    range: Range,
+    model_selection: Option<&ProjectedNativeModelMemberSelection>,
+    selected_imports: &[GoSelectedExternalImport],
+    session: &ResolutionSession,
+    budget: ReceiverAnalysisBudget,
+    cancellation: &CancellationToken,
+) -> Option<ExternalCall> {
     if range.end_byte > source.len() || range.start_byte > range.end_byte {
         return None;
     }
     let site = ResolvedReferenceSite {
-        path: brokk_bifrost_core::path_utils::rel_path_string(caller.source()),
+        path: brokk_bifrost_core::path_utils::rel_path_string(file),
         text: source[range.start_byte..range.end_byte].to_owned(),
         range,
         focus_start_byte: range.start_byte,
@@ -993,7 +1288,7 @@ fn exact_external_call(
     };
     let query = BoundedReceiverQuery {
         analyzer,
-        file: caller.source(),
+        file,
         source,
         tree: Some(tree),
         site: &site,
@@ -1006,7 +1301,7 @@ fn exact_external_call(
         && selector.focus_segment == 1
     {
         for selected in selected_imports {
-            if let Some((_, Some(proof), _, _)) = crate::analyzer::usages::get_definition::go::go_native_external_package_member_resolution(
+            if let Some((_, Some(_), _, _)) = crate::analyzer::usages::get_definition::go::go_native_external_package_member_resolution(
                     query,
                     go,
                     session,
@@ -1014,11 +1309,14 @@ fn exact_external_call(
                     selected,
                 )
             {
-                return Some(proof);
+                return Some(ExternalCall::Exact);
             }
         }
     }
     let selection = model_selection?;
+    if let Some(callee) = super::model_receiver::undeclared_callee(query, selection, session) {
+        return Some(ExternalCall::OpenReceiver(callee));
+    }
     let descriptor = super::model_receiver::transient_selection(query, selection)?;
     let super::model_receiver::GoModelReceiverSelection::Handled(selected) =
         super::model_receiver::go_selected_model_receiver_call(
@@ -1030,11 +1328,621 @@ fn exact_external_call(
     else {
         return None;
     };
-    // Only a proved, fully prepared external route can suppress native
-    // incompleteness diagnostics. Promoted model storage remains open.
+    // Only a proved concrete target can suppress native incompleteness
+    // diagnostics: an interface method may run a workspace implementation.
+    // This relation reports targets only, so a promoted method's unavailable
+    // receiver place, which limits memory consumers, does not weaken the proof.
+    let target_proved = selected
+        .reasons
+        .iter()
+        .all(|reason| reason == "go-model-promoted-receiver-storage-unavailable");
     selected
         .proof
-        .filter(|proof| selected.reasons.is_empty() && proof.dispatch_extensibility().is_some())
+        .filter(|proof| {
+            target_proved
+                && proof.dispatch_extensibility()
+                    == Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Closed)
+        })
+        .map(|_| ExternalCall::Exact)
+}
+
+/// Whether the call at `range` applies a function literal written in place, as
+/// `defer func() { ... }()` does. A call of a call's result is not one.
+fn invokes_function_literal(
+    tree: &tree_sitter::Tree,
+    range: brokk_bifrost_core::analyzer::model::Range,
+) -> bool {
+    matches!(
+        callee_at_range(tree, range),
+        Some(GoCallee::FunctionLiteral)
+    )
+}
+
+/// The callee token of the call at `range` when it is a bare name, as a type
+/// parameter is. The field of a selector or a qualified type is not one.
+fn unqualified_callee_token(
+    tree: &tree_sitter::Tree,
+    range: Range,
+) -> Option<tree_sitter::Node<'_>> {
+    match callee_at_range(tree, range)? {
+        GoCallee::Token(token)
+            if !token.parent().is_some_and(|parent| {
+                matches!(parent.kind(), "selector_expression" | "qualified_type")
+            }) =>
+        {
+            Some(token)
+        }
+        _ => None,
+    }
+}
+
+/// The callee of the call that spans exactly `range`, if it parses cleanly.
+fn callee_at_range(tree: &tree_sitter::Tree, range: Range) -> Option<GoCallee<'_>> {
+    tree.root_node()
+        .descendant_for_byte_range(range.start_byte, range.end_byte)
+        .filter(|call| {
+            call.start_byte() == range.start_byte
+                && call.end_byte() == range.end_byte
+                && !call.has_error()
+        })
+        .and_then(go_call_callee)
+}
+
+/// Whether the binding's one target is a function that the Go language
+/// declares, such as `len`. The test reads the resolved identity: a workspace
+/// declaration that reuses the name has a different one.
+fn binds_predeclared_function(
+    operation: &dyn GoSelectedOperation<'_>,
+    targets: &[brokk_bifrost_resolution::resolution::SemanticId],
+) -> bool {
+    let [target] = targets else {
+        return false;
+    };
+    predeclared_namespace(operation, *target) == Some(ResolutionNamespace::Callable)
+}
+
+/// The namespace of an identity that the Go language declares: `Callable` for
+/// `len`, `Type` for `int`.
+fn predeclared_namespace(
+    operation: &dyn GoSelectedOperation<'_>,
+    target: SemanticId,
+) -> Option<ResolutionNamespace> {
+    target
+        .shared_name_id()
+        .and_then(|name| operation.inventory().shared_names().digest_for_id(name))
+        .and_then(brokk_bifrost_resolution::resolution::universe::entry_for_digest)
+        .filter(|entry| entry.language == Language::Go && entry.predeclared)
+        .map(|entry| entry.namespace)
+}
+
+/// The expression that a Go call applies.
+enum GoCallee<'tree> {
+    /// A function literal written in place. Its body's calls are calls of
+    /// their own.
+    FunctionLiteral,
+    /// A type literal such as `[]byte`, so the call is a conversion.
+    TypeLiteral,
+    /// The token that names the callee. An index or a dereference keeps the
+    /// token of its operand: `f[int]` instantiates `f`, while `fns[0]` reads
+    /// a variable, and only the token's binding tells them apart.
+    Token(tree_sitter::Node<'tree>),
+    /// A value that no token names, such as the result of a call.
+    Computed,
+}
+
+/// The callee of a `call_expression`, or of a `type_conversion_expression`,
+/// which is how the parser reads `f[int](x)`. `None` for any other node.
+fn go_call_callee(call: tree_sitter::Node<'_>) -> Option<GoCallee<'_>> {
+    let mut callee = match call.kind() {
+        "call_expression" => call.child_by_field_name("function"),
+        "type_conversion_expression" => call.child_by_field_name("type"),
+        _ => return None,
+    };
+    while let Some(node) = callee {
+        callee = match node.kind() {
+            "identifier" | "field_identifier" | "type_identifier" => {
+                return Some(GoCallee::Token(node));
+            }
+            "func_literal" => return Some(GoCallee::FunctionLiteral),
+            "array_type"
+            | "implicit_length_array_type"
+            | "slice_type"
+            | "map_type"
+            | "channel_type"
+            | "function_type"
+            | "struct_type"
+            | "interface_type" => {
+                return Some(GoCallee::TypeLiteral);
+            }
+            "parenthesized_expression" => {
+                let inner =
+                    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(node);
+                (inner != node).then_some(inner)
+            }
+            "parenthesized_type" | "pointer_type" => {
+                brokk_bifrost_go::syntax::first_named_child(node)
+            }
+            "unary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .is_some_and(|operator| operator.kind() == "*") =>
+            {
+                node.child_by_field_name("operand")
+            }
+            "index_expression" => node.child_by_field_name("operand"),
+            "generic_type" | "type_instantiation_expression" => node.child_by_field_name("type"),
+            "selector_expression" => node.child_by_field_name("field"),
+            "qualified_type" => node.child_by_field_name("name"),
+            _ => None,
+        };
+    }
+    Some(GoCallee::Computed)
+}
+
+/// What the staged answers at one callee token state together.
+#[derive(Default)]
+struct GoCalleeAnswers {
+    /// An answer names only functions that the call runs, or only types.
+    proven: bool,
+    /// An answer is open, or names something else, such as a variable.
+    contested: bool,
+    /// An answer names a workspace declaration, so no external one is called.
+    in_workspace: bool,
+    model_selection: Option<Box<ProjectedNativeModelMemberSelection>>,
+}
+
+struct GoSelectedFile {
+    source: String,
+    tree: tree_sitter::Tree,
+    /// The byte ranges of the selected lines.
+    starts: Vec<std::ops::Range<usize>>,
+    /// One entry for each selected call's callee token, by its byte range.
+    answers: HashMap<(usize, usize), GoCalleeAnswers>,
+    /// The byte ranges of references that may name a type or a callable that
+    /// no row states.
+    gaps: Vec<(usize, usize)>,
+}
+
+/// The calls that start on the selected lines of a Go graph projection, and
+/// what its staged answers prove about them.
+pub(super) struct GoSelectedLineCalls {
+    files: std::collections::BTreeMap<ProjectFile, GoSelectedFile>,
+    rows: Vec<ReferenceEdgeRow>,
+    open_sites: Vec<SelectedLineOpenSite>,
+}
+
+impl GoSelectedLineCalls {
+    /// Read and parse every selected file. The ranges restrict the projection
+    /// that fills the rest of this value.
+    pub(super) fn collect(
+        go: &GoAnalyzer,
+        selected: &std::collections::BTreeMap<ProjectFile, std::collections::BTreeSet<usize>>,
+    ) -> Result<(GoSelectedStarts, Self)> {
+        let mut files = std::collections::BTreeMap::new();
+        for (file, lines) in selected {
+            let source = go.indexed_source(file).ok_or_else(|| {
+                StoreError::new(format!(
+                    "selected Go graph file has no indexed source: {file}"
+                ))
+            })?;
+            if !go
+                .inner
+                .source_matches_selected_native_content(file, &source)
+            {
+                return Err(StoreError::new(format!(
+                    "selected Go graph source changed before projection: {file}"
+                )));
+            }
+            let tree = crate::analyzer::usages::get_definition::go::parse_go_tree(&source)
+                .ok_or_else(|| {
+                    StoreError::new(format!("selected Go graph source did not parse: {file}"))
+                })?;
+            let starts = selected_line_ranges(&source, lines);
+            let answers = selected_syntax(&tree, &starts)
+                .calls
+                .into_iter()
+                .filter_map(|(_, callee)| match callee {
+                    GoCallee::Token(token) => Some((
+                        (token.start_byte(), token.end_byte()),
+                        GoCalleeAnswers::default(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            files.insert(
+                file.clone(),
+                GoSelectedFile {
+                    source,
+                    tree,
+                    starts,
+                    answers,
+                    gaps: Vec::new(),
+                },
+            );
+        }
+        let starts = files
+            .iter()
+            .map(|(file, selected)| (file.clone(), selected.starts.clone()))
+            .collect();
+        Ok((
+            starts,
+            Self {
+                files,
+                rows: Vec::new(),
+                open_sites: Vec::new(),
+            },
+        ))
+    }
+
+    /// Keep one staged batch's rows, open references and binding evidence.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_batch(
+        &mut self,
+        go: &GoAnalyzer,
+        operation: &dyn GoSelectedOperation<'_>,
+        file: &ProjectFile,
+        source_batch: &FactReferenceBatchAnswer,
+        edge_batch: &FactReferenceEdgeBatch,
+        projections: &[GoReferenceBatchProjection],
+        rows: &[ReferenceEdgeRow],
+        cancellation: &CancellationToken,
+    ) {
+        self.rows.extend_from_slice(rows);
+        let selected = self
+            .files
+            .get_mut(file)
+            .expect("the projection stages only selected files");
+        let mut positions = HashMap::default();
+        for (answer, projection) in source_batch.answers().iter().zip(projections) {
+            let Some(site) = answer.site_metadata() else {
+                continue;
+            };
+            let position = (site.start_byte(), site.end_byte());
+            positions.insert(answer.reference(), position);
+            let Some(answers) = selected.answers.get_mut(&position) else {
+                continue;
+            };
+            let answer = answer.answer();
+            let targets = answer.binding().targets();
+            let complete = answer.call_target_completion() == ResolutionCompletion::Complete;
+            assert_eq!(
+                targets.len(),
+                projection.binding_targets.len(),
+                "every binding target has a projection slot"
+            );
+            if complete && targets.is_empty() {
+                // The parser reads `f[int](x)` as a conversion to a type `f`,
+                // so the same token also gets a type answer that finds none.
+                continue;
+            }
+            if complete
+                && targets
+                    .iter()
+                    .zip(&projection.binding_targets)
+                    .all(|(&id, unit)| is_direct_callee(go, operation, id, unit.as_ref()))
+            {
+                answers.proven = true;
+            } else {
+                answers.contested = true;
+            }
+            answers.in_workspace |= projection.binding_targets.iter().any(Option::is_some);
+            if let Some(selection) = answer.model_member_selection() {
+                answers.model_selection =
+                    project_native_model_member_selection(selection, cancellation);
+            }
+        }
+        let domain = FactReferenceEdgeDeclarationDomain::TypeOrCallable;
+        let gaps = edge_batch
+            .gaps()
+            .iter()
+            .filter(|gap| gap.domain().affects(domain))
+            .collect::<Vec<_>>();
+        if gaps.is_empty()
+            && !edge_batch
+                .domain_status(domain)
+                .completeness()
+                .is_complete()
+        {
+            self.open_sites.push(SelectedLineOpenSite {
+                file: file.clone(),
+                range: None,
+                reason: SelectedLineOpenReason::UnresolvedReference,
+            });
+        }
+        for gap in gaps {
+            let reference = match gap {
+                FactReferenceEdgeGap::IncompleteBinding { reference, .. }
+                | FactReferenceEdgeGap::ConventionEligibilityUnproven { reference, .. }
+                | FactReferenceEdgeGap::ReceiverAdmission { reference, .. }
+                | FactReferenceEdgeGap::MissingSiteMetadata { reference, .. }
+                | FactReferenceEdgeGap::UnknownReferenceOwner { reference, .. }
+                | FactReferenceEdgeGap::OutOfGraphReferenceOwner { reference, .. }
+                | FactReferenceEdgeGap::MissingReferenceKind { reference, .. } => reference,
+            };
+            match positions.get(reference) {
+                Some(&position) => selected.gaps.push(position),
+                None => self.open_sites.push(SelectedLineOpenSite {
+                    file: file.clone(),
+                    range: None,
+                    reason: SelectedLineOpenReason::UnresolvedReference,
+                }),
+            }
+        }
+    }
+
+    /// Check every call on the selected lines once the projection has staged
+    /// their references. A file in `skipped` has none; the graph names it.
+    pub(super) fn check_calls(
+        &mut self,
+        go: &GoAnalyzer,
+        operation: &mut dyn GoSelectedOperation<'_>,
+        skipped: &GraphSkippedCallers,
+        cancellation: &CancellationToken,
+    ) -> Result<()> {
+        for (file, selected) in &self.files {
+            if skipped.contains_key(file) {
+                continue;
+            }
+            let mut external_imports = None;
+            // References that a call answers for: its own token, and the
+            // package or value name before it.
+            let mut answered = HashSet::default();
+            let GoSelectedSyntax { calls, unreadable } =
+                selected_syntax(&selected.tree, &selected.starts);
+            // The selection and the edge rows count analyzer lines. The parser
+            // counts line feeds only, so its rows may name another line.
+            let line_starts = brokk_bifrost_core::text_utils::compute_line_starts(&selected.source);
+            let range_of = |start_byte, end_byte| {
+                brokk_bifrost_core::analyzer::semantic_diagnostics::range_for_byte_span(
+                    &line_starts,
+                    start_byte,
+                    end_byte,
+                )
+            };
+            let mut open = |(start_byte, end_byte), reason| {
+                self.open_sites.push(SelectedLineOpenSite {
+                    file: file.clone(),
+                    range: Some(range_of(start_byte, end_byte)),
+                    reason,
+                });
+            };
+            for span in unreadable {
+                open(span, SelectedLineOpenReason::SyntaxError);
+            }
+            for (site, callee) in calls {
+                let site = (site.start_byte(), site.end_byte());
+                if cancellation.is_cancelled() {
+                    return Ok(());
+                }
+                let token = match callee {
+                    GoCallee::FunctionLiteral | GoCallee::TypeLiteral => continue,
+                    GoCallee::Computed => {
+                        open(site, SelectedLineOpenReason::UnprovenCallTarget);
+                        continue;
+                    }
+                    GoCallee::Token(token) => token,
+                };
+                let answers = &selected.answers[&(token.start_byte(), token.end_byte())];
+                if answers.proven && !answers.contested {
+                    continue;
+                }
+                answered.insert((token.start_byte(), token.end_byte()));
+                if let Some(qualifier) = token
+                    .parent()
+                    .filter(|parent| parent.kind() == "selector_expression")
+                    .and_then(|selector| selector.child_by_field_name("operand"))
+                {
+                    answered.insert((qualifier.start_byte(), qualifier.end_byte()));
+                }
+                if !answers.in_workspace {
+                    if names_type_parameter(operation, file, token, cancellation)? {
+                        continue;
+                    }
+                    let imports = match &external_imports {
+                        Some(imports) => imports,
+                        None => external_imports.insert(selected_external_imports(
+                            go,
+                            operation,
+                            file,
+                            cancellation,
+                        )?),
+                    };
+                    let budget = ReceiverAnalysisBudget::default();
+                    let session = ResolutionSession::bounded(budget, Some(cancellation));
+                    let external = external_call_at(
+                        go,
+                        go,
+                        file,
+                        &selected.source,
+                        &selected.tree,
+                        range_of(token.start_byte(), token.end_byte()),
+                        answers.model_selection.as_deref(),
+                        imports,
+                        &session,
+                        budget,
+                        cancellation,
+                    );
+                    // The written type of a receiver names a callee without proving it.
+                    if matches!(external, Some(ExternalCall::Exact)) && !session.is_stopped() {
+                        continue;
+                    }
+                }
+                open(site, SelectedLineOpenReason::UnprovenCallTarget);
+            }
+            for &gap in &selected.gaps {
+                if !answered.contains(&gap) {
+                    open(gap, SelectedLineOpenReason::UnresolvedReference);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn into_rows_and_open_sites(
+        self,
+    ) -> (Vec<ReferenceEdgeRow>, Vec<SelectedLineOpenSite>) {
+        (self.rows, self.open_sites)
+    }
+}
+
+/// Whether a call of `target` runs exactly that function, or converts to that
+/// type. A variable, parameter or field holds a function that this binding
+/// does not name, and an interface method runs some implementation.
+fn is_direct_callee(
+    go: &GoAnalyzer,
+    operation: &dyn GoSelectedOperation<'_>,
+    target: SemanticId,
+    unit: Option<&CodeUnit>,
+) -> bool {
+    let Some(unit) = unit else {
+        return matches!(
+            predeclared_namespace(operation, target),
+            Some(ResolutionNamespace::Callable | ResolutionNamespace::Type)
+        );
+    };
+    if unit.is_function() {
+        let metadata = go.signature_metadata(unit);
+        return !metadata.is_empty()
+            && metadata.iter().all(|metadata| {
+                metadata.dispatch_extensibility()
+                    == Some(brokk_bifrost_core::analyzer::model::DispatchExtensibility::Closed)
+            });
+    }
+    unit.is_class() || go.inner.is_type_alias(unit)
+}
+
+/// Whether the callee `token` binds to a type parameter, so that the call is a
+/// conversion. The test reads the declaration that the token resolves to: a
+/// local variable that reuses the name has its own.
+fn names_type_parameter(
+    operation: &mut dyn GoSelectedOperation<'_>,
+    file: &ProjectFile,
+    token: tree_sitter::Node<'_>,
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    let locator =
+        brokk_bifrost_analysis::analyzer::resolution::SelectedSemanticLocator::for_reference_range(
+            "go",
+            brokk_bifrost_core::path_utils::rel_path_string(file),
+            token.start_byte(),
+            token.end_byte(),
+        );
+    let resolved = operation.resolve_source_declaration_candidate_bounded(
+        &locator,
+        ReceiverAnalysisBudget::default(),
+        cancellation,
+    )?;
+    Ok(matches!(
+        resolved,
+        BoundedResolution::Complete {
+            value: SelectedResolutionOperationOutcome::Native(Some((
+                _,
+                SelectedNativeDefinition::Lexical(declaration),
+            ))),
+            ..
+        } if declaration.kind == DeclarationKind::TypeParameter
+    ))
+}
+
+/// The packages that `file` imports from outside the workspace and that a
+/// published model describes.
+fn selected_external_imports(
+    go: &GoAnalyzer,
+    operation: &mut dyn GoSelectedOperation<'_>,
+    file: &ProjectFile,
+    cancellation: &CancellationToken,
+) -> Result<Vec<GoSelectedExternalImport>> {
+    let path = brokk_bifrost_core::path_utils::rel_path_string(file);
+    let snapshots = go.inner.selected_workspace_snapshots();
+    let (Some(snapshot), Some(profile)) = (snapshots.get("go"), go.context_profile_for_file(&path))
+    else {
+        return Ok(Vec::new());
+    };
+    let Some(context) = go
+        .inner
+        .analyzer_store()
+        .selected_go_context(snapshot, &profile)?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut imports =
+        operation.go_selected_external_imports(context.context_id, &path, cancellation)?;
+    let unresolved =
+        operation.go_selected_unresolved_imports(context.context_id, &path, cancellation)?;
+    crate::analyzer::go::native_points::append_model_backed_external_imports(
+        unresolved,
+        go.semantic_model_overlay_read().published().as_deref(),
+        cancellation,
+        &mut imports,
+    );
+    Ok(imports)
+}
+
+/// The sorted, disjoint byte ranges of the one-based `lines` of `source`.
+fn selected_line_ranges(
+    source: &str,
+    lines: &std::collections::BTreeSet<usize>,
+) -> Vec<std::ops::Range<usize>> {
+    let line_starts = brokk_bifrost_core::text_utils::compute_line_starts(source);
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for &line in lines {
+        let Some(&start) = line.checked_sub(1).and_then(|index| line_starts.get(index)) else {
+            continue;
+        };
+        let end = line_starts.get(line).copied().unwrap_or(source.len());
+        match ranges.last_mut() {
+            Some(last) if last.end == start => last.end = end,
+            _ if start < end => ranges.push(start..end),
+            _ => {}
+        }
+    }
+    ranges
+}
+
+/// The syntax of a file that lies on its selected lines.
+struct GoSelectedSyntax<'tree> {
+    /// Every call whose callee token, or whose computed callee or argument
+    /// list, starts there, with that part of the call.
+    calls: Vec<(tree_sitter::Node<'tree>, GoCallee<'tree>)>,
+    /// The bytes that the parser could not read, from the first selected one.
+    unreadable: Vec<(usize, usize)>,
+}
+
+fn selected_syntax<'tree>(
+    tree: &'tree tree_sitter::Tree,
+    starts: &[std::ops::Range<usize>],
+) -> GoSelectedSyntax<'tree> {
+    use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_tree_preorder};
+    let next = |byte: usize| starts.get(starts.partition_point(|range| range.end <= byte));
+    let is_selected = |byte: usize| next(byte).is_some_and(|range| range.start <= byte);
+    let mut calls = Vec::new();
+    let mut unreadable = Vec::new();
+    walk_tree_preorder(tree.root_node(), true, |node| {
+        // A missing token is an empty node, so it counts as one byte wide.
+        let end = node.end_byte().max(node.start_byte() + 1);
+        let Some(range) = next(node.start_byte()).filter(|range| range.start < end) else {
+            return WalkControl::SkipChildren;
+        };
+        if node.is_error() || node.is_missing() {
+            unreadable.push((node.start_byte().max(range.start), end));
+        }
+        if let Some(callee) = go_call_callee(node) {
+            let site = match &callee {
+                GoCallee::Token(token) => {
+                    Some(*token).filter(|token| is_selected(token.start_byte()))
+                }
+                _ => ["function", "arguments"]
+                    .into_iter()
+                    .filter_map(|field| node.child_by_field_name(field))
+                    .find(|part| is_selected(part.start_byte())),
+            };
+            if let Some(site) = site {
+                calls.push((site, callee));
+            }
+        }
+        WalkControl::Continue
+    });
+    GoSelectedSyntax { calls, unreadable }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1291,19 +2199,17 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "06027e7e1d56: exact-fit Go receiver Exceeded left no budget refusal"
+        "#8046: a receiver whose type no provider declares left its member unnamed"
     )]
-    fn native_outgoing_retains_exact_fit_receiver_budget_refusal() {
-        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
-
+    fn native_outgoing_names_members_of_undeclared_receiver_types() {
         let fixture = InlineTestProject::with_language(Language::Go)
             .file("go.mod", "module example.test/calls\n\ngo 1.22\n")
             .file(
                 "client.go",
-                "package client\nimport \"os\"\nfunc Caller(f *os.File) { f.Close() }\n",
+                "package client\nimport \"os\"\ntype Holder struct{ file *os.File }\nfunc Caller(f *os.File, h Holder, data []byte) { f.Close(); h.file.Sync(); (f.Fd)(); f.Write(data...) }\n",
             )
             .build();
-        let go = GoAnalyzer::new(fixture.project_dyn());
+        let go = GoAnalyzer::new(fixture.certified_project_dyn());
         crate::analyzer::go::persist_live_go_sources_for_test(&go);
         let caller = go
             .declarations(&fixture.file("client.go"))
@@ -1316,38 +2222,34 @@ mod tests {
             max_source_bytes: go.indexed_source(caller.source()).unwrap().len(),
             max_candidates: 16,
         };
-        let run = |budget| outgoing(&go, &go, &caller, limits, budget, &CancellationToken::new());
-        let limited = run(ReceiverAnalysisBudget {
-            max_resolution_rounds: 0,
-            ..ReceiverAnalysisBudget::default()
-        });
-        assert_eq!(limited.work.scanned_source_bytes, limits.max_source_bytes);
-        assert!(limited.truncated, "{limited:?}");
-        assert!(
-            limited.diagnostics.iter().any(|diagnostic| {
-                diagnostic.code == CallRelationDiagnosticCode::BudgetExhausted
-                    && matches!(
-                        &diagnostic.facts.payload,
-                        CallRelationDiagnosticPayload::GoBudget {
-                            limit: ReceiverBudgetLimit::ResolutionRounds,
-                            work,
-                        } if work.resolution_rounds == 0
-                    )
-            }),
-            "{limited:?}"
+        let result = outgoing(
+            &go,
+            &go,
+            &caller,
+            limits,
+            ReceiverAnalysisBudget::default(),
+            &CancellationToken::new(),
         );
-
-        let retried = run(ReceiverAnalysisBudget::default());
-        assert!(!retried.truncated, "{retried:?}");
-        assert!(
-            retried.diagnostics.iter().any(|diagnostic| {
-                matches!(
-                    &diagnostic.facts.payload,
-                    CallRelationDiagnosticPayload::GoExternalReceiver { target }
-                        if target == "os.File.Close"
-                )
-            }),
-            "{retried:?}"
+        assert!(!result.truncated, "{result:?}");
+        let targets = result
+            .diagnostics
+            .iter()
+            .filter_map(|diagnostic| match &diagnostic.facts.payload {
+                CallRelationDiagnosticPayload::GoExternalReceiver { target } => {
+                    Some(target.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            targets,
+            [
+                "os.File.Close",
+                "os.File.Fd",
+                "os.File.Sync",
+                "os.File.Write"
+            ],
+            "{result:?}"
         );
     }
 
@@ -1419,22 +2321,10 @@ mod tests {
             result.sites[0].receiver.is_none(),
             "a package qualifier is not a receiver: {result:?}"
         );
+
         assert!(
-            result.diagnostics.iter().any(|diagnostic| {
-                diagnostic
-                    .reason_kind
-                    .as_deref()
-                    .is_some_and(|kind| kind.contains("incomplete") || kind.contains("unavailable"))
-            }),
-            "an unsupported Go builtin remains explicitly incomplete: {result:?}"
-        );
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .all(|diagnostic| diagnostic.reason_kind.as_deref()
-                    != Some("native_call_resolution_incomplete")),
-            "the builtin's return projection must not add a call-target diagnostic: {result:?}"
+            result.diagnostics.is_empty(),
+            "workspace conversion model.Widget(w), predeclared len and modeled os.File.Close have proven targets: {result:?}"
         );
         let source = go
             .indexed_source(caller.source())
@@ -1512,7 +2402,14 @@ mod tests {
         else {
             panic!("native selected model receiver")
         };
-        let exact_proof = exact_external_call(
+        assert_eq!(
+            selected
+                .exact_external_call
+                .as_ref()
+                .map(|proof| proof.canonical_callee()),
+            Some("os.File.Close")
+        );
+        let external = super::external_call(
             &go,
             &go,
             &caller,
@@ -1524,9 +2421,11 @@ mod tests {
             &ResolutionSession::unbounded(),
             ReceiverAnalysisBudget::default(),
             &CancellationToken::new(),
-        )
-        .expect("the model-backed os import proves f.Close as external");
-        assert_eq!(exact_proof.canonical_callee(), "os.File.Close");
+        );
+        assert!(
+            matches!(external, Some(ExternalCall::Exact)),
+            "the model-backed os import proves f.Close as external"
+        );
     }
 
     #[test]
@@ -1613,5 +2512,346 @@ mod tests {
         );
         assert_eq!(site.kind, CallSyntaxKind::Function);
         assert_eq!(site.proof, UsageProof::Proven);
+    }
+
+    fn selected_line_fixture(
+        source: &str,
+    ) -> (crate::inline_project::BuiltInlineTestProject, GoAnalyzer) {
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/calls\n\ngo 1.22\n")
+            .file("app/app.go", source)
+            .build();
+        let go = GoAnalyzer::new(fixture.project_dyn());
+        crate::analyzer::go::persist_live_go_sources_for_test(&go);
+        (fixture, go)
+    }
+
+    /// The open sites and the edge targets of the selected lines, by line.
+    #[allow(clippy::type_complexity)]
+    fn project_lines(
+        go: &GoAnalyzer,
+        file: &ProjectFile,
+        lines: &[usize],
+    ) -> (Vec<(usize, SelectedLineOpenReason)>, Vec<(usize, String)>) {
+        use brokk_bifrost_analysis::analyzer::languages::SelectedLineCallEdgesOutcome;
+        let selected =
+            std::collections::BTreeMap::from([(file.clone(), lines.iter().copied().collect())]);
+        let outcome = crate::analyzer::go::native_graph::build_go_native_selected_lines_graph(
+            go,
+            &selected,
+            &CancellationToken::new(),
+        )
+        .unwrap();
+        let SelectedLineCallEdgesOutcome::Projected(edges) = outcome else {
+            panic!("the selected lines project");
+        };
+        let mut open = edges
+            .open_sites
+            .iter()
+            .map(|site| {
+                let range = site.range.expect("a source position");
+                (range.start_line, site.reason)
+            })
+            .collect::<Vec<_>>();
+        open.sort();
+        let mut rows = edges
+            .rows
+            .iter()
+            .map(|row| {
+                (
+                    row.site.range.start_line,
+                    row.target.identifier().to_owned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        rows.sort();
+        (open, rows)
+    }
+
+    /// The parser reads a conversion to a type parameter as a call. Only the
+    /// declaration that the token resolves to tells the two apart.
+    #[test]
+    fn selected_line_calls_close_a_conversion_to_a_type_parameter() {
+        let source = "package app\n\ntype Box[E any] struct{}\n\nfunc convert[T ~int](x int, p *T, U func(int) T) T {\n\t_ = T(x)\n\t_ = (T)(x)\n\t_ = (*T)(p)\n\t{\n\t\tT := func(int) int { return 0 }\n\t\tT(x)\n\t}\n\tfunc(T func(int)) {\n\t\tT(x)\n\t}(nil)\n\treturn U(x)\n}\n\nfunc (Box[E]) Convert(x any, F func(any)) {\n\t_ = E(x)\n\tF(x)\n}\n";
+        let (fixture, go) = selected_line_fixture(source);
+        let file = fixture.file("app/app.go");
+        for line in [6, 7, 8, 20] {
+            assert_eq!(
+                project_lines(&go, &file, &[line]),
+                (vec![], vec![]),
+                "{line}"
+            );
+        }
+        let call = SelectedLineOpenReason::UnprovenCallTarget;
+        for line in [11, 14, 16, 21] {
+            assert_eq!(
+                project_lines(&go, &file, &[line]),
+                (vec![(line, call)], vec![]),
+                "{line}"
+            );
+        }
+    }
+
+    /// A lone carriage return ends an analyzer line, but not a parser row. The
+    /// selection, the edges and the open sites all count analyzer lines.
+    #[test]
+    fn selected_line_calls_report_analyzer_lines_after_a_lone_carriage_return() {
+        let source = "package app\n\nfunc helper() {}\n\nfunc Caller(cb func()) { \r helper(); \r cb(); \r helper(); helper(\r )(); }\n\nfunc Broken() {\n\t) ) )\n\t] ] ]\r ) )\n}\n";
+        let (fixture, go) = selected_line_fixture(source);
+        let project = |lines: &[usize]| project_lines(&go, &fixture.file("app/app.go"), lines);
+        let call = SelectedLineOpenReason::UnprovenCallTarget;
+        let helper = |line: usize| (line, "helper".to_owned());
+        assert_eq!(project(&[5]), (vec![], vec![]));
+        assert_eq!(project(&[6]), (vec![], vec![helper(6)]));
+        assert_eq!(project(&[7]), (vec![(7, call)], vec![]));
+        assert_eq!(
+            project(&[6, 7, 8]),
+            (
+                vec![(7, call), (8, call)],
+                vec![helper(6), helper(8), helper(8)]
+            )
+        );
+        assert_eq!(project(&[9]), (vec![(9, call)], vec![]));
+        let mut unreadable = Vec::new();
+        for line in 1..=source.split(['\r', '\n']).count() {
+            let (open, _) = project(&[line]);
+            assert!(open.iter().all(|&(at, _)| at == line), "{line}: {open:?}");
+            if open.contains(&(line, SelectedLineOpenReason::SyntaxError)) {
+                unreadable.push(line);
+            }
+        }
+        assert_eq!(unreadable, [12, 13, 14]);
+    }
+
+    /// A published model proves the function of an imported package, but not
+    /// a call through a variable that shadows the import.
+    #[test]
+    fn selected_line_calls_close_a_modeled_package_function() {
+        let source = "package app\n\nimport \"example.com/resfs\"\n\nfunc Read(path string) {\n\tresfs.Open(path)\n\tresfs.NoSuchFunction(path)\n}\n\nfunc Shadow(path string) {\n\tresfs := struct{ Open func(string) }{}\n\tresfs.Open(path)\n}\n";
+        let (fixture, go) = selected_line_fixture(source);
+        let file = fixture.file("app/app.go");
+        let call = SelectedLineOpenReason::UnprovenCallTarget;
+        assert_eq!(project_lines(&go, &file, &[6]), (vec![(6, call)], vec![]));
+        crate::analyzer::go::resfs_model_fixture::activate_resfs_model_packs(&go);
+        assert_eq!(project_lines(&go, &file, &[6]), (vec![], vec![]));
+        assert_eq!(project_lines(&go, &file, &[7]), (vec![(7, call)], vec![]));
+        assert_eq!(project_lines(&go, &file, &[12]).0, [(12, call)]);
+    }
+
+    /// The written type of a receiver names an external callee, but no pack
+    /// declares the type, so the call has no proven target (#8046).
+    #[test]
+    fn selected_line_calls_leave_a_member_of_an_undeclared_type_open() {
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/calls\n\ngo 1.22\n")
+            .file(
+                "app/app.go",
+                "package app\n\nimport \"os\"\n\nfunc Caller(f *os.File) {\n\tf.Close()\n}\n",
+            )
+            .build();
+        let go = GoAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::go::persist_live_go_sources_for_test(&go);
+        assert_eq!(
+            project_lines(&go, &fixture.file("app/app.go"), &[6]),
+            (
+                vec![(6, SelectedLineOpenReason::UnprovenCallTarget)],
+                vec![]
+            )
+        );
+    }
+
+    /// One line decides nothing about another: each open site lies on the
+    /// selected lines, whatever the rest of the file and its chains contain.
+    #[test]
+    fn selected_line_calls_name_only_open_sites_on_the_selected_lines() {
+        let source = "package app\n\nfunc helper() func() { return nil }\n\nfunc Caller(cb func()) {\n\tcb()\n\thelper()\n\tfunc() {\n\t\tcb()\n\t\thelper()\n\t}()\n\thelper()(\n\t\t// no argument\n\t)\n\tmissing()\n\thelper(\n\t)()\n}\n\nfunc Broken() { helper( }\n";
+        let (fixture, go) = selected_line_fixture(source);
+        let project = |lines: &[usize]| project_lines(&go, &fixture.file("app/app.go"), lines);
+        let call = SelectedLineOpenReason::UnprovenCallTarget;
+        let helper = |line: usize| (line, "helper".to_owned());
+        assert_eq!(project(&[7]), (vec![], vec![helper(7)]));
+        assert_eq!(project(&[6, 7]), (vec![(6, call)], vec![helper(7)]));
+        assert_eq!(
+            project(&[8, 10, 11]),
+            (vec![], vec![helper(10)]),
+            "a literal's body is checked line by line"
+        );
+        assert_eq!(project(&[9]), (vec![(9, call)], vec![]));
+        assert_eq!(
+            project(&[12]),
+            (vec![(12, call)], vec![helper(12)]),
+            "the call of a call's result has no proven target"
+        );
+        assert_eq!(project(&[13]), (vec![], vec![]));
+        assert_eq!(
+            project(&[17]),
+            (vec![(17, call)], vec![]),
+            "an open call is reported on its selected line"
+        );
+        assert_eq!(project(&[15]), (vec![(15, call)], vec![]));
+        assert_eq!(project(&[99]), (vec![], vec![]));
+        let (open, _) = project(&[20]);
+        assert!(
+            open.contains(&(20, SelectedLineOpenReason::SyntaxError)),
+            "{open:?}"
+        );
+    }
+
+    #[test]
+    fn native_outgoing_requires_proof_of_a_type_conversion() {
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/calls\n\ngo 1.22\n")
+            .file("pkg/types.go", "package pkg\ntype T int\ntype Alias = T\n")
+            .file("dup/a.go", "package dup\ntype D int\n")
+            .file(
+                "dup/b.go",
+                "package dup\ntype D int\nfunc Dup(x int) { _ = D(x) }\n",
+            )
+            .file(
+                "shadow/s.go",
+                "package shadow\nfunc int() {}\nfunc Shadow() { int() }\n",
+            )
+            .file(
+                "app/app.go",
+                r#"package app
+import "example.test/calls/pkg"
+import "outside.test/ext"
+type T int
+type Alias = T
+func helper() int { return 1 }
+func Convert(x int) {
+_ = int(helper())
+_ = uint64(x)
+_ = int64(x)
+_ = string(x)
+_ = T(x)
+_ = Alias(x)
+_ = pkg.T(x)
+_ = pkg.Alias(x)
+}
+func G[T ~int](x int) T { return T(x) }
+func Local(x int, fn func(int)) { int := fn; int(x) }
+func External(w int) { _ = ext.Widget(w) }
+func H[T any](fn func()) { { T := fn; T() } }
+"#,
+            )
+            .build();
+        let go = GoAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::go::persist_live_go_sources_for_test(&go);
+        for (path, name, targets, open) in [
+            ("app/app.go", "Convert", vec!["helper"], false),
+            ("app/app.go", "G", vec![], false),
+            ("app/app.go", "Local", vec![], true),
+            ("app/app.go", "External", vec![], true),
+            ("shadow/s.go", "Shadow", vec!["int"], false),
+            ("app/app.go", "H", vec![], true),
+            ("dup/b.go", "Dup", vec![], true),
+        ] {
+            let caller = go
+                .declarations(&fixture.file(path))
+                .into_iter()
+                .find(|unit| unit.identifier() == name)
+                .expect("caller declaration");
+            let result = GoNativeCallRelationProvider.outgoing(
+                &go,
+                &caller,
+                CallRelationLimits {
+                    receiver_budget: Default::default(),
+                    max_files: 1,
+                    max_source_bytes: 32_768,
+                    max_candidates: 16,
+                },
+                None,
+            );
+            assert!(!result.cancelled && !result.truncated, "{name}: {result:?}");
+            assert_eq!(
+                result
+                    .sites
+                    .iter()
+                    .map(|site| site.callee.identifier())
+                    .collect::<Vec<_>>(),
+                targets,
+                "{name}: {result:?}"
+            );
+            assert!(
+                result
+                    .sites
+                    .iter()
+                    .all(|site| site.proof == UsageProof::Proven),
+                "{name}: {result:?}"
+            );
+            assert_eq!(!result.diagnostics.is_empty(), open, "{name}: {result:?}");
+            if name == "Dup" {
+                // Two declarations of one type are an ambiguity, not a proof.
+                assert!(
+                    result.diagnostics.iter().any(|diagnostic| matches!(
+                        &diagnostic.facts.payload,
+                        CallRelationDiagnosticPayload::GoNoWorkspaceTarget { targets, .. }
+                            if targets.len() == 2
+                    )),
+                    "{name}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// Calls are decided after staging, so a lookup that exhausts the budget
+    /// at a later call must keep the sites of the calls decided before it.
+    #[test]
+    fn native_outgoing_keeps_decided_calls_after_a_budget_stop() {
+        let fixture = InlineTestProject::with_language(Language::Go)
+            .file("go.mod", "module example.test/calls\n\ngo 1.22\n")
+            .file(
+                "client.go",
+                r#"package client
+import "strings"
+import "os"
+func helper() {}
+func Caller(b *strings.Builder) {
+    helper()
+    b.WriteString(os.TempDir())
+}
+"#,
+            )
+            .build();
+        let go = GoAnalyzer::new(fixture.certified_project_dyn());
+        crate::analyzer::go::persist_live_go_sources_for_test(&go);
+        let _catalog = crate::analyzer::go::native_points::activate_receiver_models_for_test(&go);
+        let caller = go
+            .declarations(&fixture.file("client.go"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Caller")
+            .expect("caller declaration");
+        let result = outgoing(
+            &go,
+            &go,
+            &caller,
+            CallRelationLimits {
+                receiver_budget: Default::default(),
+                max_files: 1,
+                max_source_bytes: 32_768,
+                max_candidates: 16,
+            },
+            ReceiverAnalysisBudget {
+                max_resolution_rounds: 0,
+                ..Default::default()
+            },
+            &CancellationToken::new(),
+        );
+        assert!(result.truncated, "{result:?}");
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == CallRelationDiagnosticCode::BudgetExhausted),
+            "{result:?}"
+        );
+        assert!(
+            result
+                .sites
+                .iter()
+                .any(|site| site.callee.identifier() == "helper"),
+            "{result:?}"
+        );
     }
 }

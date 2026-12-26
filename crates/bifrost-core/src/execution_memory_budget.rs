@@ -1,9 +1,117 @@
 //! Process configuration and request/policy execution memory accounting.
 
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// Identity-bearing record of an artifact construction dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArtifactReceiptEntry {
+    pub key_fingerprint: [u8; 32],
+    pub construction_peak: u64,
+    pub live_offset_bytes: i64,
+}
+
+static NEXT_SELF_PEAK_ORIGIN_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelfPeakReceiptEntry {
+    pub origin_id: u64,
+    pub construction_peak: u64,
+    pub live_offset_bytes: i64,
+}
+
+#[derive(Debug)]
+pub struct ArtifactConstructionReceipt {
+    pub entries: Box<[ArtifactReceiptEntry]>,
+    pub self_entries: Box<[SelfPeakReceiptEntry]>,
+    pub unproven: bool,
+}
+
+impl ArtifactConstructionReceipt {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.self_entries.is_empty() && !self.unproven
+    }
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + 2 * std::mem::size_of::<usize>()
+            + self
+                .entries
+                .len()
+                .saturating_mul(std::mem::size_of::<ArtifactReceiptEntry>())
+            + self
+                .self_entries
+                .len()
+                .saturating_mul(std::mem::size_of::<SelfPeakReceiptEntry>())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArtifactConstructionReceiptBuilder {
+    entries: std::collections::BTreeMap<[u8; 32], ArtifactReceiptEntry>,
+    self_entries: std::collections::BTreeMap<u64, SelfPeakReceiptEntry>,
+    pub unproven: bool,
+}
+impl ArtifactConstructionReceiptBuilder {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.self_entries.is_empty() && !self.unproven
+    }
+    pub fn entry_count(&self) -> usize {
+        self.entries.len() + self.self_entries.len()
+    }
+    pub fn contains_artifact(&self, key: &[u8; 32]) -> bool {
+        self.entries.contains_key(key)
+    }
+    pub fn contains_self(&self, origin_id: u64) -> bool {
+        self.self_entries.contains_key(&origin_id)
+    }
+    pub fn merge_builder(&mut self, other: &Self) {
+        self.unproven |= other.unproven;
+        for &entry in other.self_entries.values() {
+            self.record_self(entry);
+        }
+        for &entry in other.entries.values() {
+            self.record(entry);
+        }
+    }
+    pub fn record(&mut self, entry: ArtifactReceiptEntry) {
+        self.entries.entry(entry.key_fingerprint).or_insert(entry);
+    }
+    pub fn record_self(&mut self, entry: SelfPeakReceiptEntry) {
+        self.self_entries.entry(entry.origin_id).or_insert(entry);
+    }
+    pub fn merge(&mut self, receipt: &ArtifactConstructionReceipt, offset: i64) {
+        if receipt.is_empty() {
+            return;
+        }
+        self.unproven |= receipt.unproven;
+        for &entry in &*receipt.self_entries {
+            self.record_self(SelfPeakReceiptEntry {
+                live_offset_bytes: (i128::from(offset) + i128::from(entry.live_offset_bytes))
+                    .clamp(i64::MIN as i128, i64::MAX as i128)
+                    as i64,
+                ..entry
+            });
+        }
+        for &entry in &*receipt.entries {
+            self.record(ArtifactReceiptEntry {
+                live_offset_bytes: (i128::from(offset) + i128::from(entry.live_offset_bytes))
+                    .clamp(i64::MIN as i128, i64::MAX as i128)
+                    as i64,
+                ..entry
+            });
+        }
+    }
+    pub fn finish(&self) -> Arc<ArtifactConstructionReceipt> {
+        Arc::new(ArtifactConstructionReceipt {
+            entries: self.entries.values().copied().collect(),
+            self_entries: self.self_entries.values().copied().collect(),
+            unproven: self.unproven,
+        })
+    }
+}
 
 pub const POLICY_LIMIT_ENV: &str = "BIFROST_POLICY_EXECUTION_MEMORY_LIMIT_BYTES";
 pub const REQUEST_LIMIT_ENV: &str = "BIFROST_REQUEST_EXECUTION_MEMORY_LIMIT_BYTES";
@@ -350,12 +458,14 @@ impl std::error::Error for MemoryBudgetExceeded {}
 pub struct ExecutionMemoryBudget {
     local_capacity_bytes: usize,
     shared_backed_live_bytes: AtomicUsize,
+    shared_artifact_transient_live_bytes: AtomicUsize,
     local_only_live_bytes: AtomicUsize,
     evictors: Mutex<Vec<Weak<dyn MemoryPressureEvictor>>>,
     reclaimable_evictors: Mutex<OwnerRegistry>,
     local_peak_bytes: AtomicUsize,
     tracks_scoped_peaks: AtomicBool,
-    scoped_peaks: Mutex<Vec<Arc<ScopedMemoryPeak>>>,
+    scoped_peaks: Mutex<Vec<ScopedPeakEntry>>,
+    next_scope_sequence: AtomicU64,
     reclaimable_sequence: AtomicU64,
     shared: Option<Arc<RequestMemoryBudget>>,
     shared_credit_bytes: AtomicUsize,
@@ -367,12 +477,14 @@ impl ExecutionMemoryBudget {
         let child = Arc::new(Self {
             local_capacity_bytes,
             shared_backed_live_bytes: AtomicUsize::new(0),
+            shared_artifact_transient_live_bytes: AtomicUsize::new(0),
             local_only_live_bytes: AtomicUsize::new(0),
             evictors: Mutex::new(Vec::new()),
             reclaimable_evictors: Mutex::new(OwnerRegistry::default()),
             local_peak_bytes: AtomicUsize::new(0),
             tracks_scoped_peaks: AtomicBool::new(false),
             scoped_peaks: Mutex::new(Vec::new()),
+            next_scope_sequence: AtomicU64::new(1),
             reclaimable_sequence: AtomicU64::new(0),
             shared,
             shared_credit_bytes: AtomicUsize::new(0),
@@ -782,7 +894,22 @@ impl ExecutionMemoryBudget {
     }
 
     pub fn try_reserve_raw(&self, bytes: usize) -> Result<(), MemoryBudgetExceeded> {
-        let reserve = || self.reserve_once(bytes, &self.shared_backed_live_bytes, self.shared());
+        self.try_reserve_raw_kind(bytes, false)
+    }
+
+    fn try_reserve_raw_kind(
+        &self,
+        bytes: usize,
+        transient: bool,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        let reserve = || {
+            self.reserve_once(
+                bytes,
+                &self.shared_backed_live_bytes,
+                self.shared(),
+                transient,
+            )
+        };
         if reserve().is_ok() {
             return Ok(());
         }
@@ -822,10 +949,11 @@ impl ExecutionMemoryBudget {
         self: &Arc<Self>,
         bytes: usize,
     ) -> Result<MemoryReservation, MemoryBudgetExceeded> {
-        self.reserve_once(bytes, &self.shared_backed_live_bytes, self.shared())?;
+        self.reserve_once(bytes, &self.shared_backed_live_bytes, self.shared(), false)?;
         Ok(MemoryReservation {
             budget: Some(self.clone()),
             bytes,
+            shared_artifact_transient: false,
         })
     }
 
@@ -885,16 +1013,11 @@ impl ExecutionMemoryBudget {
         }
         // A scope starting during credit admission sees neither the lease's
         // live bytes nor its sequence; publish both under this lock.
-        let peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
+        let mut peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
         self.shared_backed_live_bytes
             .store(lane_next, Ordering::SeqCst);
         self.local_peak_bytes.fetch_max(next, Ordering::Relaxed);
-        for peak in &*peaks {
-            peak.additional_bytes.fetch_max(
-                next.saturating_sub(peak.baseline.load(Ordering::Relaxed)),
-                Ordering::Relaxed,
-            );
-        }
+        record_physical_sample(&mut peaks, self.unit_owned_live_bytes());
         self.reclaimable_sequence.store(sequence, Ordering::Relaxed);
         Ok(ReclaimableMemoryReservation {
             budget: self.clone(),
@@ -908,11 +1031,11 @@ impl ExecutionMemoryBudget {
         bytes: usize,
     ) -> Result<LocalOnlyMemoryReservation, MemoryBudgetExceeded> {
         if self
-            .reserve_once(bytes, &self.local_only_live_bytes, None)
+            .reserve_once(bytes, &self.local_only_live_bytes, None, false)
             .is_err()
         {
             self.evict_optional();
-            self.reserve_once(bytes, &self.local_only_live_bytes, None)?;
+            self.reserve_once(bytes, &self.local_only_live_bytes, None, false)?;
         }
         Ok(LocalOnlyMemoryReservation {
             budget: self.clone(),
@@ -925,6 +1048,7 @@ impl ExecutionMemoryBudget {
         bytes: usize,
         live: &AtomicUsize,
         shared: Option<&Arc<RequestMemoryBudget>>,
+        transient: bool,
     ) -> Result<(), MemoryBudgetExceeded> {
         if bytes == 0 {
             return Ok(());
@@ -964,15 +1088,14 @@ impl ExecutionMemoryBudget {
             }
         }
         live.store(lane_next, Ordering::SeqCst);
+        if transient {
+            self.shared_artifact_transient_live_bytes
+                .fetch_add(bytes, Ordering::SeqCst);
+        }
         self.local_peak_bytes.fetch_max(next, Ordering::Relaxed);
-        if self.tracks_scoped_peaks.load(Ordering::SeqCst) {
-            let peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
-            for peak in &*peaks {
-                peak.additional_bytes.fetch_max(
-                    next.saturating_sub(peak.baseline.load(Ordering::Relaxed)),
-                    Ordering::Relaxed,
-                );
-            }
+        if !transient && self.tracks_scoped_peaks.load(Ordering::SeqCst) {
+            let mut peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
+            record_physical_sample(&mut peaks, self.unit_owned_live_bytes());
         }
         Ok(())
     }
@@ -1045,6 +1168,10 @@ impl ExecutionMemoryBudget {
         }
     }
     pub fn release_raw(&self, bytes: usize) {
+        self.release_raw_kind(bytes, false);
+    }
+
+    fn release_raw_kind(&self, bytes: usize, transient: bool) {
         if bytes == 0 {
             return;
         }
@@ -1052,6 +1179,12 @@ impl ExecutionMemoryBudget {
             .shared_lock
             .lock()
             .expect("execution memory budget lock poisoned");
+        if transient {
+            let previous = self
+                .shared_artifact_transient_live_bytes
+                .fetch_sub(bytes, Ordering::SeqCst);
+            assert!(previous >= bytes);
+        }
         let live = self
             .shared_backed_live_bytes
             .fetch_sub(bytes, Ordering::AcqRel)
@@ -1088,20 +1221,145 @@ impl ExecutionMemoryBudget {
     /// Measure additional live bytes above this scope's starting charge,
     /// independently of the policy's lifetime high-water mark.
     pub fn begin_scope_peak(self: &Arc<Self>) -> ExecutionMemoryPeak {
+        let _guard = self
+            .shared_lock
+            .lock()
+            .expect("execution memory budget lock poisoned");
         let mut peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
         // Publish interest before sampling live bytes. A reservation racing
         // this boundary is either reflected in the baseline or sees interest
         // and takes this lock after the scope is registered.
         self.tracks_scoped_peaks.store(true, Ordering::SeqCst);
         let peak = Arc::new(ScopedMemoryPeak {
-            baseline: AtomicUsize::new(self.local_live_bytes()),
+            baseline: AtomicUsize::new(self.unit_owned_live_bytes()),
             reclaimable_sequence: self.reclaimable_sequence.load(Ordering::Relaxed),
             additional_bytes: AtomicUsize::new(0),
+            replay_unproven: AtomicBool::new(false),
+            direct_physical_peak: AtomicUsize::new(0),
         });
-        peaks.push(peak.clone());
+        peaks.push(ScopedPeakEntry {
+            peak: peak.clone(),
+            observed_artifacts: HashSet::new(),
+            scope_sequence: self.next_scope_sequence.fetch_add(1, Ordering::Relaxed),
+            observed_self_origins: HashSet::new(),
+            captured_entries: Vec::new(),
+            captured_self_entries: Vec::new(),
+            own_physical_touched: false,
+            unaligned_child_physical: false,
+            finalized_child_count: 0,
+            minted_origin: None,
+            work_after_mint: false,
+        });
         ExecutionMemoryPeak {
             budget: self.clone(),
             peak,
+        }
+    }
+
+    pub fn unit_owned_live_bytes(&self) -> usize {
+        self.local_live_bytes().saturating_sub(
+            self.shared_artifact_transient_live_bytes
+                .load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn record_scoped_artifact_peak(&self, key_fingerprint: [u8; 32], logical_bytes: u64) {
+        if logical_bytes == 0 || !self.tracks_scoped_peaks.load(Ordering::SeqCst) {
+            return;
+        }
+        let _guard = self
+            .shared_lock
+            .lock()
+            .expect("execution memory budget lock poisoned");
+        let mut peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
+        let live = self.unit_owned_live_bytes();
+        for scope in &mut *peaks {
+            if !scope.observed_artifacts.insert(key_fingerprint) {
+                continue;
+            }
+            let offset = (live as i128) - (scope.baseline.load(Ordering::Relaxed) as i128);
+            scope.additional_bytes.fetch_max(
+                live.saturating_add(usize::try_from(logical_bytes).unwrap_or(usize::MAX))
+                    .saturating_sub(scope.baseline.load(Ordering::Relaxed)),
+                Ordering::Relaxed,
+            );
+            scope.captured_entries.push(ArtifactReceiptEntry {
+                key_fingerprint,
+                construction_peak: logical_bytes,
+                live_offset_bytes: offset.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+            });
+        }
+    }
+
+    pub fn record_scoped_construction_receipt(&self, receipt: &ArtifactConstructionReceipt) {
+        if !self.tracks_scoped_peaks.load(Ordering::SeqCst) || receipt.is_empty() {
+            return;
+        }
+        let _guard = self
+            .shared_lock
+            .lock()
+            .expect("execution memory budget lock poisoned");
+        let mut peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
+        let live = self.unit_owned_live_bytes();
+        for scope in &mut *peaks {
+            if receipt.unproven {
+                scope.replay_unproven.store(true, Ordering::Release);
+            }
+            let offset = live as i128 - scope.baseline.load(Ordering::Relaxed) as i128;
+            for &entry in &*receipt.self_entries {
+                if !scope.observed_self_origins.insert(entry.origin_id) {
+                    continue;
+                }
+                let local_offset = offset.saturating_add(i128::from(entry.live_offset_bytes));
+                let projected = usize::try_from(
+                    local_offset
+                        .saturating_add(i128::from(entry.construction_peak))
+                        .max(0),
+                )
+                .unwrap_or(usize::MAX);
+                scope
+                    .additional_bytes
+                    .fetch_max(projected, Ordering::Relaxed);
+                scope.captured_self_entries.push(SelfPeakReceiptEntry {
+                    live_offset_bytes: local_offset.clamp(i64::MIN as i128, i64::MAX as i128)
+                        as i64,
+                    ..entry
+                });
+            }
+            for &entry in &*receipt.entries {
+                if !scope.observed_artifacts.insert(entry.key_fingerprint) {
+                    continue;
+                }
+                let local_offset = offset.saturating_add(i128::from(entry.live_offset_bytes));
+                let projected = usize::try_from(
+                    local_offset
+                        .saturating_add(i128::from(entry.construction_peak))
+                        .max(0),
+                )
+                .unwrap_or(usize::MAX);
+                scope
+                    .additional_bytes
+                    .fetch_max(projected, Ordering::Relaxed);
+                scope.captured_entries.push(ArtifactReceiptEntry {
+                    live_offset_bytes: local_offset.clamp(i64::MIN as i128, i64::MAX as i128)
+                        as i64,
+                    ..entry
+                });
+            }
+        }
+    }
+
+    pub fn mark_scoped_replay_peak_unproven(&self) {
+        if !self.tracks_scoped_peaks.load(Ordering::SeqCst) {
+            return;
+        }
+        let _guard = self
+            .shared_lock
+            .lock()
+            .expect("execution memory budget lock poisoned");
+        let peaks = self.scoped_peaks.lock().expect("memory peak lock poisoned");
+        for peak in &*peaks {
+            peak.replay_unproven.store(true, Ordering::Release);
         }
     }
 
@@ -1130,10 +1388,33 @@ impl Drop for ExecutionMemoryBudget {
 }
 
 #[derive(Debug)]
+struct ScopedPeakEntry {
+    peak: Arc<ScopedMemoryPeak>,
+    observed_artifacts: HashSet<[u8; 32]>,
+    scope_sequence: u64,
+    observed_self_origins: HashSet<u64>,
+    captured_entries: Vec<ArtifactReceiptEntry>,
+    captured_self_entries: Vec<SelfPeakReceiptEntry>,
+    own_physical_touched: bool,
+    unaligned_child_physical: bool,
+    finalized_child_count: usize,
+    minted_origin: Option<(u64, u64)>,
+    work_after_mint: bool,
+}
+impl std::ops::Deref for ScopedPeakEntry {
+    type Target = ScopedMemoryPeak;
+    fn deref(&self) -> &Self::Target {
+        &self.peak
+    }
+}
+
+#[derive(Debug)]
 struct ScopedMemoryPeak {
     baseline: AtomicUsize,
     reclaimable_sequence: u64,
     additional_bytes: AtomicUsize,
+    replay_unproven: AtomicBool,
+    direct_physical_peak: AtomicUsize,
 }
 
 /// An optional owner may decline eviction while it is internally busy.
@@ -1576,20 +1857,216 @@ pub struct ExecutionMemoryPeak {
     peak: Arc<ScopedMemoryPeak>,
 }
 
+fn record_physical_sample(peaks: &mut [ScopedPeakEntry], unit_owned_live: usize) {
+    let Some((youngest, outers)) = peaks.split_last_mut() else {
+        return;
+    };
+    youngest.own_physical_touched = true;
+    let youngest_baseline = youngest.peak.baseline.load(Ordering::Relaxed);
+    let additional = unit_owned_live.saturating_sub(youngest_baseline);
+    youngest
+        .peak
+        .additional_bytes
+        .fetch_max(additional, Ordering::Relaxed);
+    youngest
+        .peak
+        .direct_physical_peak
+        .fetch_max(additional, Ordering::Relaxed);
+    for outer in outers {
+        let baseline = outer.peak.baseline.load(Ordering::Relaxed);
+        let additional = unit_owned_live.saturating_sub(baseline);
+        outer
+            .peak
+            .additional_bytes
+            .fetch_max(additional, Ordering::Relaxed);
+        outer
+            .peak
+            .direct_physical_peak
+            .fetch_max(additional, Ordering::Relaxed);
+        if baseline != youngest_baseline {
+            outer.unaligned_child_physical = true;
+        }
+    }
+    note_physical_work_after_mint(peaks);
+}
+
+fn has_minted_growth(entry: &ScopedPeakEntry) -> bool {
+    entry.minted_origin.is_some_and(|(_, peak)| {
+        entry.peak.direct_physical_peak.load(Ordering::Relaxed) as u64 > peak
+    })
+}
+
+fn note_physical_work_after_mint(peaks: &mut [ScopedPeakEntry]) {
+    for entry in peaks
+        .iter_mut()
+        .filter(|entry| entry.minted_origin.is_some())
+    {
+        entry.work_after_mint = true;
+    }
+    if let Some(last) = peaks
+        .iter()
+        .filter(|entry| entry.work_after_mint)
+        .map(|entry| entry.scope_sequence)
+        .max()
+    {
+        for entry in peaks.iter_mut().filter(|entry| entry.scope_sequence < last) {
+            entry.own_physical_touched = true;
+        }
+    }
+}
+
+fn has_inseparable_child_overlap(entry: &ScopedPeakEntry) -> bool {
+    entry.finalized_child_count > 0
+        && entry.own_physical_touched
+        && entry.peak.direct_physical_peak.load(Ordering::Relaxed) > 0
+}
+
+fn has_unsettled_younger_physical(peaks: &[ScopedPeakEntry], seq: u64) -> bool {
+    peaks.iter().any(|younger| {
+        younger.scope_sequence > seq
+            && (younger.work_after_mint
+                || has_minted_growth(younger)
+                || has_inseparable_child_overlap(younger)
+                || younger.unaligned_child_physical
+                || (younger.minted_origin.is_none()
+                    && (younger.own_physical_touched
+                        || (younger.finalized_child_count == 0
+                            && younger.peak.direct_physical_peak.load(Ordering::Relaxed) > 0))))
+    })
+}
+
+fn is_entry_receipt_unproven(peaks: &[ScopedPeakEntry], entry: &ScopedPeakEntry) -> bool {
+    entry.peak.replay_unproven.load(Ordering::Acquire)
+        || has_inseparable_child_overlap(entry)
+        || entry.unaligned_child_physical
+        || has_minted_growth(entry)
+        || entry.work_after_mint
+        || has_unsettled_younger_physical(peaks, entry.scope_sequence)
+}
+
 impl ExecutionMemoryPeak {
     pub fn additional_bytes(&self) -> usize {
         self.peak.additional_bytes.load(Ordering::Relaxed)
     }
-}
-
-impl Drop for ExecutionMemoryPeak {
-    fn drop(&mut self) {
+    pub fn replay_unproven(&self) -> bool {
+        self.peak.replay_unproven.load(Ordering::Acquire)
+    }
+    pub fn is_receipt_unproven(&self) -> bool {
+        let peaks = self
+            .budget
+            .scoped_peaks
+            .lock()
+            .expect("memory peak lock poisoned");
+        let entry = peaks
+            .iter()
+            .find(|entry| Arc::ptr_eq(&entry.peak, &self.peak))
+            .expect("scope is active");
+        is_entry_receipt_unproven(&peaks, entry)
+    }
+    pub fn finalize_construction_receipt(&self) -> Arc<ArtifactConstructionReceipt> {
+        let _guard = self
+            .budget
+            .shared_lock
+            .lock()
+            .expect("execution memory budget lock poisoned");
         let mut peaks = self
             .budget
             .scoped_peaks
             .lock()
             .expect("memory peak lock poisoned");
-        peaks.retain(|peak| !Arc::ptr_eq(peak, &self.peak));
+        let index = peaks
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.peak, &self.peak))
+            .expect("scope is active");
+        let mut unproven = is_entry_receipt_unproven(&peaks, &peaks[index]);
+        let entry = &mut peaks[index];
+        let direct = entry.peak.direct_physical_peak.load(Ordering::Relaxed) as u64;
+        let seq = entry.scope_sequence;
+        let mut self_entries = entry.captured_self_entries.clone();
+        let entries = entry.captured_entries.clone();
+        let mut notify = None;
+        let mut poison_outer = false;
+        if let Some((origin_id, minted_peak)) = entry.minted_origin {
+            if direct > minted_peak || entry.work_after_mint {
+                unproven = true;
+                poison_outer = true;
+            }
+            self_entries.push(SelfPeakReceiptEntry {
+                origin_id,
+                construction_peak: minted_peak,
+                live_offset_bytes: 0,
+            });
+        } else if !unproven
+            && entry.own_physical_touched
+            && entry.finalized_child_count == 0
+            && direct > 0
+        {
+            let origin_id = NEXT_SELF_PEAK_ORIGIN_ID
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
+                .expect("self peak identity exhausted");
+            entry.minted_origin = Some((origin_id, direct));
+            entry.observed_self_origins.insert(origin_id);
+            self_entries.push(SelfPeakReceiptEntry {
+                origin_id,
+                construction_peak: direct,
+                live_offset_bytes: 0,
+            });
+            notify = Some((origin_id, direct));
+        }
+        for outer in peaks.iter_mut().filter(|outer| outer.scope_sequence < seq) {
+            if poison_outer {
+                outer.own_physical_touched = true;
+            }
+            if let Some((origin_id, construction_peak)) = notify {
+                outer.observed_self_origins.insert(origin_id);
+                outer.captured_self_entries.push(SelfPeakReceiptEntry {
+                    origin_id,
+                    construction_peak,
+                    live_offset_bytes: 0,
+                });
+                outer.finalized_child_count += 1;
+            }
+        }
+        Arc::new(ArtifactConstructionReceipt {
+            entries: entries.into_boxed_slice(),
+            self_entries: self_entries.into_boxed_slice(),
+            unproven,
+        })
+    }
+}
+impl Drop for ExecutionMemoryPeak {
+    fn drop(&mut self) {
+        let _guard = self
+            .budget
+            .shared_lock
+            .lock()
+            .expect("execution memory budget lock poisoned");
+        let mut peaks = self
+            .budget
+            .scoped_peaks
+            .lock()
+            .expect("memory peak lock poisoned");
+        let index = peaks
+            .iter()
+            .position(|entry| Arc::ptr_eq(&entry.peak, &self.peak))
+            .expect("scope is active");
+        let entry = peaks.remove(index);
+        if entry.work_after_mint
+            || entry.unaligned_child_physical
+            || has_minted_growth(&entry)
+            || has_inseparable_child_overlap(&entry)
+            || entry.minted_origin.is_none()
+                && (entry.own_physical_touched
+                    || (entry.finalized_child_count == 0
+                        && entry.peak.direct_physical_peak.load(Ordering::Relaxed) > 0))
+        {
+            for outer in peaks
+                .iter_mut()
+                .filter(|outer| outer.scope_sequence < entry.scope_sequence)
+            {
+                outer.own_physical_touched = true;
+            }
+        }
         self.budget
             .tracks_scoped_peaks
             .store(!peaks.is_empty(), Ordering::SeqCst);
@@ -1619,6 +2096,7 @@ impl Drop for LocalOnlyMemoryReservation {
 pub struct MemoryReservation {
     budget: Option<Arc<ExecutionMemoryBudget>>,
     bytes: usize,
+    shared_artifact_transient: bool,
 }
 
 impl MemoryReservation {
@@ -1629,6 +2107,14 @@ impl MemoryReservation {
         Self {
             budget: Some(budget),
             bytes: 0,
+            shared_artifact_transient: false,
+        }
+    }
+    pub fn new_shared_artifact_transient(budget: Arc<ExecutionMemoryBudget>) -> Self {
+        Self {
+            budget: Some(budget),
+            bytes: 0,
+            shared_artifact_transient: true,
         }
     }
     pub fn reserve(&mut self, delta: usize) -> Result<(), MemoryBudgetExceeded> {
@@ -1636,7 +2122,7 @@ impl MemoryReservation {
             return Ok(());
         }
         if let Some(budget) = &self.budget {
-            budget.try_reserve_raw(delta)?;
+            budget.try_reserve_raw_kind(delta, self.shared_artifact_transient)?;
             self.bytes += delta;
         }
         Ok(())
@@ -1646,7 +2132,7 @@ impl MemoryReservation {
         if actual > 0 {
             self.bytes -= actual;
             if let Some(budget) = &self.budget {
-                budget.release_raw(actual);
+                budget.release_raw_kind(actual, self.shared_artifact_transient);
             }
         }
     }
@@ -1689,7 +2175,8 @@ impl MemoryReservation {
         if bytes == 0 {
             return;
         }
-        if other.bytes == 0 {
+        if other.bytes == 0 && other.budget.is_none() {
+            other.shared_artifact_transient = self.shared_artifact_transient;
             other.budget = self.budget.clone();
         } else {
             assert!(
@@ -1700,6 +2187,31 @@ impl MemoryReservation {
                 },
                 "cannot combine reservations from different budgets"
             );
+        }
+        if self.shared_artifact_transient != other.shared_artifact_transient
+            && let Some(budget) = &self.budget
+        {
+            let _guard = budget
+                .shared_lock
+                .lock()
+                .expect("execution memory budget lock poisoned");
+            if other.shared_artifact_transient {
+                budget
+                    .shared_artifact_transient_live_bytes
+                    .fetch_add(bytes, Ordering::SeqCst);
+            } else {
+                let previous = budget
+                    .shared_artifact_transient_live_bytes
+                    .fetch_sub(bytes, Ordering::SeqCst);
+                assert!(previous >= bytes);
+                if budget.tracks_scoped_peaks.load(Ordering::SeqCst) {
+                    let mut peaks = budget
+                        .scoped_peaks
+                        .lock()
+                        .expect("memory peak lock poisoned");
+                    record_physical_sample(&mut peaks, budget.unit_owned_live_bytes());
+                }
+            }
         }
         other.bytes += bytes;
         self.bytes -= bytes;
@@ -1716,6 +2228,457 @@ mod tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
     use std::ffi::OsStr;
+
+    #[test]
+    #[hardwon("#21670: artifact hydration leadership changed replay admission peaks")]
+    fn execution_memory_transient_peak_and_lease_transfer() {
+        let budget = ExecutionMemoryBudget::new(100, None);
+        let baseline = budget.try_reserve_reclaimable_optional(20).unwrap();
+        let outer = budget.begin_scope_peak();
+        let mut artifact = MemoryReservation::new_shared_artifact_transient(budget.clone());
+        artifact.reserve(60).unwrap();
+        assert_eq!(outer.additional_bytes(), 0);
+        assert_eq!(budget.local_peak_bytes(), 80);
+        assert!(artifact.reserve(21).is_err());
+        let inner = budget.begin_scope_peak();
+        budget.record_scoped_artifact_peak([1; 32], 60);
+        assert_eq!(outer.additional_bytes(), 60);
+        assert_eq!(inner.additional_bytes(), 60);
+        drop(baseline);
+        budget.record_scoped_artifact_peak([1; 32], 60);
+        assert_eq!(outer.additional_bytes(), 60);
+        assert_eq!(inner.additional_bytes(), 60);
+        let mut pool = MemoryReservation::empty();
+        artifact.take_into(&mut pool);
+        let mut unit = MemoryReservation::new(budget.clone());
+        let transfer_peak = budget.begin_scope_peak();
+        pool.transfer_to(30, &mut unit);
+        assert_eq!(transfer_peak.additional_bytes(), 30);
+        assert_eq!(budget.unit_owned_live_bytes(), 30);
+        unit.take_into(&mut pool);
+        assert_eq!(budget.unit_owned_live_bytes(), 0);
+        assert_eq!(budget.local_live_bytes(), 60);
+        drop(pool);
+        assert_eq!(budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[hardwon(
+        "#21670: partially overlapping memo dependencies must replay only unpaid artifact peaks"
+    )]
+    fn receipt_replay_deduplicates_partial_overlap() {
+        let cold = ExecutionMemoryBudget::new(1000, None);
+        let cold_scope = cold.begin_scope_peak();
+        cold.record_scoped_artifact_peak([1; 32], 100);
+        let _cold_live = cold.try_reserve(20).unwrap();
+        cold.record_scoped_artifact_peak([2; 32], 90);
+        assert_eq!(cold_scope.additional_bytes(), 110);
+        let budget = ExecutionMemoryBudget::new(1000, None);
+        let scope = budget.begin_scope_peak();
+        budget.record_scoped_artifact_peak([1; 32], 100);
+        let mut builder = ArtifactConstructionReceiptBuilder::default();
+        builder.record(ArtifactReceiptEntry {
+            key_fingerprint: [1; 32],
+            construction_peak: 100,
+            live_offset_bytes: 0,
+        });
+        builder.record(ArtifactReceiptEntry {
+            key_fingerprint: [2; 32],
+            construction_peak: 90,
+            live_offset_bytes: 0,
+        });
+        builder.record_self(SelfPeakReceiptEntry {
+            origin_id: 999,
+            construction_peak: 30,
+            live_offset_bytes: 0,
+        });
+        builder.unproven = true;
+        let receipt = builder.finish();
+        let live = budget.try_reserve(20).unwrap();
+        budget.record_scoped_construction_receipt(&receipt);
+        assert_eq!(scope.additional_bytes(), cold_scope.additional_bytes());
+        assert!(scope.replay_unproven());
+        let nested = scope.finalize_construction_receipt();
+        assert!(nested.unproven);
+        assert_eq!(nested.entries.len(), 2);
+        assert_eq!(nested.self_entries[0].live_offset_bytes, 20);
+        budget.record_scoped_construction_receipt(&receipt);
+        assert_eq!(scope.additional_bytes(), 110);
+        drop(live);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: repeated receipt self work was charged again after retaining memory"
+    )]
+    fn repeated_receipt_self_peak_is_not_reprojected() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        let mut builder = ArtifactConstructionReceiptBuilder::default();
+        builder.record_self(SelfPeakReceiptEntry {
+            origin_id: 999,
+            construction_peak: 100,
+            live_offset_bytes: 0,
+        });
+        let receipt = builder.finish();
+        memory.record_scoped_construction_receipt(&receipt);
+        let _held = memory.try_reserve(40).unwrap();
+        let nested = memory.begin_scope_peak();
+        memory.record_scoped_construction_receipt(&receipt);
+        assert_eq!(outer.additional_bytes(), 100);
+        assert_eq!(nested.additional_bytes(), 100);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: released baseline bytes must remain signed in construction receipts"
+    )]
+    fn receipt_preserves_negative_live_offset() {
+        for (cost, expected) in [(100, 60), (30, 0)] {
+            let cold = ExecutionMemoryBudget::unlimited();
+            let baseline = cold.try_reserve(40).unwrap();
+            let scope = cold.begin_scope_peak();
+            drop(baseline);
+            cold.record_scoped_artifact_peak([1; 32], cost);
+            assert_eq!(scope.additional_bytes(), expected);
+            let receipt = scope.finalize_construction_receipt();
+            assert_eq!(receipt.entries[0].live_offset_bytes, -40);
+            let warm = ExecutionMemoryBudget::unlimited();
+            let warm_scope = warm.begin_scope_peak();
+            warm.record_scoped_construction_receipt(&receipt);
+            assert_eq!(warm_scope.additional_bytes(), expected);
+            if cost == 100 {
+                let outer = ExecutionMemoryBudget::unlimited();
+                let _base = outer.try_reserve(20).unwrap();
+                let outer_scope = outer.begin_scope_peak();
+                let _extra = outer.try_reserve(30).unwrap();
+                outer.record_scoped_construction_receipt(&receipt);
+                assert_eq!(outer_scope.additional_bytes(), 90);
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: growth after child finalization must poison enclosing captures")]
+    fn minted_child_growth_is_immediately_unproven() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        let child = memory.begin_scope_peak();
+        drop(memory.try_reserve(100).unwrap());
+        let first = child.finalize_construction_receipt();
+        assert!(!first.unproven);
+        assert!(!outer.is_receipt_unproven());
+        drop(memory.try_reserve(200).unwrap());
+        assert!(child.is_receipt_unproven());
+        assert!(outer.is_receipt_unproven());
+        drop(child);
+        assert!(outer.finalize_construction_receipt().unproven);
+    }
+
+    #[test]
+    #[hardwon("#21670: a cold physical peak and its local replay must be charged once")]
+    fn cold_self_peak_then_local_reuse_has_exact_grant() {
+        for capacity in [99, 100] {
+            let memory = ExecutionMemoryBudget::new(capacity, None);
+            let outer = memory.begin_scope_peak();
+            let child = memory.begin_scope_peak();
+            let scratch = memory.try_reserve(100);
+            if capacity == 99 {
+                assert!(scratch.is_err());
+                continue;
+            }
+            drop(scratch.unwrap());
+            let held = memory.try_reserve(40).unwrap();
+            let receipt = child.finalize_construction_receipt();
+            drop(child);
+            memory.record_scoped_construction_receipt(&receipt);
+            assert_eq!(outer.additional_bytes(), 100);
+            drop(held);
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: later work after mint needs its own proof even below the earlier peak")]
+    fn post_mint_work_below_old_peak_is_unproven() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        let child = memory.begin_scope_peak();
+        drop(memory.try_reserve(100).unwrap());
+        let receipt = child.finalize_construction_receipt();
+        assert!(!receipt.unproven);
+        drop(memory.try_reserve(80).unwrap());
+        assert!(child.is_receipt_unproven());
+        assert!(outer.is_receipt_unproven());
+        drop(child);
+        assert!(outer.finalize_construction_receipt().unproven);
+    }
+
+    #[test]
+    #[hardwon("#21670: mixed parent and finalized child work cannot be decomposed")]
+    fn overlap_is_refused_before_finalization() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        drop(memory.try_reserve(20).unwrap());
+        let child = memory.begin_scope_peak();
+        drop(memory.try_reserve(100).unwrap());
+        let first = child.finalize_construction_receipt();
+        let second = child.finalize_construction_receipt();
+        assert_eq!(first.self_entries, second.self_entries);
+        assert!(outer.is_receipt_unproven());
+        assert!(!outer.replay_unproven());
+        assert!(outer.finalize_construction_receipt().unproven);
+    }
+
+    #[test]
+    #[hardwon("#21670: forwarded origins must not be charged a second time")]
+    fn wrappers_preserve_origins_and_distinct_captures() {
+        let cold = ExecutionMemoryBudget::unlimited();
+        let first_scope = cold.begin_scope_peak();
+        drop(cold.try_reserve(100).unwrap());
+        let first = first_scope.finalize_construction_receipt();
+        drop(first_scope);
+        let second_scope = cold.begin_scope_peak();
+        drop(cold.try_reserve(100).unwrap());
+        let second = second_scope.finalize_construction_receipt();
+        assert_ne!(
+            first.self_entries[0].origin_id,
+            second.self_entries[0].origin_id
+        );
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        memory.record_scoped_construction_receipt(&first);
+        let wrapper_scope = memory.begin_scope_peak();
+        memory.record_scoped_construction_receipt(&first);
+        let wrapper = wrapper_scope.finalize_construction_receipt();
+        drop(wrapper_scope);
+        let _held = memory.try_reserve(40).unwrap();
+        memory.record_scoped_construction_receipt(&wrapper);
+        assert_eq!(outer.additional_bytes(), 100);
+        memory.record_scoped_construction_receipt(&second);
+        assert_eq!(outer.additional_bytes(), 140);
+    }
+
+    #[test]
+    #[hardwon("#21670: empty and unproven receipts must remain distinguishable")]
+    fn empty_and_unproven_receipts() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let scope = memory.begin_scope_peak();
+        let empty = ArtifactConstructionReceiptBuilder::default().finish();
+        for _ in 0..100 {
+            memory.record_scoped_construction_receipt(&empty);
+        }
+        let receipt = scope.finalize_construction_receipt();
+        assert!(receipt.is_empty());
+        {
+            let peaks = memory.scoped_peaks.lock().unwrap();
+            assert!(peaks[0].observed_artifacts.is_empty());
+            assert!(peaks[0].observed_self_origins.is_empty());
+        }
+        let b = ArtifactConstructionReceiptBuilder {
+            unproven: true,
+            ..Default::default()
+        };
+        memory.record_scoped_construction_receipt(&b.finish());
+        assert!(scope.finalize_construction_receipt().unproven);
+    }
+
+    #[test]
+    #[hardwon("#21670: reclaimable baseline changes cannot reconstruct child physical offsets")]
+    fn unaligned_reclaimable_children_are_unproven() {
+        for extra in [0, 20] {
+            let memory = ExecutionMemoryBudget::unlimited();
+            let outer = memory.begin_scope_peak();
+            let first = memory.begin_scope_peak();
+            let lease = memory.try_reserve_reclaimable_optional(100).unwrap();
+            assert!(!first.finalize_construction_receipt().unproven);
+            drop(first);
+            let second = memory.begin_scope_peak();
+            let _fifty = memory.try_reserve(50).unwrap();
+            drop(lease);
+            let _extra = memory.try_reserve(extra).unwrap();
+            let receipt = second.finalize_construction_receipt();
+            assert!(!receipt.unproven);
+            assert_eq!(receipt.self_entries.len(), 1);
+            assert_eq!(
+                (
+                    receipt.self_entries[0].construction_peak,
+                    receipt.self_entries[0].live_offset_bytes
+                ),
+                (50 + extra as u64, 0)
+            );
+            assert_eq!(outer.additional_bytes(), 150);
+            assert!(outer.is_receipt_unproven());
+            assert!(outer.finalize_construction_receipt().unproven);
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: an earlier larger child peak must not mask an unaligned later child")]
+    fn unaligned_child_is_not_hidden_by_larger_earlier_peak() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        let first = memory.begin_scope_peak();
+        drop(memory.try_reserve(200).unwrap());
+        let lease = memory.try_reserve_reclaimable_optional(100).unwrap();
+        assert!(!first.finalize_construction_receipt().unproven);
+        drop(first);
+        let second = memory.begin_scope_peak();
+        let _held = memory.try_reserve(50).unwrap();
+        assert!(!second.finalize_construction_receipt().unproven);
+        drop(second);
+        assert_eq!(outer.additional_bytes(), 200);
+        assert!(outer.is_receipt_unproven());
+        assert!(outer.finalize_construction_receipt().unproven);
+        drop(lease);
+    }
+
+    #[test]
+    #[hardwon(
+        "#21670: releasing an ordinary baseline before a child makes its physical peak unaligned"
+    )]
+    fn released_ordinary_baseline_is_unaligned() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let baseline = memory.try_reserve(40).unwrap();
+        let outer = memory.begin_scope_peak();
+        drop(baseline);
+        let child = memory.begin_scope_peak();
+        let _held = memory.try_reserve(50).unwrap();
+        assert!(!child.finalize_construction_receipt().unproven);
+        assert!(outer.is_receipt_unproven());
+        assert!(outer.finalize_construction_receipt().unproven);
+    }
+
+    #[test]
+    #[hardwon(
+        "#21670: exporting an outer scope before a younger physical capture must fail closed"
+    )]
+    fn unfinished_physical_child_blocks_outer_export() {
+        for prior in [false, true] {
+            let memory = ExecutionMemoryBudget::unlimited();
+            let outer = memory.begin_scope_peak();
+            if prior {
+                let child = memory.begin_scope_peak();
+                drop(memory.try_reserve(10).unwrap());
+                assert!(!child.finalize_construction_receipt().unproven);
+            }
+            let child = memory.begin_scope_peak();
+            let _held = memory.try_reserve(200).unwrap();
+            assert!(outer.is_receipt_unproven());
+            let provisional = outer.finalize_construction_receipt();
+            assert!(provisional.unproven);
+            assert_eq!(provisional.self_entries.len(), usize::from(prior));
+            let child_receipt = child.finalize_construction_receipt();
+            assert!(!child_receipt.unproven);
+            if !prior {
+                assert_ne!(
+                    outer.finalize_construction_receipt().self_entries[0].origin_id,
+                    0
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: empty nested observers must not block proven physical child receipts")]
+    fn empty_nested_observer_does_not_block_wrapper() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        let _observer = memory.begin_scope_peak();
+        let child = memory.begin_scope_peak();
+        drop(memory.try_reserve(10).unwrap());
+        let child_receipt = child.finalize_construction_receipt();
+        assert!(!child_receipt.unproven);
+        assert!(!outer.is_receipt_unproven());
+        let receipt = outer.finalize_construction_receipt();
+        assert!(!receipt.unproven);
+        assert_eq!(receipt.self_entries.len(), 1);
+        assert_eq!(
+            (
+                receipt.self_entries[0].construction_peak,
+                receipt.self_entries[0].live_offset_bytes
+            ),
+            (10, 0)
+        );
+    }
+
+    #[test]
+    #[hardwon("#21670: aligned nested physical captures must preserve exact reusable peaks")]
+    fn aligned_physical_children_remain_proven() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let lease = memory.try_reserve_reclaimable_optional(100).unwrap();
+        let outer = memory.begin_scope_peak();
+        let child = memory.begin_scope_peak();
+        let _fifty = memory.try_reserve(50).unwrap();
+        drop(lease);
+        let _twenty = memory.try_reserve(20).unwrap();
+        let a = child.finalize_construction_receipt();
+        let b = outer.finalize_construction_receipt();
+        for receipt in [&a, &b] {
+            assert!(!receipt.unproven);
+            assert_eq!(receipt.self_entries.len(), 1);
+            assert_eq!(
+                (
+                    receipt.self_entries[0].construction_peak,
+                    receipt.self_entries[0].live_offset_bytes
+                ),
+                (70, 0)
+            );
+        }
+        assert_eq!(a.self_entries, b.self_entries);
+    }
+
+    #[test]
+    #[hardwon("#21670: aligned wrapper chains and sequential children preserve origin identity")]
+    fn aligned_chains_and_sequential_children_are_proven() {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        let middle = memory.begin_scope_peak();
+        let child = memory.begin_scope_peak();
+        drop(memory.try_reserve(50).unwrap());
+        let c = child.finalize_construction_receipt();
+        let m = middle.finalize_construction_receipt();
+        let o = outer.finalize_construction_receipt();
+        for receipt in [&c, &m, &o] {
+            assert!(!receipt.unproven);
+            assert_eq!(receipt.self_entries.len(), 1);
+            assert_eq!(
+                (
+                    receipt.self_entries[0].construction_peak,
+                    receipt.self_entries[0].live_offset_bytes
+                ),
+                (50, 0)
+            );
+        }
+        assert_eq!(c.self_entries, m.self_entries);
+        assert_eq!(c.self_entries, o.self_entries);
+        drop(child);
+        drop(middle);
+        drop(outer);
+        let memory = ExecutionMemoryBudget::unlimited();
+        let outer = memory.begin_scope_peak();
+        for bytes in [100, 50] {
+            let child = memory.begin_scope_peak();
+            let allocation = memory.try_reserve(bytes).unwrap();
+            assert!(!child.finalize_construction_receipt().unproven);
+            drop(allocation);
+            drop(child);
+        }
+        let receipt = outer.finalize_construction_receipt();
+        assert!(!receipt.unproven);
+        assert_eq!(
+            receipt
+                .self_entries
+                .iter()
+                .map(|entry| (entry.construction_peak, entry.live_offset_bytes))
+                .collect::<Vec<_>>(),
+            [(100, 0), (50, 0)]
+        );
+        let replay = ExecutionMemoryBudget::unlimited();
+        let scope = replay.begin_scope_peak();
+        replay.record_scoped_construction_receipt(&receipt);
+        assert_eq!(scope.additional_bytes(), 100);
+    }
+
     use std::thread;
 
     #[test]

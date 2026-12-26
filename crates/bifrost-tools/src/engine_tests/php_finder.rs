@@ -191,6 +191,28 @@ fn php_incomplete_descendants_skip_alias_augmentation() {
         )
         .build();
 
+    let child = project.file("Child.php");
+    let baseline_analyzer = PhpAnalyzer::new(project.project_dyn());
+    let baseline_owner = baseline_analyzer
+        .declarations(&project.file("Base.php"))
+        .into_iter()
+        .find(|unit| unit.identifier() == "Base")
+        .unwrap();
+    let selected = baseline_analyzer.indexed_source(&child).unwrap();
+    let oid = baseline_analyzer.indexed_blob_oid(&child).unwrap();
+    assert_eq!(
+        git2::Oid::hash_object(git2::ObjectType::Blob, selected.as_bytes()).unwrap(),
+        oid
+    );
+    let before = php_import_alias_candidates(
+        &baseline_owner,
+        &baseline_analyzer,
+        Some(&baseline_analyzer),
+        &baseline_analyzer,
+        &Vec::new,
+    )
+    .unwrap();
+
     // (a) Genuine in-fill refusal. The analyzer is cold: retained file states
     // are dropped, then Child.php is replaced by binary bytes before the first descendant
     // query, so the fill itself cannot read the file and must refuse.
@@ -221,6 +243,13 @@ fn php_incomplete_descendants_skip_alias_augmentation() {
             "<?php namespace Demo; class Child extends Base {}",
         )
         .unwrap();
+        assert_eq!(
+            cold.indexed_source(&child).as_deref(),
+            Some(selected.as_str())
+        );
+        let after =
+            php_import_alias_candidates(&owner, &cold, Some(&cold), &cold, &Vec::new).unwrap();
+        assert_eq!(after, before);
     }
 
     // (b) Converse: a gap recorded only on the caller's scope leaves the

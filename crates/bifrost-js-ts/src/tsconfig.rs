@@ -962,6 +962,16 @@ impl AliasResolver {
         specifier: &str,
     ) -> ConfigAnswer<Vec<(PathBuf, ModulePathOrigin)>> {
         let nearest = self.nearest_config(source_file);
+        if nearest.availability == ConfigInputAvailability::Unavailable {
+            return ConfigAnswer {
+                value: Vec::new(),
+                availability: nearest.availability,
+                semantic_valid: true,
+                import_routing_valid: true,
+                explicit_module_resolution: None,
+                evidence: Vec::new(),
+            };
+        }
         let Some(config_path) = nearest.value else {
             return ConfigAnswer {
                 value: Vec::new(),
@@ -1310,12 +1320,7 @@ impl AliasResolver {
                                         _ => inventory.complete = false,
                                     }
                                 }
-                                if !configuration_input_availability(
-                                    self.project.as_ref(),
-                                    &config_reads,
-                                )
-                                .is_available()
-                                {
+                                if !reader.availability().is_available() {
                                     inventory.complete = false;
                                 }
                                 Some(())
@@ -1507,6 +1512,19 @@ impl AliasResolver {
         source_file: &ProjectFile,
     ) -> ConfigAnswer<TypeScriptLibrarySelection> {
         let nearest = self.nearest_config(source_file);
+        if nearest.availability == ConfigInputAvailability::Unavailable {
+            return ConfigAnswer {
+                value: TypeScriptLibrarySelection::incomplete(concat!(
+                    "governing tsconfig could not be determined because ",
+                    "a candidate config is unavailable",
+                )),
+                availability: nearest.availability,
+                semantic_valid: true,
+                import_routing_valid: true,
+                explicit_module_resolution: None,
+                evidence: Vec::new(),
+            };
+        }
         let Some(config_path) = nearest.value else {
             return ConfigAnswer {
                 value: TypeScriptLibrarySelection::incomplete(
@@ -1521,19 +1539,20 @@ impl AliasResolver {
         };
         let mut reads = HashSet::default();
         let ((value, availability), evidence) = capture_config_evidence(|| {
-            let value = effective_library_selection_for_project_config_with_reads(
-                self.project.as_ref(),
-                &config_path,
-                &mut reads,
-            );
-            let availability = nearest.availability.max(configuration_input_availability(
-                self.project.as_ref(),
-                &reads,
-            ));
+            let reader = ConfigInputReader::new(self.project.as_ref());
+            let value = effective_library_selection_with_reader(&reader, &config_path, &mut reads);
+            let availability = nearest.availability.max(reader.availability());
             (value, availability)
         });
         self.replay_config_evidence(&evidence);
         self.include_configuration_reads(reads);
+        let value = if availability != ConfigInputAvailability::Unavailable {
+            value
+        } else {
+            TypeScriptLibrarySelection::incomplete(
+                "tsconfig chain has an unavailable configuration input",
+            )
+        };
         ConfigAnswer {
             value,
             availability,
@@ -1657,9 +1676,12 @@ impl AliasResolver {
         }
         let mut reads = HashSet::default();
         let ((value, availability), evidence) = capture_config_evidence(|| {
-            let value = self.find_config_from(&dir, &mut reads);
-            let availability = configuration_input_availability(self.project.as_ref(), &reads);
-            (value, availability)
+            let reader = ConfigInputReader::new(self.project.as_ref());
+            let value = self.find_config_from(&dir, &reader, &mut reads);
+            if let Some(path) = &value {
+                reader.validate_selected_file(path);
+            }
+            (value, reader.availability())
         });
         let resolved = ConfigAnswer {
             value,
@@ -1689,6 +1711,7 @@ impl AliasResolver {
     fn find_config_from(
         &self,
         start_rel_dir: &Path,
+        reader: &ConfigInputReader<'_>,
         reads: &mut HashSet<PathBuf>,
     ) -> Option<PathBuf> {
         let mut current: Option<&Path> = Some(start_rel_dir);
@@ -1698,8 +1721,10 @@ impl AliasResolver {
             for name in CONFIG_FILENAMES {
                 let candidate = abs_dir.join(name).normalize();
                 reads.insert(candidate.clone());
-                if ConfigInputReader::new(self.project.as_ref()).has_config_file(&candidate) {
-                    return Some(candidate);
+                match reader.probe_config_file(&candidate) {
+                    ConfigFileProbe::Present => return Some(candidate),
+                    ConfigFileProbe::Unavailable => return None,
+                    ConfigFileProbe::Absent => {}
                 }
             }
             let dir = current?;
@@ -1722,12 +1747,9 @@ impl AliasResolver {
             ),
             evidence,
         ) = capture_config_evidence(|| {
-            let result = build_alias_map(
-                config_path,
-                &ConfigInputReader::new(self.project.as_ref()),
-                &mut reads,
-            );
-            let availability = configuration_input_availability(self.project.as_ref(), &reads);
+            let reader = ConfigInputReader::new(self.project.as_ref());
+            let result = build_alias_map(config_path, &reader, &mut reads);
+            let availability = reader.availability();
             (result, availability)
         });
         let bytes = value.as_ref().map_or(256, |map| {
@@ -1806,14 +1828,24 @@ pub fn effective_library_selection_for_project_config_with_reads(
     reads: &mut HashSet<PathBuf>,
 ) -> TypeScriptLibrarySelection {
     let reader = ConfigInputReader::new(project);
+    effective_library_selection_with_reader(&reader, config_path, reads)
+}
+
+fn effective_library_selection_with_reader(
+    reader: &ConfigInputReader<'_>,
+    config_path: &Path,
+    reads: &mut HashSet<PathBuf>,
+) -> TypeScriptLibrarySelection {
     let config = config_path.to_path_buf().normalize();
-    if !reader.has_config_file(&config) {
+    reads.insert(config.clone());
+    if reader.probe_config_file(&config) != ConfigFileProbe::Present {
+        reader.observe(ConfigInputAvailability::Unavailable);
         return TypeScriptLibrarySelection::incomplete(
             "TypeScript library config is not a regular file under the workspace root",
         );
     }
     let mut budget = MAX_CONFIG_READS;
-    match resolve_effective(&config, &[], &mut budget, &reader, reads) {
+    match resolve_effective(&config, &[], &mut budget, reader, reads) {
         Ok(effective) => effective.library_selection(),
         Err(refusal) => TypeScriptLibrarySelection::incomplete(refusal.diagnostic()),
     }
@@ -2079,6 +2111,9 @@ pub fn workspace_literal_config_targets(
                 }
             }
         }
+    }
+    if !reader.availability().is_available() {
+        return None;
     }
     Some((targets, prefixes))
 }
@@ -2605,16 +2640,24 @@ fn resolve_effective_cancellable(
         if is_cancelled() {
             return Err(ConfigRefusal::Cancelled);
         }
-        let Some(path) = resolve_extends_path(&dir, &target, reader, reads, is_cancelled) else {
-            if is_cancelled() {
-                return Err(ConfigRefusal::Cancelled);
+        let path = match resolve_extends_path(&dir, &target, reader, reads, is_cancelled) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                if is_cancelled() {
+                    return Err(ConfigRefusal::Cancelled);
+                }
+                inherited.defects.push(if extends_target_is_local(&target) {
+                    ConfigDefect::UnresolvedExtends
+                } else {
+                    ConfigDefect::UnresolvedExternalExtends
+                });
+                continue;
             }
-            inherited.defects.push(if extends_target_is_local(&target) {
-                ConfigDefect::UnresolvedExtends
-            } else {
-                ConfigDefect::UnresolvedExternalExtends
-            });
-            continue;
+            Err(ConfigRefusal::Cancelled) => return Err(ConfigRefusal::Cancelled),
+            Err(refusal) => {
+                inherited.defects.push(ConfigDefect::Parent(refusal));
+                continue;
+            }
         };
         match resolve_effective_cancellable(&path, &chain, budget, reader, reads, is_cancelled) {
             Ok(parent) => inherited = inherited.overlay(parent),
@@ -2806,9 +2849,9 @@ fn resolve_extends_path(
     reader: &ConfigInputReader<'_>,
     reads: &mut HashSet<PathBuf>,
     is_cancelled: &dyn Fn() -> bool,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, ConfigRefusal> {
     if Path::new(specifier).is_absolute() {
-        return None;
+        return Ok(None);
     }
     if extends_target_is_local(specifier) {
         return existing_config_path(&from_dir.join(specifier), reader, reads);
@@ -2817,15 +2860,15 @@ fn resolve_extends_path(
     let mut current = Some(from_dir);
     while let Some(dir) = current {
         if is_cancelled() {
-            return None;
+            return Err(ConfigRefusal::Cancelled);
         }
         let base = dir.join("node_modules").join(specifier);
-        if let Some(found) = existing_config_path(&base, reader, reads) {
-            return Some(found);
+        if let Some(found) = existing_config_path(&base, reader, reads)? {
+            return Ok(Some(found));
         }
         current = dir.parent();
     }
-    None
+    Ok(None)
 }
 
 fn extends_target_is_local(specifier: &str) -> bool {
@@ -2841,34 +2884,49 @@ fn existing_config_path(
     path: &Path,
     reader: &ConfigInputReader<'_>,
     reads: &mut HashSet<PathBuf>,
-) -> Option<PathBuf> {
+) -> Result<Option<PathBuf>, ConfigRefusal> {
     let direct = path.to_path_buf().normalize();
-    reads.insert(direct.clone());
-    if reader.has_config_file(&direct) {
-        return Some(direct);
-    }
     let with_json = PathBuf::from(format!("{}.json", path.to_string_lossy())).normalize();
-    reads.insert(with_json.clone());
-    if reader.has_config_file(&with_json) {
-        return Some(with_json);
-    }
     let nested = path.join("tsconfig.json").normalize();
-    reads.insert(nested.clone());
-    if reader.has_config_file(&nested) {
-        return Some(nested);
+    for candidate in [direct, with_json, nested] {
+        reads.insert(candidate.clone());
+        match reader.probe_config_file(&candidate) {
+            ConfigFileProbe::Present => return Ok(Some(candidate)),
+            ConfigFileProbe::Unavailable => return Err(ConfigRefusal::Unreadable),
+            ConfigFileProbe::Absent => {}
+        }
     }
-    None
+    Ok(None)
 }
 
 /// Reads logical workspace paths through Project. For tree projects, installed
 /// node_modules are host inputs and only the explicit host root may supply them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConfigFileProbe {
+    Present,
+    Absent,
+    Unavailable,
+}
+
 struct ConfigInputReader<'a> {
     project: &'a dyn Project,
+    seen: std::cell::Cell<ConfigInputAvailability>,
 }
 
 impl<'a> ConfigInputReader<'a> {
     fn new(project: &'a dyn Project) -> Self {
-        Self { project }
+        Self {
+            project,
+            seen: std::cell::Cell::new(ConfigInputAvailability::Available),
+        }
+    }
+
+    fn observe(&self, availability: ConfigInputAvailability) {
+        self.seen.set(self.seen.get().max(availability));
+    }
+
+    fn availability(&self) -> ConfigInputAvailability {
+        self.seen.get()
     }
 
     fn relative(&self, path: &Path) -> Option<PathBuf> {
@@ -2893,18 +2951,23 @@ impl<'a> ConfigInputReader<'a> {
         (path.starts_with(root) && path.is_file()).then_some(path)
     }
 
-    fn has_config_file(&self, path: &Path) -> bool {
+    fn probe_config_file(&self, path: &Path) -> ConfigFileProbe {
         use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
         let Some(relative) = self.relative(path) else {
-            return false;
+            return ConfigFileProbe::Absent;
         };
         let file = ProjectFile::new(self.project.root(), &relative);
         if self.is_host_external(&relative) {
+            self.observe(ConfigInputAvailability::HostExternal);
             forward_config_evidence(&[JsTsFileEvidence {
                 file,
                 state: JsTsFileState::Unavailable,
             }]);
-            return self.host_external_config_path(&relative).is_some();
+            return if self.host_external_config_path(&relative).is_some() {
+                ConfigFileProbe::Present
+            } else {
+                ConfigFileProbe::Absent
+            };
         }
         // Record the actual probe, not a later snapshot of the same path.
         let kind = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
@@ -2927,25 +2990,70 @@ impl<'a> ConfigInputReader<'a> {
             };
             forward_config_evidence(&[evidence]);
         }
-        matches!(kind, WorkspacePathKind::File)
+        match kind {
+            WorkspacePathKind::File => ConfigFileProbe::Present,
+            WorkspacePathKind::Absent | WorkspacePathKind::Directory => ConfigFileProbe::Absent,
+            WorkspacePathKind::Other
+            | WorkspacePathKind::Refused
+            | WorkspacePathKind::Indeterminate => {
+                self.observe(ConfigInputAvailability::Unavailable);
+                ConfigFileProbe::Unavailable
+            }
+        }
+    }
+
+    fn read_workspace_snapshot(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot, ConfigRefusal> {
+        let (snapshot, mut evidence) = capture_config_snapshot(self.project, file);
+        if !matches!(snapshot, Ok(Some(_))) {
+            if matches!(evidence.state, JsTsFileState::Absent) {
+                evidence.state = JsTsFileState::Unavailable;
+            }
+            forward_config_evidence(&[evidence]);
+            self.observe(ConfigInputAvailability::Unavailable);
+            return match snapshot {
+                Ok(None) => Err(ConfigRefusal::TooLarge),
+                Err(_) => Err(ConfigRefusal::Unreadable),
+                Ok(Some(_)) => unreachable!(),
+            };
+        }
+        forward_config_evidence(&[evidence]);
+        Ok(snapshot
+            .expect("snapshot was available")
+            .expect("snapshot was present"))
+    }
+
+    fn validate_selected_file(&self, path: &Path) {
+        let Some(relative) = self.relative(path) else {
+            self.observe(ConfigInputAvailability::Unavailable);
+            return;
+        };
+        if self.is_host_external(&relative) {
+            self.observe(ConfigInputAvailability::HostExternal);
+            return;
+        }
+        let file = ProjectFile::new(self.project.root(), relative);
+        drop(self.read_workspace_snapshot(&file));
     }
 
     fn read(&self, path: &Path) -> Result<String, ConfigRefusal> {
-        let relative = self.relative(path).ok_or(ConfigRefusal::Unreadable)?;
+        let Some(relative) = self.relative(path) else {
+            self.observe(ConfigInputAvailability::Unavailable);
+            return Err(ConfigRefusal::Unreadable);
+        };
         let file = ProjectFile::new(self.project.root(), &relative);
         if self.is_host_external(&relative) {
+            self.observe(ConfigInputAvailability::HostExternal);
             forward_config_evidence(&[JsTsFileEvidence {
                 file,
                 state: JsTsFileState::Unavailable,
             }]);
             return self.host_external_config_read(&relative);
         }
-        let (snapshot, evidence) = capture_config_snapshot(self.project, &file);
-        forward_config_evidence(&[evidence]);
-        let snapshot = snapshot
-            .map_err(|_| ConfigRefusal::Unreadable)?
-            .ok_or(ConfigRefusal::TooLarge)?;
-        Ok(snapshot.source().to_owned())
+        self.read_workspace_snapshot(&file)
+            .map(|snapshot| snapshot.source().to_owned())
     }
 
     fn host_external_config_read(&self, relative: &Path) -> Result<String, ConfigRefusal> {
@@ -3446,62 +3554,6 @@ fn library_selection_answer(selection: &TypeScriptLibrarySelection) -> [u8; 32] 
     });
     hash.finish()
 }
-/// Refuse a certificate when a consulted input could not be read. Missing
-/// probes are ordinary negative inputs; oversized or failed reads are not.
-fn configuration_input_availability(
-    project: &dyn Project,
-    paths: &HashSet<PathBuf>,
-) -> ConfigInputAvailability {
-    use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, without_project_reads};
-    let reader = ConfigInputReader::new(project);
-    without_project_reads(|| {
-        paths
-            .iter()
-            .fold(ConfigInputAvailability::Available, |acc, path| {
-                let Some(relative) = reader.relative(path) else {
-                    return acc;
-                };
-                let entry = if reader.is_host_external(&relative) {
-                    ConfigInputAvailability::HostExternal
-                } else {
-                    let file = ProjectFile::new(project.root(), &relative);
-                    match project.lookup_literal(&relative).1 {
-                        WorkspacePathKind::Absent | WorkspacePathKind::Directory => {
-                            forward_config_evidence(&[JsTsFileEvidence {
-                                file,
-                                state: JsTsFileState::Absent,
-                            }]);
-                            ConfigInputAvailability::Available
-                        }
-                        WorkspacePathKind::File => {
-                            let (snapshot, mut evidence) = capture_config_snapshot(project, &file);
-                            let available = matches!(snapshot, Ok(Some(_)));
-                            if matches!(evidence.state, JsTsFileState::Absent) {
-                                evidence.state = JsTsFileState::Unavailable;
-                            }
-                            forward_config_evidence(&[evidence]);
-                            if available {
-                                ConfigInputAvailability::Available
-                            } else {
-                                ConfigInputAvailability::Unavailable
-                            }
-                        }
-                        WorkspacePathKind::Other
-                        | WorkspacePathKind::Refused
-                        | WorkspacePathKind::Indeterminate => {
-                            forward_config_evidence(&[JsTsFileEvidence {
-                                file,
-                                state: JsTsFileState::Unavailable,
-                            }]);
-                            ConfigInputAvailability::Unavailable
-                        }
-                    }
-                };
-                acc.max(entry)
-            })
-    })
-}
-
 #[cfg(test)]
 thread_local! {
     static CONFIG_READ_COUNTS: std::cell::RefCell<Option<std::collections::HashMap<PathBuf, usize>>> = const { std::cell::RefCell::new(None) };
@@ -3619,12 +3671,13 @@ mod tests {
         CONFIG_READ_COUNTS.with_borrow_mut(|counts| *counts = Some(Default::default()));
         resolver.candidate_bases(&source, "lib");
         let counts = CONFIG_READ_COUNTS.with_borrow_mut(|counts| counts.take().unwrap());
+        // The redundant availability pass no longer re-reads either file.
         assert_eq!(
             counts.get(Path::new("tsconfig.json")),
-            Some(&3),
+            Some(&2),
             "{counts:?}"
         );
-        assert_eq!(counts.get(Path::new("shared.json")), Some(&2), "{counts:?}");
+        assert_eq!(counts.get(Path::new("shared.json")), Some(&1), "{counts:?}");
     }
 
     #[test]
@@ -6879,5 +6932,392 @@ mod tests {
                 .effective_library_selection(&deliver_in(&root))
                 .is_complete()
         );
+    }
+    struct ConfigProbeProject {
+        inner: TreeProject,
+        fault: PathBuf,
+        kind: brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+    }
+
+    impl Project for ConfigProbeProject {
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn host_external_context(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext> {
+            self.inner.host_external_context()
+        }
+        fn analyzer_languages(
+            &self,
+        ) -> std::collections::BTreeSet<brokk_bifrost_core::analyzer::Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: brokk_bifrost_core::analyzer::Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(path)
+        }
+        fn lookup_literal(
+            &self,
+            path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            if path == self.fault {
+                (None, self.kind)
+            } else {
+                self.inner.lookup_literal(path)
+            }
+        }
+        fn read_source_snapshot_limited(
+            &self,
+            file: &ProjectFile,
+            max: usize,
+        ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>>
+        {
+            self.inner.read_source_snapshot_limited(file, max)
+        }
+    }
+
+    #[test]
+    #[hardwon("#22308: an unavailable nearer config must not select an ancestor")]
+    fn unavailable_nearer_config_stops_ancestor_search() {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for kind in [
+            WorkspacePathKind::Indeterminate,
+            WorkspacePathKind::Refused,
+            WorkspacePathKind::Other,
+        ] {
+            let project = ConfigProbeProject {
+                inner: TreeProject {
+                    root: root.clone(),
+                    host: Default::default(),
+                    files: [(
+                        PathBuf::from("tsconfig.json"),
+                        r#"{"compilerOptions":{"lib":["es2015"],"paths":{"@/*":["src/*"]}}}"#
+                            .into(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                },
+                fault: "sub/tsconfig.json".into(),
+                kind,
+            };
+            let resolver = AliasResolver::new(Arc::new(project));
+            let sub = ProjectFile::new(&root, "sub/app.ts");
+            let good = ProjectFile::new(&root, "good/app.ts");
+            assert!(resolver.candidate_bases(&sub, "@/x").is_empty());
+            assert!(!resolver.effective_library_selection(&sub).is_complete());
+            assert_eq!(
+                resolver.import_config_state(&sub),
+                ImportConfigState::Unavailable
+            );
+            assert_eq!(
+                resolver.candidate_bases(&good, "@/x"),
+                [PathBuf::from("src/x")]
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22308: an unavailable extends candidate must not fall through to another spelling")]
+    fn unavailable_extends_candidate_stops_fallback() {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for kind in [WorkspacePathKind::Indeterminate, WorkspacePathKind::Refused] {
+            let project = ConfigProbeProject {
+                inner: TreeProject {
+                    root: root.clone(),
+                    host: Default::default(),
+                    files: [
+                        (
+                            PathBuf::from("tsconfig.json"),
+                            r#"{"extends":"./base"}"#.into(),
+                        ),
+                        (
+                            PathBuf::from("base.json"),
+                            r#"{"compilerOptions":{"lib":["es2015"]}}"#.into(),
+                        ),
+                        (PathBuf::from("base/tsconfig.json"), "{}".into()),
+                    ]
+                    .into_iter()
+                    .collect(),
+                },
+                fault: "base".into(),
+                kind,
+            };
+            let resolver = AliasResolver::new(Arc::new(project));
+            let source = ProjectFile::new(&root, "app.ts");
+            assert!(!resolver.effective_library_selection(&source).is_complete());
+            assert_ne!(
+                resolver.import_config_state(&source),
+                ImportConfigState::Complete
+            );
+        }
+    }
+    #[test]
+    #[hardwon(
+        "#22308: transient unavailable nearest-config probe was downgraded to available \
+         by second availability check"
+    )]
+    fn transient_unavailable_nearest_probe_stays_unavailable() {
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, ProjectSourceSnapshot};
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use std::collections::BTreeSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TransientProject {
+            inner: FilesystemProject,
+            probes: AtomicUsize,
+        }
+        impl Project for TransientProject {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(path)
+            }
+            fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+                if path == Path::new("sub/tsconfig.json")
+                    && self.probes.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    (None, WorkspacePathKind::Indeterminate)
+                } else {
+                    self.inner.lookup_literal(path)
+                }
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max: usize,
+            ) -> std::io::Result<Option<ProjectSourceSnapshot>> {
+                self.inner.read_source_snapshot_limited(file, max)
+            }
+        }
+        for exists in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::create_dir_all(root.join("sub")).unwrap();
+            std::fs::write(
+                root.join("tsconfig.json"),
+                r#"{"compilerOptions":{"paths":{"@app/*":["src/*"]}}}"#,
+            )
+            .unwrap();
+            std::fs::write(root.join("sub/app.ts"), "export {};\n").unwrap();
+            if exists {
+                std::fs::write(root.join("sub/tsconfig.json"), "{}\n").unwrap();
+            }
+            let project = Arc::new(TransientProject {
+                inner: FilesystemProject::new(root).unwrap(),
+                probes: AtomicUsize::new(0),
+            });
+            let file = ProjectFile::new(root, "sub/app.ts");
+            let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+            let resolver = AliasResolver::new_budgeted(project.clone(), &budget);
+            let (state, evidence) = capture_config_evidence(|| resolver.import_config_state(&file));
+            assert_eq!(state, ImportConfigState::Unavailable, "exists={exists}");
+            assert_eq!(
+                resolver.import_config_state(&file),
+                ImportConfigState::Unavailable
+            );
+            let (_, availability) = resolver.candidate_bases_with_availability(&file, "@app/util");
+            assert!(!availability.is_available());
+            assert!(!resolver.effective_library_selection(&file).is_complete());
+            let observed: Vec<_> = evidence
+                .iter()
+                .filter(|e| e.file.rel_path() == Path::new("sub/tsconfig.json"))
+                .map(|e| &e.state)
+                .collect();
+            assert!(!observed.is_empty(), "{evidence:?}");
+            assert!(
+                observed
+                    .iter()
+                    .all(|state| **state == JsTsFileState::Unavailable),
+                "{evidence:?}"
+            );
+            assert_eq!(project.probes.load(Ordering::SeqCst), 1);
+        }
+    }
+    struct TransientParentProject {
+        inner: TreeProject,
+        fault: PathBuf,
+        fail_probe: std::sync::atomic::AtomicBool,
+        fail_read: std::sync::atomic::AtomicBool,
+        too_large: bool,
+    }
+
+    impl Project for TransientParentProject {
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn host_external_context(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext> {
+            self.inner.host_external_context()
+        }
+        fn analyzer_languages(
+            &self,
+        ) -> std::collections::BTreeSet<brokk_bifrost_core::analyzer::Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: brokk_bifrost_core::analyzer::Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(path)
+        }
+        fn lookup_literal(
+            &self,
+            path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            use std::sync::atomic::Ordering;
+            if path == self.fault && self.fail_probe.swap(false, Ordering::SeqCst) {
+                (
+                    None,
+                    brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind::Indeterminate,
+                )
+            } else {
+                self.inner.lookup_literal(path)
+            }
+        }
+        fn read_source_snapshot_limited(
+            &self,
+            file: &ProjectFile,
+            max: usize,
+        ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot>>
+        {
+            use std::sync::atomic::Ordering;
+            if file.rel_path() == self.fault && self.fail_read.swap(false, Ordering::SeqCst) {
+                if self.too_large {
+                    Ok(None)
+                } else {
+                    Err(std::io::ErrorKind::NotFound.into())
+                }
+            } else {
+                self.inner.read_source_snapshot_limited(file, max)
+            }
+        }
+    }
+
+    fn transient_parent_project(
+        root: &Path,
+        probe: bool,
+        present: bool,
+        too_large: bool,
+    ) -> Arc<TransientParentProject> {
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            PathBuf::from("tsconfig.json"),
+            r#"{"extends":"./base","compilerOptions":{"paths":{"@/*":["src/*"]}}}"#.into(),
+        );
+        files.insert(PathBuf::from("base.json"), "{}".into());
+        if present {
+            files.insert(PathBuf::from("base"), "{}".into());
+        }
+        Arc::new(TransientParentProject {
+            inner: TreeProject {
+                root: root.to_path_buf(),
+                host: Default::default(),
+                files,
+            },
+            fault: if probe {
+                "base".into()
+            } else {
+                "base.json".into()
+            },
+            fail_probe: std::sync::atomic::AtomicBool::new(probe),
+            fail_read: std::sync::atomic::AtomicBool::new(!probe),
+            too_large,
+        })
+    }
+
+    #[test]
+    #[hardwon("#22308: transient parent refusals must survive configuration scans")]
+    fn transient_parent_refusals_keep_partial_aliases_uncached() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        for (probe, present, too_large) in [
+            (true, false, false),
+            (true, true, false),
+            (false, false, false),
+            (false, false, true),
+        ] {
+            let project = transient_parent_project(dir.path(), probe, present, too_large);
+            let budget = RetentionBudget::for_tests();
+            let resolver = AliasResolver::new_budgeted(project.clone(), &budget);
+            let file = ProjectFile::new(dir.path(), "app.ts");
+            let (bases, availability) = resolver.candidate_bases_with_availability(&file, "@/x");
+            assert_eq!(bases[0].0, PathBuf::from("src/x"));
+            assert!(!availability.is_available());
+            assert!(
+                resolver
+                    .maps
+                    .get(&dir.path().join("tsconfig.json"))
+                    .is_none()
+            );
+            if probe {
+                project.fail_probe.store(true, Ordering::SeqCst);
+            } else {
+                project.fail_read.store(true, Ordering::SeqCst);
+            }
+            assert!(resolver.candidate_bases_fact_answer(&file, "@/x").is_none());
+            if probe {
+                project.fail_probe.store(true, Ordering::SeqCst);
+            } else {
+                project.fail_read.store(true, Ordering::SeqCst);
+            }
+            assert_eq!(
+                resolver.import_config_state(&file),
+                ImportConfigState::Unavailable
+            );
+            let fresh = AliasResolver::new_budgeted(project.clone(), &budget);
+            assert_eq!(
+                fresh.import_config_state(&file),
+                ImportConfigState::Complete
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22308: literal targets must refuse unavailable config parents")]
+    fn unavailable_parent_cannot_certify_literal_config_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = transient_parent_project(dir.path(), true, false, false);
+        let configs = ["tsconfig.json".to_owned()].into_iter().collect();
+        assert!(workspace_literal_config_targets(project.as_ref(), &configs, 1_000_000).is_none());
     }
 }

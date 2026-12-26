@@ -109,6 +109,16 @@ impl<'a> RustOverlayCrates<'a> {
             .unique()
     }
 
+    /// The type, trait or module that the external path `identity` names: the
+    /// item declared at that path, or the one a facade re-exports there.
+    pub(crate) fn declared_or_reexported_type(
+        &self,
+        identity: &str,
+    ) -> Option<Arc<SemanticModelSymbol>> {
+        self.unique_symbol(identity, RustReexportNamespace::TypeOrModule)
+            .or_else(|| self.referenceable_owner(identity))
+    }
+
     /// The unique symbol a Rust reference may resolve to: one visible, public
     /// Rust declaration.
     fn visible_symbol(&self, qualified_name: &str) -> Option<Arc<SemanticModelSymbol>> {

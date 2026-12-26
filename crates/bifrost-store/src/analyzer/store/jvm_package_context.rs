@@ -96,6 +96,35 @@ impl AnalyzerStore {
                     }
                 }
             }
+            for unavailable in super::workspace_inputs::read_selected_unavailable_configuration(
+                &tx, &snapshot,
+            )? {
+                let relative_path = unavailable.rel_path;
+                let path = Path::new(&relative_path);
+                let evidence = format!("{relative_path}: {:?}", unavailable.cause);
+                match path.file_name().and_then(|name| name.to_str()) {
+                    Some("pom.xml") => {
+                        insert_gap(&tx, context_id, None, None,
+                            "maven_configuration_unavailable", &evidence)?;
+                    }
+                    Some(
+                        "build.gradle"
+                        | "build.gradle.kts"
+                        | "settings.gradle"
+                        | "settings.gradle.kts",
+                    ) => {
+                        insert_gap(
+                            &tx,
+                            context_id,
+                            None,
+                            None,
+                            "gradle_topology_unsupported",
+                            &evidence,
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
             if !parsed_project {
                 insert_gap(&tx, context_id, None, None, "jvm_source_roots_unavailable",
                     "No readable selected Maven project declares a default source layout")?;
@@ -312,4 +341,212 @@ pub fn selected_module_path(directory: &Path, module: &str) -> Option<PathBuf> {
         }
     }
     crate::path_utils::workspace_rel_path(&candidate.normalize().to_string_lossy())
+}
+
+#[cfg(test)]
+mod unavailable_configuration_tests {
+    use super::*;
+    use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+    use crate::analyzer::store::{
+        UnavailableConfigurationCause, UnavailableConfigurationInput, WorkspaceConfigurationInput,
+        WorkspaceId,
+    };
+    use brokk_bifrost_core::analyzer::Language;
+
+    struct OptIn;
+    impl StoreLanguageSupport for OptIn {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+    }
+
+    const POM: &str = concat!(
+        "<project><groupId>example</groupId><artifactId>healthy</artifactId>",
+        "<version>1</version></project>"
+    );
+
+    fn snapshot(
+        store: &AnalyzerStore,
+        lang: &str,
+        configurations: &[(&str, &str)],
+        unavailable: &[(&str, UnavailableConfigurationCause)],
+    ) -> WorkspaceSnapshotId {
+        let generation = store
+            .ensure_language_epoch_value(lang, "jvm-context-test")
+            .unwrap();
+        let configuration = configurations
+            .iter()
+            .map(|(path, source)| {
+                WorkspaceConfigurationInput::new(
+                    (*path).to_owned(),
+                    source.as_bytes().to_vec().into_boxed_slice(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let unavailable = unavailable
+            .iter()
+            .map(|(path, cause)| UnavailableConfigurationInput {
+                rel_path: (*path).to_owned(),
+                cause: *cause,
+            })
+            .collect::<Vec<_>>();
+        store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &WorkspaceId(
+                    "7878787878787878787878787878787878787878787878787878787878787878".to_owned(),
+                ),
+                lang,
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &configuration,
+                &unavailable,
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap()
+    }
+
+    fn gaps(store: &AnalyzerStore, context_id: i64) -> Vec<(String, String, Option<i64>)> {
+        store.conn.execute(move |connection| {
+            connection
+                .prepare(concat!(
+                    "SELECT code,evidence,input_file_version_id ",
+                    "FROM jvm_selected_context_gaps ",
+                    "WHERE context_id=?1 ORDER BY code,evidence"
+                ))
+                .unwrap()
+                .query_map([context_id], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        })
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: an unavailable pom disappeared beside a healthy retained project"
+    )]
+    fn unavailable_pom_is_a_gap_even_when_a_sibling_project_parses() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Java, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let selected = snapshot(
+            &store,
+            "java",
+            &[("healthy/pom.xml", POM)],
+            &[("bad/pom.xml", UnavailableConfigurationCause::Refused)],
+        );
+        let context = store.reconcile_jvm_package_context(&selected).unwrap();
+        let gaps = gaps(&store, context);
+        assert!(
+            gaps.contains(&(
+                "maven_configuration_unavailable".to_owned(),
+                "bad/pom.xml: Refused".to_owned(),
+                None,
+            )),
+            "{gaps:?}"
+        );
+        let projects: i64 = store
+            .conn
+            .execute(move |connection| {
+                connection.query_row(
+                    "SELECT count(*) FROM jvm_selected_projects WHERE context_id=?1",
+                    [context],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(projects, 1, "the retained sibling still parsed");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable Gradle build and settings inputs lost their null-identity context gaps"
+    )]
+    fn unavailable_gradle_inputs_have_null_input_identity() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Kotlin, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let selected = snapshot(
+            &store,
+            "kotlin",
+            &[],
+            &[
+                (
+                    "build.gradle.kts",
+                    UnavailableConfigurationCause::NonRegular,
+                ),
+                ("settings.gradle", UnavailableConfigurationCause::Refused),
+            ],
+        );
+        let context = store.reconcile_jvm_package_context(&selected).unwrap();
+        let gaps = gaps(&store, context);
+        for (path, cause) in [
+            ("build.gradle.kts", "NonRegular"),
+            ("settings.gradle", "Refused"),
+        ] {
+            assert!(
+                gaps.contains(&(
+                    "gradle_topology_unsupported".to_owned(),
+                    format!("{path}: {cause}"),
+                    None,
+                )),
+                "{gaps:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: a recovered unavailable pom left a stale package-context gap"
+    )]
+    fn readable_pom_recovers_on_the_next_revision() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Scala, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let unavailable = snapshot(
+            &store,
+            "scala",
+            &[],
+            &[(
+                "bad/pom.xml",
+                UnavailableConfigurationCause::ReadUnavailable,
+            )],
+        );
+        let old_context = store.reconcile_jvm_package_context(&unavailable).unwrap();
+        assert!(
+            gaps(&store, old_context)
+                .iter()
+                .any(|(code, evidence, input)| {
+                    code == "maven_configuration_unavailable"
+                        && evidence == "bad/pom.xml: ReadUnavailable"
+                        && input.is_none()
+                })
+        );
+        let recovered = snapshot(&store, "scala", &[("bad/pom.xml", POM)], &[]);
+        let new_context = store.reconcile_jvm_package_context(&recovered).unwrap();
+        assert_ne!(old_context, new_context);
+        assert!(
+            !gaps(&store, new_context)
+                .iter()
+                .any(|(code, _, _)| code == "maven_configuration_unavailable")
+        );
+        let projects: i64 = store
+            .conn
+            .execute(move |connection| {
+                connection.query_row(
+                    "SELECT count(*) FROM jvm_selected_projects WHERE context_id=?1",
+                    [new_context],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(projects, 1);
+    }
 }

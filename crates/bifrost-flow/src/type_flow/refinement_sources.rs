@@ -2,7 +2,8 @@
 
 use super::correlations::{CorrelationError, charge_entries, check_cancelled};
 use crate::analyzer::semantic::{
-    CancellationToken, EvidenceCompleteness, ProgramPointHandle, ProofStatus, SemanticBudget,
+    CancellationToken, EvidenceCompleteness, ProcedureHandle, ProgramPointHandle, ProgramPointId,
+    ProofStatus, SemanticBudget, ValueId,
 };
 use crate::hash::{HashMap, HashSet};
 use crate::value_flow::{
@@ -13,27 +14,75 @@ use crate::value_flow::{
 type Sources = HashMap<ValueFlowSourceId, bool>;
 type Carriers = HashMap<ValueFlowCarrierId, Sources>;
 
+/// One may-source question about a solved plan: which sources can `carrier`
+/// hold at this boundary?
+///
+/// Asking requires the preliminary solve to still hold the carrier's facts at
+/// `point`, so every question is declared to [`DefinitionSources::new`] first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct EvidenceRead {
+    pub point: ProgramPointHandle,
+    pub boundary: EvidenceBoundary,
+    pub carrier: ValueFlowCarrier,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EvidenceBoundary {
+    /// Before the local effects of the event at this index.
+    Before(usize),
+    /// After all local effects and explicit sources. Entry receiver ports use
+    /// this boundary because root seeds are installed after entry effects,
+    /// while actual caller bindings arrive at entry.
+    After,
+}
+
+impl EvidenceRead {
+    /// The question about one local value of `procedure`.
+    pub fn of_value(
+        procedure: &ProcedureHandle,
+        point: ProgramPointId,
+        boundary: EvidenceBoundary,
+        value: ValueId,
+    ) -> Self {
+        Self {
+            point: procedure
+                .point_handle(point)
+                .expect("an evidence point is live in its procedure"),
+            boundary,
+            carrier: ValueFlowCarrier::for_value(
+                procedure
+                    .value_handle(value)
+                    .expect("an evidence value is live in its procedure"),
+            ),
+        }
+    }
+}
+
 pub(super) struct DefinitionSources {
     incoming: HashMap<ProgramPointHandle, Carriers>,
-    queried: HashSet<ProgramPointHandle>,
+    declared: HashMap<ProgramPointHandle, HashSet<ValueFlowCarrier>>,
 }
 
 impl DefinitionSources {
-    /// Index the may-source evidence at the points a consumer can query.
+    /// Index the may-source evidence the declared reads can ask for.
     ///
-    /// `before` answers one ordered definition boundary, so only the facts
-    /// that reach a queried point can change an answer. Indexing the whole
-    /// solve would carry evidence for thousands of points that nothing reads.
+    /// Only the facts that reach a declared point can change an answer.
+    /// Indexing the whole solve would carry evidence for thousands of points
+    /// that nothing reads.
     pub fn new(
         result: &ValueFlowSummaryResult,
-        queried: HashSet<ProgramPointHandle>,
+        reads: impl IntoIterator<Item = EvidenceRead>,
         budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
     ) -> Result<Self, CorrelationError> {
+        let mut declared = HashMap::<ProgramPointHandle, HashSet<ValueFlowCarrier>>::default();
+        for read in reads {
+            declared.entry(read.point).or_default().insert(read.carrier);
+        }
         let mut incoming = HashMap::<ProgramPointHandle, Carriers>::default();
         for reached in result.result().reached() {
             check_cancelled(Some(cancellation))?;
-            if !queried.contains(reached.point()) {
+            if !declared.contains_key(reached.point()) {
                 continue;
             }
             charge_entries(budget, 1)?;
@@ -54,13 +103,38 @@ impl DefinitionSources {
                 .and_modify(|uncertain| *uncertain |= !fact.uncertainty().is_empty())
                 .or_insert(!fact.uncertainty().is_empty());
         }
-        Ok(Self { incoming, queried })
+        Ok(Self { incoming, declared })
     }
 
-    /// Observe the boundary after all local effects and explicit sources.
-    /// Entry receiver ports use this boundary because root seeds are installed
-    /// after entry effects, while actual caller bindings arrive at entry.
-    pub fn after(
+    /// The sources `read` can observe, or `None` when none reach it.
+    pub fn observe(
+        &self,
+        plan: &ValueFlowPlan,
+        read: &EvidenceRead,
+        budget: &mut SemanticBudget,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<(ValueFlowSourceId, bool)>>, CorrelationError> {
+        check_cancelled(Some(cancellation))?;
+        let EvidenceRead {
+            point,
+            boundary,
+            carrier,
+        } = read;
+        assert!(
+            self.declared
+                .get(point)
+                .is_some_and(|carriers| carriers.contains(carrier)),
+            "an evidence read was declared before the solve was indexed: {read:?}"
+        );
+        match *boundary {
+            EvidenceBoundary::Before(event) => {
+                self.before(plan, point, event, carrier, budget, cancellation)
+            }
+            EvidenceBoundary::After => self.after(plan, point, carrier, budget, cancellation),
+        }
+    }
+
+    fn after(
         &self,
         plan: &ValueFlowPlan,
         point: &ProgramPointHandle,
@@ -97,7 +171,7 @@ impl DefinitionSources {
         Ok(Some(sources))
     }
 
-    pub fn before(
+    fn before(
         &self,
         plan: &ValueFlowPlan,
         point: &ProgramPointHandle,
@@ -106,11 +180,6 @@ impl DefinitionSources {
         budget: &mut SemanticBudget,
         cancellation: &CancellationToken,
     ) -> Result<Option<Vec<(ValueFlowSourceId, bool)>>, CorrelationError> {
-        check_cancelled(Some(cancellation))?;
-        assert!(
-            self.queried.contains(point),
-            "a source-evidence query names a point this index was built for"
-        );
         let target = plan.carrier_id(carrier);
         let Some(target) = target else {
             return Ok(None);

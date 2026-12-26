@@ -552,6 +552,7 @@ struct NearestCrate {
 /// Each directory shares the full receipt allocation and selects its suffix.
 #[derive(Clone)]
 struct NearestCrateEntry {
+    blocked_manifest: Option<RustManifestBlock>,
     nearest: Option<NearestCrate>,
     inputs: Arc<[IdentityWalkInput]>,
     offset: usize,
@@ -710,28 +711,32 @@ pub(super) fn rust_crate_paths_with(
         .map(|counter| counter.begin());
     let view = caches.source.fill();
     let source = view.as_deref().unwrap_or(caches.source.as_ref());
-    let paths = derive_crate_paths_with(caches, file, source);
-    if source.observed_unavailable() || guard.as_ref().is_some_and(|guard| !guard.clean()) {
+    let entry = nearest_crate_entry_using(caches, file, &|file| source.bytes(file), &|| {
+        source.observed_unavailable()
+    });
+    let paths = derive_crate_paths_with(&entry, file, &|file| source.lists_path(file));
+    if entry.blocked_manifest.is_some()
+        || source.observed_unavailable()
+        || guard.as_ref().is_some_and(|guard| !guard.clean())
+    {
         return paths.map(|value| Arc::new(Accounted::uncharged(value)));
     }
     caches.crate_paths.keep_optional(file.clone(), paths)
 }
 
 fn derive_crate_paths_with(
-    caches: &RustCrateNamingCaches,
+    entry: &NearestCrateEntry,
     file: &ProjectFile,
-    source: &dyn RustManifestSource,
+    listed: &dyn Fn(&ProjectFile) -> bool,
 ) -> Option<CratePaths> {
-    let nearest = nearest_crate_entry_using(caches, file, source)
-        .nearest
-        .clone()?;
+    let nearest = entry.nearest.as_ref()?;
     let relative = file.rel_path().strip_prefix(&nearest.directory).ok()?;
     Some(classify_with_target_probe(
         relative,
         nearest.crate_name.clone(),
         &nearest.library_path,
         |kind, target| {
-            source.lists_path(&ProjectFile::new(
+            listed(&ProjectFile::new(
                 file.root(),
                 nearest.directory.join(kind).join(target).join("main.rs"),
             ))
@@ -786,13 +791,112 @@ fn nearest_crate_entry_with(
 ) -> Arc<Accounted<NearestCrateEntry>> {
     let view = caches.source.fill();
     let source = view.as_deref().unwrap_or(caches.source.as_ref());
-    nearest_crate_entry_using(caches, file, source)
+    nearest_crate_entry_using(caches, file, &|file| source.bytes(file), &|| {
+        source.observed_unavailable()
+    })
+}
+
+/// Why a Rust file's manifest-derived package identity could not be resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RustManifestBlock {
+    /// Selected workspace configuration recorded an unavailable manifest or target probe.
+    Unavailable(PathBuf),
+    /// A configuration read failed operationally (for example corruption, busy, or cancellation).
+    Failed(brokk_bifrost_core::analyzer::store_error::StoreError),
+}
+
+fn classify_manifest_read_error(path: PathBuf, error: &std::io::Error) -> RustManifestBlock {
+    if let Some(store_error) = error
+        .get_ref()
+        .and_then(|source| {
+            source.downcast_ref::<brokk_bifrost_core::analyzer::store_error::StoreError>()
+        })
+        .cloned()
+    {
+        RustManifestBlock::Failed(store_error)
+    } else {
+        RustManifestBlock::Unavailable(path)
+    }
+}
+
+pub fn rust_manifest_blocker_with(
+    caches: &RustCrateNamingCaches,
+    file: &ProjectFile,
+) -> Option<RustManifestBlock> {
+    let view = caches.source.fill();
+    let source = view.as_deref().unwrap_or(caches.source.as_ref());
+    let read = |file: &ProjectFile| source.bytes(file);
+    let entry = nearest_crate_entry_using(caches, file, &read, &|| source.observed_unavailable());
+    checked_crate_paths(&entry, file, &read).err()
+}
+
+type ManifestRead<'a> = dyn Fn(&ProjectFile) -> std::io::Result<Option<Vec<u8>>> + 'a;
+
+/// The nearest package is shared by directory, but an unavailable target
+/// probe withholds only the identities whose classification needs it.
+fn checked_crate_paths(
+    entry: &NearestCrateEntry,
+    file: &ProjectFile,
+    read: &ManifestRead<'_>,
+) -> Result<Option<CratePaths>, RustManifestBlock> {
+    if let Some(block) = &entry.blocked_manifest {
+        return Err(block.clone());
+    }
+    let blocked: std::cell::RefCell<Option<RustManifestBlock>> = std::cell::RefCell::new(None);
+    let paths = derive_crate_paths_with(entry, file, &|main| match read(main) {
+        Ok(bytes) => bytes.is_some(),
+        Err(error) => {
+            let next = classify_manifest_read_error(main.rel_path().to_path_buf(), &error);
+            let mut slot = blocked.borrow_mut();
+            if matches!(next, RustManifestBlock::Failed(_)) || slot.is_none() {
+                *slot = Some(next);
+            }
+            false
+        }
+    });
+    match blocked.into_inner() {
+        Some(block) => Err(block),
+        None => Ok(paths),
+    }
+}
+
+/// A borrowed read must never call the generation source's unpinned fill.
+pub fn rust_manifest_blocker_using(
+    caches: &RustCrateNamingCaches,
+    file: &ProjectFile,
+    read: &ManifestRead<'_>,
+) -> Option<RustManifestBlock> {
+    let entry = nearest_crate_entry_using(caches, file, read, &|| false);
+    checked_crate_paths(&entry, file, read).err()
+}
+
+/// Resolve the same physical prefix as ordinary hydration, using one pinned reader.
+pub fn rust_package_using(
+    caches: &RustCrateNamingCaches,
+    file: &ProjectFile,
+    anchor: PackageAnchor,
+    read: &ManifestRead<'_>,
+) -> Result<FqName, RustManifestBlock> {
+    let entry = nearest_crate_entry_using(caches, file, read, &|| false);
+    let paths = checked_crate_paths(&entry, file, read)?
+        .unwrap_or_else(|| path_derived_paths(file.rel_path()));
+    let fq = match anchor {
+        PackageAnchor::OwnModule { pop } => {
+            let keep = paths.package.len().saturating_sub(usize::from(pop));
+            FqName::from_package_components(&paths.package[..keep])
+        }
+        PackageAnchor::CrateRoot => {
+            crate::declarations::rust_semantic_package_fq(&paths.crate_root.join("."))
+        }
+    };
+    Ok(fq)
 }
 
 fn nearest_crate_entry_using(
     caches: &RustCrateNamingCaches,
     file: &ProjectFile,
-    source: &dyn RustManifestSource,
+    read: &ManifestRead<'_>,
+    observed_unavailable: &dyn Fn() -> bool,
 ) -> Arc<Accounted<NearestCrateEntry>> {
     let root = file.root();
     let start = file.rel_path().parent().unwrap_or_else(|| Path::new(""));
@@ -806,6 +910,7 @@ fn nearest_crate_entry_using(
         .map(|counter| counter.begin());
     let mut walked = Vec::new();
     let mut inputs = Vec::new();
+    let mut blocked_manifest = None;
     let mut directory = Some(start);
     let nearest = loop {
         let Some(relative) = directory else {
@@ -822,7 +927,7 @@ fn nearest_crate_entry_using(
         record_manifest_probe(root);
         let path = relative.join("Cargo.toml");
         let rel_path = brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path);
-        match source.bytes(&ProjectFile::new(root, &path)) {
+        match read(&ProjectFile::new(root, &path)) {
             Ok(Some(source)) => {
                 let blob = git2::Oid::hash_object(git2::ObjectType::Blob, &source)
                     .expect("hashing captured manifest");
@@ -848,17 +953,21 @@ fn nearest_crate_entry_using(
             Ok(None) => {
                 inputs.push(IdentityWalkInput::PathAbsent { rel_path });
             }
-            Err(_) => {
-                // Preserve naming's ancestor search, but refuse attribution
-                // when a probe cannot supply its bytes.
+            Err(error) => {
                 inputs.push(IdentityWalkInput::Unavailable);
+                blocked_manifest = Some(classify_manifest_read_error(path, &error));
+                break None;
             }
         }
         directory = relative.parent();
     };
     let inputs: Arc<[IdentityWalkInput]> = inputs.into();
-    if source.observed_unavailable() || guard.as_ref().is_some_and(|guard| !guard.clean()) {
+    if blocked_manifest.is_some()
+        || observed_unavailable()
+        || guard.as_ref().is_some_and(|guard| !guard.clean())
+    {
         return Arc::new(Accounted::uncharged(NearestCrateEntry {
+            blocked_manifest,
             nearest,
             inputs,
             offset: 0,
@@ -869,6 +978,7 @@ fn nearest_crate_entry_using(
         result = Some(caches.nearest_crate.keep(
             key(&directory),
             NearestCrateEntry {
+                blocked_manifest: None,
                 nearest: nearest.clone(),
                 inputs: inputs.clone(),
                 offset,
@@ -1495,5 +1605,192 @@ mod qs3_path_contract {
             ),
             (s(&["imp"]), vec![]),
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22691: a blocked member inherited the outer package and cached that fallback"
+    )]
+    fn withheld_manifest_stops_the_walk_without_caching_failure() {
+        let fixture = tempfile::tempdir().unwrap();
+        let caches = RustCrateNamingCaches::new(&RetentionBudget::for_tests());
+        let file = ProjectFile::new(fixture.path(), "member/src/lib.rs");
+        let probes = std::cell::Cell::new(0);
+        let read = |path: &ProjectFile| {
+            assert_ne!(path.rel_path(), Path::new("Cargo.toml"));
+            if path.rel_path() == Path::new("member/Cargo.toml") {
+                probes.set(probes.get() + 1);
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(None)
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                rust_manifest_blocker_using(&caches, &file, &read),
+                Some(RustManifestBlock::Unavailable(PathBuf::from(
+                    "member/Cargo.toml"
+                )))
+            );
+        }
+        assert_eq!(probes.get(), 2);
+    }
+
+    #[test]
+    fn manifest_and_target_store_errors_preserve_kind_without_caching() {
+        use brokk_bifrost_core::analyzer::store_error::{StoreError, StoreErrorKind};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let caches = RustCrateNamingCaches::new(&RetentionBudget::for_tests());
+        let file = ProjectFile::new(fixture.path(), "member/src/lib.rs");
+        let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_vec();
+
+        for (injected, expected_kind) in [
+            (
+                StoreError::corrupt("corrupt manifest"),
+                StoreErrorKind::Corrupt,
+            ),
+            (
+                StoreError::cancelled("cancelled manifest"),
+                StoreErrorKind::Cancelled,
+            ),
+        ] {
+            let err_read = |path: &ProjectFile| {
+                if path.rel_path() == Path::new("member/Cargo.toml") {
+                    return Err(std::io::Error::other(injected.clone()));
+                }
+                Ok(None)
+            };
+            assert!(matches!(
+                rust_package_using(&caches, &file, PackageAnchor::OwnModule { pop: 0 }, &err_read),
+                Err(RustManifestBlock::Failed(error)) if error.kind == expected_kind
+            ));
+            assert!(matches!(
+                rust_manifest_blocker_using(&caches, &file, &err_read),
+                Some(RustManifestBlock::Failed(error)) if error.kind == expected_kind
+            ));
+        }
+
+        // Neither operational failure was cached: a healthy retry succeeds.
+        let healthy = |path: &ProjectFile| {
+            if path.rel_path() == Path::new("member/Cargo.toml") {
+                Ok(Some(manifest.clone()))
+            } else {
+                Ok(None)
+            }
+        };
+        assert!(
+            rust_package_using(
+                &caches,
+                &file,
+                PackageAnchor::OwnModule { pop: 0 },
+                &healthy
+            )
+            .is_ok()
+        );
+
+        // Operational failure on an implicit target main.rs probe also preserves kind.
+        let target_caches = RustCrateNamingCaches::new(&RetentionBudget::for_tests());
+        let target_file = ProjectFile::new(fixture.path(), "tests/v1/helper.rs");
+        for (injected, expected_kind) in [
+            (
+                StoreError::corrupt("corrupt target"),
+                StoreErrorKind::Corrupt,
+            ),
+            (
+                StoreError::cancelled("cancelled target"),
+                StoreErrorKind::Cancelled,
+            ),
+        ] {
+            let target_err = |path: &ProjectFile| {
+                if path.rel_path() == Path::new("Cargo.toml") {
+                    Ok(Some(manifest.clone()))
+                } else if path.rel_path() == Path::new("tests/v1/main.rs") {
+                    Err(std::io::Error::other(injected.clone()))
+                } else {
+                    Ok(None)
+                }
+            };
+            assert!(matches!(
+                rust_package_using(
+                    &target_caches,
+                    &target_file,
+                    PackageAnchor::CrateRoot,
+                    &target_err
+                ),
+                Err(RustManifestBlock::Failed(error)) if error.kind == expected_kind
+            ));
+        }
+
+        // Control: ordinary refusal stays Unavailable.
+        let unavailable_target = |path: &ProjectFile| {
+            if path.rel_path() == Path::new("Cargo.toml") {
+                Ok(Some(manifest.clone()))
+            } else if path.rel_path() == Path::new("tests/v1/main.rs") {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(None)
+            }
+        };
+        assert_eq!(
+            rust_package_using(
+                &target_caches,
+                &target_file,
+                PackageAnchor::CrateRoot,
+                &unavailable_target
+            ),
+            Err(RustManifestBlock::Unavailable(PathBuf::from(
+                "tests/v1/main.rs"
+            )))
+        );
+    }
+
+    #[test]
+    fn pinned_hydration_matches_ordinary_crate_root_segments_on_dotted_paths() {
+        let fixture = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(fixture.path(), "vendor.v1/src/lib.rs");
+        let empty = |_: &ProjectFile| Ok(None);
+        let caches =
+            RustCrateNamingCaches::with_source(&RetentionBudget::for_tests(), Arc::new(empty));
+        let ordinary_root = crate::declarations::rust_semantic_package_fq(
+            &crate::imports::rust_crate_root_package_with(&caches, &file),
+        );
+        let pinned_root =
+            rust_package_using(&caches, &file, PackageAnchor::CrateRoot, &empty).unwrap();
+        assert_eq!(pinned_root, ordinary_root);
+        assert_eq!(pinned_root.len(), 3);
+
+        let ordinary_own = crate::declarations::rust_file_package_fq_with(&caches, &file);
+        let pinned_own =
+            rust_package_using(&caches, &file, PackageAnchor::OwnModule { pop: 0 }, &empty)
+                .unwrap();
+        assert_eq!(pinned_own, ordinary_own);
+
+        let manifest = b"[package]\nname = \"demo\"\nversion = \"0.1.0\"\n".to_vec();
+        let target_file = ProjectFile::new(fixture.path(), "tests/v1.2/helper.rs");
+        let with_target = move |path: &ProjectFile| {
+            if path.rel_path() == Path::new("Cargo.toml") {
+                Ok(Some(manifest.clone()))
+            } else if path.rel_path() == Path::new("tests/v1.2/main.rs") {
+                Ok(Some(b"fn main() {}\n".to_vec()))
+            } else {
+                Ok(None)
+            }
+        };
+        let target_caches = RustCrateNamingCaches::with_source(
+            &RetentionBudget::for_tests(),
+            Arc::new(with_target.clone()),
+        );
+        let ordinary_target_root = crate::declarations::rust_semantic_package_fq(
+            &crate::imports::rust_crate_root_package_with(&target_caches, &target_file),
+        );
+        let pinned_target_root = rust_package_using(
+            &target_caches,
+            &target_file,
+            PackageAnchor::CrateRoot,
+            &with_target,
+        )
+        .unwrap();
+        assert_eq!(pinned_target_root, ordinary_target_root);
+        assert_eq!(pinned_target_root.len(), 4);
     }
 }

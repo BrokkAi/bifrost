@@ -180,13 +180,12 @@ impl FunctionalInventory for Inventory<'_> {
                 let [written] = written.as_slice() else {
                     return None;
                 };
-                if written.indirection != 0 || written.reference_indirection != 0 {
+                if !written.change.is_empty() {
                     return None;
                 }
                 parameters.push(FormalFunctionShapeType {
                     slot: written.slot,
-                    indirection: 0,
-                    reference_indirection: 0,
+                    layers: brokk_bifrost_core::analyzer::type_layers::TypeLayers::NONE,
                 });
             }
             methods.push(SourceMethod {

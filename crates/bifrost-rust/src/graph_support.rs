@@ -606,39 +606,6 @@ impl<T> RustProofAnswer<T> {
     }
 }
 
-/// One item-position macro invocation a file writes: its invocation, its
-/// unqualified name when it has one, and what crate derivation decided about
-/// its expansion.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RustItemMacroDecision {
-    pub invocation: SourceOccurrenceId,
-    pub name: Option<String>,
-    pub decided: RustItemMacroDecided,
-}
-
-/// What the crates that place a file decided about one of its item-position
-/// macro invocations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RustItemMacroDecided {
-    /// Some such crate did not decide it, so its expansion is unknown.
-    Undecided,
-    /// Every such crate decided it a passthrough: the expansion is the
-    /// arguments' items and nothing else, each under the definition's `cfg`
-    /// decoration. `compiled` is false only when that decoration is inactive
-    /// in every such crate.
-    Passthrough { compiled: bool },
-}
-
-/// One blob whose item macros could expand to an item that names an asked
-/// name: it writes the name inside a macro token tree (`via` is `None`), or it
-/// writes the name of a macro defined in such a blob (`via` names the macro and
-/// its defining blob).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct RustMacroExpansionBlob {
-    pub blob: git2::Oid,
-    pub via: Option<(String, git2::Oid)>,
-}
-
 /// One impl that named a trait spelling and did not become a relation row:
 /// its file, that file's blob, and its source declaration when the derivation
 /// could bridge it.
@@ -1125,22 +1092,6 @@ pub trait RustFactSource: RustSource {
         &self,
         impl_item: &RustPlacedDeclaration,
     ) -> Result<RustProofAnswer<Vec<RustPlacedDeclaration>>, RustCargoRouteError>;
-
-    /// Every item-position macro invocation one live file writes, with what
-    /// crate derivation decided about it.
-    fn rust_item_macro_decisions(
-        &self,
-        file: &ProjectFile,
-    ) -> Result<Vec<RustItemMacroDecision>, RustCargoRouteError>;
-
-    /// The blobs whose item macros could expand to an item that names one of
-    /// `names`: each writes a name inside a macro token tree, or writes the
-    /// name of a macro defined in such a blob. File granularity; see
-    /// [`RustMacroExpansionBlob`].
-    fn rust_macro_expansion_blobs(
-        &self,
-        names: &[String],
-    ) -> Result<Vec<RustMacroExpansionBlob>, RustCargoRouteError>;
 
     /// The names the impl rows of one placed trait declaration spelled it
     /// with: its identifier, and any name an import or re-export renamed it
@@ -5518,14 +5469,6 @@ mod fact_source_coverage_guard {
         (
             "rust_traits_of_impl_proof",
             "(b) Sole production caller row_trait_of_impl_member -> owning_trait_of_member -> rust_member_family_of; ProcedureDispatch boundary traced below.",
-        ),
-        (
-            "rust_item_macro_decisions",
-            "(b) Per-file facts, not candidate workspace enumeration; used by member-family dispatch.",
-        ),
-        (
-            "rust_macro_expansion_blobs",
-            "RustMacroExpansionInventory recorded at wrapper; selected-live per-name replay",
         ),
         (
             "rust_trait_impl_spellings",

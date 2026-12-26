@@ -6,6 +6,20 @@ use crate::analyzer::resolution::{
 };
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
 
+macro_rules! go_member_read {
+    ($read:expr) => {
+        match $read {
+            Ok(value) => value,
+            Err(crate::analyzer::store::resolution_operation::go_world::GoReadError::Cancelled) => {
+                return Ok(None)
+            }
+            Err(crate::analyzer::store::resolution_operation::go_world::GoReadError::Store(
+                error,
+            )) => return Err(error),
+        }
+    };
+}
+
 // Left joins retain known-empty structs and source embeddings whose native
 // bridge is unavailable. Neither case may disappear into an apparent absence.
 pub(in crate::analyzer::store) const DECLARATIONS: &str = r#"
@@ -305,6 +319,10 @@ pub(super) struct OwnerProofReadKey {
     selected: [u8; 32],
     scope: [u8; 32],
     stage: (u64, u64),
+    world: Option<(
+        i64,
+        crate::analyzer::resolution::go_external_authority::GoBuildWorld,
+    )>,
     candidate: (SemanticId, SemanticId),
 }
 
@@ -377,6 +395,7 @@ WITH candidates AS (
     ON method_file.rel_path=method_version.rel_path AND method_file.source_role<>'ignored'
   CROSS JOIN main.go_package_instances package
     ON package.package_id=method_file.package_id AND package.complete=1
+   AND (json_extract(request.value,'$[3]')=-1 OR package.package_id=json_extract(request.value,'$[3]'))
   CROSS JOIN main.go_context_publications publication ON publication.context_id=package.context_id
   CROSS JOIN main.go_context_selections selected_context
     ON selected_context.selection_id=publication.selection_id
@@ -453,6 +472,29 @@ WHERE NOT EXISTS (
 )
 "#;
 
+fn selected_production_declaring_package(
+    source: &SelectedResolutionTypedSource<'_, '_>,
+    binder: &dyn GoDefinitionContextBinder,
+    ordinal: SelectedResolutionMountOrdinal,
+    definitions: &[SemanticId],
+    fallback_context: Option<i64>,
+    cancellation: &CancellationToken,
+) -> StoreResult<Option<crate::analyzer::resolution::go_external_authority::GoDeclaringPackage>> {
+    let mount = source.mount(ordinal)?;
+    let context_id = binder
+        .bind_context(ordinal, &mount.persisted_relative_path, definitions)?
+        .map(|context| context.context_id)
+        .or(fallback_context);
+    let Some(context_id) = context_id else {
+        return Ok(Some(
+            crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Indeterminate,
+        ));
+    };
+    Ok(Some(
+        go_member_read!(binder.production_placement(context_id, ordinal, cancellation)).0,
+    ))
+}
+
 pub(super) fn owner_proofs(
     source: &SelectedResolutionTypedSource<'_, '_>,
     owners: &[SemanticId],
@@ -475,6 +517,9 @@ pub(super) fn owner_proofs(
             selected,
             scope,
             stage,
+            world: source
+                .go_context_binder
+                .and_then(|binder| binder.active_world()),
             candidate,
         })
         .collect::<Vec<_>>();
@@ -498,6 +543,12 @@ pub(super) fn owner_proofs(
             }
         }
     }
+    let candidate_definitions = (!missing.is_empty()).then(|| {
+        candidates
+            .iter()
+            .map(|(definition, _)| *definition)
+            .collect::<Vec<_>>()
+    });
     let mut requests = Vec::new();
     let mut request_indices = Vec::new();
     for &index in &missing {
@@ -527,10 +578,42 @@ pub(super) fn owner_proofs(
         if definition.mount().ordinal() != frontier.mount().ordinal() {
             continue;
         }
+        let ordinal = definition.mount().ordinal();
+        let package = match source.go_context_binder {
+            Some(binder) => match binder.active_world() {
+                Some((
+                    active_context,
+                    crate::analyzer::resolution::go_external_authority::GoBuildWorld::Production,
+                )) => match selected_production_declaring_package(
+                    source,
+                    binder,
+                    ordinal,
+                    candidate_definitions
+                        .as_ref()
+                        .expect("candidate definitions are collected for missing owner proofs"),
+                    Some(active_context),
+                    cancellation,
+                )? {
+                    Some(crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Selected(package)) => package,
+                    Some(_) => continue,
+                    None => return Ok(None),
+                },
+                Some((
+                    _,
+                    crate::analyzer::resolution::go_external_authority::GoBuildWorld::Test { .. },
+                )) => match go_member_read!(binder.declaring_package(ordinal, cancellation)) {
+                    crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Selected(package) => package,
+                    _ => continue,
+                },
+                None => -1,
+            },
+            None => -1,
+        };
         requests.push([
-            i64::from(definition.mount().ordinal().get()),
+            i64::from(ordinal.get()),
             definition.local_key().get(),
             frontier.local_key().get(),
+            package,
         ]);
         request_indices.push(index);
     }
@@ -634,6 +717,39 @@ pub(super) fn source_participation(
     let Some(binder) = &source.go_context_binder else {
         return Ok(Some(participation));
     };
+    if matches!(
+        binder.active_world(),
+        Some((
+            _,
+            crate::analyzer::resolution::go_external_authority::GoBuildWorld::Test { .. }
+        ))
+    ) {
+        for (index, definition) in definitions.iter().enumerate() {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let Some(ordinal) = definition.ordinal() else {
+                continue;
+            };
+            let ordinal = SelectedResolutionMountOrdinal::new(ordinal);
+            if source.mount(ordinal)?.semantic_language != crate::analyzer::Language::Go {
+                continue;
+            }
+            let declaring = go_member_read!(binder.declaring_package(ordinal, cancellation));
+            participation[index] = match declaring {
+                crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Selected(_) => {
+                    go_member_read!(binder.selected_placement(ordinal, cancellation)).map(|placement| placement.source_role)
+                }
+                crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Excluded => {
+                    Some("ignored".to_owned())
+                }
+                crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Indeterminate
+                | crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::UnattestedTestWorld
+                | crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Unsupported => None,
+            };
+        }
+        return Ok(Some(participation));
+    }
     let mut groups = std::collections::BTreeMap::<(i64, i64), Vec<(usize, i64)>>::new();
     for (index, definition) in definitions.iter().enumerate() {
         if cancellation.is_cancelled() {
@@ -684,6 +800,41 @@ pub(super) fn source_participation(
                     *selected_role = Some(role);
                 }
             }
+        }
+    }
+    if matches!(
+        binder.active_world(),
+        Some((
+            _,
+            crate::analyzer::resolution::go_external_authority::GoBuildWorld::Production
+        ))
+    ) {
+        for (index, definition) in definitions.iter().enumerate() {
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let Some(ordinal) = definition.ordinal() else {
+                continue;
+            };
+            let ordinal = SelectedResolutionMountOrdinal::new(ordinal);
+            let mount = source.mount(ordinal)?;
+            if mount.semantic_language != crate::analyzer::Language::Go {
+                continue;
+            }
+            if let Some((active_context, _)) = binder.active_world()
+                && binder
+                    .bind_context(ordinal, &mount.persisted_relative_path, definitions)?
+                    .is_some_and(|owner| owner.context_id != active_context)
+            {
+                continue;
+            }
+            let declaring = go_member_read!(binder.declaring_package(ordinal, cancellation));
+            participation[index] = match declaring {
+                crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Selected(_) if participation[index].is_some() => go_member_read!(binder.selected_placement(ordinal, cancellation)).map(|placement| placement.source_role),
+                crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Selected(_) => None,
+                crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Excluded => Some("ignored".into()),
+                _ => None,
+            };
         }
     }
     Ok(Some(participation))
@@ -745,6 +896,107 @@ LEFT JOIN temp.selected_resolution_mounts mount ON mount.file_version_id=version
 LEFT JOIN temp.selected_go_transient_placements placed ON placed.file_version_id=version.file_version_id
 "#;
 
+pub(super) fn declaring_packages(
+    source: &SelectedResolutionTypedSource<'_, '_>,
+    definitions: &[SemanticId],
+    cancellation: &CancellationToken,
+) -> StoreResult<Option<Vec<crate::analyzer::resolution::go_external_authority::GoDeclaringPackage>>>
+{
+    use crate::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+    if source.go_context_binder.is_some_and(|binder| {
+        binder.active_world().is_none()
+            && binder
+                .active_package()
+                .is_some_and(|(_, role)| matches!(role, Some("test" | "xtest")))
+    }) {
+        return Ok(Some(vec![
+            GoDeclaringPackage::UnattestedTestWorld;
+            definitions.len()
+        ]));
+    }
+    let no_world = source
+        .go_context_binder
+        .is_some_and(|binder| binder.active_world().is_none());
+    let production_roles = if no_world
+        || source.go_context_binder.is_some_and(|binder| {
+            matches!(
+                binder.active_world(),
+                Some((
+                    _,
+                    crate::analyzer::resolution::go_external_authority::GoBuildWorld::Production
+                ))
+            )
+        }) {
+        let Some(roles) = source_participation(source, definitions, cancellation)? else {
+            return Ok(None);
+        };
+        Some(roles)
+    } else {
+        None
+    };
+    let mut packages = Vec::with_capacity(definitions.len());
+    for (index, definition) in definitions.iter().enumerate() {
+        if cancellation.is_cancelled() {
+            return Ok(None);
+        }
+        if production_roles
+            .as_ref()
+            .is_some_and(|roles| roles[index].is_none())
+        {
+            packages.push(GoDeclaringPackage::Indeterminate);
+            continue;
+        }
+        if !no_world
+            && production_roles
+                .as_ref()
+                .is_some_and(|roles| roles[index].as_deref() == Some("ignored"))
+        {
+            packages.push(GoDeclaringPackage::Excluded);
+            continue;
+        }
+        if production_roles.is_some() {
+            let (Some(binder), Some(ordinal)) = (source.go_context_binder, definition.ordinal())
+            else {
+                packages.push(GoDeclaringPackage::Indeterminate);
+                continue;
+            };
+            let ordinal = SelectedResolutionMountOrdinal::new(ordinal);
+            let fallback_context = match binder.active_world() {
+                Some((
+                    context_id,
+                    crate::analyzer::resolution::go_external_authority::GoBuildWorld::Production,
+                )) => Some(context_id),
+                _ => None,
+            };
+            let Some(package) = selected_production_declaring_package(
+                source,
+                binder,
+                ordinal,
+                definitions,
+                fallback_context,
+                cancellation,
+            )?
+            else {
+                return Ok(None);
+            };
+            packages.push(package);
+            continue;
+        }
+        packages.push(match (&source.go_context_binder, definition.ordinal()) {
+            (Some(binder), Some(ordinal)) => {
+                go_member_read!(
+                    binder.declaring_package(
+                        SelectedResolutionMountOrdinal::new(ordinal),
+                        cancellation
+                    )
+                )
+            }
+            _ => GoDeclaringPackage::Indeterminate,
+        });
+    }
+    Ok(Some(packages))
+}
+
 pub(super) fn package_member_sources(
     source: &SelectedResolutionTypedSource<'_, '_>,
     definitions: &[SemanticId],
@@ -762,6 +1014,24 @@ pub(super) fn package_member_sources(
             continue;
         };
         let ordinal = SelectedResolutionMountOrdinal::new(ordinal);
+        if let Some((
+            _,
+            crate::analyzer::resolution::go_external_authority::GoBuildWorld::Test { .. },
+        )) = binder.active_world()
+        {
+            let Some(placement) = go_member_read!(binder.selected_placement(ordinal, cancellation))
+            else {
+                continue;
+            };
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            packages[index] = binder.world_package_members(placement.package_id, cancellation);
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            continue;
+        }
         let mount = source.mount(ordinal)?;
         let Some(context) =
             binder.bind_context(ordinal, &mount.persisted_relative_path, definitions)?

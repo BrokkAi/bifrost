@@ -620,7 +620,7 @@ mod fact_resolution {
                     TypeTransferRule::new(
                         SemanticId::for_test(name),
                         target,
-                        0,
+                        brokk_bifrost_core::analyzer::type_layers::LayerChange::NONE,
                         TypeTransferValueTransform::ToRuntime { addressable: false },
                         ResolutionCompletion::Complete,
                     ),
@@ -632,7 +632,7 @@ mod fact_resolution {
                 TypeTransferRule::new(
                     SemanticId::for_test(b"nested-argument-rule"),
                     actual,
-                    0,
+                    brokk_bifrost_core::analyzer::type_layers::LayerChange::NONE,
                     argument_transfer.rule().value_transform(),
                     ResolutionCompletion::Complete,
                 ),

@@ -1267,6 +1267,66 @@ fn native_java_definition_at(
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22701: a Java varargs parameter that was not last panicked lowering for every file in the workspace"
+)]
+fn java_native_nonfinal_varargs_do_not_block_other_files() {
+    const BROKEN_PATH: &str = "src/main/java/use/Broken.java";
+    let definition = |broken: &str, path: &str, source: &str, site: ResolvedReferenceSite| {
+        let fixture = InlineTestProject::with_language(Language::Java)
+            .file(CALLER_PATH, CALLER)
+            .file(PROVIDER_PATH, "package dep; public class Target {}")
+            .file(BROKEN_PATH, broken)
+            .build();
+        let analyzer = prepared_java_analyzer(fixture.project_dyn());
+        complete(resolve_java_definition_bounded(
+            BoundedReceiverQuery {
+                analyzer: &analyzer,
+                file: &fixture.file(path),
+                source,
+                tree: None,
+                site: &site,
+                budget: ReceiverAnalysisBudget::default(),
+                cancellation: None,
+            },
+            || {},
+        ))
+    };
+    let method =
+        "package use; class Broken { static void f(int... a, int b) {} void g() { f(1, 2); } }";
+    for broken in [
+        method,
+        "package use; class Broken { Broken(int... a, int b) {} }",
+        "package use; record Broken(int... a, int b) {}",
+    ] {
+        let outcome = definition(broken, CALLER_PATH, CALLER, site(CALLER));
+        assert_eq!(
+            outcome.status,
+            DefinitionLookupStatus::Resolved,
+            "{broken}: {outcome:?}"
+        );
+        assert_eq!(outcome.definitions.len(), 1, "{broken}: {outcome:?}");
+        assert_eq!(outcome.definitions[0].fq_name(), "dep.Target");
+    }
+    // The invalid signature stays the target, but the call is not proven.
+    let call = definition(
+        method,
+        BROKEN_PATH,
+        method,
+        site_at(BROKEN_PATH, method, "f(1, 2)", "f"),
+    );
+    assert_eq!(call.status, DefinitionLookupStatus::Incomplete, "{call:?}");
+    assert_eq!(call.definitions.len(), 1, "{call:?}");
+    assert!(
+        call.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == "UnsupportedCallApplicability"
+                && diagnostic.message.contains(r#""spelling":"a""#)
+        }),
+        "{call:?}"
+    );
+}
+
+#[test]
 fn java_native_bounded_type_parameter_retains_its_selected_bound_member() {
     let source = "package p; interface Node { Node child(); } class Tree<T extends Node> { void walk(T value) { value.child(); } }";
     let outcome = native_java_definition_at("src/p/Tree.java", source, "value.child()", "child");
@@ -5656,5 +5716,72 @@ fn java_native_same_name_chain_keeps_denied_receiver_incomplete() {
                 .any(|diagnostic| diagnostic.message.contains("candidate-access-denied")),
             "{outcome:?}"
         );
+    }
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22339: cancellation after JVM provider-frame preparation panicked instead of reporting Cancelled"
+)]
+fn java_native_imported_bound_reports_cancellation_at_provider_frame_lookup() {
+    use brokk_bifrost_store::analyzer::store::resolution_operation::jvm_demand::CANCEL_AT_PROVIDER_FRAME_LOOKUP_FOR_TEST as ARMED;
+    use std::sync::atomic::Ordering;
+    // `Missing` names an unindexed single-type import, so its value type is
+    // read through a prepared JVM provider frame in the store's demand closure.
+    let source = "import ext.bridge.Missing; class C<T extends Missing> { void m() { T x = null; x.hop(); } }";
+    let fixture = InlineTestProject::with_language(Language::Java)
+        .file("src/C.java", source)
+        .build();
+    let analyzer = prepared_java_analyzer(fixture.project_dyn());
+    let file = fixture.file("src/C.java");
+    let tree = brokk_bifrost_jvm::java::declarations::parse_tree(source).unwrap();
+    let site = site_at("src/C.java", source, "x.hop()", "hop");
+    let bound_pos = source.find("Missing>").unwrap();
+    let bound = tree
+        .root_node()
+        .named_descendant_for_byte_range(bound_pos, bound_pos + "Missing".len())
+        .unwrap();
+    assert_eq!(bound.kind(), "type_identifier");
+    let read = |cancellation: &CancellationToken| {
+        let query = BoundedReceiverQuery {
+            analyzer: &analyzer,
+            file: &file,
+            source,
+            tree: Some(&tree),
+            site: &site,
+            budget: ReceiverAnalysisBudget::default(),
+            cancellation: Some(cancellation),
+        };
+        let _scope = AnalyzerQueryScope::new(&analyzer);
+        let mut work = ReceiverAnalysisWork::default();
+        java_native_expression_value_type_at_node_in_batch(query, bound, &mut work, None)
+    };
+    let complete = read(&CancellationToken::default())
+        .expect("an uncancelled read completes")
+        .expect("the bound has a reference site");
+    assert!(
+        complete
+            .value_types
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == "jvm-import-owner-open"),
+        "the bound reaches the unindexed import owner: {:?}",
+        complete.value_types
+    );
+    let cancellation = CancellationToken::default();
+    ARMED.store(cancellation.identity(), Ordering::SeqCst);
+    let result = read(&cancellation);
+    let unfired = ARMED.swap(0, Ordering::SeqCst);
+    assert_eq!(
+        unfired, 0,
+        "the read reached a prepared provider frame lookup"
+    );
+    match result {
+        Err(JavaNativePointStop::Cancelled(_)) => {}
+        Err(stop) => panic!("expected Cancelled, got {stop:?}"),
+        Ok(value) => panic!(
+            "expected Cancelled, got a value: {:?}",
+            value.map(|value| value.value_types)
+        ),
     }
 }

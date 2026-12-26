@@ -615,8 +615,13 @@ impl Convention {
             | Self::JavaString
             | Self::JavaSuper
             | Self::JavaResource
-            | Self::JavaAnnotation
             | Self::ScalaEncoded => JAVA,
+            Self::JavaAnnotation => Callers {
+                java: false,
+                kotlin: true,
+                scala: true,
+                groovy: true,
+            },
             Self::JavaFor => JAVA_OR_GROOVY,
             Self::KotlinDelegation
             | Self::KotlinDestructuring
@@ -664,7 +669,7 @@ impl Convention {
             Self::ScalaCreator => "scala-creator-application",
             Self::JavaResource => "java-resource-close",
             Self::JavaFor => "java-enhanced-for-iterator",
-            Self::JavaAnnotation => "java-annotation-value",
+            Self::JavaAnnotation => "java-annotation-element-convention",
             Self::KotlinData => "kotlin-data-class-component",
             Self::KotlinJvmName => "kotlin-jvm-name",
             Self::ScalaBean => "scala-bean-property",
@@ -827,10 +832,7 @@ impl Convention {
             },
             Self::JavaAnnotation => match decl {
                 DeclarationLanguage::Java => Admission::when(
-                    function
-                        && name == "value"
-                        && facts.java_annotation_element
-                        && accepts(analyzer, candidate, 0),
+                    function && facts.java_annotation_element && accepts(analyzer, candidate, 0),
                 ),
                 DeclarationLanguage::Kotlin | DeclarationLanguage::Scala => Admission::Impossible,
             },
@@ -1055,16 +1057,7 @@ pub(super) fn peer_convention(
         ) {
             continue;
         }
-        let callers = if matches!(convention, Convention::JavaAnnotation) {
-            Callers {
-                java: true,
-                kotlin: true,
-                scala: true,
-                groovy: false,
-            }
-        } else {
-            convention.callers()
-        };
+        let callers = convention.callers();
         if !((callers.java && peer_java)
             || (callers.kotlin && peer_kotlin)
             || (callers.scala && peer_scala))

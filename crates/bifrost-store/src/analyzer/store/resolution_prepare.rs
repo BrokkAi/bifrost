@@ -2138,7 +2138,7 @@ fn prepare_typed_rows(
         let source_role = frontier_roles.get(&transfer.source_slot()).copied();
         let target_role = frontier_roles.get(&rule.target_slot()).copied();
         let preserves_value = rule.value_transform() == TypeTransferValueTransform::Preserve
-            && rule.reference_indirection_delta() == 0;
+            && rule.change().reference_delta() == 0;
         match transfer.kind() {
             ResolutionTypeTransferKind::Initialization => assert!(
                 matches!(
@@ -2146,8 +2146,7 @@ fn prepare_typed_rows(
                     TypeTransferValueTransform::Preserve
                         | TypeTransferValueTransform::AddressableRuntimeOnly
                         | TypeTransferValueTransform::ToRuntime { addressable: false }
-                ) && rule.reference_indirection_delta() == 0
-                    && rule.indirection_delta() == 0
+                ) && rule.change().is_empty()
                     && matches!(
                         source_role,
                         Some(
@@ -2163,8 +2162,7 @@ fn prepare_typed_rows(
                     rule.value_transform(),
                     TypeTransferValueTransform::Preserve
                         | TypeTransferValueTransform::ToRuntime { addressable: false }
-                ) && rule.reference_indirection_delta() == 0
-                    && rule.indirection_delta() == 0
+                ) && rule.change().is_empty()
                     && matches!(
                         source_role,
                         Some(
@@ -2178,8 +2176,7 @@ fn prepare_typed_rows(
             ),
             ResolutionTypeTransferKind::ValueJoin => assert!(
                 preserves_value
-                    && rule.indirection_delta() == 0
-                    && rule.reference_indirection_delta() == 0
+                    && rule.change().is_empty()
                     && matches!(
                         source_role,
                         Some(
@@ -2193,8 +2190,7 @@ fn prepare_typed_rows(
             ResolutionTypeTransferKind::NumericPromotion
             | ResolutionTypeTransferKind::StringConcatenation => assert!(
                 rule.value_transform() == TypeTransferValueTransform::RuntimeOnly
-                    && rule.indirection_delta() == 0
-                    && rule.reference_indirection_delta() == 0
+                    && rule.change().is_empty()
                     && matches!(
                         source_role,
                         Some(
@@ -2210,8 +2206,7 @@ fn prepare_typed_rows(
                     rule.value_transform(),
                     TypeTransferValueTransform::Preserve
                         | TypeTransferValueTransform::ToRuntime { addressable: false }
-                ) && rule.reference_indirection_delta() == 0
-                    && rule.indirection_delta() == 0
+                ) && rule.change().is_empty()
                     && matches!(
                         source_role,
                         Some(
@@ -2231,8 +2226,7 @@ fn prepare_typed_rows(
                 // admitted by the raw and lowered transfer validators.
                 validate_type_identity_transfer(
                     source_role.expect("type-identity source frontier must exist"),
-                    rule.indirection_delta(),
-                    rule.reference_indirection_delta(),
+                    rule.change(),
                     rule.value_transform(),
                 );
                 if rule.value_transform() == TypeTransferValueTransform::Preserve {
@@ -2241,7 +2235,7 @@ fn prepare_typed_rows(
             }
             ResolutionTypeTransferKind::TypeUnion => assert!(
                 preserves_value
-                    && rule.indirection_delta() == 0
+                    && rule.change().indirection_delta() == 0
                     && source_role == Some(ResolutionTypeSlotRole::TargetTypeIdentity)
                     && target_role == Some(ResolutionTypeSlotRole::TargetTypeIdentity),
                 "type-union transfer has inconsistent roles or transform: {rule:?}"
@@ -2249,8 +2243,8 @@ fn prepare_typed_rows(
             ResolutionTypeTransferKind::AddressOf => assert!(
                 matches!(
                     (
-                        rule.indirection_delta(),
-                        rule.reference_indirection_delta(),
+                        rule.change().indirection_delta(),
+                        rule.change().reference_delta(),
                         rule.value_transform()
                     ),
                     (1, 0, TypeTransferValueTransform::AddressableOperandOnly)
@@ -2277,7 +2271,7 @@ fn prepare_typed_rows(
             ),
             ResolutionTypeTransferKind::Unwrap => assert!(
                 preserves_value
-                    && rule.indirection_delta() == -1
+                    && rule.change().indirection_delta() == -1
                     && matches!(
                         source_role,
                         Some(
@@ -2289,28 +2283,15 @@ fn prepare_typed_rows(
                 "unwrap transfer has inconsistent roles or transform: {rule:?}"
             ),
             ResolutionTypeTransferKind::BindingMode
-            | ResolutionTypeTransferKind::BindingModeScrutinee => assert!(
-                (
-                    rule.indirection_delta(),
-                    rule.reference_indirection_delta(),
-                    rule.value_transform()
-                ) == if transfer.kind() == ResolutionTypeTransferKind::BindingMode {
-                    (
-                        1,
-                        1,
-                        TypeTransferValueTransform::ToRuntime { addressable: false },
-                    )
-                } else {
-                    (0, 0, TypeTransferValueTransform::ToNoValue)
-                } && matches!(
-                    source_role,
-                    Some(
-                        ResolutionTypeSlotRole::CallResult
-                            | ResolutionTypeSlotRole::ExpressionValue
-                    )
-                ) && target_role == Some(ResolutionTypeSlotRole::ExpressionValue),
-                "binding-mode transfer has an unapproved tuple or inconsistent roles: {rule:?}"
-            ),
+            | ResolutionTypeTransferKind::BindingModeScrutinee => {
+                crate::analyzer::resolution::typed_facts::validate_binding_mode_transfer(
+                    transfer.kind(),
+                    source_role.expect("binding-mode source frontier must exist"),
+                    target_role.expect("binding-mode target frontier must exist"),
+                    rule.change(),
+                    rule.value_transform(),
+                );
+            }
             ResolutionTypeTransferKind::ComponentElement
             | ResolutionTypeTransferKind::ComponentKey
             | ResolutionTypeTransferKind::ComponentValue
@@ -2339,8 +2320,7 @@ fn prepare_typed_rows(
                 );
                 if target_role == Some(ResolutionTypeSlotRole::ExpressionValue) {
                     assert!(
-                        rule.indirection_delta() == 0
-                            && rule.reference_indirection_delta() == 0
+                        rule.change().is_empty()
                             && matches!(
                                 rule.value_transform(),
                                 TypeTransferValueTransform::ToRuntime { .. }
@@ -2831,6 +2811,9 @@ fn prepare_typed_fact_lookups(
             ResolutionNameLookupKind::InterfaceMethod => TypedFactRelation::InterfaceMethodLookup,
             ResolutionNameLookupKind::SupertypeName => TypedFactRelation::SupertypeNameLookup,
             ResolutionNameLookupKind::AliasTarget => TypedFactRelation::AliasTargetLookup,
+            ResolutionNameLookupKind::UnderlyingTypeName => {
+                TypedFactRelation::UnderlyingTypeNameLookup
+            }
         };
         push_typed_fact_lookup(rows, identities, relation, property.lookup);
     }

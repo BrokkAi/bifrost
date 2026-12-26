@@ -276,7 +276,7 @@ Every row is category `effects`, severity `error`, analysis `assertion`, activat
 
 ## RQLP vocabulary
 
-RQLP supports document schema versions `1` through `7`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, version `5` adds the `resolved-value` access option, version `6` adds code-row `path` fields, and version `7` adds `file-target-ownership-of`. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
+RQLP supports document schema versions `1` through `9`. Version `2` adds projected return ports, version `3` adds certainty reasons, version `4` adds field sink operands, version `5` adds the `resolved-value` access option, version `6` adds code-row `path` fields, version `7` adds `file-target-ownership-of`, version `8` adds `:on-violation`, and version `9` adds `:assume-operand`. Omitted document versions are inferred from the constructs used. Nested RQL selectors support version `1`. Unsupported pins fail with `unsupported-policy-schema-version` or `unsupported-rql-schema-version`.
 
 An assertion can join a call to its build owner on the source path, then join
 that owner's `build_project_id` to dependency evidence's `declared_by`:
@@ -529,6 +529,39 @@ the earlier version; the new value remains unguarded. For destructured
 pattern-bound carriers (such as `Query(file_name): Query<String>`), `Values`
 gap discharge comes solely from a complete workspace snapshot under the
 composition engine; plain ICFG conservatively retains the finding.
+
+In a dynamically typed language the type of an operand is often unknown, so the
+storage proof has nothing to work with. `:assume-operand text` states that the
+operand is text:
+
+```lisp
+(guard-barrier :id prefix-checked
+  :predicate (call-guard
+    :selector (rql (language python (call :callee (name "startswith"))))
+    :operand receiver)
+  :assume-operand text
+  :clean-when true
+  :removes [attacker-controlled])
+```
+
+The engine does not check this statement, so use it only for a guard whose
+operand is a string wherever it is selected. Text here means the language's own
+string type: a subclass that overrides `startswith` or `__eq__` is not covered. On a `comparison-guard` it covers
+both compared values: an object with its own equality could accept any text. It
+applies to languages whose text
+values are immutable, currently Python; elsewhere the full proof still applies.
+A text value cannot change after the check, so no storage or alias proof is
+needed, and a method selected through a `receiver` operand does not have to
+resolve. An argument of a `call-guard` still needs a resolved callee.
+Everything about the variable is still proven: the finding stays on the other
+branch, after the variable is assigned again, and when a nested function
+captures it. The finding also stays when the function contains control flow that
+the analysis does not fully represent and that could skip the check, such as an
+import inside a `try`. As after a sanitizer, what a method or function computes
+from the cleared value is clean too. A character read by index, such as
+`name[6]`, stays reported. A guard result kept in a variable and tested later, a check of a
+module global, and a check of an attribute such as `request.name` clear nothing.
+The field requires policy schema 9.
 
 These records are accepted by both match and taint source forms. Match
 `without-flow` guard removals are not yet applied by the evaluator.
@@ -2479,6 +2512,11 @@ same value as the computed policy status.
 | `2` | The run is unreliable, or the command could not run. Status 2 takes precedence over status 1. |
 
 An orphaned suppression record gives status 1 even with `--fail-on never`.
+
+If no rule packs are active, `bifrost scan` reports that no rules were
+evaluated. It exits 2 even with `--fail-on never`. The only exception is
+when you set `BIFROST_OPEN_PACKS_DISABLE=1` and supply no policy pack roots.
+Then it exits 0. A configured root that supplies no rule packs gives exit 2.
 
 A run is unreliable, and exits 2, when any of these is true:
 

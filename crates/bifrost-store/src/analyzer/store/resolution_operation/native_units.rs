@@ -649,23 +649,22 @@ pub(super) fn project_predeclared_symbol(
     answer: &FactResolutionAnswer,
     definitions: &mut SelectedNativeDefinitions,
     cancellation: &CancellationToken,
-) -> Result<bool> {
+) -> Result<Option<&'static str>> {
     if !matches!(storage_language, "go" | "python") {
-        return Ok(false);
+        return Ok(None);
     }
-    let mut predeclared_symbol = false;
+    let mut predeclared_symbol = None;
     if matches!(definitions, SelectedNativeDefinitions::Unavailable)
         && answer.binding().targets().len() == 1
         && answer.binding().completion() == &ResolutionCompletion::Complete
     {
         let source = ready.lexical_source();
-        match crate::analyzer::resolution::is_predeclared_universe_identity(
+        match crate::analyzer::resolution::predeclared_universe_identity(
             &source,
             answer.binding().targets()[0],
             cancellation,
         )? {
-            Some(true) => predeclared_symbol = true,
-            Some(false) => {}
+            Some(identity) => predeclared_symbol = identity,
             None => {
                 assert!(cancellation.is_cancelled());
                 *definitions = SelectedNativeDefinitions::Cancelled;
@@ -5222,7 +5221,7 @@ fn native_type_diagnostic_identities(
             frontier
                 .possible_values()
                 .iter()
-                .map(|value| (value.ty().identity(), value.ty().indirection()))
+                .map(|value| (value.ty().identity(), value.ty().layers()))
         })
         .collect::<BTreeSet<_>>();
     let may_be_ambiguous = alternatives.len() > 1 || answer.projected_frontiers().len() > 1;
@@ -5325,6 +5324,14 @@ fn selected_public_completion_details(
     }))
 }
 
+pub(in crate::analyzer::store) const SELECTED_PUBLIC_DIAGNOSTIC_SITE_KEY_SQL: &str =
+    "SELECT source_site AS site, 0 AS priority FROM resolution_semantic_sites
+     WHERE blob_id=?1 AND semantic_key=?2 AND semantic_role IN ('reference', 'definition')
+     UNION ALL SELECT site, 1 FROM resolution_gap_reasons WHERE blob_id=?1 AND reason=?2
+     UNION ALL SELECT site, 2 FROM resolution_definition_property_gaps
+     WHERE blob_id=?1 AND reason=?2
+     ORDER BY priority, site LIMIT 1";
+
 /// Locate the source evidence of a semantic through the native row relations.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(super) fn selected_public_diagnostic_site_key(
@@ -5346,12 +5353,14 @@ pub(super) fn selected_public_diagnostic_site_key(
     let site = if let Some(site) = cached {
         site
     } else {
-        let site = ready.inventory.connection().prepare_cached(
-        "SELECT source_site AS site, 0 AS priority FROM resolution_semantic_sites WHERE blob_id=?1 AND semantic_key=?2
-         UNION ALL SELECT site, 1 FROM resolution_gap_reasons WHERE blob_id=?1 AND reason=?2
-         UNION ALL SELECT site, 2 FROM resolution_definition_property_gaps WHERE blob_id=?1 AND reason=?2
-         ORDER BY priority, site LIMIT 1"
-        )?.query_row(rusqlite::params![mount.blob_id(), key], |row| row.get::<_, i64>(0)).optional()?;
+        let site = ready
+            .inventory
+            .connection()
+            .prepare_cached(SELECTED_PUBLIC_DIAGNOSTIC_SITE_KEY_SQL)?
+            .query_row(rusqlite::params![mount.blob_id(), key], |row| {
+                row.get::<_, i64>(0)
+            })
+            .optional()?;
         ready
             .public_diagnostic_sites
             .borrow_mut()
@@ -7689,7 +7698,7 @@ impl ReadySelectedResolution<'_, '_> {
         clippy::disallowed_methods,
         reason = "#16578 S4: reads unit keys only to record rust_unit_inputs derivations"
     )]
-    fn record_rust_file_unit_derivations(&self, rel_path: &str) -> Result<()> {
+    pub(super) fn record_rust_file_unit_derivations(&self, rel_path: &str) -> Result<()> {
         use super::super::language_support::SelectedTypeHeadSource as _;
         self.record_selected_derivation(
             crate::analyzer::semantic::derivation::DerivationKindId(

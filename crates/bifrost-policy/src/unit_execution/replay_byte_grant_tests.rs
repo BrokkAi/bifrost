@@ -1876,4 +1876,554 @@ fn old_pipeline_peak_epoch_misses_and_current_peak_replays() {
         .into_rows()
         .unwrap();
     assert_eq!(replayed.budgeted_work.peak_tracked_bytes, peak);
+    for grant in [peak - 1, peak, peak + 1] {
+        let memory = ExecutionMemoryBudget::new(grant, None);
+        assert_eq!(unit_byte_grant_fits(&memory, grant, peak), grant >= peak);
+        let mut bounded = PersistedPolicyUnitStore::new(Arc::clone(workspace.store().unwrap()));
+        bounded
+            .prefetch_with_peak_limit(std::slice::from_ref(&key), &budget, row_node_count, grant)
+            .unwrap();
+        let loaded = bounded
+            .load(&key, &budget, &memory, row_node_count)
+            .unwrap();
+        assert_eq!(
+            loaded.is_some(),
+            grant >= peak,
+            "grant {grant}, peak {peak}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#21670: artifact hydration leaders recorded different replay byte peaks")]
+fn artifact_construction_peak_matches_cold_stored_and_warm_paths() {
+    use brokk_bifrost_analysis::analyzer::semantic::service::on_before_stored_semantic_hydration;
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        SemanticBudget, SemanticProviderError, SemanticRequest,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .with_git()
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"peak_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn target(value: i32) -> i32 { value + 1 }\n",
+        )
+        .build();
+    let cancellation = CancellationToken::default();
+    let file = fixture.file("src/lib.rs");
+    let ephemeral = WorkspaceAnalyzer::build_ephemeral_footgun(
+        fixture.certified_project_dyn(),
+        AnalyzerConfig::default(),
+    )
+    .unwrap();
+    let materialize = |workspace: &WorkspaceAnalyzer| {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let peak = memory.begin_scope_peak();
+        let mut budget = SemanticBudget::default().with_execution_memory(memory.clone());
+        let outcome = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap();
+        let artifact = outcome
+            .available_value()
+            .expect("complete artifact")
+            .clone();
+        (peak.additional_bytes(), memory.local_peak_bytes(), artifact)
+    };
+    let (cold_peak, _, cold_artifact) = materialize(&ephemeral);
+    assert!(cold_peak > 0);
+    let builder =
+        WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
+            .unwrap();
+    let result = builder
+        .ensure_semantic_ir_for_languages(&[Language::Rust], &cancellation, &cancellation)
+        .unwrap();
+    let brokk_bifrost_analysis::analyzer::semantic_ir_backfill::SemanticIrEnsureOutcome::Ready(
+        report,
+    ) = result
+    else {
+        panic!("ensure failed: {result:?}")
+    };
+    assert!(
+        report.published + report.unchanged_complete > 0,
+        "no stored artifacts: {report:?}"
+    );
+    drop(builder);
+    let stored =
+        WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
+            .unwrap();
+    assert!(matches!(
+        stored
+            .ensure_semantic_ir_for_languages(&[Language::Rust], &cancellation, &cancellation)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::semantic_ir_backfill::SemanticIrEnsureOutcome::Ready(_)
+    ));
+    let entered = Rc::new(Cell::new(false));
+    let entered_hook = entered.clone();
+    on_before_stored_semantic_hydration(move || entered_hook.set(true));
+    let limited = ExecutionMemoryBudget::new(4096, None);
+    let mut limited_budget = SemanticBudget::default().with_execution_memory(limited.clone());
+    let error = stored
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut limited_budget, &cancellation),
+        )
+        .unwrap_err();
+    assert!(
+        entered.get(),
+        "the stored IR decode path must run; error={error:?}"
+    );
+    let SemanticProviderError::Memory(refusal) = error else {
+        panic!("expected decode memory refusal: {error:?}");
+    };
+    assert!(
+        refusal.attempted_bytes > 4096,
+        "decode must itself exceed the physical cap: {refusal:?}"
+    );
+    assert_eq!(limited.local_live_bytes(), 0);
+    let entered = Rc::new(Cell::new(false));
+    let entered_hook = entered.clone();
+    on_before_stored_semantic_hydration(move || entered_hook.set(true));
+    let (stored_peak, physical_peak, stored_artifact) = materialize(&stored);
+    assert!(
+        entered.get(),
+        "the successful request must decode stored IR"
+    );
+    assert!(physical_peak >= refusal.attempted_bytes);
+    let (warm_peak, _, warm_artifact) = materialize(&stored);
+    assert_eq!(
+        cold_artifact.construction_peak(),
+        stored_artifact.construction_peak()
+    );
+    assert_eq!(
+        stored_artifact.construction_peak(),
+        warm_artifact.construction_peak()
+    );
+    assert_eq!((cold_peak, stored_peak), (stored_peak, warm_peak));
+}
+
+#[test]
+#[hardwon("#21670: retention-refused artifacts omitted retained bytes from replay peak")]
+fn retention_refused_artifact_replay_requires_exact_lease() {
+    use brokk_bifrost_analysis::analyzer::semantic::leases::{
+        SemanticArtifactLeaseSet, artifact_resident_refused,
+    };
+    use brokk_bifrost_analysis::analyzer::semantic::{SemanticBudget, SemanticRequest};
+    use brokk_bifrost_core::retention_budget::RetentionBudget;
+
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"retention_peak\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub fn target(value: i32) -> i32 { value + 1 }\n",
+        )
+        .build();
+    let cancellation = CancellationToken::default();
+    let file = fixture.file("src/lib.rs");
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        &RetentionBudget::for_test_capacity(1),
+    )
+    .unwrap();
+    let first_memory = ExecutionMemoryBudget::unlimited();
+    let first_peak = first_memory.begin_scope_peak();
+    let first_set =
+        SemanticArtifactLeaseSet::new_with_memory_budget(usize::MAX, first_memory.clone());
+    let mut first_child = first_set.snapshot().into_child();
+    let first_window = first_child.begin_window(0);
+    let first_collector = first_window.collector();
+    let mut first_budget = SemanticBudget::default().with_execution_memory(first_memory.clone());
+    let first = workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut first_budget, &cancellation)
+                .with_artifact_collector(&first_collector),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    assert!(artifact_resident_refused(&first));
+    let construction_peak = usize::try_from(first.construction_peak()).unwrap();
+    assert!(construction_peak > 0);
+    assert_eq!(first_peak.additional_bytes(), construction_peak);
+    assert!(first_peak.replay_unproven());
+
+    let second_memory = ExecutionMemoryBudget::unlimited();
+    let second_peak = second_memory.begin_scope_peak();
+    let second_set =
+        SemanticArtifactLeaseSet::new_with_memory_budget(usize::MAX, second_memory.clone());
+    let mut second_child = second_set.snapshot().into_child();
+    let second_window = second_child.begin_window(0);
+    let second_collector = second_window.collector();
+    let mut second_budget = SemanticBudget::default().with_execution_memory(second_memory.clone());
+    let second = workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut second_budget, &cancellation)
+                .with_artifact_collector(&second_collector),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(second_peak.additional_bytes(), construction_peak);
+    assert!(second_peak.replay_unproven());
+    let first_live = first_memory.unit_owned_live_bytes();
+    let second_live = second_memory.unit_owned_live_bytes();
+    assert_eq!(first_live, second_live);
+    let _first_q = first_memory.try_reserve(construction_peak).unwrap();
+    let _second_q = second_memory.try_reserve(construction_peak).unwrap();
+    assert_eq!(
+        first_peak.additional_bytes(),
+        first_live + construction_peak
+    );
+    assert_eq!(
+        first_peak.additional_bytes(),
+        second_peak.additional_bytes()
+    );
+
+    let bare_memory = ExecutionMemoryBudget::unlimited();
+    let bare_peak = bare_memory.begin_scope_peak();
+    let mut bare_budget = SemanticBudget::default().with_execution_memory(bare_memory.clone());
+    let bare = workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut bare_budget, &cancellation),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    assert!(Arc::ptr_eq(&first, &bare));
+    assert!(bare_peak.replay_unproven());
+    let foreign_memory = ExecutionMemoryBudget::unlimited();
+    let foreign_peak = foreign_memory.begin_scope_peak();
+    let mut foreign_budget =
+        SemanticBudget::default().with_execution_memory(foreign_memory.clone());
+    let foreign = workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut foreign_budget, &cancellation)
+                .with_artifact_collector(&first_collector),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    assert!(Arc::ptr_eq(&first, &foreign));
+    assert!(foreign_peak.replay_unproven());
+
+    // Repeat with the other budget as the producer's hydration leader.
+    let reversed_workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        &RetentionBudget::for_test_capacity(1),
+    )
+    .unwrap();
+    let reversed_a = ExecutionMemoryBudget::unlimited();
+    let reversed_b = ExecutionMemoryBudget::unlimited();
+    let peak_a = reversed_a.begin_scope_peak();
+    let peak_b = reversed_b.begin_scope_peak();
+    let set_a = SemanticArtifactLeaseSet::new_with_memory_budget(usize::MAX, reversed_a.clone());
+    let set_b = SemanticArtifactLeaseSet::new_with_memory_budget(usize::MAX, reversed_b.clone());
+    let mut child_a = set_a.snapshot().into_child();
+    let mut child_b = set_b.snapshot().into_child();
+    let window_a = child_a.begin_window(0);
+    let window_b = child_b.begin_window(0);
+    let collector_a = window_a.collector();
+    let collector_b = window_b.collector();
+    let mut budget_a = SemanticBudget::default().with_execution_memory(reversed_a.clone());
+    let mut budget_b = SemanticBudget::default().with_execution_memory(reversed_b.clone());
+    let artifact_b = reversed_workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut budget_b, &cancellation)
+                .with_artifact_collector(&collector_b),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    let artifact_a = reversed_workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut budget_a, &cancellation)
+                .with_artifact_collector(&collector_a),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    assert!(Arc::ptr_eq(&artifact_a, &artifact_b));
+    assert_eq!(peak_a.additional_bytes(), construction_peak);
+    assert_eq!(peak_b.additional_bytes(), construction_peak);
+    assert!(peak_a.replay_unproven() && peak_b.replay_unproven());
+    let _q_a = reversed_a.try_reserve(construction_peak).unwrap();
+    let _q_b = reversed_b.try_reserve(construction_peak).unwrap();
+    assert_eq!(peak_a.additional_bytes(), first_peak.additional_bytes());
+    assert_eq!(peak_b.additional_bytes(), second_peak.additional_bytes());
+
+    // A new memo receipt must notice an already-held refused artifact.
+    first_budget.admit_held_artifact(&first).unwrap();
+    let snapshot = first_budget.replay_snapshot();
+    let held_peak = first_memory.begin_scope_peak();
+    first_budget.admit_held_artifact(&first).unwrap();
+    assert!(held_peak.replay_unproven());
+    let admission = first_budget.memo_admission_since(&snapshot, &Arc::new(()));
+    let memo_memory = ExecutionMemoryBudget::unlimited();
+    let memo_peak = memo_memory.begin_scope_peak();
+    let mut memo_budget = SemanticBudget::default().with_execution_memory(memo_memory);
+    let mut rejected = memo_budget.speculative();
+    let _touches = rejected.isolate_memo_touches();
+    rejected.admit_memo_hit(&admission).unwrap();
+    drop(rejected);
+    assert!(!memo_peak.replay_unproven());
+    let mut accepted = memo_budget.speculative();
+    let touches = accepted.isolate_memo_touches();
+    accepted.admit_memo_hit(&admission).unwrap();
+    accepted.commit_memo_touches(touches);
+    memo_budget.commit_probe(accepted);
+    assert!(memo_peak.replay_unproven());
+
+    // A lease that cannot be admitted must not consume the producer reservation.
+    let failed_memory = ExecutionMemoryBudget::unlimited();
+    let failed_peak = failed_memory.begin_scope_peak();
+    let failed_set = SemanticArtifactLeaseSet::new_with_memory_budget(0, failed_memory.clone());
+    let mut failed_child = failed_set.snapshot().into_child();
+    let failed_window = failed_child.begin_window(0);
+    let failed_collector = failed_window.collector();
+    let mut failed_budget = SemanticBudget::default().with_execution_memory(failed_memory.clone());
+    let failed = workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut failed_budget, &cancellation)
+                .with_artifact_collector(&failed_collector),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    assert!(Arc::ptr_eq(&first, &failed));
+    assert!(failed_window.overflow().is_some());
+    assert!(failed_peak.replay_unproven());
+    let successful_set =
+        SemanticArtifactLeaseSet::new_with_memory_budget(usize::MAX, failed_memory.clone());
+    let mut successful_child = successful_set.snapshot().into_child();
+    let successful_window = successful_child.begin_window(0);
+    let successful_collector = successful_window.collector();
+    let recovered = workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut failed_budget, &cancellation)
+                .with_artifact_collector(&successful_collector),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    assert!(Arc::ptr_eq(&first, &recovered));
+    assert_eq!(failed_memory.unit_owned_live_bytes(), first_live);
+
+    // Releasing the lease before subsequent work leaves only the logical peak.
+    drop(successful_collector);
+    drop(successful_window);
+    assert_eq!(failed_memory.unit_owned_live_bytes(), 0);
+    failed_memory.record_scoped_artifact_peak([1; 32], construction_peak as u64);
+    assert_eq!(failed_peak.additional_bytes(), construction_peak);
+
+    // A bare leader and follower both fail closed, while the live value survives.
+    let bare_workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        &RetentionBudget::for_test_capacity(1),
+    )
+    .unwrap();
+    let mut artifacts = Vec::new();
+    for _ in 0..2 {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let peak = memory.begin_scope_peak();
+        let mut budget = SemanticBudget::default().with_execution_memory(memory);
+        let artifact = bare_workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation),
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone();
+        assert!(artifact_resident_refused(&artifact));
+        assert!(peak.replay_unproven());
+        artifacts.push(artifact);
+    }
+    assert!(Arc::ptr_eq(&artifacts[0], &artifacts[1]));
+
+    // A foreign collector cannot prove coverage for either leader or follower.
+    let foreign_workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        &RetentionBudget::for_test_capacity(1),
+    )
+    .unwrap();
+    let mut foreign_artifacts = Vec::new();
+    for _ in 0..2 {
+        let memory = ExecutionMemoryBudget::unlimited();
+        let peak = memory.begin_scope_peak();
+        let mut budget = SemanticBudget::default().with_execution_memory(memory);
+        let artifact = foreign_workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, &cancellation)
+                    .with_artifact_collector(&first_collector),
+            )
+            .unwrap()
+            .available_value()
+            .unwrap()
+            .clone();
+        assert!(artifact_resident_refused(&artifact));
+        assert!(peak.replay_unproven());
+        foreign_artifacts.push(artifact);
+    }
+    assert!(Arc::ptr_eq(&foreign_artifacts[0], &foreign_artifacts[1]));
+
+    let retained_workspace = WorkspaceAnalyzer::build_ephemeral_footgun_with_budget(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        &RetentionBudget::for_test_capacity(1 << 30),
+    )
+    .unwrap();
+    let retained_memory = ExecutionMemoryBudget::unlimited();
+    let retained_peak = retained_memory.begin_scope_peak();
+    let mut retained_budget = SemanticBudget::default().with_execution_memory(retained_memory);
+    let retained = retained_workspace
+        .materialize_program_semantics(
+            &file,
+            &mut SemanticRequest::new(&mut retained_budget, &cancellation),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    assert!(!artifact_resident_refused(&retained));
+    assert!(!retained_peak.replay_unproven());
+}
+
+#[test]
+#[hardwon("#21670: unproven semantic peaks must not be persisted")]
+fn replay_byte_grant_unproven_peak_withholds_unit_publication() {
+    use brokk_bifrost_analysis::analyzer::semantic::service::on_before_stored_semantic_hydration;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let fixture = InlineTestProject::with_language(Language::Rust)
+        .with_git()
+        .file(
+            "Case.rs",
+            "pub fn case() { let mut a = 1; let b = 2; a = a; a = b; std::hint::black_box(a); }\n",
+        )
+        .build();
+    let cancellation = CancellationToken::default();
+    let builder = WorkspaceAnalyzer::build_persisted_with_budget(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1),
+    )
+    .unwrap();
+    assert!(matches!(
+        builder
+            .ensure_semantic_ir_for_languages(&[Language::Rust], &cancellation, &cancellation)
+            .unwrap(),
+        brokk_bifrost_analysis::analyzer::semantic_ir_backfill::SemanticIrEnsureOutcome::Ready(_)
+    ));
+    drop(builder);
+    let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1),
+    )
+    .unwrap();
+    let analyzer = workspace.analyzer();
+    let files = analyzer.analyzed_files();
+    let registry = crate::test_support::registry_with_policy(
+        "test:unproven-peak",
+        r#"(policy :schema-version 1 :id "test.unproven-peak" :name "Unproven" :message "Unproven" :severity warning
+          :analysis (analysis :type assertion
+            (bind :name assignment :query (rql :schema-version 1
+              (language rust (assignment-relations (procedure-of (callable))))))
+            (group :name by-assignment :by (assignment.id)
+              (aggregate :name assignments :op count))
+            (assert :group by-assignment :value assignments :cardinality (exactly 0))))"#,
+        "unproven peak",
+    );
+    let policy = registry.policies().next().unwrap();
+    let query =
+        CodeQuery::from_sexp("(language rust (assignment-relations (procedure-of (callable))))")
+            .unwrap();
+    let changed = ChangedFacts::between(&workspace, &workspace);
+    let inputs = WorkspaceUnitInputs::of(&workspace, None, None);
+    let snapshot = workspace_snapshot(&workspace).unwrap();
+    let sqlite = Arc::clone(workspace.store().unwrap());
+    let store = Mutex::new(PersistedPolicyUnitStore::new(Arc::clone(&sqlite)));
+    let context = PolicyIncrementalContext::new(
+        &store,
+        &workspace,
+        &changed,
+        inputs,
+        IncrementalBaseState::Evaluated,
+        UnitSnapshots {
+            base: snapshot,
+            head: snapshot,
+        },
+    );
+    let budget = PolicyBudget::default();
+    let flow = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let memory = ExecutionMemoryBudget::unlimited();
+    let execution = UnitQueryExecution {
+        memory_budget: memory.clone(),
+        flow_state: (&flow).into(),
+        analyzer,
+        workspace: Some(&workspace),
+        cancellation: None,
+        limits: budget.query_limits(),
+        depth_opt_in: false,
+        workspace_files: &files,
+        subject_batch: None,
+        barrier_out_at_sinks: false,
+        guard_identity: None,
+    };
+    let entered = Rc::new(Cell::new(false));
+    let entered_hook = entered.clone();
+    on_before_stored_semantic_hydration(move || {
+        entered_hook.set(true);
+    });
+    let mut reuse = UnitReuse::new(policy, &context, &budget, &flow);
+    let mut attempt = UnitAttempt::default();
+    let result = sliced_query_units(
+        policy,
+        &query,
+        &mut reuse,
+        &execution,
+        SeedPartition::seed,
+        &mut attempt,
+    )
+    .unwrap();
+    assert!(entered.get(), "stored hydration must run inside the unit");
+    assert_eq!(attempt.recomputed, 1);
+    assert!(!result.merged.items.is_empty());
+    reuse.commit_attempt_units(&attempt, result.keys);
+    assert_eq!(store.lock().unwrap().flush().unwrap(), 0);
 }

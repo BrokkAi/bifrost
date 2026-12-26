@@ -46,3 +46,10 @@
 4683-python-local-lambda-creation
 22027-python-fstring-format-spec-operands-2026-12-17
 21743-python-operand-obligation-verifier
+21881-pr2b-typed-declarations
+21676-python-comparison-and-call-guards
+8742-python-frame-access-gaps
+12618-python-paren-receivers
+22745-malformed-python-lowering
+# #22775: vars(obj) and dir(obj) with a positional argument no longer record a LocalFlow gap.
+22775-python-vars-dir-positional-arg

@@ -51,6 +51,10 @@ pub struct PythonClassHierarchy {
     pub base_preserving: HashSet<SemanticId>,
     /// Nodes whose parent inventory can be changed by a parent write.
     pub parent_write_open: HashSet<SemanticId>,
+    /// Whether the root's own header proves how the class is created: ordinary
+    /// creation with every decorator admitted as member preserving. No base is
+    /// resolved for this, so doubts about bases do not affect it.
+    pub root_creation_proven: bool,
 }
 
 /// A missing hierarchy identity is content evidence, not an interrupted walk.
@@ -390,6 +394,16 @@ pub trait PythonSelectedOperation<'input>: SelectedOperation<'input> {
         scope: &UsageScanScope<'_>,
         limits: PythonReverseLimits,
     ) -> Result<PythonNativeReverseResult>;
+    /// Return targets proved disjoint from every supplied open occurrence.
+    fn python_reverse_exclude_open_sites(
+        &self,
+        _environment: &PythonSelectedEnvironment,
+        _targets: &[CodeUnit],
+        _open_sites: &[(std::path::PathBuf, usize, usize, Box<str>)],
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<std::collections::HashSet<CodeUnit>>> {
+        Ok(Some(std::collections::HashSet::new()))
+    }
     fn python_selected_external_imports(
         &self,
         summary: i64,

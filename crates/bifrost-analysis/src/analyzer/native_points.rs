@@ -36,8 +36,8 @@ use crate::analyzer::usages::get_definition::trace::{
 };
 
 use crate::analyzer::usages::get_definition::{
-    DefinitionLookupDiagnostic, DefinitionLookupOutcome, DefinitionLookupStatus,
-    PREDECLARED_SYMBOL_REFERENCE_DIAGNOSTIC_KIND, ResolvedReferenceSite,
+    ClaimSubjectRole, DefinitionLookupDiagnostic, DefinitionLookupOutcome, DefinitionLookupStatus,
+    PREDECLARED_SYMBOL_REFERENCE_DIAGNOSTIC_KIND, ResolvedReferenceSite, UnindexedClaim,
 };
 
 use crate::analyzer::usages::get_type::{
@@ -2238,7 +2238,7 @@ fn adapt_definition_answer_impl(
             metadata.site_kind()
                 == brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::CompositeLiteralKeyReference
         });
-    if answer.predeclared_symbol {
+    if let Some(identity) = answer.predeclared_symbol {
         return DefinitionLookupOutcome {
             selection_reason: None,
             selected_sites: Vec::new(),
@@ -2250,7 +2250,10 @@ fn adapt_definition_answer_impl(
             definitions: Vec::new(),
             lexical_definition: None,
             diagnostics: vec![DefinitionLookupDiagnostic {
-                claim: None,
+                // Go's universe names no declaration that a model could own. Its
+                // identity can differ from the written name, as `uint8` does for `byte`.
+                claim: (language != Language::Go && identity != site.text)
+                    .then(|| UnindexedClaim::resolved_external(identity, ClaimSubjectRole::Any)),
                 kind: PREDECLARED_SYMBOL_REFERENCE_DIAGNOSTIC_KIND.into(),
                 message: format!("`{}` is a predeclared {language:?} symbol", site.text),
             }],
@@ -2431,6 +2434,7 @@ fn adapt_definition_answer_impl(
             "python_lexical_selection_open",
             "python_root_unknown_binder",
             "python_builtin_fallback_before_writer",
+            "python_module_cell_written",
             "python_relative_context_open",
             "python_provider_open",
             "python_named_argument_open",
@@ -3746,11 +3750,16 @@ fn adapt_type_answer_with_spelling(
                 && let Some((fqn, definitions)) =
                     render_projected_type_shape(shape, &nominal, &intrinsic, &external_owners)
             {
-                canonical.entry((slot, 0)).or_insert(TypeLookupType {
-                    fqn,
-                    definitions,
-                    semantic_model_id: None,
-                });
+                canonical
+                    .entry((
+                        slot,
+                        brokk_bifrost_core::analyzer::type_layers::TypeLayers::NONE,
+                    ))
+                    .or_insert(TypeLookupType {
+                        fqn,
+                        definitions,
+                        semantic_model_id: None,
+                    });
                 continue;
             } else {
                 complete = false;
@@ -3769,7 +3778,7 @@ fn adapt_type_answer_with_spelling(
         complete &= nominal_type_complete(language, frontier.completion());
         for value in frontier.possible_values() {
             let identity = value.ty().identity();
-            let depth = value.ty().indirection();
+            let layers = value.ty().layers();
             let projected = if let Some(descriptor) = intrinsic
                 .iter()
                 .find(|descriptor| descriptor.identity() == identity)
@@ -3814,7 +3823,7 @@ fn adapt_type_answer_with_spelling(
                 continue;
             };
             canonical
-                .entry((identity, depth))
+                .entry((identity, layers))
                 .or_insert(TypeLookupType {
                     fqn,
                     definitions,
@@ -3862,7 +3871,9 @@ fn adapt_type_answer_with_spelling(
                     message: format!("selected native type identities: {:?}", {
                         let mut identities = canonical
                             .keys()
-                            .map(|(identity, depth)| (project_identity(*identity), *depth))
+                            .map(|(identity, layers)| {
+                                (project_identity(*identity), layers.indirection())
+                            })
                             .collect::<Vec<_>>();
                         identities.sort_unstable();
                         identities
@@ -4014,21 +4025,12 @@ pub fn adapt_assignment_value_probe(
         language,
         "assignment_value_type_spelling",
     );
-    let mut outcome = match support.and_then(|support| support.assignment_value_type_spelling()) {
+    let outcome = match support.and_then(|support| support.assignment_value_type_spelling()) {
         Some(render) => {
             adapt_type_answer_with_spelling(analyzer, site, language, answer.types, render)
         }
         None => adapt_type_answer(analyzer, site, language, answer.types),
     };
-    // The owned type spelling cannot express the Rust renderer's mutable
-    // reference qualifier. This limits display, not the observed frontier.
-    if outcome
-        .diagnostics
-        .iter()
-        .any(|diagnostic| diagnostic.kind == "unsupported_mut_reference_qualifier")
-    {
-        outcome.status = TypeLookupStatus::Incomplete;
-    }
     NativeAssignmentValueProbe {
         status: outcome.status.as_str(),
         types: outcome.types,
@@ -4547,7 +4549,7 @@ mod assignment_value_tests {
                     model_member_selection: None,
                     direct_target: None,
                     named_argument: None,
-                    predeclared_symbol: false,
+                    predeclared_symbol: None,
                     callable_applicability_candidates: Vec::new(),
                     member_contexts: Vec::new(),
                     trace_provenance: Default::default(),
@@ -4635,7 +4637,7 @@ mod assignment_value_tests {
                 named_argument: Some(SelectedNativeNamedArgument::Incomplete(
                     "unknown parameter".into(),
                 )),
-                predeclared_symbol: false,
+                predeclared_symbol: None,
                 callable_applicability_candidates: Vec::new(),
                 member_contexts: Vec::new(),
                 trace_provenance: Default::default(),

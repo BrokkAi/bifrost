@@ -25,7 +25,7 @@ pub(super) use brokk_bifrost_jvm::kotlin::syntax::{
     kotlin_call_trailing_lambda_body as trailing_lambda, kotlin_callee,
     kotlin_declared_return_type_node, kotlin_declared_scalar_type,
     kotlin_first_token as first_token, kotlin_integer_literal_value, kotlin_literal_scalar_type,
-    kotlin_named_argument_label, kotlin_navigation_member as navigation_member,
+    kotlin_named_argument_label_from_children, kotlin_navigation_member as navigation_member,
     kotlin_navigation_receiver,
     kotlin_property_delegate_expression as property_delegate_expression, kotlin_unwrap_receiver,
     kotlin_value_arguments,
@@ -139,27 +139,6 @@ pub(in crate::analyzer::kotlin::semantic) fn is_declaration_site(node: Node<'_>)
     })
 }
 
-pub(super) use brokk_bifrost_jvm::kotlin::syntax::kotlin_parameter_default as class_parameter_default;
-
-/// How a `function_body` (or accessor body) carries its statements.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::analyzer::kotlin::semantic) enum BodyShape<'tree> {
-    /// `{ … }` — a `statements` list.
-    Block(Node<'tree>),
-    /// `= expr` — one expression whose value is the result.
-    Expression(Node<'tree>),
-    /// `{}` — no executable syntax.
-    Empty,
-}
-
-pub(in crate::analyzer::kotlin::semantic) fn function_body_shape(body: Node<'_>) -> BodyShape<'_> {
-    match first_named_child(body) {
-        Some(child) if child.kind() == "statements" => BodyShape::Block(child),
-        Some(child) => BodyShape::Expression(child),
-        None => BodyShape::Empty,
-    }
-}
-
 /// Unwrap a `control_structure_body` to the syntax that actually executes: the
 /// `statements` list of a block, or the single statement of a bodyless arm.
 pub(in crate::analyzer::kotlin::semantic) fn control_structure_body_content(
@@ -225,10 +204,120 @@ pub(in crate::analyzer::kotlin::semantic) fn is_safe_navigation(node: Node<'_>) 
 
 /// The member selected by a `navigation_expression`.
 /// The operand of a `postfix_expression` or `prefix_expression`.
-pub(in crate::analyzer::kotlin::semantic) fn unary_operand(node: Node<'_>) -> Option<Node<'_>> {
-    named_children(node)
-        .into_iter()
+pub(in crate::analyzer::kotlin::semantic) fn unary_operand_from_named<'tree>(
+    named: &[Node<'tree>],
+) -> Option<Node<'tree>> {
+    named
+        .iter()
+        .copied()
         .find(|child| !matches!(child.kind(), "annotation" | "label"))
+}
+
+pub(in crate::analyzer::kotlin::semantic) fn unary_operand(node: Node<'_>) -> Option<Node<'_>> {
+    unary_operand_from_named(&named_children(node))
+}
+
+#[cfg(test)]
+thread_local! { static GROUPED_UNWRAP_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+#[cfg(test)]
+pub(super) fn reset_grouped_unwrap_steps() {
+    GROUPED_UNWRAP_STEPS.with(|value| value.set(0));
+}
+#[cfg(test)]
+pub(super) fn grouped_unwrap_steps() -> usize {
+    GROUPED_UNWRAP_STEPS.with(std::cell::Cell::get)
+}
+
+pub(in crate::analyzer::kotlin::semantic) fn single_parenthesized_child<'tree>(
+    children: &[Node<'tree>],
+) -> Option<Node<'tree>> {
+    #[cfg(test)]
+    GROUPED_UNWRAP_STEPS.with(|value| value.set(value.get() + 1));
+    let mut named = children
+        .iter()
+        .copied()
+        .filter(|child| child.is_named() && !child.is_extra() && !is_comment_kind(child.kind()));
+    let first = named.next()?;
+    named.next().is_none().then_some(first)
+}
+
+pub(in crate::analyzer::kotlin::semantic) fn is_integer_update_children<'tree>(
+    children: impl IntoIterator<Item = Node<'tree>>,
+) -> bool {
+    children
+        .into_iter()
+        .any(|child| !child.is_named() && matches!(child.kind(), "++" | "--"))
+}
+
+/// A local binder takes effect after its initializer or loop iterable.
+pub(in crate::analyzer::kotlin::semantic) fn variable_declaration_visible_from(
+    node: Node<'_>,
+) -> usize {
+    let parent = node.parent();
+    let owner = parent.and_then(|parent| {
+        if parent.kind() == "multi_variable_declaration" {
+            parent.parent()
+        } else {
+            Some(parent)
+        }
+    });
+    match owner {
+        Some(owner)
+            if matches!(
+                owner.kind(),
+                "property_declaration" | "destructuring_declaration"
+            ) =>
+        {
+            owner.end_byte()
+        }
+        Some(owner) if owner.kind() == "for_statement" => {
+            child_of_kind(owner, "control_structure_body")
+                .map_or(owner.end_byte(), |body| body.start_byte())
+        }
+        _ => node.end_byte(),
+    }
+}
+
+/// Whether a local declaration, including a destructured entry, is mutable.
+pub(in crate::analyzer::kotlin::semantic) fn variable_declaration_is_mutable(
+    node: Node<'_>,
+    source: &str,
+) -> bool {
+    if child_of_kind(node, "binding_pattern_kind").and_then(|kind| node_text(source, kind))
+        == Some("var")
+    {
+        return true;
+    }
+    let owner = node.parent().and_then(|parent| {
+        if parent.kind() == "multi_variable_declaration" {
+            parent.parent()
+        } else {
+            Some(parent)
+        }
+    });
+    owner
+        .and_then(|owner| child_of_kind(owner, "binding_pattern_kind"))
+        .and_then(|kind| node_text(source, kind))
+        == Some("var")
+}
+
+/// The identifier inside any structurally transparent parentheses.
+pub(in crate::analyzer::kotlin::semantic) fn grouped_simple_identifier(
+    mut node: Node<'_>,
+) -> Option<Node<'_>> {
+    while node.kind() == "parenthesized_expression" {
+        let mut cursor = node.walk();
+        let children: Vec<_> = node.children(&mut cursor).collect();
+        node = single_parenthesized_child(&children)?;
+    }
+    (node.kind() == "simple_identifier").then_some(node)
+}
+
+pub(in crate::analyzer::kotlin::semantic) fn is_integer_update_node(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    matches!(node.kind(), "prefix_expression" | "postfix_expression")
+        && is_integer_update_children(node.children(&mut cursor))
 }
 
 /// The two operands of a binary-shaped node, in source order.
@@ -353,20 +442,25 @@ pub(in crate::analyzer::kotlin::semantic) fn when_condition_operand(
 }
 
 /// The three positional slots of a `for (binding in iterable) body`.
+pub(in crate::analyzer::kotlin::semantic) fn for_statement_parts_from_named<'tree>(
+    named: &[Node<'tree>],
+) -> Option<(Node<'tree>, Node<'tree>, Option<Node<'tree>>)> {
+    let mut children = named
+        .iter()
+        .copied()
+        .filter(|child| child.kind() != "annotation");
+    let binding = children.next()?;
+    let iterable = children.next()?;
+    let body = children
+        .next()
+        .filter(|child| child.kind() == "control_structure_body");
+    Some((binding, iterable, body))
+}
+
 pub(in crate::analyzer::kotlin::semantic) fn for_statement_parts<'tree>(
     node: Node<'tree>,
 ) -> Option<(Node<'tree>, Node<'tree>, Option<Node<'tree>>)> {
-    let children = named_children(node)
-        .into_iter()
-        .filter(|child| child.kind() != "annotation")
-        .collect::<Vec<_>>();
-    let binding = *children.first()?;
-    let iterable = *children.get(1)?;
-    let body = children
-        .get(2)
-        .copied()
-        .filter(|child| child.kind() == "control_structure_body");
-    Some((binding, iterable, body))
+    for_statement_parts_from_named(&named_children(node))
 }
 
 /// The condition and optional body of a `while`.
@@ -399,44 +493,116 @@ fn loop_statement_condition_and_body<'tree>(
 }
 
 /// The target and value of an `assignment`.
+pub(in crate::analyzer::kotlin::semantic) fn assignment_parts_from_named<'tree>(
+    named: &[Node<'tree>],
+) -> Option<(Node<'tree>, Option<Node<'tree>>)> {
+    Some((*named.first()?, named.get(1).copied()))
+}
+
 pub(in crate::analyzer::kotlin::semantic) fn assignment_parts<'tree>(
     node: Node<'tree>,
 ) -> Option<(Node<'tree>, Option<Node<'tree>>)> {
-    let children = named_children(node);
-    let target = *children.first()?;
-    let value = children.get(1).copied();
-    Some((target, value))
+    assignment_parts_from_named(&named_children(node))
 }
 
-/// Whether an `assignment` uses a compound operator (`+=`, `-=`, `*=`, `/=`,
-/// `%=`). The grammar spells the operator as an anonymous token.
-pub(in crate::analyzer::kotlin::semantic) fn is_compound_assignment(node: Node<'_>) -> bool {
-    let mut cursor = node.walk();
-    node.children(&mut cursor)
+pub(in crate::analyzer::kotlin::semantic) fn has_compound_assignment_operator<'tree>(
+    children: impl IntoIterator<Item = Node<'tree>>,
+) -> bool {
+    children
+        .into_iter()
         .any(|child| !child.is_named() && matches!(child.kind(), "+=" | "-=" | "*=" | "/=" | "%="))
 }
 
-/// How a `directly_assignable_expression` names its destination.
+pub(in crate::analyzer::kotlin::semantic) fn is_compound_assignment(node: Node<'_>) -> bool {
+    let mut cursor = node.walk();
+    has_compound_assignment_operator(node.children(&mut cursor))
+}
+
+/// The source-ordered operations of a writable expression.
 #[derive(Debug, Clone, Copy)]
-pub(in crate::analyzer::kotlin::semantic) enum AssignmentTarget<'tree> {
-    /// A bare name: a local, a parameter, or an implicit-receiver member.
-    Name(Node<'tree>),
-    /// `base.member = ...`
-    Field {
-        base: Node<'tree>,
+pub(in crate::analyzer::kotlin::semantic) enum AssignmentAccessStep<'tree> {
+    Navigation {
+        suffix: Node<'tree>,
         member: Node<'tree>,
+        safe: bool,
     },
-    /// `base[index, ...] = ...`
     Index {
-        base: Node<'tree>,
         suffix: Node<'tree>,
     },
-    /// A target with more than one suffix after its head (`a.b[i].c = ...`).
-    /// Its member steps are not lowered yet (#17512); the whole target is
-    /// evaluated opaquely so every receiver, index and call still runs.
-    Chained(Node<'tree>),
-    /// Anything else the grammar admits; evaluated opaquely.
+    Assert {
+        token: Node<'tree>,
+    },
+    PostfixUpdate {
+        token: Node<'tree>,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::analyzer::kotlin::semantic) struct SteppedAssignmentTarget<'tree> {
+    pub base: Node<'tree>,
+    pub steps: Vec<AssignmentAccessStep<'tree>>,
+    pub anchors: Vec<Option<Node<'tree>>>,
+}
+
+#[derive(Debug, Clone)]
+pub(in crate::analyzer::kotlin::semantic) enum AssignmentTarget<'tree> {
+    Name(Node<'tree>),
+    Stepped(SteppedAssignmentTarget<'tree>),
     Opaque(Node<'tree>),
+}
+
+fn assignment_suffix(node: Node<'_>) -> Option<AssignmentAccessStep<'_>> {
+    match node.kind() {
+        "navigation_suffix" => Some(AssignmentAccessStep::Navigation {
+            suffix: node,
+            member: child_of_kind(node, "simple_identifier")?,
+            safe: has_token(node, "?."),
+        }),
+        "indexing_suffix" => Some(AssignmentAccessStep::Index { suffix: node }),
+        "!!" => Some(AssignmentAccessStep::Assert { token: node }),
+        "++" | "--" => Some(AssignmentAccessStep::PostfixUpdate { token: node }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::analyzer::kotlin::semantic) enum DirectAssignmentHead<'tree> {
+    Name(Node<'tree>),
+    Parenthesized(Node<'tree>),
+    PostfixUpdate(Node<'tree>),
+    Other,
+}
+
+pub(in crate::analyzer::kotlin::semantic) fn direct_assignment_head<'tree>(
+    node: Node<'tree>,
+    children: &[Node<'tree>],
+) -> DirectAssignmentHead<'tree> {
+    if node.kind() != "directly_assignable_expression" {
+        return DirectAssignmentHead::Other;
+    }
+    let mut iter = children
+        .iter()
+        .copied()
+        .filter(|child| !child.is_extra() && !is_comment_kind(child.kind()));
+    let Some(head) = iter.next().filter(|child| child.is_named()) else {
+        return DirectAssignmentHead::Other;
+    };
+    match iter.next() {
+        None if head.kind() == "simple_identifier" => DirectAssignmentHead::Name(head),
+        None if head.kind() == "parenthesized_expression" => {
+            DirectAssignmentHead::Parenthesized(head)
+        }
+        Some(step)
+            if matches!(step.kind(), "++" | "--")
+                && matches!(
+                    head.kind(),
+                    "simple_identifier" | "parenthesized_expression"
+                ) =>
+        {
+            DirectAssignmentHead::PostfixUpdate(head)
+        }
+        _ => DirectAssignmentHead::Other,
+    }
 }
 
 pub(in crate::analyzer::kotlin::semantic) fn assignment_target(
@@ -445,32 +611,112 @@ pub(in crate::analyzer::kotlin::semantic) fn assignment_target(
     if node.kind() != "directly_assignable_expression" {
         return AssignmentTarget::Opaque(node);
     }
-    let children = named_children(node);
-    let Some(base) = children.first().copied() else {
+    let mut cursor = node.walk();
+    let children: Vec<_> = node.children(&mut cursor).collect();
+    let direct_head = direct_assignment_head(node, &children);
+    if let DirectAssignmentHead::Name(name) = direct_head {
+        return AssignmentTarget::Name(name);
+    }
+    let mut head = None;
+    let mut steps = Vec::new();
+    let mut anchors = Vec::new();
+    for child in children
+        .into_iter()
+        .filter(|child| !child.is_extra() && !is_comment_kind(child.kind()))
+    {
+        if head.is_none() && child.is_named() {
+            head = Some(child);
+        } else if let Some(step) = assignment_suffix(child) {
+            steps.push(step);
+            anchors.push(None);
+        } else {
+            return AssignmentTarget::Opaque(node);
+        }
+    }
+    let Some(head) = head else {
         return AssignmentTarget::Opaque(node);
     };
-    if children
-        .iter()
-        .skip(1)
-        .filter(|child| child.kind().ends_with("_suffix"))
-        .count()
-        > 1
-    {
-        return AssignmentTarget::Chained(node);
-    }
-    match children.get(1).copied() {
-        None if base.kind() == "simple_identifier" => AssignmentTarget::Name(base),
-        None => AssignmentTarget::Opaque(base),
-        Some(suffix) if suffix.kind() == "navigation_suffix" => navigation_member(node)
-            .or_else(|| first_named_child(suffix))
-            .map_or(AssignmentTarget::Opaque(node), |member| {
-                AssignmentTarget::Field { base, member }
-            }),
-        Some(suffix) if suffix.kind() == "indexing_suffix" => {
-            AssignmentTarget::Index { base, suffix }
+    if steps.is_empty() {
+        if head.kind() == "simple_identifier" {
+            return AssignmentTarget::Name(head);
         }
-        Some(_) => AssignmentTarget::Opaque(node),
+        let DirectAssignmentHead::Parenthesized(paren) = direct_head else {
+            return AssignmentTarget::Opaque(head);
+        };
+        let mut inner = paren;
+        while inner.kind() == "parenthesized_expression" {
+            let mut cursor = inner.walk();
+            let children: Vec<_> = inner.children(&mut cursor).collect();
+            let Some(child) = single_parenthesized_child(&children) else {
+                return AssignmentTarget::Opaque(node);
+            };
+            inner = child;
+        }
+        let mut reverse = Vec::new();
+        let mut reverse_anchors = Vec::new();
+        loop {
+            if !(matches!(
+                inner.kind(),
+                "navigation_expression" | "indexing_expression"
+            ) || (inner.kind() == "postfix_expression"
+                && (has_token(inner, "!!") || has_token(inner, "++") || has_token(inner, "--"))))
+            {
+                break;
+            }
+            let mut base = None;
+            let mut suffix = None;
+            let mut cursor = inner.walk();
+            for child in inner
+                .children(&mut cursor)
+                .filter(|child| !child.is_extra())
+            {
+                if base.is_none() && child.is_named() {
+                    base = Some(child);
+                } else if let Some(step) = assignment_suffix(child) {
+                    if suffix.replace(step).is_some() {
+                        return AssignmentTarget::Opaque(node);
+                    }
+                } else {
+                    return AssignmentTarget::Opaque(node);
+                }
+            }
+            let (Some(next), Some(step)) = (base, suffix) else {
+                return AssignmentTarget::Opaque(node);
+            };
+            reverse.push(step);
+            reverse_anchors.push(
+                matches!(inner.kind(), "navigation_expression" | "postfix_expression")
+                    .then_some(inner),
+            );
+            inner = next;
+        }
+        reverse.reverse();
+        reverse_anchors.reverse();
+        steps = reverse;
+        anchors = reverse_anchors;
+        if !matches!(
+            steps.last(),
+            Some(AssignmentAccessStep::Navigation { .. } | AssignmentAccessStep::Index { .. })
+        ) {
+            return AssignmentTarget::Opaque(node);
+        }
+        return AssignmentTarget::Stepped(SteppedAssignmentTarget {
+            base: inner,
+            steps,
+            anchors,
+        });
     }
+    if !matches!(
+        steps.last(),
+        Some(AssignmentAccessStep::Navigation { .. } | AssignmentAccessStep::Index { .. })
+    ) {
+        return AssignmentTarget::Opaque(node);
+    }
+    AssignmentTarget::Stepped(SteppedAssignmentTarget {
+        base: head,
+        steps,
+        anchors,
+    })
 }
 
 /// The property a `getter`/`setter` belongs to.
@@ -645,16 +891,32 @@ impl CallArgumentNode<'_> {
 /// A named argument spells its label as the first of two named children, so the
 /// value is the last one either way; the label reader is consulted so this and
 /// the shared usage readers cannot drift about which child is the label.
+pub(in crate::analyzer::kotlin::semantic) fn value_argument_keyword_from_children<'tree>(
+    children: &[Node<'tree>],
+) -> Option<Node<'tree>> {
+    let mut named = children.iter().copied().filter(|child| {
+        child.is_named() && !is_comment_kind(child.kind()) && child.kind() != "annotation"
+    });
+    let first = named.next()?;
+    (named.next().is_some()
+        && kotlin_named_argument_label_from_children(children.iter().copied(), first))
+    .then_some(first)
+}
+
 pub(in crate::analyzer::kotlin::semantic) fn value_argument_parts(
     argument: Node<'_>,
 ) -> Option<CallArgumentNode<'_>> {
-    let children = named_children(argument)
-        .into_iter()
-        .filter(|child| child.kind() != "annotation")
-        .collect::<Vec<_>>();
+    let mut cursor = argument.walk();
+    let all_children: Vec<_> = argument.children(&mut cursor).collect();
+    let children: Vec<_> = all_children
+        .iter()
+        .copied()
+        .filter(|child| {
+            child.is_named() && !is_comment_kind(child.kind()) && child.kind() != "annotation"
+        })
+        .collect();
     let value = children.last().copied()?;
-    let keyword = (children.len() >= 2 && kotlin_named_argument_label(argument, children[0]))
-        .then_some(children[0]);
+    let keyword = value_argument_keyword_from_children(&all_children);
     debug_assert!(
         children.len() < 2 || keyword.is_some(),
         "a two-child value_argument is a named argument"

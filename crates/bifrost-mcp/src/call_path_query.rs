@@ -1,14 +1,9 @@
 //! The call-path question of `flow_query`: can the callable that owns point A
 //! reach the call selected as B through certified static calls?
 //!
-//! The engine is RQL `call_reachability`. It reads source and sink selections
-//! as RQL plans, so each point becomes one: the source plan selects the
-//! callables of A's name in A's file, the sink plan every call in B's file. The
-//! selections are broader than the points. The answer keeps only the engine's
-//! evidence that is exact: a root whose span contains A, and a path whose final
-//! call is at B's exact span. No pattern is built from source text. The engine's
-//! coverage and diagnostics pass through unchanged. The answer is callable-level:
-//! it says nothing about order from the selected position (#13528).
+//! The engine traverses from the selected semantic procedure's exact identity.
+//! Sink matching remains exact by source span; coverage and diagnostics pass
+//! through unchanged. The answer is callable-level, not source order (#13528).
 
 use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -23,7 +18,7 @@ use crate::flow_query::{
 use crate::rql::structural::search::{CallPathCoverage, CodeQueryCompletion};
 use crate::rql::{
     CodeQuery, CodeQueryExecutionLimits,
-    structural::search::execute_code_query_detailed_eager_index_workspace,
+    structural::search::execute_exact_call_reachability_workspace,
 };
 
 pub(crate) fn call_path(
@@ -41,50 +36,27 @@ pub(crate) fn call_path(
         })
     };
     let procedure = from.point().procedure();
-    let Some(name) = procedure
-        .semantics()
-        .locator()
-        .declaration()
-        .last_segment_name()
-    else {
-        return unsupported("the origin point's callable has no name");
-    };
     let from_site = from.span();
     let to_site = to.span();
     let query = serde_json::json!({
         "call_reachability": {
-            "sources": {
-                "where": [from_site.rel_path.clone()],
-                "match": {"kind": "callable", "name": name}
-            },
-            "sinks": {
-                "where": [to_site.rel_path.clone()],
-                "match": {"kind": "call"}
-            }
+            "sources": { "where": [from_site.rel_path.clone()], "match": {"kind": "callable"} },
+            "sinks": { "where": [to_site.rel_path.clone()], "match": {"kind": "call"} }
         }
     });
     let query = CodeQuery::from_json(&query).expect("the call-path plan is a valid CodeQuery");
-    let detailed = execute_code_query_detailed_eager_index_workspace(
+    let Some(detailed) = execute_exact_call_reachability_workspace(
         workspace,
         flow_state,
+        from_site.path,
+        procedure,
         &query,
         CodeQueryExecutionLimits::default(),
         Some(cancellation),
-    );
-
-    // The exact root: the narrowest selected callable that contains point A.
-    let mut roots: Vec<_> = detailed
-        .evidence
-        .iter()
-        .filter(|row| {
-            row.file == *from_site.path
-                && row.byte_span.as_ref().is_some_and(|span| {
-                    span.start <= from_site.byte_range.start && from_site.byte_range.end <= span.end
-                })
-        })
-        .collect();
-    roots.sort_by_key(|row| row.byte_span.as_ref().map(|span| span.end - span.start));
-    let exact_root = roots.first().copied();
+    ) else {
+        return unsupported("the origin point's callable cannot be certified");
+    };
+    let exact_root = detailed.evidence.first();
 
     let mut reasons: Vec<EngineReason> = Vec::new();
     let mut path_steps: Option<Vec<WitnessStep>> = None;

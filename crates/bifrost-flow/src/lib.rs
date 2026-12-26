@@ -38,9 +38,10 @@ mod test_support;
 pub use semantic_summary::{
     ExactProcedureSummaryBoundary, ExactProcedureSummaryParameter, ExactProcedureSummaryReceiver,
     ExactProcedureSummaryTargetBinding, ProcedureSummaryBindingError,
-    bind_active_unmaterialized_procedure_summaries, bind_compiled_procedure_summaries,
-    bind_compiled_receiver_adjustment_summary, bind_snapshot_unmaterialized_procedure_summaries,
-    project_summary_endpoint,
+    UnmaterializedExternalCallOccurrence, bind_active_unmaterialized_procedure_summaries,
+    bind_compiled_procedure_summaries, bind_compiled_receiver_adjustment_summary,
+    bind_snapshot_unmaterialized_procedure_summaries, project_summary_endpoint,
+    unmaterialized_external_call_occurrences,
 };
 
 /// Reusable flow caches owned by one logical workspace.

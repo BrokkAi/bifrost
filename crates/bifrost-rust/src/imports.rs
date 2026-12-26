@@ -585,23 +585,67 @@ pub(crate) fn rust_item_attribute<'tree>(
     None
 }
 
+/// Bare derives resolve to builtins when the injected std/core is genuine,
+/// no custom prelude is installed and the crate root imports no macros
+/// directly. Other competing bindings, including those from include! or
+/// another macro, are ambiguous (E0659). The caller checks std/core.
+pub(crate) fn rust_crate_root_may_replace_derives(root: Node<'_>, source: &str) -> bool {
+    use brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix;
+    let mut cursor = root.walk();
+    let inner = root
+        .named_children(&mut cursor)
+        .filter(|node| node.kind() == "inner_attribute_item");
+    let Some(attributes) = crate::resolution::rust_effective_attributes(inner, source) else {
+        return true;
+    };
+    root.has_error()
+        || attributes.iter().any(|attr| {
+            if !crate::resolution::rust_effective_attribute_is_inert(attr, source) {
+                return true;
+            }
+            let [name] = attr.path.as_slice() else {
+                return false;
+            };
+            match strip_raw_identifier_prefix(crate::declarations::rust_node_text(*name, source)) {
+                "no_core" => true,
+                "feature" => attr.arguments.is_none_or(|args| {
+                    crate::syntax::rust_feature_attribute_names(args, source, |name| {
+                        matches!(
+                            strip_raw_identifier_prefix(name),
+                            "prelude_import" | "no_core" | "macro_derive"
+                        )
+                    })
+                }),
+                _ => false,
+            }
+        })
+        || root.named_children(&mut root.walk()).any(|raw| {
+            let item = unwrap_attributes(raw);
+            item.kind() == "extern_crate_declaration"
+                && (!matches!(
+                    rust_extern_crate_macro_use(item, source).1,
+                    RustExternMacroUseScope::None
+                ) || extern_macro_use_is_open(item, source))
+        })
+}
+
+fn extern_macro_use_is_open(node: Node<'_>, source: &str) -> bool {
+    crate::resolution::rust_item_effective_attributes(node, source).is_none_or(|attributes| {
+        attributes.iter().any(|attribute| {
+            matches!(attribute.path.as_slice(), [path]
+                            if rust_attribute_path_is(*path, source, "macro_use"))
+                && (attribute.from_cfg_attr || attribute.arguments.is_some() || attribute.has_value)
+        })
+    })
+}
+
 /// Whether a crate-root extern declaration can import macros outside the
 /// blanket macro-use projection. The selected root is already current.
 pub fn rust_crate_root_macro_use_is_open(root: Node<'_>, source: &str) -> bool {
     let mut cursor = root.walk();
     root.named_children(&mut cursor).any(|node| {
         unwrap_attributes(node).kind() == "extern_crate_declaration"
-            && crate::resolution::rust_item_effective_attributes(node, source).is_none_or(
-                |attributes| {
-                    attributes.iter().any(|attribute| {
-                        matches!(attribute.path.as_slice(), [path]
-                            if rust_attribute_path_is(*path, source, "macro_use"))
-                            && (attribute.from_cfg_attr
-                                || attribute.arguments.is_some()
-                                || attribute.has_value)
-                    })
-                },
-            )
+            && extern_macro_use_is_open(node, source)
     })
 }
 

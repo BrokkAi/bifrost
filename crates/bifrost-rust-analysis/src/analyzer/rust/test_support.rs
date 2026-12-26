@@ -490,30 +490,6 @@ pub(super) fn with_inventory_faults<T>(
 }
 
 thread_local! {
-    pub(super) static UNAVAILABLE_MACRO_DECISIONS: std::cell::RefCell<Option<(ProjectFile, usize)>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(super) fn with_unavailable_macro_decisions<T>(
-    file: ProjectFile,
-    run: impl FnOnce() -> T,
-) -> (T, usize) {
-    struct Reset;
-    impl Drop for Reset {
-        fn drop(&mut self) {
-            UNAVAILABLE_MACRO_DECISIONS.with(|slot| {
-                slot.take();
-            });
-        }
-    }
-    UNAVAILABLE_MACRO_DECISIONS.with(|slot| assert!(slot.replace(Some((file, 0))).is_none()));
-    let _reset = Reset;
-    let value = run();
-    let hits = UNAVAILABLE_MACRO_DECISIONS.with(|slot| slot.borrow().as_ref().unwrap().1);
-    (value, hits)
-}
-
-thread_local! {
     pub(super) static UNAVAILABLE_DECLARATION_FACTS: std::cell::RefCell<Option<ProjectFile>> =
         const { std::cell::RefCell::new(None) };
 }

@@ -47,6 +47,7 @@ pub enum WorkspaceImportGapCause {
     RustImportResolutionNotPrepared,
     RustImportResolutionIncomplete,
     RustImportOperationUnavailable,
+    PythonImportRootUnavailable,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

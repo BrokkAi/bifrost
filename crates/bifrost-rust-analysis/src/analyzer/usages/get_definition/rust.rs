@@ -16,10 +16,14 @@ use tree_sitter::Tree;
 
 use brokk_bifrost_analysis::analyzer::usages::get_definition::*;
 
+/// Batch-local handle table for receiver type facts so repeated external-call
+/// proofs in the same Rust file reuse the first lookup without re-validating
+/// the full source text. Not carried by `DefinitionLanguageCarry`
+/// (`fills_are_self_receipted` remains `false`).
 #[derive(Default)]
 pub(crate) struct RustDefinitionState {
     rust_receiver_type_facts:
-        HashMap<ProjectFile, Arc<crate::analyzer::rust::RustReceiverTypeFacts>>,
+        HashMap<ProjectFile, crate::analyzer::rust::native_points::ReceiverFacts>,
 }
 
 impl brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLanguageState
@@ -32,18 +36,26 @@ impl brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLanguag
 
 impl brokk_bifrost_core::retention_budget::RetainedBytes for RustDefinitionState {
     fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::retention_budget::BudgetedValue;
         std::mem::size_of::<Self>()
             + brokk_bifrost_core::hash::allocated_table_slot_bytes::<(
                 ProjectFile,
-                Arc<crate::analyzer::rust::RustReceiverTypeFacts>,
+                crate::analyzer::rust::native_points::ReceiverFacts,
             )>(self.rust_receiver_type_facts.capacity())
             + self
                 .rust_receiver_type_facts
                 .iter()
                 .map(|(file, facts)| {
-                    file.retained_bytes()
-                        + facts.retained_bytes()
-                        + 2 * std::mem::size_of::<usize>()
+                    let unbudgeted = match facts {
+                        BudgetedValue::Retained(_) => 0,
+                        BudgetedValue::RequestOwned { value, .. } => {
+                            let control = std::mem::size_of::<
+                                Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
+                            >() + 2 * std::mem::size_of::<usize>();
+                            value.retained_bytes().saturating_add(control)
+                        }
+                    };
+                    file.retained_bytes() + unbudgeted
                 })
                 .sum::<usize>()
     }
@@ -53,16 +65,11 @@ impl RustDefinitionState {
     pub(crate) fn rust_receiver_type_facts(
         &mut self,
         file: &ProjectFile,
-        source: &str,
-        tree: &Tree,
-    ) -> Arc<crate::analyzer::rust::RustReceiverTypeFacts> {
+        fill: impl FnOnce() -> crate::analyzer::rust::native_points::ReceiverFacts,
+    ) -> crate::analyzer::rust::native_points::ReceiverFacts {
         self.rust_receiver_type_facts
             .entry(file.clone())
-            .or_insert_with(|| {
-                Arc::new(crate::analyzer::rust::RustReceiverTypeFacts::from_tree(
-                    source, tree,
-                ))
-            })
+            .or_insert_with(fill)
             .clone()
     }
 }
@@ -146,7 +153,7 @@ pub(crate) fn prove_exact_rust_external_call<'a, 'selection>(
     source: &str,
     tree: &Tree,
     request: &RustExactProofRequest,
-    receiver_facts: &mut dyn FnMut() -> Arc<crate::analyzer::rust::RustReceiverTypeFacts>,
+    state: &mut RustDefinitionState,
     cancellation: Option<&CancellationToken>,
     factory: &crate::analyzer::rust::native_points::RustDefinitionOperationFactory<'a>,
     operation: &mut dyn RustSelectedOperation<'selection>,
@@ -168,7 +175,21 @@ pub(crate) fn prove_exact_rust_external_call<'a, 'selection>(
             }
             let callee =
                 crate::analyzer::rust::external_calls::call_path_for_site(tree, &request.site)?;
-            (callee.kind() == "field_expression").then(&mut *receiver_facts)
+            (callee.kind() == "field_expression").then(|| {
+                state.rust_receiver_type_facts(file, || {
+                    crate::analyzer::rust::native_points::ReceiverFactsRequest::new(
+                        analyzer,
+                        cancellation,
+                    )
+                    .for_proof_source(
+                        analyzer,
+                        factory.rust_analyzer(),
+                        file,
+                        source,
+                        tree,
+                    )
+                })
+            })
         },
         cancellation,
         factory,
@@ -314,7 +335,7 @@ impl<'a: 'selection, 'factory, 'selection, 'borrow>
         source: &str,
         tree: &Tree,
         request: &RustExactProofRequest,
-        receiver_facts: &mut dyn FnMut() -> Arc<crate::analyzer::rust::RustReceiverTypeFacts>,
+        state: &mut RustDefinitionState,
         cancellation: Option<&CancellationToken>,
         evaluated: &mut Vec<(
             ProjectFile,
@@ -331,7 +352,7 @@ impl<'a: 'selection, 'factory, 'selection, 'borrow>
             source,
             tree,
             request,
-            receiver_facts,
+            state,
             cancellation,
             factory,
             operation,
@@ -381,7 +402,7 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
     let tree = query.tree;
     let site = query.site;
     let cancellation = query.cancellation;
-    let (resolution, mut evidence, boundary_coordinates) = match rust_definition_batch.as_mut() {
+    let (resolution, mut evidence, selection) = match rust_definition_batch.as_mut() {
         Some(batch) => batch.resolve(query, request_index),
         None => {
             crate::analyzer::rust::native_points::resolve_rust_definition_bounded_with_evidence(
@@ -478,11 +499,7 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
                 source,
                 tree,
                 &proof,
-                &mut || {
-                    context
-                        .language_state::<RustDefinitionState>()
-                        .rust_receiver_type_facts(file, source, tree)
-                },
+                context.language_state::<RustDefinitionState>(),
                 cancellation,
                 &mut evaluated_binders,
             )
@@ -505,7 +522,7 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
         None
     };
     let exact = exact.or_else(|| {
-        boundary_coordinates.as_ref()?;
+        selection.boundary_coordinates.as_ref()?;
         let tree = tree?;
         let callee = crate::analyzer::rust::external_calls::call_path_for_site(tree, site)?;
         if callee.kind() != "identifier" { return None; }
@@ -520,7 +537,7 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
         )
     });
     let exact = exact.or_else(|| {
-        let groups = boundary_coordinates.as_ref()?;
+        let groups = selection.boundary_coordinates.as_ref()?;
         let batch = rust_definition_batch.as_mut()?;
         let (_, operation) = batch.resolver_parts();
         let active_cancellation = cancellation.cloned().unwrap_or_default();
@@ -533,6 +550,7 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
             &evaluated_binders,
         )
     });
+    let proved = exact.is_some();
     let replaced = if let Some(exact) = exact {
         apply_exact_rust_external_proof(
             &mut outcome,
@@ -550,10 +568,17 @@ fn postprocess_rust_definition<'a: 'selection, 'factory, 'selection, 'borrow>(
     {
         return stop;
     }
-    BoundedResolution::Complete {
-        value: (hold_rust_answer_to_its_proof(outcome), evidence),
+    // Only now: the exact proofs above start from the unguarded boundary. A
+    // call one of them proved keeps its claim and its evidence together.
+    let mut answer = BoundedResolution::Complete {
+        value: outcome,
         work,
+    };
+    if selection.unproven_method_site && !proved {
+        answer =
+            crate::analyzer::rust::native_points::guard_external_method_boundary(&query, answer);
     }
+    answer.map(|outcome| (hold_rust_answer_to_its_proof(outcome), evidence))
 }
 
 enum RustBatchFactory<'a, 'factory> {
@@ -997,7 +1022,7 @@ impl<'analyzer: 'selection, 'factory, 'selection, 'borrow>
                                 &failure,
                             ),
                             CallEvidence::default(),
-                            None,
+                            Default::default(),
                         ));
                     }
                     return;
@@ -1064,7 +1089,7 @@ impl<'analyzer: 'selection, 'factory, 'selection, 'borrow>
                     self.reuse_disabled = true;
                     return (crate::analyzer::rust::native_points::resolve_rust_definition_open_failure(
                         query, outcome,
-                    ), CallEvidence::default(), None);
+                    ), CallEvidence::default(), Default::default());
                 }
             }
         }

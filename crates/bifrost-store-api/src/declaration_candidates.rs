@@ -242,6 +242,11 @@ pub fn persisted_unit_fq<A: StoreLanguageAdapter + ?Sized>(
     match anchored {
         Some(anchored) => Some(anchored),
         None => {
+            if explicit_anchor.is_none()
+                && let Some(content_only) = adapter.content_only_persisted_unit_fq(unit)
+            {
+                return Some(content_only);
+            }
             debug_assert!(
                 explicit_anchor.is_none(),
                 "an explicitly anchored CodeUnit must resolve to a prefix of its package \

@@ -156,12 +156,32 @@ pub fn python_reference_is_deferred_function_body_bounded(
 
 /// The identifier nodes in one static Python value path, from root to leaf.
 ///
-/// Dynamic receivers and subscripts have no static path. Keeping the nodes
-/// lets callers combine the parser shape with lexical/import binding facts
-/// without reparsing a dotted source spelling.
+/// Parentheses do not change which value a path names, so `(os).path` has the
+/// path of `os.path`. Dynamic receivers and subscripts have no static path.
+/// Keeping the nodes lets callers combine the parser shape with lexical/import
+/// binding facts without reparsing a dotted source spelling.
 pub fn python_static_attribute_path<'tree>(node: Node<'tree>) -> Option<Vec<Node<'tree>>> {
-    python_static_value_path_with(node, || true, |_| None)
-        .expect("unbounded static path lookup completes")
+    python_static_value_path_bounded(node, || true).expect("unbounded static path lookup completes")
+}
+
+/// The attribute access whose object is `node`, parenthesized or not.
+pub fn python_enclosing_attribute(mut node: Node<'_>) -> Option<Node<'_>> {
+    loop {
+        let parent = node.parent()?;
+        if parent.kind() != "parenthesized_expression" {
+            return (parent.kind() == "attribute"
+                && parent.child_by_field_name("object") == Some(node))
+            .then_some(parent);
+        }
+        node = parent;
+    }
+}
+
+/// The statement or clause that writes or deletes `node`, looking through
+/// parentheses, target lists and unpacking.
+pub fn python_binding_operation(node: Node<'_>) -> Option<Node<'_>> {
+    crate::bindings::python_binding_operation_bounded(node, || true)
+        .expect("unbounded binding walk completes")
 }
 
 /// The strict two-identifier case of a static attribute path, without a buffer.
@@ -196,32 +216,11 @@ pub fn python_static_attribute_path_all(
     }
 }
 
-/// The strict static attribute path proof, charging traversal and reversal.
-/// Parentheses remain outside this API's admitted grammar.
-pub fn python_static_attribute_path_bounded<'tree>(
-    node: Node<'tree>,
-    scope_step: impl FnMut() -> bool,
-) -> Option<Vec<Node<'tree>>> {
-    python_static_value_path_with(node, scope_step, |_| None).flatten()
-}
-
-/// A metered static value path, including transparent parentheses. The outer
+/// [`python_static_attribute_path`], charging traversal and reversal. The outer
 /// `None` means exhaustion; `Some(None)` means the receiver is not static.
 pub fn python_static_value_path_bounded<'tree>(
-    node: Node<'tree>,
-    scope_step: impl FnMut() -> bool,
-) -> Option<Option<Vec<Node<'tree>>>> {
-    python_static_value_path_with(
-        node,
-        scope_step,
-        crate::structural::python_parenthesized_expression_child,
-    )
-}
-
-fn python_static_value_path_with<'tree>(
     mut node: Node<'tree>,
     mut scope_step: impl FnMut() -> bool,
-    mut parenthesized_child: impl FnMut(Node<'tree>) -> Option<Node<'tree>>,
 ) -> Option<Option<Vec<Node<'tree>>>> {
     let mut path = Vec::new();
     loop {
@@ -247,7 +246,8 @@ fn python_static_value_path_with<'tree>(
                         return None;
                     }
                 }
-                let Some(child) = parenthesized_child(node) else {
+                let Some(child) = crate::structural::python_parenthesized_expression_child(node)
+                else {
                     return Some(None);
                 };
                 node = child;
@@ -800,11 +800,13 @@ pub fn is_declaration_identifier(node: Node<'_>) -> bool {
     false
 }
 
-/// Whether an attribute call uses the conventional Python receiver name.
+/// Whether an attribute call uses the conventional Python receiver name,
+/// parenthesized or not.
 pub fn python_attribute_callee_uses_self_or_cls_bounded(source: &str, callee: Node<'_>) -> bool {
     let Some(object) = callee.child_by_field_name("object") else {
         return false;
     };
+    let object = crate::structural::python_unwrap_parenthesized(object);
     object.kind() == "identifier" && matches!(node_text(object, source), "self" | "cls")
 }
 
@@ -1126,8 +1128,6 @@ mod tests {
             .unwrap()
             .named_child(0)
             .unwrap();
-        // Preserve the producer-facing helper's existing admission contract.
-        assert!(super::python_static_attribute_path(expression).is_none());
         assert!(super::python_static_value_path_bounded(expression, || false).is_none());
         let path = super::python_static_value_path_bounded(expression, || true)
             .unwrap()
@@ -1138,6 +1138,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["module", "function"]
         );
+        assert_eq!(super::python_static_attribute_path(expression), Some(path));
         let dynamic = crate::declarations::parse_python_tree("factory().function\n").unwrap();
         let expression = dynamic
             .root_node()

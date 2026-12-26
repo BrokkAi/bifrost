@@ -1,7 +1,5 @@
 //! Borrowed crate-row reads shared by point compilation and endpoint demands.
-use super::demand_closure::{
-    RouteEdgeTier, RouteLocation, RouteRules, RouteStarts, WalkCursor, walk_container_route,
-};
+use super::demand_closure::{RouteEdgeTier, RouteLocation, RouteRules, RouteStarts, WalkCursor};
 use super::rust_crate_context::*;
 use super::rust_reason_identity::{
     normalize_blob_for_identity, normalize_reason_detail_for_identity,
@@ -212,8 +210,8 @@ impl ReadySelectedResolution<'_, '_> {
 }
 
 /// The `unmounted` column and its `+` are explained beside
-/// `rust_crate_context::MODULES`, which reads the same thing for the graph
-/// route. The two must not drift. Both leave out a module with no persisted
+/// `rust_crate_context::MODULES`, which reads the same thing for the context
+/// build. The two must not drift. Both leave out a module with no persisted
 /// resolution scope: an inline module an unproven item macro's expansion declares
 /// outside the file's own lowering, whose body only a request-scoped capsule
 /// lowers. No persisted reference is written in such a scope, so it is no
@@ -328,6 +326,17 @@ pub(super) struct RustBindingInventory {
     pub(super) completion: ResolutionCompletion,
     pub(super) targets: Option<Vec<(i64, String, String)>>,
     pub(super) unsupported_local_import_targets: Vec<(u32, bool, String, Vec<String>)>,
+}
+
+/// What the blocks around a function-local `use` publish for its path.
+pub(super) struct RustLocalUseBinding {
+    pub(super) completion: ResolutionCompletion,
+    /// The published targets of the import itself, when a block binds the
+    /// first name of its path. `None` leaves the path to the module.
+    pub(super) targets: Option<Vec<(i64, String, String)>>,
+    /// The bindings of that block are all known, so the block certainly hides
+    /// the first name in every scope around it and in the prelude.
+    pub(super) hides_outer_name: bool,
 }
 
 pub(super) struct RustImportHalfResolution {
@@ -1162,6 +1171,68 @@ pub(crate) fn module_definitions(
     Ok(modules)
 }
 
+/// The scope of a trait a block declares, at one reference.
+///
+/// Such a trait has no crate export row, so [`TRAIT_VISIBLE_AT`] cannot place
+/// it: its scope is lexical. `?1`/`?2` are the trait's mount and semantic key,
+/// `?3`/`?4` the reference's. No row means no block declares the trait. The
+/// column says whether the trait is in scope: the block encloses the reference,
+/// and no module inside the block does, because a module does not see the items
+/// of the block it is in. A nearer item or import of the same name hides the
+/// trait's name but not its methods.
+pub(super) const BLOCK_LOCAL_TRAIT_SCOPE: &str = "SELECT ?1=?3
+ AND block.start_byte<=site.start_byte AND site.start_byte<block.end_byte
+ AND NOT EXISTS(SELECT 1 FROM source_rust_item_contexts AS module
+  WHERE module.blob_id=block.blob_id AND module.context_kind=1
+   AND block.start_byte<=module.start_byte AND module.end_byte<=block.end_byte
+   AND module.start_byte<=site.start_byte AND site.start_byte<module.end_byte)
+ FROM temp.selected_resolution_mounts AS mount
+ CROSS JOIN resolution_rust_declaration_authorities AS authority
+  ON authority.blob_id=mount.blob_id AND authority.semantic_key=?2
+ CROSS JOIN source_rust_items AS trait
+  ON trait.blob_id=authority.blob_id AND trait.item_kind='trait'
+  AND trait.declaration_id=authority.declaration
+ CROSS JOIN source_rust_item_contexts AS block
+  ON block.blob_id=trait.blob_id AND block.occurrence_id=trait.context_occurrence_id
+  AND block.context_kind=5
+ CROSS JOIN temp.selected_resolution_mounts AS reference ON reference.mount_ordinal=?3
+ CROSS JOIN resolution_sites AS site ON site.blob_id=reference.blob_id AND site.site=?4
+ WHERE mount.mount_ordinal=?1";
+
+/// Whether a block around one reference declares a trait, other than the one at
+/// semantic key `?3`, with a method of the name the reference calls. `?1`/`?2`
+/// are the reference's mount and semantic key. The scope of such a trait is the
+/// one [`BLOCK_LOCAL_TRAIT_SCOPE`] reads.
+pub(super) const OTHER_BLOCK_LOCAL_TRAIT_METHOD: &str = "SELECT 1
+ FROM temp.selected_resolution_mounts AS mount
+ CROSS JOIN resolution_sites AS site ON site.blob_id=mount.blob_id AND site.site=?2
+ CROSS JOIN source_rust_items AS trait
+  ON trait.blob_id=mount.blob_id AND trait.item_kind='trait'
+ CROSS JOIN source_rust_item_contexts AS block
+  ON block.blob_id=trait.blob_id AND block.occurrence_id=trait.context_occurrence_id
+  AND block.context_kind=5
+  AND block.start_byte<=site.start_byte AND site.start_byte<block.end_byte
+ CROSS JOIN source_native_declaration_bridges AS bridge
+  ON bridge.blob_id=trait.blob_id AND bridge.declaration_id=trait.declaration_id
+ CROSS JOIN resolution_semantic_sites AS definition
+  ON definition.blob_id=bridge.blob_id AND definition.source_site=bridge.source_site
+ CROSS JOIN resolution_member_owner_properties AS member
+  ON member.blob_id=definition.blob_id
+  AND member.owner_definition_semantic_key=definition.semantic_key
+ CROSS JOIN resolution_qualified_routes AS route
+  ON route.blob_id=mount.blob_id AND route.reference=site.site
+ CROSS JOIN resolution_identities AS lookup
+  ON lookup.id=route.lookup AND lookup.spelling=member.member_name
+ WHERE mount.mount_ordinal=?1
+  AND trait.declaration_id IS NOT (SELECT declaration
+   FROM resolution_rust_declaration_authorities
+   WHERE blob_id=mount.blob_id AND semantic_key=?3)
+  AND NOT EXISTS(SELECT 1 FROM source_rust_item_contexts AS module
+   WHERE module.blob_id=block.blob_id AND module.context_kind=1
+    AND block.start_byte<=module.start_byte AND module.end_byte<=block.end_byte
+    AND module.start_byte<=site.start_byte AND site.start_byte<module.end_byte)
+ LIMIT 1";
+
 /// The traits one Rust type declaration implements that one Rust reference's
 /// module can name, as trait definitions in the selected mounts.
 ///
@@ -1418,6 +1489,33 @@ pub(crate) fn trait_nameable_at(
     };
     if !owner_placed {
         return Ok(RustImplementedTraits::Unplaced);
+    }
+    if let Some(in_scope) = conn
+        .prepare_cached(BLOCK_LOCAL_TRAIT_SCOPE)?
+        .query_row(
+            params![owner.0.get(), owner.1, reference.0.get(), reference.1],
+            |row| row.get::<_, bool>(0),
+        )
+        .optional()?
+    {
+        // The other trait's method may be selected first, and no row says so when
+        // a type inherits it or a blanket impl supplies it. This trait's item
+        // would then answer alone and be wrong, so the call keeps the answer it
+        // has without block-local traits.
+        let nameable = in_scope
+            && !conn
+                .prepare_cached(OTHER_BLOCK_LOCAL_TRAIT_METHOD)?
+                .exists(params![reference.0.get(), reference.1, owner.1])?;
+        return Ok(RustImplementedTraits::Traits(if nameable {
+            vec![mounted_site_semantic(
+                SelectedMountTable::new(selection)
+                    .mount_by_ordinal(owner.0)?
+                    .fragment(),
+                ResolutionSiteId::new(owner_site),
+            )]
+        } else {
+            Vec::new()
+        }));
     }
     let modules = conn
         .prepare_cached(REFERENCE_MODULE_PLACEMENTS)?
@@ -2013,6 +2111,171 @@ impl RustCrateRows<'_, '_, '_> {
             active: true,
             unsupported_local_target,
         }))
+    }
+
+    /// Read what a function-local `use` in `scope` names, for a path whose
+    /// first segment the language looks up from there. The solver has already
+    /// resolved each import by that rule, without letting an import name
+    /// itself. So this reader decides only whether a block can supply the
+    /// first name, and then takes the route published for the same import.
+    pub(super) fn local_use_binding(
+        &self,
+        module: &Module,
+        scope: ResolutionScopeId,
+        source: CandidatePathIdentity,
+        token: SemanticId,
+        route: &[ResolutionLookupSemanticRecipe],
+        demand: &ResolutionLookupSemanticRecipe,
+    ) -> Result<RustLocalUseBinding> {
+        use super::super::selected_read::queries::rust::{
+            RustLocalOwnerChain, RustLocalOwnerName, RustLocalOwnerNameKey, RustLocalScopeKey,
+            RustLocalUseRoutes, RustLocalUseRoutesKey,
+        };
+        let unproven =
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+                token,
+            )]);
+        // An edit to another file of the crate or of its dependencies can change
+        // the rows read below, so record the units they come from.
+        self.ready
+            .record_rust_file_unit_derivations(&module.rel_path)?;
+        let read = self.ready.recorded_read();
+        let content = read.mount_by_path(Language::Rust, &module.rel_path)?;
+        // The published rows number the scopes and imports of the file they
+        // were derived from, so they cannot speak for edited content.
+        let (Some(content), true) = (content, module.selected_blob == module.blob) else {
+            return Ok(RustLocalUseBinding {
+                completion: unproven,
+                targets: Some(Vec::new()),
+                hides_outer_name: false,
+            });
+        };
+        let owners = read.selection::<RustLocalOwnerChain>(&RustLocalScopeKey {
+            content: content.clone(),
+            summary: module.crate_summary,
+            module: module.path.clone(),
+            blob: module.blob,
+            scope: scope.get(),
+        })?;
+        let owner_name = |owner: i64, name_space: ResolutionNamespace, name: &str| {
+            read.selection::<RustLocalOwnerName>(&RustLocalOwnerNameKey {
+                content: content.clone(),
+                summary: module.crate_summary,
+                owner,
+                namespace: namespace(name_space),
+                name: name.to_owned(),
+            })
+        };
+        // Published gaps carry the cause of an open name. Without one, say
+        // only that this reference is not proven.
+        let proven = |complete: bool, evidence: ResolutionCompletion| {
+            if complete || evidence != ResolutionCompletion::Complete {
+                evidence
+            } else {
+                unproven.clone()
+            }
+        };
+        let mut completion = proven(!owners.is_empty(), ResolutionCompletion::Complete);
+        // A name that another segment follows is a module or a type.
+        let (first_space, first) = match route.first() {
+            Some(segment) => (ResolutionNamespace::Type, segment.spelling()),
+            None => (demand.namespace(), demand.spelling()),
+        };
+        let mut binder = None;
+        for &(owner, native_scope) in &owners {
+            let name = owner_name(owner, first_space, first)?;
+            if name.bound {
+                binder = Some(name);
+                break;
+            }
+            // An open block may still bind the name, so the outer scopes
+            // answer without a proof.
+            if !name.complete {
+                let inventory = self.crate_owner_binding_inventory(
+                    module.crate_summary,
+                    &module.path,
+                    module.selected_blob,
+                    module.blob,
+                    native_scope,
+                    namespace(first_space),
+                    first,
+                )?;
+                completion = completion.combine(&proven(false, inventory.completion));
+            }
+        }
+        let Some(binder) = binder else {
+            return Ok(RustLocalUseBinding {
+                completion,
+                targets: None,
+                hides_outer_name: false,
+            });
+        };
+        let mut targets = Vec::new();
+        // The published route of a path through an item that a block declares
+        // spells it as a child of the module, which it is not.
+        let imports = if binder.block_item {
+            Vec::new()
+        } else {
+            read.selection::<RustLocalUseRoutes>(&RustLocalUseRoutesKey {
+                content: content.clone(),
+                summary: module.crate_summary,
+                owner: owners[0].0,
+                namespace: namespace(demand.namespace()),
+                path: source
+                    .path()
+                    .local_key()
+                    .expect("the target of a source import belongs to its file"),
+            })?
+        };
+        if imports.is_empty() {
+            completion = completion.combine(&unproven);
+        }
+        for import in imports {
+            // The solver publishes no route for `as _`.
+            let Some(bound_name) = import.bound_name else {
+                completion = completion.combine(&unproven);
+                continue;
+            };
+            let bound = ResolutionLookupSemanticRecipe::new(
+                Language::Rust,
+                demand.namespace(),
+                &bound_name,
+            );
+            let name = owner_name(owners[0].0, demand.namespace(), &bound_name)?;
+            // Equal endpoints share one route, which another import may hold.
+            let decided = name.complete && (import.target.is_some() || !name.bound);
+            let inventory = self.crate_owner_import_inventory(
+                module,
+                &bound,
+                module.selected_blob,
+                scope.get(),
+            )?;
+            completion = completion.combine(&proven(decided, inventory.completion));
+            match import.target {
+                Some((_, Some(unit), path, name)) => {
+                    // `self` stands for the module or enum that its path names.
+                    let (path, name) = match path.rsplit_once("::") {
+                        Some((parent, module)) if name == "self" => {
+                            (parent.to_owned(), module.to_owned())
+                        }
+                        _ => (path, name),
+                    };
+                    targets.push((unit, path, name));
+                }
+                Some((key, None, ..)) => {
+                    completion = completion.combine(&unselected_target_boundary(
+                        &self.ready.context_identities,
+                        &key,
+                    ));
+                }
+                None => {}
+            }
+        }
+        Ok(RustLocalUseBinding {
+            completion,
+            targets: Some(targets),
+            hides_outer_name: binder.complete,
+        })
     }
 
     pub(super) fn external_type_import_paths_for_binding(
@@ -3550,57 +3813,6 @@ impl RustCrateRows<'_, '_, '_> {
             deterministic: true,
         })
     }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn crate_route(
-        &self,
-        requester: &Module,
-        crate_summary: i64,
-        path: String,
-        route: &[ResolutionLookupSemanticRecipe],
-        terminal: &str,
-        anchor: ResolutionRootImportAnchor,
-        completion: &mut ResolutionCompletion,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<(i64, String)>> {
-        self.crate_route_from(
-            requester,
-            WalkCursor::container((), crate_summary, path, 0),
-            route,
-            terminal,
-            anchor,
-            completion,
-            cancellation,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn crate_route_from<T: Clone + Eq + std::hash::Hash>(
-        &self,
-        requester: &Module,
-        cursor: WalkCursor<T>,
-        route: &[ResolutionLookupSemanticRecipe],
-        terminal: &str,
-        anchor: ResolutionRootImportAnchor,
-        completion: &mut ResolutionCompletion,
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<(i64, String)>> {
-        walk_container_route(
-            &RustRouteRules {
-                rows: RustCrateRows { ready: self.ready },
-                requester,
-                anchor,
-                route,
-                terminal,
-                demand_namespace: ResolutionNamespace::Type,
-                boundary_semantic: None,
-            },
-            cursor,
-            route,
-            completion,
-            cancellation,
-        )
-    }
 }
 
 impl RustCrateRows<'_, '_, '_> {
@@ -3999,33 +4211,22 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for RustRouteRules<'_, '_, '
     }
 }
 
-impl RustRouteRules<'_, '_, '_> {
-    /// What a miss at `name` leaves open: the unmounted-file boundary, the
-    /// name's inventory and any macro-opened route.
+impl RustCrateRows<'_, '_, '_> {
+    /// The gaps recorded for the name `name` of the module `container`: a module
+    /// whose placement is unknown, missing or claimed twice, such as a module and
+    /// an enum of one name. The published inventory leaves the last two to this
+    /// reader, so a route that misses the name asks here whether it is absent.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    fn dead_end_at<T>(&self, cursor: &WalkCursor<T>, name: &str) -> Result<ResolutionCompletion> {
-        let RouteLocation::Container {
-            unit: crate_summary,
-            container: path,
-        } = &cursor.location
-        else {
-            unreachable!("module cursor is a container")
-        };
-        let conn = self.rows.ready.inventory.connection();
-        let requester = self.requester;
-        let crate_summary = *crate_summary;
-        let mut completion = self
-            .rows
-            .unmounted_keyword_root_completion(requester, self.route)?;
-        completion = completion.combine(&self.rows.crate_inventory_completion(
-            requester,
-            crate_summary,
-            path,
-            "type",
-            name,
-        )?);
+    pub(super) fn recorded_name_gaps(
+        &self,
+        crate_summary: i64,
+        container: &str,
+        name: &str,
+    ) -> Result<ResolutionCompletion> {
+        let conn = self.ready.inventory.connection();
+        let mut completion = ResolutionCompletion::Complete;
         for detail in conn.prepare_cached(OPEN_ROUTE)?.query_map(
-            params![crate_summary, path, name],
+            params![crate_summary, container, name],
             |row| {
                 Ok(crate::analyzer::store::stored_json_column::<_, String>(
                     row, 0,
@@ -4036,13 +4237,39 @@ impl RustRouteRules<'_, '_, '_> {
             completion = completion.combine(&ResolutionCompletion::incomplete([
                 ResolutionIncompleteReason::UnsupportedSemantic(inventory_reason(
                     conn,
-                    self.rows.ready.inventory.rust_reason_coordinates(),
-                    &self.rows.ready.context_identities,
+                    self.ready.inventory.rust_reason_coordinates(),
+                    &self.ready.context_identities,
                     &detail,
                 )?),
             ]));
         }
         Ok(completion)
+    }
+}
+
+impl RustRouteRules<'_, '_, '_> {
+    /// What a miss at `name` leaves open: the unmounted-file boundary, the
+    /// name's inventory and its recorded gaps.
+    fn dead_end_at<T>(&self, cursor: &WalkCursor<T>, name: &str) -> Result<ResolutionCompletion> {
+        let RouteLocation::Container {
+            unit: crate_summary,
+            container: path,
+        } = &cursor.location
+        else {
+            unreachable!("module cursor is a container")
+        };
+        let (requester, crate_summary) = (self.requester, *crate_summary);
+        Ok(self
+            .rows
+            .unmounted_keyword_root_completion(requester, self.route)?
+            .combine(&self.rows.crate_inventory_completion(
+                requester,
+                crate_summary,
+                path,
+                "type",
+                name,
+            )?)
+            .combine(&self.rows.recorded_name_gaps(crate_summary, path, name)?))
     }
 }
 

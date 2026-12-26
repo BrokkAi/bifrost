@@ -7,6 +7,204 @@ projection and its commit history does not contain every source commit.
 
 ## [Unreleased]
 
+## [0.17.4] - 2026-12-26
+
+### Compatibility
+
+- `bifrost scan` exits 2 and states the reason when no rules ran, for example
+  because the rule packs could not be downloaded. It used to exit 0. It still
+  exits 0 when `BIFROST_OPEN_PACKS_DISABLE=1` is set and no policy pack root
+  is configured (#22649).
+- With `call_edges: "changed_lines"`, `analyze_diff` no longer publishes
+  unproven call candidates as added or removed calls. They remain as
+  incomplete evidence (#22653).
+- MCP tool requests and the `--tool` CLI answer from one pinned view of the
+  workspace. A file edited after indexing gives an incomplete result until the
+  next refresh, and `score_diff`, `blast_radius` and `missing_tests` refuse a
+  worktree patch that does not match the indexed sources (#22432).
+- Go to Definition selects a semantic-pack record only when the receiver or
+  the bare call is known to bind it. Otherwise the answer is incomplete and
+  lists the candidates (#22216, #22235, #22346).
+- Name tools report incomplete when a malformed Java, Kotlin or Scala file
+  could hold the requested name (#21856).
+- Configuration files that cannot be read, or that exceed the size limit, are
+  recorded as unavailable for Rust, Python, C#, JS/TS and the JVM languages.
+  Affected packages answer incomplete, without guessing a crate or package
+  name for their declarations, and unaffected packages keep working (#21881,
+  #22308, #22691, #22704).
+- Workspace paths that are not valid UTF-8, or that contain a literal
+  backslash on Unix, are refused instead of being read as a similarly named
+  file (#20816). Declaration reads stay within the workspace root (#22318).
+- If an internal error still escapes while Bifrost analyzes a file, a one-shot
+  run stops, names the file when it is known, writes no report and exits 101.
+  Some of these errors used to be hidden and the run exited 0; `--tool` keeps
+  its JSON error and exit 1 (#22745).
+- Go discovery runs `go` from outside the analyzed repository, so it ignores
+  the repository's tool version files and needs Go 1.20 or newer. Analysis of
+  a recorded revision is incomplete when its `replace` or `go.work use` lines
+  name an existing directory outside the copy (#14588).
+- Taint and flow finding IDs no longer depend on which semantic-pack record a
+  source or sink selector binds to. Adding or removing a toolchain pin, such
+  as `rust-toolchain.toml`, no longer changes the IDs of unchanged findings.
+  This changes some IDs once: those of taint and flow findings whose source or
+  sink selector names a qualified callable, value or type that Bifrost
+  resolved, or uses an `assignable-to` receiver type. Baseline and suppression
+  entries for those findings no longer match after the upgrade; accept the
+  current findings again to replace them (#20869).
+- The cache schema gains migrations, and the language, structural, ICFG and
+  policy cache identities rotate. The first analysis after upgrade recomputes
+  the affected artifacts.
+
+### Added
+
+- `flow_query` accepts closures and enclosing callables as `call_path`
+  origins (#20388), selects one result of a multi-result call with
+  `result_index` (#22430), observes Go predeclared builtins in `value_flow`
+  (#22431), and suggests nearby points when it refuses a position (#20450).
+- Java annotation type elements are declarations, so symbol search,
+  definitions, usages and dead-code reports see them (#22169).
+- Python reads package roots from setuptools `package-dir` and
+  `packages.find` settings and from static `setup.py` calls (#22070).
+- Structural queries can match the replacement fields of Python f-strings as
+  string parts, and `kwargs` queries on Java calls are complete (#22384).
+- `analyze_diff` between two commits reports exact added and removed Go calls,
+  and is complete when every call on the changed lines has a proven target. It
+  used to mark every Go diff incomplete and report no Go call changes (#22653,
+  #22851).
+- A taint policy guard can state `:assume-operand text`, so a check such as
+  `name.startswith(ROOT)` clears an untyped Python value. The field requires
+  policy schema 9 (#21676).
+- Taint flows through Ruby operators, string append and compound assignment,
+  and through Scala `s`, `f` and `raw` string interpolations (#21739, #21738).
+- Taint through a Rust struct field is reported as a possible finding when one
+  file does not know which struct the field belongs to. It used to be missed
+  (#22792).
+
+### Changed
+
+- Go method usages and callers cover interfaces satisfied through embedding
+  types (#21422) and implementations declared in `_test.go` files (#21396).
+- Unchanged non-JDK dependency JARs are reused on warm runs without being read
+  again (#21927).
+- Syntax trees kept during a request count against the workspace memory
+  budget, which reduces reparsing in requests over many files (#22314).
+- A call with an unsupported external summary shape leaves only that call
+  open, where it used to stop the whole flow run (#22120).
+- RQL `except` keeps Python class-body fields that no open member access can
+  reach, instead of clearing the whole result (#22034).
+- Rust answers that Bifrost cannot prove are now incomplete instead of naming
+  one target or reporting none. This covers trait member families and trait
+  path calls, traits declared or imported in blocks, block imports and globs
+  that can shadow a name, generic trait results, replaced derives, modules or
+  files it cannot place, and macros or Cargo flags it cannot see through
+  (#13550, #22767, #22820, #16739, #16731, #22832, #17963).
+- More Python answers are incomplete where running code can change them:
+  unproven class decorators, unmodeled guard predicates, module attributes
+  written from other files, unresolved bases, `type` attributes, a
+  user-defined `getattr`, frame access and indirect writes to modules (#10484,
+  #8100, #3283, #12533, #8113, #22712, #22965, #22823, #8742).
+- A Python class-body value read through `self`, an instance or the class is a
+  complete definition when no recorded write can replace it, so
+  `occurrence-target` no longer withholds it (#21554).
+- More Go caller, callee and `call_path` answers are complete: unexported
+  methods, built-ins, type conversions, promoted external methods and function
+  literals called in place. Unrelated files no longer make Go queries
+  incomplete, and members of external types without a pack are named after
+  their type (#22680, #22651, #8046).
+- Go subtypes and supertypes follow Go's method promotion rules and include
+  types that implement an interface only through pointer receivers, also in
+  dependency packs (#22626, #22949).
+- Go calls through interfaces count as possible uses, across every indexed
+  package, without making the reference list incomplete. Dead code no longer
+  reports exported Go methods as unused, and `scan_usages` no longer proves
+  them absent when a compiled file is not indexed (#7376, #7392, #22833,
+  #22868).
+- A Go semantic model activates for the module version the build compiles,
+  after `replace` and vendoring, not the version `go.mod` requires. A fork or
+  local replacement no longer activates a model that needs a version (#21446,
+  #21886).
+- RQL property reaching reports `may` instead of `exact` when a read or write
+  can name more than one object, or when a call or borrow may have changed the
+  field in place (#22900, #22901).
+- Rust analysis uses less CPU and memory. A refresh after an edit re-solves
+  only the units the edit reaches, and a cold index no longer stalls for many
+  minutes in one query (#22647, #15107, #15818).
+- Python policies use less CPU, and a procedure with many local variables no
+  longer makes type-flow analysis grow quadratically (#21235, #3163).
+
+### Fixed
+
+- `bifrost scan` no longer panics on Rust files where parser recovery leaves
+  items beside an attribute (#22648).
+- Rule packs with catalog files, such as the Java security pack, load from the
+  download cache. They used to be rejected there, so the default scan could
+  not complete (#22658).
+- One undecodable Go or C# source file, such as a UTF-16 file, no longer fails
+  every request on the workspace (#22655, #22654).
+- Rust parses `safe` as an ordinary name, so `safe!(..)` and variables named
+  `safe` no longer produce syntax errors (#16954).
+- Keyword and spread arguments bind to external summaries by name and shape
+  instead of written order, which could produce a wrong finding (#22098,
+  #22157).
+- Java types written as `p.Outer<T>.Inner` resolve to the nested type
+  (#22145, #22200). A bare field name stays open when an unresolved supertype
+  may declare it (#22207).
+- Java dead code no longer reports members reached through a qualified name, a
+  subtype or a chained receiver (#22152), or classes used only as field types,
+  in field initializers or as static qualifiers (#22064).
+- Go discovery no longer writes `go.work.sum` in the checkout (#22625), and
+  keeps `replace` targets with different spellings distinct (#22640).
+- Go queries no longer fail when `byte` and `uint8`, or `rune` and `int32`,
+  describe the same type (#22624).
+- Go effects fail closed on conditional writes through a pointer with more
+  than one possible target (#22293), and Go package absence requires a
+  complete workspace listing (#21069, #22311).
+- An untracked nested Git repository no longer fails worktree diff tools
+  (#22565).
+- Cancelling a JVM lookup no longer panics (#22339).
+- Malformed or unusual source no longer panics the analyzer. The affected
+  facts are reported as incomplete and other files are still analyzed; some
+  valid Rust and Python that panicked now works (#22745, #22698, #22809).
+- A taint policy no longer loses all its findings because one file cannot be
+  lowered. It keeps the findings of other files and is inconclusive for the
+  skipped file, and several Go and Python constructs that stopped the run now
+  lower (#22811, #22745).
+- Taint results are corrected: a Python sanitizer is no longer undone through
+  constants or `os.path` functions, a guard such as `value % 4096 == 0` no
+  longer clears `value`, a source or sink inside an opaque Rust macro no
+  longer gives a complete wrong answer, and a Go `select` receive stays in its
+  clause (#21675, #11292, #22842, #22824).
+- Rust resolves more calls and types correctly, including `&mut` borrows and
+  operators, glob-imported external types, rustdoc generics, paths through
+  re-exported imports, literal receivers and local `use`. `flow_query` answers
+  in functions that use macros such as `log::info!` (#16378, #15860, #13396,
+  #15847, #22914, #22843).
+- A Rust field access on an untyped or computed receiver is listed as an
+  unproven usage instead of being left out of a complete answer. Dead-code
+  findings are no longer all withheld because one file's implicit callers are
+  unavailable (#13759, #22924, #20930).
+- Rust `usage_graph` no longer drops edges for files shared by several crates,
+  macro-generated items or a narrower request. Usage scans no longer fail on
+  tuple patterns, or prove absence from unrelated macro definitions (#22731,
+  #22695, #22776, #22899, #21220, #22998).
+- Fixes a Rust store error for a file mounted in two modules, a failed
+  analysis after reusing a store from another build, incomplete answers beside
+  a harmless directory link, and handlers whose only statements are removed by
+  `#[cfg]` being reported as not empty (#5320, #16067, #16938, #22999).
+- Python no longer misses writes or uses made through parentheses, later
+  `self` assignments, `setattr` and `__dict__`, renamed imports or `getattr`
+  on a subclass, which could give a wrong complete answer (#12618, #22737,
+  #21554, #22796, #22981, #8042).
+- Fixes Go store errors on `name[X](y)`, wrong or missing declarations and
+  scopes, unresolved `/vN` imports, discovery failures on valid `go.work`
+  syntax, and lookups or failed hierarchies reported as proven absence
+  (#22617, #22708, #22718, #22955, #23017, #22918, #10184).
+- Stale or inconsistent results are no longer reused: diff baselines after
+  outside Cargo configuration changes, deleted ignored build configuration,
+  and policy results affected by other policies or store failures.
+  `analyze_diff` with `include_tests: false` no longer drops calls from files
+  whose test status is unknown (#14930, #15055, #22837, #22903, #13186).
+
 ## [0.17.3] - 2026-12-18
 
 ### Compatibility

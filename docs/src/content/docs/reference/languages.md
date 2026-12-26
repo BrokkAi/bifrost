@@ -225,8 +225,8 @@ modes, configuration, and which modes run a tool.
 
 JVM dependency discovery runs Maven and Gradle only in its offline
 build-tools mode, which only a Rust embedding selects. Go dependency discovery
-runs `go list`. It is off by default; a CLI policy run (`bifrost scan` or the
-policy flags) turns it on. The other ecosystems only read files. The JVM toolchain selection file
+runs `go env` and `go list` whenever Bifrost indexes or updates a Go workspace;
+an embedding can turn it off. The other ecosystems only read files. The JVM toolchain selection file
 `.bifrost/jvm-toolchains.json` is listed in
 [Configuration files](/reference/configuration-files/).
 
@@ -549,9 +549,18 @@ applicability requires an established relation to the same module.
 
 A `go-module` semantic model, including a reviewed workspace model, activates
 from the exact module versions that `go list` reports, and also, without a Go
-toolchain, from the unreplaced modules of a validated `vendor/modules.txt`.
-Root requirements, checksums, replacements and an unvalidated listing name no
-selected version, so they activate no model.
+toolchain, from the modules of a validated `vendor/modules.txt`. Root
+requirements, checksums and an unvalidated listing name no selected version, so
+they activate no model.
+
+A `replace` with another version of the same module activates models for the
+replacement's version. A `replace` with a different module path or a local
+directory leaves the module without a version, so a model that requires one
+does not activate; discovery reports `go.module_replaced`. Models activate for
+the whole workspace, so a replacement in one module or `go.work` also withdraws
+a different version that another module selects. An unvalidated
+`vendor/modules.txt` makes discovery incomplete with `go.vendor_unvalidated`,
+unless `go list` already answered for the workspace root that owns it.
 
 ### Java, Kotlin and Scala
 
@@ -648,7 +657,15 @@ established component relation.
 - When resolution must decide whether a cfg-gated item is active, it uses
   the host that runs Bifrost: `test`, `debug_assertions`, `unix` or
   `windows`, and the host values of `target_os`, `target_arch`,
-  `target_family`, `target_pointer_width`, and `target_endian`. A Cargo
-  feature counts as enabled when the package's `default` feature enables it,
-  directly or through other features. Bifrost treats any other condition
-  as unknown.
+  `target_family`, `target_pointer_width`, and `target_endian`. Bifrost treats
+  custom conditions such as `tokio_unstable` as unknown.
+- For certified workspace members, Bifrost enables every declared Cargo
+  feature, not only those that `default` enables. It also enables the implicit
+  feature of each optional dependency, unless a `dep:` entry suppresses it. For
+  a declared feature `x`, `#[cfg(feature = "x")]` is therefore active and
+  `#[cfg(not(feature = "x"))]` is inactive. An undeclared feature is inactive
+  when the feature inventory is complete, and unknown otherwise.
+- Dependencies outside the workspace keep only the features that their
+  dependents request, including `default` unless every request sets
+  `default-features = false`. See
+  [Name Resolution](/design/name-resolution/).

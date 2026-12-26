@@ -135,19 +135,6 @@ fn override_claim_binding_and_external_continuations() {
             UnmodeledCallBehavior::Paranoid,
         );
         let binding = brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding { actual_locator:target.clone(), formal_locator: target.clone(), actual_to_formal:None, receiver_binds_first_formal:false, model_id:origin.model().as_str().into(), content:origin.content().digest(),contract_version:1,covers_overrides:false, possible_runtime_target:false };
-        let summaries =
-            ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
-                vec![],
-                vec![(binding, summary)],
-                compatibility,
-            )
-            .unwrap();
-        let actual = DispatchBoundaryKind::External(Some(target.clone()));
-        assert!(closed_call_summary_eligible(Some(&summaries), &actual));
-        assert!(
-            !closed_call_summary_eligible(None, &actual),
-            "absent summary binding"
-        );
         let caller_key = SemanticArtifactKey::new(
             key.mount(),
             WorkspaceRelativePath::new("caller.py").unwrap(),
@@ -172,16 +159,9 @@ fn override_claim_binding_and_external_continuations() {
             SemanticRole::Procedure,
             anchor,
         );
-        assert!(
-            !closed_call_summary_eligible(
-                Some(&summaries),
-                &DispatchBoundaryKind::External(Some(caller_locator.clone())),
-            ),
-            "a different target must not inherit this binding"
-        );
         let mut parts = minimal_semantic_procedure(
             ProcedureId::new(0),
-            caller_locator,
+            caller_locator.clone(),
             ProcedureKind::Function,
         );
         let value = ValueId::new(0);
@@ -337,6 +317,23 @@ fn override_claim_binding_and_external_continuations() {
         );
         let caller = artifact.procedure_handle(ProcedureId::new(0)).unwrap();
         let call = caller.call_site_handle(CallSiteId::new(0)).unwrap();
+        let summaries = ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
+            vec![], vec![summary], vec![brokk_bifrost_flow_api::dataflow::reusable_summary::CallAuthorizedUnmaterializedSummaryBinding::for_call(
+                &call, brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Declared, binding)], compatibility,
+        ).unwrap();
+        let actual = DispatchBoundaryKind::External(Some(target.clone()));
+        assert!(closed_call_summary_eligible(
+            Some(&summaries),
+            &call,
+            &actual
+        ));
+        assert!(!closed_call_summary_eligible(None, &call, &actual));
+        assert!(!closed_call_summary_eligible(
+            Some(&summaries),
+            &call,
+            &DispatchBoundaryKind::External(Some(caller_locator))
+        ));
+
         let kind = DispatchBoundaryKind::External(Some(target));
         let closures = authored_call_closures(&call, &[&kind], &summaries, exact);
         assert_eq!(

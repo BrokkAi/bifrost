@@ -3200,8 +3200,8 @@ pub(in crate::analyzer::store) fn spool_resolved_impls(
         "trait_declaring_crate_key",
         "trait_declaring_module_path",
         "trait_declaring_name",
+        "owner_module_path",
         "source_relation",
-        "source_module",
     ];
     const INHERENT_COLUMNS: &[&str] = &[
         "subject_declaration_blob_id",
@@ -3246,8 +3246,8 @@ pub(in crate::analyzer::store) fn spool_resolved_impls(
                 key(implemented.declaring.unit),
                 text(implemented.declaring.module),
                 text(implemented.declaring.name),
-                Value::Integer(row.relation),
                 text(row.module),
+                Value::Integer(row.relation),
             ])
         }),
     )?;
@@ -3278,9 +3278,9 @@ pub(in crate::analyzer::store) fn spool_resolved_impls(
         (
             TRAIT_SCRATCH,
             "trait_impls",
-            &TRAIT_COLUMNS[..16],
-            "1,2,3,4,5,6,7,8,9",
-            "impl_blob_id,source_relation,source_module",
+            &TRAIT_COLUMNS[..17],
+            "1,2,3,4,5,6,7,8,9,17",
+            "source_relation",
         ),
         (
             INHERENT_SCRATCH,

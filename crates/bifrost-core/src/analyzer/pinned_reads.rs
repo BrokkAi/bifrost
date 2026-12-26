@@ -31,6 +31,23 @@ pub trait PinnedSelectionReads {
         snapshot: PinnedSnapshotRef<'_>,
         rel_path: &str,
     ) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Whether the selected revision holds `rel_path` as unavailable
+    /// configuration evidence. A reader without such evidence answers false.
+    fn selected_configuration_unavailable(
+        &self,
+        snapshot: PinnedSnapshotRef<'_>,
+        rel_path: &str,
+    ) -> Result<bool, StoreError> {
+        self.selected_configuration_unavailable_kind(snapshot, rel_path)
+            .map(|kind| kind.is_some())
+    }
+    fn selected_configuration_unavailable_kind(
+        &self,
+        _snapshot: PinnedSnapshotRef<'_>,
+        _rel_path: &str,
+    ) -> Result<Option<super::project_reads::WorkspacePathKind>, StoreError> {
+        Ok(None)
+    }
     fn native_configuration_overlay_mismatch(
         &self,
         project: &dyn Project,

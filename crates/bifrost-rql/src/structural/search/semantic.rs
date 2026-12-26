@@ -1294,6 +1294,7 @@ impl<'a> SemanticQueryContext<'a> {
             preflight.discard();
             error
         };
+        let budget = budget.with_execution_memory(memory_budget.clone());
         let resident_refusal_scope = Arc::new(
             brokk_bifrost_core::analyzer::carried_context::ResidentRefusalScope::default(),
         );
@@ -1305,6 +1306,7 @@ impl<'a> SemanticQueryContext<'a> {
             brokk_bifrost_core::analyzer::carried_context::ResidentRefusalScope::current()
                 .unwrap_or_else(|| resident_refusal_scope.clone())
                 .record();
+            memory_budget.mark_scoped_replay_peak_unproven();
         }
         Self {
             barrier_out_at_sinks: false,
@@ -1321,7 +1323,7 @@ impl<'a> SemanticQueryContext<'a> {
             workspace_generation,
             analysis_context,
             semantic_model_input,
-            budget: budget.with_execution_memory(memory_budget.clone()),
+            budget,
             cache: HashMap::default(),
             diagnostics: Vec::new(),
             diagnostics_generation: 0,
@@ -1733,11 +1735,14 @@ impl<'a> SemanticQueryContext<'a> {
         // The prepared session replays the range answer. Its admitted
         // artifact outcome is separate evidence for this consumer.
         if let Some(CachedSemanticMaterialization::Outcome { outcome, .. }) =
-            self.cached_materialization(file)
-            && !outcome.is_complete()
+            self.cached_materialization(file).cloned()
         {
-            let outcome = outcome.clone();
-            self.publish_outcome_diagnostics(file, &outcome, false);
+            if let Some(artifact) = outcome.available_value() {
+                self.budget.observe_consumed_artifact(artifact);
+            }
+            if !outcome.is_complete() {
+                self.publish_outcome_diagnostics(file, &outcome, false);
+            }
         }
         let PreparedSourceDispatchCache {
             file: prepared_file,
@@ -3325,6 +3330,9 @@ impl<'a> SemanticQueryContext<'a> {
         match cached {
             CachedSemanticMaterialization::Outcome { outcome, .. } => {
                 if hit {
+                    if let Some(artifact) = outcome.available_value() {
+                        self.budget.observe_consumed_artifact(artifact);
+                    }
                     self.publish_outcome_diagnostics(file, &outcome, false);
                 }
                 if outcome.available_value().is_some() {
@@ -6914,6 +6922,9 @@ impl<'a> SemanticQueryContext<'a> {
         let record = self.cache.get(file)?;
         if record.resident_refused {
             self.current_resident_refusal_scope().record();
+            if let Some(memory) = self.budget.execution_memory() {
+                memory.mark_scoped_replay_peak_unproven();
+            }
         }
         Some(&record.value)
     }
@@ -7324,6 +7335,11 @@ impl<'a> SemanticQueryContext<'a> {
             return Err(ArtifactUnavailable::BUDGET);
         }
         if let Some(cached) = self.cached_materialization(file).cloned() {
+            if let CachedSemanticMaterialization::Outcome { outcome, .. } = &cached
+                && let Some(artifact) = outcome.available_value()
+            {
+                self.budget.observe_consumed_artifact(artifact);
+            }
             self.cache_hits = self.cache_hits.saturating_add(1);
             return self.cached_value(file, cached, file_local_completeness);
         }
@@ -7537,6 +7553,9 @@ impl<'a> SemanticQueryContext<'a> {
                         );
                         return Err(ArtifactUnavailable::BUDGET);
                     }
+                }
+                if let Some(artifact) = outcome.available_value() {
+                    self.budget.observe_consumed_artifact(artifact);
                 }
                 let cached = CachedSemanticMaterialization::Outcome {
                     outcome,
@@ -12931,6 +12950,94 @@ fn outer() {
         let before = before.finish();
         assert!(!context.skip_oversized_call_binding_file(&file, before));
         assert!(context.current_budget_exhausted());
+    }
+
+    #[test]
+    #[hardwon("#21670: query-local artifact hits must populate later construction snapshots")]
+    fn cached_materialization_records_later_snapshot_peak() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let (project, workspace) = receipt_workspace();
+        let file = project.file("subject.go");
+        let mut context =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let memory = context
+            .budget
+            .execution_memory()
+            .cloned()
+            .expect("query execution memory");
+        let (artifact, _, _) = context.materialize(&file).expect("cold materialization");
+        let expected = artifact.construction_peak();
+        assert!(expected > 0);
+        for outcome_hit in [false, true] {
+            let snapshot = context.budget.replay_snapshot();
+            let scope = memory.begin_scope_peak();
+            if outcome_hit {
+                assert!(
+                    context
+                        .materialized_outcome(&file)
+                        .unwrap()
+                        .available_value()
+                        .is_some()
+                );
+            } else {
+                context.materialize(&file).expect("query-local hit");
+            }
+            let receipt = context.budget.construction_receipt_since(&snapshot);
+            assert!(receipt.entries.iter().any(|entry| entry.key_fingerprint
+                == *artifact.construction_peak_key().as_bytes()
+                && entry.construction_peak == expected));
+            assert_eq!(scope.additional_bytes(), usize::try_from(expected).unwrap());
+            let warm = ExecutionMemoryBudget::unlimited();
+            let warm_scope = warm.begin_scope_peak();
+            warm.record_scoped_construction_receipt(&receipt);
+            assert_eq!(warm_scope.additional_bytes(), scope.additional_bytes());
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: a refused cached artifact must remain unproven in a later scope")]
+    fn cached_materialization_refusal_marks_later_snapshot_unproven() {
+        let project = InlineTestProject::with_language(Language::Python)
+            .file("main.py", "def subject():\n    pass\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig {
+            retention_budget_bytes: Some(0),
+            ..AnalyzerConfig::default()
+        });
+        let file = project.file("main.py");
+        let mut context =
+            SemanticQueryContext::new(&workspace, None, CodeQuerySemanticLimits::default());
+        let memory = context
+            .budget
+            .execution_memory()
+            .cloned()
+            .expect("query execution memory");
+        let (artifact, _, _) = context.materialize(&file).expect("cold fallback");
+        assert!(crate::analyzer::semantic::artifact_resident_refused(
+            &artifact
+        ));
+        for outcome_hit in [false, true] {
+            let snapshot = context.budget.replay_snapshot();
+            let scope = memory.begin_scope_peak();
+            if outcome_hit {
+                assert!(
+                    context
+                        .materialized_outcome(&file)
+                        .unwrap()
+                        .available_value()
+                        .is_some()
+                );
+            } else {
+                context.materialize(&file).expect("cached fallback");
+            }
+            assert!(scope.replay_unproven());
+            assert!(
+                context
+                    .budget
+                    .construction_receipt_since(&snapshot)
+                    .unproven
+            );
+        }
     }
 
     #[test]

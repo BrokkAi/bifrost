@@ -518,6 +518,8 @@ impl<'analyzer> FactReferenceEdgeFile<'analyzer> {
 pub enum FactReferenceEdgeDeclaration {
     Graph(CodeUnit),
     OutOfGraphDomain,
+    /// A declaration for which projection could not select one graph node.
+    Unprojected,
 }
 
 /// Immutable, generation-bound correspondence used by every native edge
@@ -561,6 +563,16 @@ impl<'analyzer> NativeReferenceEdgeBatchProjector<'analyzer> {
             // The projector belongs to one selected stage and is dropped with it.
             owner_relations: OwnerRelationMemo::default(),
             projected_definitions: HashSet::default(),
+        }
+    }
+
+    /// A projector for the references on selected source lines. It classifies
+    /// owners without the type hierarchy, whose index costs a walk over the
+    /// whole workspace; see [`OwnerRelationMemo::without_hierarchy`].
+    pub(crate) fn new_for_selected_lines(analyzer: &'analyzer dyn IAnalyzer) -> Self {
+        Self {
+            owner_relations: OwnerRelationMemo::without_hierarchy(),
+            ..Self::new(analyzer)
         }
     }
 
@@ -739,7 +751,8 @@ impl<'analyzer> FactReferenceEdgeCatalog<'analyzer> {
         self.ensure_current()?;
         Ok(match self.declaration(semantic)? {
             FactReferenceEdgeDeclaration::Graph(declaration) => Some(declaration),
-            FactReferenceEdgeDeclaration::OutOfGraphDomain => None,
+            FactReferenceEdgeDeclaration::OutOfGraphDomain
+            | FactReferenceEdgeDeclaration::Unprojected => None,
         })
     }
 
@@ -852,6 +865,23 @@ impl<'analyzer> FactReferenceEdgeCatalog<'analyzer> {
                 .is_none(),
             "one selected declaration correspondence is required for {semantic:?}"
         );
+    }
+
+    pub fn insert_unprojected_declaration(&mut self, semantic: SemanticId) {
+        assert!(
+            self.declarations
+                .insert(semantic, FactReferenceEdgeDeclaration::Unprojected)
+                .is_none(),
+            "one selected declaration correspondence is required for {semantic:?}"
+        );
+    }
+
+    /// Whether this reference selects a target projection could not place.
+    fn has_unprojected_target(&self, reference: SemanticId, binding: &ResolutionAnswer) -> bool {
+        binding.targets().iter().any(|target| {
+            self.declarations.get(target) == Some(&FactReferenceEdgeDeclaration::Unprojected)
+                && self.binding_declarations.get(&reference) != Some(target)
+        })
     }
 
     fn insert_selected_graph_declarations(
@@ -3363,7 +3393,8 @@ fn withheld_site(
                 Some(unit.clone())
             }
             FactReferenceEdgeDeclaration::Graph(_) => None,
-            FactReferenceEdgeDeclaration::OutOfGraphDomain => None,
+            FactReferenceEdgeDeclaration::OutOfGraphDomain
+            | FactReferenceEdgeDeclaration::Unprojected => None,
         });
     let owner_resolved = match reference_owner {
         Some(Some(_)) => resolved_enclosing.is_some(),
@@ -3371,7 +3402,16 @@ fn withheld_site(
         // value, so they are not positive owner evidence.
         Some(None) | None => false,
     };
+    // Several graph nodes share the range of an unprojected owner, so
+    // containment would name an arbitrary one of them.
+    let unprojected_owner = reference_owner
+        .flatten()
+        .and_then(|owner| catalog.declarations.get(&owner))
+        == Some(&FactReferenceEdgeDeclaration::Unprojected);
     let enclosing = resolved_enclosing.or_else(|| {
+        if unprojected_owner {
+            return None;
+        }
         file.graph_enclosers
             .iter()
             .filter(|(_, range)| {
@@ -3607,7 +3647,8 @@ fn graph_target(
     }
     let target = match catalog.declaration(semantic)? {
         FactReferenceEdgeDeclaration::Graph(declaration) => declaration.clone(),
-        FactReferenceEdgeDeclaration::OutOfGraphDomain => return Ok(None),
+        FactReferenceEdgeDeclaration::OutOfGraphDomain
+        | FactReferenceEdgeDeclaration::Unprojected => return Ok(None),
     };
     let target_language = target.source().declaration_language();
     if !selected_edge_languages_can_reach(source_language, target_language) {
@@ -3842,6 +3883,22 @@ fn reference_owner(
         FactReferenceEdgeDeclaration::Graph(owner) => {
             Ok(FactProjectedReferenceOwner::Declaration(owner.clone()))
         }
+        FactReferenceEdgeDeclaration::Unprojected => {
+            push_edge_gap(
+                gaps,
+                FactReferenceEdgeGap::UnknownReferenceOwner {
+                    reference: answer.reference(),
+                    domain,
+                },
+            );
+            push_edge_reason(
+                reasons,
+                WithheldReferenceReason::UnknownReferenceOwner.edge_reason(),
+            );
+            Ok(FactProjectedReferenceOwner::Unknown(
+                WithheldReferenceReason::UnknownReferenceOwner,
+            ))
+        }
         FactReferenceEdgeDeclaration::OutOfGraphDomain => {
             // Lexical definitions can contain references without being graph
             // nodes. Retain their exact identity as a projection gap, and do
@@ -3908,8 +3965,10 @@ pub fn project_fact_reference_edge_batch(
         // legitimate. Seeded demand batches assert that authored metadata is
         // preserved before reaching the projector.
         let Some(metadata) = answer.site_metadata() else {
+            let unprojected = catalog.has_unprojected_target(answer.reference(), binding);
             let Some(may_contribute_graph) =
                 binding_may_contribute_graph(catalog, binding, cancellation)?
+                    .map(|graph| graph || unprojected)
             else {
                 return Ok(cancelled_edge_batch(batch.fragment(), catalog.generation));
             };
@@ -3933,10 +3992,12 @@ pub fn project_fact_reference_edge_batch(
                 );
                 // Without a site there is no edge, but a closed binding still
                 // names every declaration that edge would have reached.
-                if matches!(
-                    classify_fact_reference_binding(binding),
-                    FactReferenceBindingShape::Incomplete { .. }
-                ) {
+                if unprojected
+                    || matches!(
+                        classify_fact_reference_binding(binding),
+                        FactReferenceBindingShape::Incomplete { .. }
+                    )
+                {
                     match (catalog.reference_facts.get(&answer.reference()), &site) {
                         (Some((name, _)), Some(site)) => {
                             withheld_references.push(WithheldReference {
@@ -4033,6 +4094,8 @@ pub fn project_fact_reference_edge_batch(
             Some(WithheldReferenceReason::IncompleteBinding)
         } else if undecided_callable_receiver_site(answer) {
             Some(WithheldReferenceReason::UndecidedCallableReceiver)
+        } else if catalog.has_unprojected_target(answer.reference(), binding) {
+            Some(WithheldReferenceReason::UnprojectedTarget)
         } else {
             None
         };
@@ -5396,7 +5459,8 @@ pub mod tests {
             .values()
             .filter_map(|declaration| match declaration {
                 FactReferenceEdgeDeclaration::Graph(target) => Some(target.clone()),
-                FactReferenceEdgeDeclaration::OutOfGraphDomain => None,
+                FactReferenceEdgeDeclaration::OutOfGraphDomain
+                | FactReferenceEdgeDeclaration::Unprojected => None,
             })
             .collect::<Vec<_>>();
         targets.sort_unstable();

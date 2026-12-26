@@ -161,6 +161,9 @@ impl Producer<'_, '_> {
     }
 }
 
+/// The owning class and admitted runtime write ranges of each receiver field.
+pub(super) type ReceiverFieldWrites = HashMap<CodeUnit, (CodeUnit, Vec<(usize, usize)>)>;
+
 /// Produce alongside the structural walk, sharing the exact source occurrence
 /// collector. All temporary maps are dropped with this one parse operation.
 pub(super) fn produce<'source, 'unit>(
@@ -169,7 +172,7 @@ pub(super) fn produce<'source, 'unit>(
     collector: &mut PrimarySourceFactCollector<'source>,
     units: impl Iterator<Item = &'unit (SourceDeclarationId, CodeUnit)>,
     receiver_fields: &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
-    receiver_witnesses: &HashMap<CodeUnit, (CodeUnit, (usize, usize))>,
+    receiver_witnesses: &ReceiverFieldWrites,
 ) -> (
     FileResolutionFacts,
     Vec<SourceOccurrenceId>,
@@ -206,10 +209,12 @@ pub(super) fn produce<'source, 'unit>(
     let mut nodes = Vec::new();
     // Scope creation and evaluation routing are independent of slot allocation.
     while let Some((node, containing, evaluating, guard)) = pending.pop() {
+        let evaluating = iterable_scopes.get(&node.id()).copied().or(evaluating);
         if node.is_missing() {
+            // It names nothing, but a gap at it still needs its scope.
+            node_scopes.extend(evaluating.map(|scope| (node.id(), scope)));
             continue;
         }
-        let evaluating = iterable_scopes.get(&node.id()).copied().or(evaluating);
         let containing = if annotation_roots.contains(&node.id()) {
             evaluating
         } else {
@@ -1006,6 +1011,7 @@ pub(super) fn produce<'source, 'unit>(
     typed::produce(
         &mut p,
         &nodes,
+        &scopes,
         node_scopes,
         &scope_by_node,
         &event_by_token,

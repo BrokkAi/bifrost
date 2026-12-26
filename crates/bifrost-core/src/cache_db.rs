@@ -329,6 +329,28 @@ const POST_BASELINE_MIGRATIONS: &[CacheMigration] = &[
         sql: include_str!("../migrations/cache/0607-22039-per-procedure-go-predeclared-builtins.sql"),
         foreign_key_precheck: None,
     },
+    CacheMigration {
+        version: 608,
+        sql: include_str!("../migrations/cache/0608-policy-unit-product-read-bytes.sql"),
+        foreign_key_precheck: None,
+    },
+    CacheMigration {
+        version: 609,
+        sql: include_str!("../migrations/cache/0609-21856-recovered-words.sql"),
+        foreign_key_precheck: None,
+    },
+    CacheMigration {
+        version: 611,
+        sql: include_str!(
+            "../migrations/cache/0611-21881-workspace-unavailable-configuration-inputs.sql"
+        ),
+        foreign_key_precheck: None,
+    },
+    CacheMigration {
+        version: 612,
+        sql: include_str!("../migrations/cache/0612-16378-reference-mutability.sql"),
+        foreign_key_precheck: None,
+    },
 ];
 
 static CACHE_DB_FILE_NAME: Lazy<String> =
@@ -354,8 +376,8 @@ static CURRENT_SCHEMA_OBJECTS: Lazy<Vec<(String, String, String)>> = Lazy::new(|
 // in-memory database on every process start. The regression test below derives
 // the value through SQLite and forces this constant to move with a migration.
 pub(crate) const CURRENT_SCHEMA_OBJECTS_SHA256: [u8; 32] = [
-    125, 136, 19, 10, 107, 177, 243, 76, 117, 130, 55, 13, 124, 214, 35, 81, 159, 75, 121, 99, 246,
-    140, 93, 236, 157, 249, 179, 15, 22, 185, 121, 223,
+    65, 229, 47, 154, 199, 164, 199, 29, 196, 68, 44, 235, 155, 250, 9, 166, 182, 204, 74, 66, 130,
+    231, 52, 12, 120, 184, 24, 59, 67, 170, 160, 144,
 ];
 pub const SQLITE_MIN_VERSION: (u32, u32, u32) = (3, 43, 0);
 // One primary-repository cache is intentionally shared by every linked worktree.
@@ -1232,6 +1254,11 @@ fn open_unified_connection_with_snapshot<T>(
 }
 
 fn cache_open_error(db_path: &Path, error: String) -> String {
+    // The write-denial probe creates a temporary file beside the database, which
+    // must never happen inside a forbidden root.
+    if check_cache_db_allowed(db_path).is_err() {
+        return error;
+    }
     match cache_write_denial(db_path) {
         Some(denied) => cache_permission_denied_message(db_path, &denied),
         None => error,
@@ -1241,6 +1268,7 @@ fn cache_open_error(db_path: &Path, error: String) -> String {
 /// Prepare the same physical path and diagnostics for cold opens and writer reuse.
 #[doc(hidden)]
 pub fn prepare_unified_cache_path(db_path: &Path) -> Result<PathBuf> {
+    check_cache_db_allowed(db_path)?;
     {
         let _scope = crate::profiling::scope("cache_db.validate_filesystem");
         validate_writable_cache_filesystem(db_path)?;
@@ -1255,9 +1283,11 @@ pub(crate) fn open_collection_connection(
     db_path: &Path,
     timeout: Duration,
 ) -> std::result::Result<Connection, crate::cache_gc::ForceGcError> {
+    check_cache_db_allowed(db_path)?;
     ensure_safe_cache_path(db_path)?;
     validate_writable_cache_filesystem(db_path)?;
     let path = canonicalize_cache_db_parent(db_path)?;
+    check_cache_db_allowed(&path)?;
     // A writable SQLite handle may recover a hot rollback journal on
     // its first read. Inspect the store read-only and hold the WAL
     // snapshot until the collection connection has opened it too.
@@ -2034,16 +2064,35 @@ fn warn_about_abandoned_cache_dir_stores(db_path: &Path) {
     }
 }
 
-fn prepare_cache_db_path(db_path: &Path) -> Result<PathBuf> {
-    warn_about_abandoned_cache_dir_stores(db_path);
-    let project_dir = project_dir_for_cache(db_path)
+/// The project directory whose legacy cache state belongs to `db_path`.
+fn legacy_project_dir(db_path: &Path) -> Option<PathBuf> {
+    project_dir_for_cache(db_path)
         .map(Path::to_path_buf)
         .or_else(|| {
             db_path
                 .parent()
                 .and_then(crate::gitblob::fallback_project_dir)
-        });
-    if let Some(project_dir) = project_dir {
+        })
+}
+
+/// Refuse a database whose directory or project directory lies under
+/// `BIFROST_FORBID_CACHE_UNDER`, before anything is probed, migrated or created.
+fn check_cache_db_allowed(db_path: &Path) -> Result<()> {
+    let forbidden = |err: std::io::Error| format!("cache DB I/O error: {err}");
+    if let Some(parent) = db_path.parent() {
+        crate::gitblob::check_cache_dir_allowed(parent).map_err(forbidden)?;
+    }
+    if let Some(project_dir) = legacy_project_dir(db_path) {
+        crate::gitblob::check_cache_dir_allowed(&project_dir).map_err(forbidden)?;
+    }
+    Ok(())
+}
+
+fn prepare_cache_db_path(db_path: &Path) -> Result<PathBuf> {
+    warn_about_abandoned_cache_dir_stores(db_path);
+    // Refuse a forbidden location before any legacy migration touches it.
+    check_cache_db_allowed(db_path)?;
+    if let Some(project_dir) = legacy_project_dir(db_path) {
         migrate_legacy_project_cache(&project_dir)?;
     }
     if let Some(parent) = db_path.parent() {
@@ -2057,12 +2106,19 @@ fn prepare_cache_db_path(db_path: &Path) -> Result<PathBuf> {
 
 /// Create and canonicalize one generated-cache directory, ensuring the
 /// repository-default location cannot leak live cache files into Git walks.
+///
+/// Refuses a directory under `BIFROST_FORBID_CACHE_UNDER` before creating
+/// anything, and checks the canonical spelling again.
 pub fn prepare_cache_dir(cache_dir: &Path) -> Result<PathBuf> {
+    let forbidden = |err: std::io::Error| format!("cache DB I/O error: {err}");
+    crate::gitblob::check_cache_dir_allowed(cache_dir).map_err(forbidden)?;
     std::fs::create_dir_all(cache_dir).map_err(|err| format!("cache DB I/O error: {err}"))?;
-    ensure_cache_dir_self_ignored(cache_dir)?;
-    cache_dir
+    let canonical = cache_dir
         .canonicalize()
-        .map_err(|err| format!("cache DB I/O error: {err}"))
+        .map_err(|err| format!("cache DB I/O error: {err}"))?;
+    crate::gitblob::check_cache_dir_allowed(&canonical).map_err(forbidden)?;
+    ensure_cache_dir_self_ignored(cache_dir)?;
+    Ok(canonical)
 }
 
 /// Open the file that serializes older-store selection and import.
@@ -10605,6 +10661,43 @@ mod tests {
                 .unwrap(),
             1
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: legacy policy products lack a trustworthy read-byte bound"
+    )]
+    fn policy_unit_product_read_bytes_0608_preserves_legacy_rows() {
+        let mut conn = test_connection_through_migration(607);
+        conn.execute_batch("INSERT INTO policy_units(policy_semantic_hash,family,partition_kind,seed_rel_path,seed_blob_oid,configuration_fingerprint,active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,read_set_digest,published_at,product) VALUES(printf('%064x',1),'test','whole','','',printf('%064x',2),printf('%064x',3),printf('%064x',4),'complete','exhaustive','rows',zeroblob(32),0,jsonb('{}'));").unwrap();
+        migrate(&mut conn).unwrap();
+        verify_upgraded_store(&conn, Path::new("policy-unit-product-read-bytes-0608")).unwrap();
+        let bound: Option<i64> = conn
+            .query_row("SELECT product_read_bytes FROM policy_units", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(bound, None);
+        for invalid in [0, -1] {
+            assert!(
+                conn.execute("UPDATE policy_units SET product_read_bytes=?1", [invalid])
+                    .is_err()
+            );
+        }
+        conn.execute(
+            "UPDATE policy_units SET product=jsonb('{\"ok\":true}'), product_read_bytes=128",
+            [],
+        )
+        .unwrap();
+        let (product, bound): (String, i64) = conn
+            .query_row(
+                "SELECT json(product), product_read_bytes FROM policy_units",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(product, "{\"ok\":true}");
+        assert_eq!(bound, 128);
     }
 
     #[test]

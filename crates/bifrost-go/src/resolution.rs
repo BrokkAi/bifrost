@@ -52,6 +52,7 @@ use brokk_bifrost_core::analyzer::source_facts::{
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::first_named_child;
 use brokk_bifrost_core::analyzer::structural::resolution::HoistingClass;
 use brokk_bifrost_core::analyzer::tree_walk::{TreeWalkAction, first_named_child_matching};
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use std::marker::PhantomData;
 use tree_sitter::Node;
@@ -194,7 +195,7 @@ struct FunctionLiteralContext {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LoweredTypeSyntax {
     input: ResolutionTypeSlotId,
-    indirection_delta: i8,
+    layers: TypeLayers,
 }
 
 /// Digest what the Go tool reads to place a file in a package. Build
@@ -509,6 +510,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         assert!(self.function_literal_contexts.is_empty());
         self.finish_root_import_demands();
         self.finish_package_relations();
+        self.facts.repair_repeated_parameters();
         let root = self.facts.scopes[ResolutionScopeId::new(0).get() as usize];
         assert_eq!(root.kind, ResolutionScopeKind::CompilationUnit);
         assert!(root.parent.is_none());
@@ -679,16 +681,8 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     TreeWalkAction::Skip
                 }
             }
-            "parameter_declaration" => {
-                self.lower_parameter(node, false);
-                if has_supported_anonymous_type(node) {
-                    TreeWalkAction::Descend
-                } else {
-                    TreeWalkAction::Skip
-                }
-            }
-            "variadic_parameter_declaration" => {
-                self.lower_parameter(node, true);
+            kind @ ("parameter_declaration" | "variadic_parameter_declaration") => {
+                self.lower_parameter(node, kind == "variadic_parameter_declaration");
                 if has_supported_anonymous_type(node) {
                     TreeWalkAction::Descend
                 } else {
@@ -749,7 +743,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 self.publish_local_write(operand, None);
                 let site = self.add_site(node, ResolutionSiteKind::UnsupportedExpression);
                 self.add_gap(site, ResolutionGapKind::UnsupportedExpressionType);
-                TreeWalkAction::Skip
+                TreeWalkAction::Descend
             }
             "for_statement" => self.enter_for_statement(node),
             "range_clause" => {
@@ -804,6 +798,13 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                         ResolutionGapKind::MalformedSyntax,
                     )
                 }
+            }
+            // A label opens no scope in a function. At file level the statement
+            // is malformed, and must not declare into the package.
+            "labeled_statement"
+                if self.scope(self.current_scope()).kind == ResolutionScopeKind::File =>
+            {
+                self.enter_block_scope(node)
             }
             "break_statement"
             | "continue_statement"
@@ -983,7 +984,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             .push((declaration, source_declaration));
         let syntax = LoweredTypeSyntax {
             input: output,
-            indirection_delta: 0,
+            layers: TypeLayers::NONE,
         };
         assert!(self.type_syntax_by_node.insert(node.id(), syntax).is_none());
         syntax
@@ -996,7 +997,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         let scope = self.scope_for_source_range(node.start_byte(), node.end_byte());
         let declaration = self.add_site_in_scope(node, ResolutionSiteKind::TypeDeclaration, scope);
         let name = self
-            .intern_name(&crate::declarations::go_synthetic_name(node))
+            .intern_name(&crate::declarations::go_synthetic_name(node).to_string())
             .expect("a synthetic name is `$kind$rank`, never empty");
         self.facts.identifiers.push(PositionedIdentifierFact {
             site: declaration,
@@ -1293,7 +1294,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             input,
             observed,
             ResolutionTypeTransferKind::Assignment,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: true },
         );
     }
@@ -1522,6 +1523,10 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.add_gap(site, ResolutionGapKind::MalformedSyntax);
             return false;
         };
+        assert!(
+            !self.is_unsupported_expression(site),
+            "an unsupported expression site cannot carry an identifier: {spelling:?} at {site}"
+        );
         self.facts.identifiers.push(PositionedIdentifierFact {
             site,
             name,
@@ -1567,7 +1572,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         input: ResolutionTypeSlotId,
         output: ResolutionTypeSlotId,
         kind: ResolutionTypeTransferKind,
-        indirection_delta: i8,
+        change: LayerChange,
         value_transform: ResolutionTypeTransferValueTransform,
     ) {
         assert_ne!(input, output);
@@ -1577,8 +1582,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 input,
                 output,
                 kind,
-                indirection_delta,
-                0,
+                change,
                 value_transform,
             ));
     }
@@ -1843,19 +1847,9 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         self.declaration_owners.push(Some(declaration));
         let syntax = self.lower_type(target);
         assert_eq!(self.declaration_owners.pop(), Some(Some(declaration)));
-        let mut terminal = target;
-        while let Some(inner) = match terminal.kind() {
-            "generic_type" => terminal.child_by_field_name("type"),
-            "pointer_type" | "parenthesized_type" => {
-                first_named_child_matching(terminal, |child| !child.is_extra())
-            }
-            _ => None,
-        } {
-            terminal = inner;
-        }
-        if matches!(terminal.kind(), "type_identifier" | "qualified_type") {
+        if let Some(site) = self.type_name_reference(target, syntax) {
             self.facts.name_lookups.push(ResolutionNameLookupFact {
-                site: self.slot(syntax.input).site,
+                site,
                 kind: ResolutionNameLookupKind::AliasTarget,
             });
         }
@@ -1863,12 +1857,12 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         self.add_transfer(
             syntax.input,
             output,
-            if syntax.indirection_delta == 0 {
+            if syntax.layers.is_empty() {
                 ResolutionTypeTransferKind::TypeIdentity
             } else {
                 ResolutionTypeTransferKind::TypeAlias
             },
-            syntax.indirection_delta,
+            LayerChange::push(syntax.layers),
             ResolutionTypeTransferValueTransform::Preserve,
         );
         Some(TypeAliasContext { generic_scope })
@@ -2043,6 +2037,15 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         };
         if go_underlying_type_is_lowered(type_node.kind()) {
             let syntax = self.lower_type(type_node);
+            if syntax.layers.is_empty()
+                && let Some(site) = self.type_name_reference(type_node, syntax)
+            {
+                self.facts.name_lookups.push(ResolutionNameLookupFact {
+                    site,
+                    kind: ResolutionNameLookupKind::UnderlyingTypeName,
+                });
+                self.facts.reference_lookup_requests.push(site);
+            }
             self.publish_function_type_signature(declaration, syntax.input);
             let subject = self.add_slot(declaration, ResolutionTypeSlotRole::TargetTypeIdentity);
             let id =
@@ -2425,7 +2428,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             syntax.input,
             value_type,
             ResolutionTypeTransferKind::DeclaredType,
-            syntax.indirection_delta,
+            LayerChange::push(syntax.layers),
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
         value_type
@@ -2474,7 +2477,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     syntax.input,
                     value_type,
                     ResolutionTypeTransferKind::DeclaredType,
-                    syntax.indirection_delta,
+                    LayerChange::push(syntax.layers),
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
                 callable_parameters.push(ResolutionCallableParameterFact {
@@ -2537,7 +2540,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     syntax.input,
                     value_type,
                     ResolutionTypeTransferKind::DeclaredType,
-                    syntax.indirection_delta,
+                    LayerChange::push(syntax.layers),
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
                 result_types.push(ResolutionCallableResultTypeFact {
@@ -2590,9 +2593,9 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 self.source_properties.type_shape(type_id),
                 GoSourceTypeShape::Pointer(_)
             ) {
-                syntax.indirection_delta = syntax
-                    .indirection_delta
-                    .checked_add(1)
+                syntax.layers = TypeLayers::pointers(1)
+                    .around(syntax.layers)
+                    .filter(|layers| layers.indirection() <= i8::MAX as u32)
                     .expect("one embedded pointer fits the type indirection range");
             }
         }
@@ -2767,7 +2770,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     syntax.input,
                     value_type,
                     ResolutionTypeTransferKind::DeclaredType,
-                    syntax.indirection_delta,
+                    LayerChange::push(syntax.layers),
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
                 (declaration, value_type)
@@ -2946,7 +2949,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     syntax.input,
                     value_type,
                     ResolutionTypeTransferKind::DeclaredType,
-                    syntax.indirection_delta,
+                    LayerChange::push(syntax.layers),
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
             }
@@ -2972,7 +2975,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         );
         LoweredTypeSyntax {
             input: container,
-            indirection_delta: 0,
+            layers: TypeLayers::NONE,
         }
     }
 
@@ -3049,7 +3052,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             syntax.input,
             result,
             ResolutionTypeTransferKind::DeclaredType,
-            syntax.indirection_delta,
+            LayerChange::push(syntax.layers),
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
     }
@@ -3148,7 +3151,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     value_slots[index],
                     observed,
                     ResolutionTypeTransferKind::Assignment,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
             } else {
@@ -3285,7 +3288,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     input,
                     observed,
                     ResolutionTypeTransferKind::Assignment,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: true },
                 );
             } else if !value_slots.is_empty() {
@@ -3355,7 +3358,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 } else {
                     ResolutionTypeTransferKind::ComponentValue
                 },
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: true },
             );
             self.attach_initializer_type(declaration, component);
@@ -3364,7 +3367,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 component,
                 observed,
                 ResolutionTypeTransferKind::Assignment,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: true },
             );
             self.record_value_name(binding_scope, name);
@@ -3479,7 +3482,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     assignment_input,
                     observed,
                     ResolutionTypeTransferKind::Assignment,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: true },
                 );
             } else {
@@ -3507,7 +3510,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             input,
             output,
             ResolutionTypeTransferKind::Initialization,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::AddressableRuntimeOnly,
         );
         self.publish_function_type_signature(declaration, input);
@@ -3523,7 +3526,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             input,
             output,
             ResolutionTypeTransferKind::Initialization,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
     }
@@ -3540,7 +3543,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             defaulted,
             output,
             ResolutionTypeTransferKind::Initialization,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
         defaulted
@@ -3563,7 +3566,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             context,
             input,
             ResolutionTypeTransferKind::Contextual,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
     }
@@ -3597,7 +3600,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             context,
             input,
             ResolutionTypeTransferKind::Contextual,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
     }
@@ -3651,7 +3654,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     input,
                     observed,
                     ResolutionTypeTransferKind::Return,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
             }
@@ -3702,7 +3705,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                         input,
                         observed,
                         ResolutionTypeTransferKind::Return,
-                        0,
+                        LayerChange::NONE,
                         ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                     );
                 }
@@ -3718,7 +3721,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             input,
             observed,
             ResolutionTypeTransferKind::Return,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
     }
@@ -3755,7 +3758,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 self.expression_slot(operand),
                 first,
                 ResolutionTypeTransferKind::ComponentCommaOkValue,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
             );
             let second = self.add_slot(site, ResolutionTypeSlotRole::ExpressionValue);
@@ -3763,7 +3766,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 self.expression_slot(operand),
                 second,
                 ResolutionTypeTransferKind::ComponentIndexOk,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
             );
             return Some(vec![first, second]);
@@ -3786,8 +3789,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         // The first result is the callee's declared result type. Later results
         // get a projection of their own kind, which carries no declared type
         // until an ordinal-carrying fact exists for them.
-        let callee_positioned =
-            self.facts.sites[callee.index()].kind != ResolutionSiteKind::UnsupportedExpression;
+        let callee_positioned = !self.is_unsupported_expression(callee);
         for _ in 1..lhs_count {
             let output = self.add_slot(call, ResolutionTypeSlotRole::CallResult);
             if callee_positioned {
@@ -3948,7 +3950,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             syntax.input,
             output,
             ResolutionTypeTransferKind::DeclaredType,
-            syntax.indirection_delta,
+            LayerChange::push(syntax.layers),
             ResolutionTypeTransferValueTransform::ToRuntime { addressable },
         );
         self.publish_function_type_signature(declaration, syntax.input);
@@ -3957,7 +3959,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
 
     /// Peel only grammar-owned pointer/parenthesized wrappers. The base type
     /// remains a target-independent reference or intrinsic seed, and pointer
-    /// depth stays a signed transfer delta rather than source text parsing.
+    /// depth comes from the structured type shape.
     fn lower_type(&mut self, root: Node<'tree>) -> LoweredTypeSyntax {
         if let Some(syntax) = self.type_syntax_by_node.get(&root.id()) {
             return *syntax;
@@ -4000,9 +4002,9 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 _ => break,
             }
         }
-        let Ok(indirection_delta) = i8::try_from(pointer_depth) else {
+        if pointer_depth > i8::MAX as usize {
             return self.lower_gap_type(root, ResolutionGapKind::UnsupportedExpressionType);
-        };
+        }
         let base = match (
             current.kind(),
             self.source_properties.type_shape(current_type_id),
@@ -4070,15 +4072,15 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         };
         let syntax = LoweredTypeSyntax {
             input: base.input,
-            indirection_delta: base
-                .indirection_delta
-                .checked_add(indirection_delta)
+            layers: TypeLayers::pointers(pointer_depth as u32)
+                .around(base.layers)
+                .filter(|layers| layers.indirection() <= i8::MAX as u32)
                 .unwrap_or_else(|| {
                     self.add_gap(
                         self.slot(base.input).site,
                         ResolutionGapKind::UnsupportedExpressionType,
                     );
-                    0
+                    TypeLayers::NONE
                 }),
         };
         self.type_syntax_by_node.insert(root.id(), syntax);
@@ -4099,7 +4101,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.add_gap(site, ResolutionGapKind::MalformedSyntax);
             return LoweredTypeSyntax {
                 input: output,
-                indirection_delta: 0,
+                layers: TypeLayers::NONE,
             };
         };
         for parameter in named_children(parameters).into_iter().filter(|parameter| {
@@ -4135,7 +4137,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         assert!(self.function_types_by_slot.insert(output, node).is_none());
         LoweredTypeSyntax {
             input: output,
-            indirection_delta: 0,
+            layers: TypeLayers::NONE,
         }
     }
 
@@ -4157,7 +4159,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         );
         let syntax = LoweredTypeSyntax {
             input: output,
-            indirection_delta: 0,
+            layers: TypeLayers::NONE,
         };
         assert!(self.type_syntax_by_node.insert(node.id(), syntax).is_none());
         syntax
@@ -4190,7 +4192,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         }
         LoweredTypeSyntax {
             input: container,
-            indirection_delta: 0,
+            layers: TypeLayers::NONE,
         }
     }
 
@@ -4253,7 +4255,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         self.add_gap(application, ResolutionGapKind::UnsupportedExpressionType);
         let syntax = LoweredTypeSyntax {
             input: owner.input,
-            indirection_delta: owner.indirection_delta,
+            layers: owner.layers,
         };
         assert!(self.type_syntax_by_node.insert(node.id(), syntax).is_none());
         syntax
@@ -4371,7 +4373,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         }
         let syntax = LoweredTypeSyntax {
             input: owner.input,
-            indirection_delta: owner.indirection_delta,
+            layers: owner.layers,
         };
         assert!(
             self.type_syntax_by_node
@@ -4382,7 +4384,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
     }
 
     fn materialize_type_syntax(&mut self, syntax: LoweredTypeSyntax) -> ResolutionTypeSlotId {
-        if syntax.indirection_delta == 0 {
+        if syntax.layers.is_empty() {
             return syntax.input;
         }
         let site = self.slot(syntax.input).site;
@@ -4391,7 +4393,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             syntax.input,
             output,
             ResolutionTypeTransferKind::TypeAlias,
-            syntax.indirection_delta,
+            LayerChange::push(syntax.layers),
             ResolutionTypeTransferValueTransform::Preserve,
         );
         output
@@ -4534,6 +4536,38 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         );
     }
 
+    /// The reference naming the type that `node` was lowered to, seen through
+    /// parentheses, pointers and type arguments. A structural type has no
+    /// name, and neither does a name that is missing from recovered syntax.
+    fn type_name_reference(
+        &self,
+        node: Node<'tree>,
+        syntax: LoweredTypeSyntax,
+    ) -> Option<ResolutionSiteId> {
+        let mut terminal = node;
+        while let Some(inner) = match terminal.kind() {
+            "generic_type" => terminal.child_by_field_name("type"),
+            "pointer_type" | "parenthesized_type" => {
+                first_named_child_matching(terminal, |child| !child.is_extra())
+            }
+            _ => None,
+        } {
+            terminal = inner;
+        }
+        let site = self.slot(syntax.input).site;
+        (matches!(
+            terminal.kind(),
+            "type_identifier" | "identifier" | "qualified_type"
+        ) && !self.is_unsupported_expression(site))
+        .then_some(site)
+    }
+
+    /// Unsupported expressions include names missing from recovered syntax, so
+    /// no fact that needs a positioned identifier may refer to one.
+    fn is_unsupported_expression(&self, site: ResolutionSiteId) -> bool {
+        self.facts.sites[site.index()].kind == ResolutionSiteKind::UnsupportedExpression
+    }
+
     fn lower_plain_type_reference(&mut self, node: Node<'_>) -> LoweredTypeSyntax {
         if let Some(syntax) = self.type_syntax_by_node.get(&node.id()) {
             return *syntax;
@@ -4560,7 +4594,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             ));
         let syntax = LoweredTypeSyntax {
             input: output,
-            indirection_delta: 0,
+            layers: TypeLayers::NONE,
         };
         self.type_syntax_by_node.insert(node.id(), syntax);
         syntax
@@ -4576,7 +4610,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
         self.add_gap(site, kind);
         let syntax = LoweredTypeSyntax {
             input: output,
-            indirection_delta: 0,
+            layers: TypeLayers::NONE,
         };
         self.type_syntax_by_node.insert(node.id(), syntax);
         syntax
@@ -4740,7 +4774,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.expression_slot(operand),
             output,
             ResolutionTypeTransferKind::ComponentIndex,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
         self.expression_slots_by_node.insert(node.id(), output);
@@ -4768,14 +4802,14 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.expression_slot(operand),
             element,
             ResolutionTypeTransferKind::ComponentIndex,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::Preserve,
         );
         self.add_transfer(
             self.expression_slot(operand),
             container,
             ResolutionTypeTransferKind::ComponentSlice,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::Preserve,
         );
         let output = self.add_slot(site, ResolutionTypeSlotRole::ExpressionValue);
@@ -4783,7 +4817,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             container,
             output,
             ResolutionTypeTransferKind::Construction,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
         self.expression_slots_by_node.insert(node.id(), output);
@@ -4864,7 +4898,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     syntax.input,
                     output,
                     ResolutionTypeTransferKind::Construction,
-                    syntax.indirection_delta,
+                    LayerChange::push(syntax.layers),
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
                 self.expression_slots_by_node.insert(node.id(), output);
@@ -4899,10 +4933,13 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     let input = self.expression_slot(operand);
                     // Category filters are disjoint. Fixed deltas preserve the
                     // shared cycle analysis while binding decides the meaning.
-                    for (delta, transform) in [
-                        (1, ResolutionTypeTransferValueTransform::TypeObjectOnly),
+                    for (change, transform) in [
                         (
-                            -1,
+                            LayerChange::push(TypeLayers::pointers(1)),
+                            ResolutionTypeTransferValueTransform::TypeObjectOnly,
+                        ),
+                        (
+                            LayerChange::strip(TypeLayers::pointers(1)),
                             ResolutionTypeTransferValueTransform::AddressableRuntimeOnly,
                         ),
                     ] {
@@ -4910,7 +4947,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                             input,
                             output,
                             ResolutionTypeTransferKind::UnaryIndirection,
-                            delta,
+                            change,
                             transform,
                         );
                     }
@@ -4941,7 +4978,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                         self.expression_slot(operand),
                         output,
                         ResolutionTypeTransferKind::AddressOf,
-                        1,
+                        LayerChange::push(TypeLayers::pointers(1)),
                         transform,
                     );
                     self.expression_slots_by_node.insert(node.id(), output);
@@ -4975,7 +5012,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                             self.expression_slot(operand),
                             output,
                             ResolutionTypeTransferKind::ExpressionResult,
-                            0,
+                            LayerChange::NONE,
                             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                         );
                     }
@@ -5117,7 +5154,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     left_slot,
                     output,
                     ResolutionTypeTransferKind::ExpressionResult,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
             }
@@ -5146,14 +5183,14 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     right_slot,
                     output,
                     ResolutionTypeTransferKind::ExpressionResult,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 ),
                 (None, Some(_)) => self.add_transfer(
                     left_slot,
                     output,
                     ResolutionTypeTransferKind::ExpressionResult,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 ),
                 (None, None) => {
@@ -5161,14 +5198,14 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                         left_slot,
                         output,
                         ResolutionTypeTransferKind::ExpressionResult,
-                        0,
+                        LayerChange::NONE,
                         ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                     );
                     self.add_transfer(
                         right_slot,
                         output,
                         ResolutionTypeTransferKind::ExpressionResult,
-                        0,
+                        LayerChange::NONE,
                         ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                     );
                 }
@@ -5224,7 +5261,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.expression_slot(operand),
             receiver,
             ResolutionTypeTransferKind::Receiver,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::Preserve,
         );
         if !self.add_identifier_to_site(
@@ -5362,7 +5399,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     self.expression_slot(package),
                     receiver,
                     ResolutionTypeTransferKind::Receiver,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::Preserve,
                 );
                 if !self.add_identifier_to_site(
@@ -5464,8 +5501,15 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                     self.finish_unsupported_call(node, call);
                     return;
                 }
-                conversion_input = Some(self.expression_slot(function));
                 let callee = self.slot(self.expression_slot(base)).site;
+                // Recovered syntax such as `()(x)` has no name to invoke. Its
+                // lowered site is the callee: cached source rows store site
+                // ordinals, so a second site here would leave them stale.
+                if self.is_unsupported_expression(callee) {
+                    self.finish_call_of_unsupported(node, call, callee);
+                    return;
+                }
+                conversion_input = Some(self.expression_slot(function));
                 // Expression lowering has already preserved the terminal name's
                 // type-or-value category. It now serves as the invocation endpoint.
                 self.facts.sites[callee.index()].kind = ResolutionSiteKind::CallableReference;
@@ -5602,29 +5646,6 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 };
                 (callee, receiver)
             }
-            Some(function) if function.kind() == "type_instantiation_expression" => {
-                let callee = self.slot(self.expression_slot(function)).site;
-                let previous_receiver = self
-                    .facts
-                    .type_slots
-                    .iter()
-                    .find(|slot| {
-                        slot.site == callee && slot.role == ResolutionTypeSlotRole::Receiver
-                    })
-                    .map(|slot| slot.id);
-                let receiver = previous_receiver.map(|previous| {
-                    let receiver = self.add_slot(call, ResolutionTypeSlotRole::Receiver);
-                    self.add_transfer(
-                        previous,
-                        receiver,
-                        ResolutionTypeTransferKind::Receiver,
-                        0,
-                        ResolutionTypeTransferValueTransform::Preserve,
-                    );
-                    receiver
-                });
-                (callee, receiver)
-            }
             _ => {
                 self.finish_unsupported_call(node, call);
                 return;
@@ -5650,7 +5671,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 syntax.input,
                 value,
                 ResolutionTypeTransferKind::Construction,
-                syntax.indirection_delta,
+                LayerChange::push(syntax.layers),
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
             );
             let result = self.add_call_result(call, callee, receiver, explicit_type_argument_count);
@@ -5658,7 +5679,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 value,
                 result,
                 ResolutionTypeTransferKind::AddressOf,
-                1,
+                LayerChange::push(TypeLayers::pointers(1)),
                 ResolutionTypeTransferValueTransform::RuntimeOnly,
             );
             self.finish_call_arguments(node, call, result);
@@ -5680,7 +5701,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 result,
                 merged_result,
                 ResolutionTypeTransferKind::ExpressionResult,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::Preserve,
             );
             // Callable results and conversions are disjoint: a type has no
@@ -5691,14 +5712,14 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 input,
                 type_object,
                 ResolutionTypeTransferKind::Construction,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::TypeObjectOnly,
             );
             self.add_transfer(
                 type_object,
                 merged_result,
                 ResolutionTypeTransferKind::ExpressionResult,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
             );
             merged_result
@@ -5746,7 +5767,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 self.expression_slot(operand),
                 receiver,
                 ResolutionTypeTransferKind::Receiver,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::Preserve,
             );
             if !self.add_identifier_to_site(
@@ -5836,7 +5857,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.expression_slot(operand),
             receiver,
             ResolutionTypeTransferKind::Receiver,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::Preserve,
         );
         let package_qualified = self.is_package_import_qualifier(operand);
@@ -5908,6 +5929,15 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
 
     fn finish_unsupported_call(&mut self, node: Node<'_>, call: ResolutionSiteId) {
         let callee = self.add_site(node, ResolutionSiteKind::UnsupportedExpression);
+        self.finish_call_of_unsupported(node, call, callee);
+    }
+
+    fn finish_call_of_unsupported(
+        &mut self,
+        node: Node<'_>,
+        call: ResolutionSiteId,
+        callee: ResolutionSiteId,
+    ) {
         self.add_gap(callee, ResolutionGapKind::UnsupportedExpressionType);
         self.add_gap(callee, ResolutionGapKind::UnsupportedCallApplicability);
         let result = self.add_call_result(call, callee, None, explicit_type_argument_count(node));
@@ -5970,102 +6000,33 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.lower_unsupported_expression_as(node, ResolutionGapKind::MalformedSyntax);
             return;
         };
-        let base_syntax = self.lower_type(base);
         let arguments = go_type_argument_nodes(arguments);
         for argument in &arguments {
             self.lower_type(*argument);
         }
-        let generic_syntax = LoweredTypeSyntax {
-            input: base_syntax.input,
-            indirection_delta: base_syntax.indirection_delta,
-        };
-        assert!(
-            self.type_syntax_by_node
-                .insert(generic_type.id(), generic_syntax)
-                .is_none()
-        );
-
-        let (callee, receiver) = match base.kind() {
-            "identifier" | "type_identifier" | "field_identifier" => {
-                let Some(callee) = self.add_identifier_site(
+        let call = self.add_site(node, ResolutionSiteKind::Call);
+        // One token is one reference. Syntax cannot tell a generic call from a
+        // conversion or an indexed call here, so the callee keeps the
+        // type-or-value category that an ordinary call gives it.
+        let callee = match base.kind() {
+            "identifier" | "type_identifier" | "field_identifier" => self
+                .add_go_call_or_conversion_reference(
                     base,
                     ResolutionSiteKind::CallableReference,
-                    self.lexical_scope_for_reference(base),
-                    ResolutionIdentifierRole::Reference,
-                    ResolutionNamespace::TypeOrValue,
                     None,
-                ) else {
-                    self.lower_unsupported_expression_as(node, ResolutionGapKind::MalformedSyntax);
-                    return;
-                };
-                (callee, None)
-            }
-            "qualified_type" => {
-                let (Some(package), Some(name)) = (
-                    base.child_by_field_name("package"),
-                    base.child_by_field_name("name"),
-                ) else {
-                    self.lower_unsupported_expression_as(node, ResolutionGapKind::MalformedSyntax);
-                    return;
-                };
-                self.lower_qualifier_reference(package);
-                if !is_spelled_identifier(name) {
-                    let site = self.add_site(name, ResolutionSiteKind::MemberReference);
-                    self.add_gap(site, ResolutionGapKind::MalformedSyntax);
-                    return;
-                }
-                let callee = self.add_site_in_scope(
-                    name,
-                    ResolutionSiteKind::MemberReference,
-                    self.lexical_scope_for_reference(name),
-                );
-                let receiver = self.add_slot(callee, ResolutionTypeSlotRole::Receiver);
-                self.add_transfer(
-                    self.expression_slot(package),
-                    receiver,
-                    ResolutionTypeTransferKind::Receiver,
-                    0,
-                    ResolutionTypeTransferValueTransform::Preserve,
-                );
-                if !self.add_identifier_to_site(
-                    callee,
-                    name,
-                    ResolutionIdentifierRole::Reference,
-                    ResolutionNamespace::Callable,
-                    Some(receiver),
-                ) {
-                    return;
-                }
-                self.facts
-                    .callable_receiver_origins
-                    .push(ResolutionCallableReceiverOriginFact {
-                        reference: callee,
-                        origin: ResolutionCallableReceiverOrigin::ExplicitExpression,
-                    });
-                self.add_qualified_root_reference(package, callee);
-                (callee, Some(receiver))
-            }
-            _ => {
-                self.lower_unsupported_expression_as(
-                    node,
-                    ResolutionGapKind::UnsupportedCallApplicability,
-                );
-                return;
-            }
+                )
+                .map(|callee| (callee, None)),
+            "qualified_type" => base
+                .child_by_field_name("package")
+                .zip(base.child_by_field_name("name"))
+                .and_then(|(package, name)| self.finish_qualified_call_callee(call, package, name)),
+            _ => None,
+        };
+        let Some((callee, receiver)) = callee else {
+            self.finish_unsupported_call(node, call);
+            return;
         };
         self.add_gap(callee, ResolutionGapKind::UnsupportedCallApplicability);
-        let call = self.add_site(node, ResolutionSiteKind::Call);
-        let receiver = receiver.map(|previous| {
-            let receiver = self.add_slot(call, ResolutionTypeSlotRole::Receiver);
-            self.add_transfer(
-                previous,
-                receiver,
-                ResolutionTypeTransferKind::Receiver,
-                0,
-                ResolutionTypeTransferValueTransform::Preserve,
-            );
-            receiver
-        });
         let result = self.add_slot(call, ResolutionTypeSlotRole::CallResult);
         self.facts.binding_projections.push(BindingProjectionFact {
             reference: callee,
@@ -6085,7 +6046,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             self.expression_slot(operand),
             argument_value,
             ResolutionTypeTransferKind::Argument,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
         self.facts.call_arguments.push(ResolutionCallArgumentFact {
@@ -6128,7 +6089,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 syntax.input,
                 value,
                 ResolutionTypeTransferKind::DeclaredType,
-                syntax.indirection_delta,
+                LayerChange::push(syntax.layers),
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
             );
             self.facts
@@ -6169,7 +6130,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 input,
                 value,
                 ResolutionTypeTransferKind::Argument,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
             );
             self.facts.call_arguments.push(ResolutionCallArgumentFact {
@@ -6198,7 +6159,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             syntax.input,
             output,
             ResolutionTypeTransferKind::Construction,
-            syntax.indirection_delta,
+            LayerChange::push(syntax.layers),
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
         let owner = self.materialize_type_syntax(syntax);
@@ -6339,7 +6300,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
                 owner_type,
                 type_slot,
                 kind,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::Preserve,
             );
             pending.push((value, type_slot, component_syntax));
@@ -6378,7 +6339,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             owner_type,
             receiver,
             ResolutionTypeTransferKind::Receiver,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::Preserve,
         );
         if !self.add_identifier_to_site(
@@ -6416,7 +6377,7 @@ impl<'source, 'tree> GoResolutionBuilder<'source, 'tree> {
             syntax.input,
             output,
             ResolutionTypeTransferKind::Construction,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
         self.expression_slots_by_node.insert(node.id(), output);
@@ -7371,6 +7332,53 @@ mod tests {
     }
 
     #[test]
+    fn underlying_type_lookup_uses_only_positioned_names_without_pointers() {
+        for (rhs, expected) in [
+            ("W", Some("W")),
+            ("(W)", Some("W")),
+            ("p.W", Some("W")),
+            ("W[X]", Some("W")),
+            ("*W", None),
+            ("struct { T }", None),
+            ("(struct { T })", None),
+        ] {
+            let source = format!("package p\ntype D {rhs}\n");
+            let facts = facts(&source);
+            let lookups = facts
+                .name_lookups
+                .iter()
+                .filter(|fact| fact.kind == ResolutionNameLookupKind::UnderlyingTypeName)
+                .collect::<Vec<_>>();
+            match expected {
+                Some(name) => {
+                    assert_eq!(lookups.len(), 1, "{rhs}: {lookups:?}");
+                    assert!(
+                        facts.reference_lookup_requests.contains(&lookups[0].site),
+                        "{rhs}: missing reference lookup request"
+                    );
+                    let site = &facts.sites[lookups[0].site.index()];
+                    assert_eq!(&source[site.start_byte..site.end_byte], name, "{rhs}");
+                }
+                None => assert!(lookups.is_empty(), "{rhs}: {lookups:?}"),
+            }
+        }
+        let generic = facts("package p\ntype D[X any] W[X]\n");
+        assert!(
+            generic
+                .name_lookups
+                .iter()
+                .any(|fact| fact.kind == ResolutionNameLookupKind::UnderlyingTypeName)
+        );
+        assert!(
+            generic
+                .gaps
+                .iter()
+                .any(|gap| gap.kind == ResolutionGapKind::UnsupportedExpressionType)
+        );
+        let _ = facts("package p\ntype D (p.)\n");
+    }
+
+    #[test]
     #[hardwon(
         "#20478: unclassified local aliases and anonymous interface methods made the whole file unprojectable"
     )]
@@ -8126,14 +8134,7 @@ func exercise(value Value, input string, size int, values, more []int) {
             ),
         ] {
             assert_eq!(allocation_transfer.kind, literal_transfer.kind);
-            assert_eq!(
-                allocation_transfer.indirection_delta,
-                literal_transfer.indirection_delta
-            );
-            assert_eq!(
-                allocation_transfer.reference_indirection_delta,
-                literal_transfer.reference_indirection_delta
-            );
+            assert_eq!(allocation_transfer.change, literal_transfer.change);
             assert_eq!(
                 allocation_transfer.value_transform,
                 literal_transfer.value_transform
@@ -9450,7 +9451,10 @@ func use(x int, y int, text string, enabled bool, pointer *int) {
                     ResolutionTypeTransferKind::TypeIdentity
                 }
             );
-            assert_eq!(transfer.indirection_delta, i8::from(spelling == "Pointer"));
+            assert_eq!(
+                transfer.change.indirection_delta(),
+                i64::from(spelling == "Pointer")
+            );
             let input = facts.type_slots[transfer.input.index()];
             assert_eq!(input.role, ResolutionTypeSlotRole::TargetTypeIdentity);
             if spelling == "Anonymous" {
@@ -10195,8 +10199,7 @@ func use() {
                 input: transfer_to(&facts, x_declared).input,
                 output: x_declared,
                 kind: ResolutionTypeTransferKind::DeclaredType,
-                indirection_delta: 1,
-                reference_indirection_delta: 0,
+                change: LayerChange::push(TypeLayers::pointers(1)),
                 value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                     addressable: true,
                 },
@@ -10219,7 +10222,7 @@ func use() {
         assert_ne!(y_declared, y_observed);
         let assignment = transfer_to(&facts, y_observed);
         assert_eq!(assignment.kind, ResolutionTypeTransferKind::Assignment);
-        assert_eq!(assignment.indirection_delta, 0);
+        assert_eq!(assignment.change, LayerChange::NONE);
         assert_eq!(
             assignment.value_transform,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: true }
@@ -10616,7 +10619,7 @@ func use(v Typ, p *Typ) {
                     transfer.value_transform,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: true }
                 );
-                transfer.indirection_delta
+                transfer.change.indirection_delta()
             })
             .collect::<Vec<_>>();
         receiver_deltas.sort_unstable();
@@ -10827,8 +10830,7 @@ func use(x *Typ) {
             initialization.kind,
             ResolutionTypeTransferKind::Initialization
         );
-        assert_eq!(initialization.indirection_delta, 0);
-        assert_eq!(initialization.reference_indirection_delta, 0);
+        assert_eq!(initialization.change, LayerChange::NONE);
         assert_eq!(
             initialization.value_transform,
             ResolutionTypeTransferValueTransform::AddressableRuntimeOnly
@@ -11747,21 +11749,18 @@ func use(pair Pair[int, Box[string]]) {
                         == explicit_application_start + "Identity".len()
             })
             .collect::<Vec<_>>();
+        // Two sites here made every lookup at the callee ambiguous (#22617).
         assert_eq!(
             references_at_callee.len(),
-            2,
-            "ambiguous generic instantiation publishes type and callable alternatives"
+            1,
+            "one callee token publishes one type-or-value reference"
         );
-        assert!(references_at_callee.iter().any(|identifier| {
-            facts.sites[identifier.site.index()].kind == ResolutionSiteKind::TypeReference
-                && identifier.namespace == ResolutionNamespace::Type
-        }));
-        assert!(references_at_callee.iter().any(|identifier| {
-            identifier.site == call.callee
-                && facts.sites[identifier.site.index()].kind
-                    == ResolutionSiteKind::CallableReference
-                && identifier.namespace == ResolutionNamespace::TypeOrValue
-        }));
+        assert_eq!(references_at_callee[0].site, call.callee);
+        assert_eq!(callee_site.kind, ResolutionSiteKind::CallableReference);
+        assert_eq!(
+            references_at_callee[0].namespace,
+            ResolutionNamespace::TypeOrValue
+        );
         let call_type_arguments = facts
             .call_type_arguments
             .iter()
@@ -11895,7 +11894,9 @@ func (*T) UnnamedMethod(int) {}
             {
                 assert_eq!(parameter.ordinal as usize, ordinal, "{spelling}");
                 assert_eq!(
-                    transfer_to(&facts, parameter.value_type).indirection_delta,
+                    transfer_to(&facts, parameter.value_type)
+                        .change
+                        .indirection_delta(),
                     depth
                 );
                 assert!(!parameter.repeated);
@@ -11937,7 +11938,7 @@ func (*T) UnnamedMethod(int) {}
                 .type_transfers
                 .iter()
                 .find(|transfer| {
-                    transfer.input == owner.owner_type && transfer.indirection_delta == 1
+                    transfer.input == owner.owner_type && transfer.change.indirection_delta() == 1
                 })
                 .expect("pointer receiver type transfer");
             let receiver_site = facts.type_slots[receiver_transfer.output.index()].site;
@@ -12414,7 +12415,7 @@ func use() {
         let x = declaration(&facts, "x");
         let x_declared = declaration_slot(&facts, x, DeclarationTypeRole::Value);
         let declared_transfer = transfer_to(&facts, x_declared);
-        assert_eq!(declared_transfer.indirection_delta, 1);
+        assert_eq!(declared_transfer.change.indirection_delta(), 1);
         assert_eq!(
             declared_transfer.value_transform,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: true }
@@ -12425,8 +12426,7 @@ func use() {
             .iter()
             .find(|transfer| transfer.kind == ResolutionTypeTransferKind::AddressOf)
             .expect("address-of transfer");
-        assert_eq!(address.indirection_delta, 1);
-        assert_eq!(address.reference_indirection_delta, 0);
+        assert_eq!(address.change, LayerChange::push(TypeLayers::pointers(1)));
         assert_eq!(
             address.value_transform,
             ResolutionTypeTransferValueTransform::RuntimeOnly
@@ -12437,9 +12437,9 @@ func use() {
             .find(|transfer| transfer.kind == ResolutionTypeTransferKind::Assignment)
             .expect("initializer assignment boundary");
         assert_eq!(assignment.input, address.output);
-        assert_eq!(assignment.indirection_delta, 0);
+        assert_eq!(assignment.change, LayerChange::NONE);
         assert!(facts.type_transfers.iter().all(|transfer| {
-            transfer.indirection_delta == 0
+            transfer.change.indirection_delta() == 0
                 || matches!(
                     transfer.kind,
                     ResolutionTypeTransferKind::DeclaredType
@@ -12491,7 +12491,12 @@ func (p *Remote) Method() *Remote { return p }
             .expect("receiver declaration")
             .site;
         let receiver_slot = declaration_slot(&facts, receiver, DeclarationTypeRole::Parameter);
-        assert_eq!(transfer_to(&facts, receiver_slot).indirection_delta, 1);
+        assert_eq!(
+            transfer_to(&facts, receiver_slot)
+                .change
+                .indirection_delta(),
+            1
+        );
         assert_eq!(
             facts.deferred_member_owners,
             vec![ResolutionDeferredMemberOwnerFact {

@@ -217,17 +217,85 @@ struct CandidateFileGroup {
 /// The file graph is only a coarse prefilter. Exact, location-anchored usage
 /// scans run inside each changed file's reverse importer closure and walk
 /// enclosing callers until reaching test context. The result is static
-/// analyzer evidence, not runtime coverage.
+/// analyzer evidence, not runtime coverage. Use [`missing_tests_worktree`] for worktree targets.
 pub fn missing_tests_at_root(
     root: &Path,
-    live_target_analyzer: Option<&dyn IAnalyzer>,
     params: MissingTestsParams,
     options: &DiffAnalysisOptions,
     cancellation: &CancellationToken,
     retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Result<MissingTestsResult, String> {
+    missing_tests_impl(root, params, options, cancellation, retention_budget, None)
+        .map_err(|error| error.to_string())
+}
+
+/// Analyze a worktree diff against a reused workspace analyzer.
+pub fn missing_tests_worktree(
+    root: &Path,
+    analyzer: &dyn IAnalyzer,
+    params: MissingTestsParams,
+    options: &DiffAnalysisOptions,
+    cancellation: &CancellationToken,
+    retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> Result<MissingTestsResult, crate::diff_analysis::WorktreeDiffError> {
+    let fence = match crate::diff_analysis::WorktreeSourceFence::capture(
+        root,
+        &DiffEndpointParams {
+            base: params.base.clone(),
+            target: params.target.clone(),
+        },
+        options,
+        analyzer,
+        cancellation,
+    ) {
+        Ok(fence) => Ok((analyzer, fence)),
+        Err(crate::diff_analysis::WorktreeDiffError::Cancelled) => {
+            Err(crate::diff_analysis::WorktreeDiffError::Cancelled)
+        }
+        Err(error) => return Err(error),
+    };
+    missing_tests_impl(
+        root,
+        params,
+        options,
+        cancellation,
+        retention_budget,
+        Some(fence),
+    )
+}
+
+fn missing_tests_impl(
+    root: &Path,
+    params: MissingTestsParams,
+    options: &DiffAnalysisOptions,
+    cancellation: &CancellationToken,
+    retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    live: Option<super::FencedTarget<'_>>,
+) -> Result<MissingTestsResult, crate::diff_analysis::WorktreeDiffError> {
     let mut work =
         prepare_missing_tests_at_root(root, params, options, cancellation, retention_budget)?;
+    let live = match live {
+        Some(Ok(live)) => Some(live),
+        Some(Err(crate::diff_analysis::WorktreeDiffError::Cancelled)) => {
+            return Ok(cancelled_missing_tests(work));
+        }
+        Some(Err(error)) => return Err(error),
+        None => None,
+    };
+    if let Some((analyzer, fence)) = &live {
+        match fence.finish(
+            &work.prepared.file_changes,
+            &work.prepared.worktree_directory_paths,
+            *analyzer,
+            cancellation,
+        ) {
+            Ok(()) => {}
+            Err(crate::diff_analysis::WorktreeDiffError::Cancelled) => {
+                return Ok(cancelled_missing_tests(work));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     if work.candidates.is_empty() {
         return Ok(finish_missing_tests(
             work,
@@ -238,8 +306,13 @@ pub fn missing_tests_at_root(
         ));
     }
 
-    let target_context =
-        build_target_file_dependency_analyzer(&work.prepared, live_target_analyzer)?;
+    let target_context = {
+        let _phase = cancellation.enter_phase("building the target file dependency graph");
+        build_target_file_dependency_analyzer(
+            &work.prepared,
+            live.as_ref().map(|(analyzer, _)| *analyzer),
+        )?
+    };
     let target_analyzer = target_context.analyzer();
     crate::result_incomplete::ensure_resolution_allowing_cancellation(
         target_context.analyzer(),
@@ -289,6 +362,23 @@ pub fn missing_tests_at_root(
     Ok(result)
 }
 
+fn cancelled_missing_tests(mut work: PreparedMissingTests) -> MissingTestsResult {
+    for candidate in &mut work.candidates {
+        candidate
+            .incomplete_reasons
+            .insert(MissingTestsIncompleteReason::TargetGraphCancelled);
+    }
+    let mut result = finish_missing_tests(
+        work,
+        MissingTestsMode::FileImportsThenExactUsages,
+        true,
+        false,
+        Vec::new(),
+    );
+    result.analysis.exact_usage_completion = FileGraphCompletion::Incomplete;
+    result
+}
+
 /// A read gap that no stage attributed to a candidate is reported with the
 /// existing usage-analysis reason: the exact scans read incomplete evidence.
 impl crate::searchtools::summaries::ReadCompleted for MissingTestsResult {
@@ -315,7 +405,7 @@ fn prepare_missing_tests_at_root(
     options: &DiffAnalysisOptions,
     cancellation: &CancellationToken,
     retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-) -> Result<PreparedMissingTests, String> {
+) -> Result<PreparedMissingTests, crate::diff_analysis::WorktreeDiffError> {
     let prepared = PreparedDiff::at_root(
         root,
         DiffEndpointParams {
@@ -1022,7 +1112,6 @@ mod tests {
 
         let result = missing_tests_at_root(
             root,
-            None,
             MissingTestsParams {
                 base: None,
                 target: Some(target.to_string()),
@@ -1113,7 +1202,6 @@ mod tests {
 
         let result = missing_tests_at_root(
             root,
-            None,
             MissingTestsParams {
                 base: None,
                 target: Some(target.to_string()),
@@ -1194,7 +1282,6 @@ mod tests {
 
         let result = missing_tests_at_root(
             root,
-            None,
             MissingTestsParams {
                 base: None,
                 target: Some(target.to_string()),

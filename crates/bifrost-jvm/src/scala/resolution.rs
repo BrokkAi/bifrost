@@ -50,6 +50,7 @@ use brokk_bifrost_core::analyzer::tree_walk::{
     expression_target_node, first_non_extra_named_child, named_children_iter, node_range,
     unwrap_parenthesized_expression,
 };
+use brokk_bifrost_core::analyzer::type_layers::LayerChange;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -643,7 +644,7 @@ pub(super) fn extract_scala_resolution<'source>(
     builder.repair_value_reference_owners();
     // The shared lowering contracts are checked against the finished fact set,
     // so each repair runs after every pass that can publish a row.
-    builder.repair_repeated_parameters();
+    builder.facts.repair_repeated_parameters();
     // The repairs below each scanned the finished identifier rows per fact,
     // which is quadratic on large or generated files. One index by site serves
     // all three.
@@ -1343,8 +1344,11 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     identifier.site == owner
                         && identifier.role == ResolutionIdentifierRole::Declaration
                 })
-                .expect("Scala constructor owner has a name")
-                .name;
+                .map(|identifier| identifier.name);
+            // Recovery left the class without a name, so its constructor has
+            // none either. The class carries the malformed-syntax gap.
+            let owner_name = owner_name
+                .unwrap_or_else(|| self.intern_synthetic(&format!("<missing owner\n{owner}>")));
             ConstructorSite {
                 site,
                 owner,
@@ -2908,8 +2912,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                         input,
                         output,
                         ResolutionTypeTransferKind::Assignment,
-                        0,
-                        0,
+                        LayerChange::NONE,
                         ResolutionTypeTransferValueTransform::Preserve,
                     ));
             }
@@ -3563,6 +3566,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             .package_object_exports
             .dedup_by_key(|export| (export.package_object, export.member));
         self.finish_package_references();
+        self.facts.name_unnamed_sites(&mut self.site_occurrences);
         self.facts.validate_package_relations();
     }
 
@@ -3926,8 +3930,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     input,
                     receiver,
                     ResolutionTypeTransferKind::Receiver,
-                    0,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 ));
         }
@@ -5105,8 +5108,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                         input: identity,
                         output: value,
                         kind: ResolutionTypeTransferKind::DeclaredType,
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        change: LayerChange::NONE,
                         value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                             addressable: false,
                         },
@@ -5553,8 +5555,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     input,
                     output,
                     ResolutionTypeTransferKind::Initialization,
-                    0,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::Preserve,
                 ));
         }
@@ -5566,8 +5567,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     input,
                     output,
                     ResolutionTypeTransferKind::Assignment,
-                    0,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::Preserve,
                 ));
         }
@@ -5584,8 +5584,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     input,
                     identity,
                     ResolutionTypeTransferKind::TypeAlias,
-                    0,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::Preserve,
                 ));
         }
@@ -5758,8 +5757,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 input,
                 output: value_type,
                 kind: ResolutionTypeTransferKind::DeclaredType,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                     addressable: false,
                 },
@@ -5788,8 +5786,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                     input,
                     output: evaluated,
                     kind: ResolutionTypeTransferKind::DeclaredType,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    change: LayerChange::NONE,
                     value_transform: ResolutionTypeTransferValueTransform::ToRuntime {
                         addressable: false,
                     },
@@ -6423,8 +6420,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             input: target_identity,
             output: identity,
             kind: ResolutionTypeTransferKind::TypeAlias,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         });
         self.declaration_sources.push((alias, source_declaration));
@@ -7016,7 +7012,16 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
     }
 
     fn lower_extension_receivers(&mut self, extension: Node<'source>) {
-        let extension_scope = self.scopes_by_node[&extension.id()];
+        let Some(&extension_scope) = self.scopes_by_node.get(&extension.id()) else {
+            // Recovery left the extension where the scope walk does not enter.
+            let site = self.add_site(
+                extension,
+                ResolutionSiteKind::UnsupportedDeclaration,
+                self.root_scope,
+            );
+            self.gap(site, ResolutionGapKind::MalformedSyntax);
+            return;
+        };
         let binding_scope = self
             .scope(extension_scope)
             .parent
@@ -7286,8 +7291,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
                 identity,
                 output,
                 ResolutionTypeTransferKind::Construction,
-                0,
-                0,
+                LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
             ));
         output
@@ -7332,6 +7336,8 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
         qualifier: Option<ResolutionTypeSlotId>,
     ) {
         if crate::recovered_name(node, self.source) {
+            self.facts
+                .add_unnamed_site(site, role, namespace, qualifier);
             self.gap(site, ResolutionGapKind::MalformedSyntax);
             return;
         }
@@ -7959,8 +7965,7 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             input,
             output,
             kind,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         });
     }
@@ -8058,37 +8063,6 @@ impl<'collector, 'source> ScalaResolutionBuilder<'collector, 'source> {
             }
             true
         });
-    }
-
-    // A repeated parameter must be the last parameter of its list. Scala 3
-    // admits `def m(a: A*, b: B)` and Scala 2 negative tests write it, so the
-    // producer meets that shape; shared typed lowering requires the
-    // last-in-list form. A parameter that is not last keeps no repeated claim,
-    // and the gap says this callable's applicability is unproven.
-    fn repair_repeated_parameters(&mut self) {
-        let mut last_ordinal = HashMap::<(ResolutionSiteId, u32), u32>::default();
-        for parameter in &self.facts.callable_parameters {
-            let last = last_ordinal
-                .entry((parameter.callable, parameter.list_ordinal))
-                .or_insert(parameter.ordinal);
-            *last = (*last).max(parameter.ordinal);
-        }
-        let mut unproven = Vec::new();
-        for parameter in &mut self.facts.callable_parameters {
-            if !parameter.repeated {
-                continue;
-            }
-            if last_ordinal.get(&(parameter.callable, parameter.list_ordinal))
-                == Some(&parameter.ordinal)
-            {
-                continue;
-            }
-            parameter.repeated = false;
-            unproven.push(parameter.parameter);
-        }
-        for site in unproven {
-            self.gap(site, ResolutionGapKind::UnsupportedCallApplicability);
-        }
     }
 
     // A local write targets a bare value reference: a positioned value

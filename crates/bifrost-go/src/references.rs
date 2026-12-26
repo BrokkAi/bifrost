@@ -160,14 +160,21 @@ pub fn go_name_shadowed_at_with_scope(
                         }
                         frames.push(GoShadowFrame::ExitScope);
                     }
-                    "for_statement" | "block" | "block_statement" => {
+                    "for_statement"
+                    | "if_statement"
+                    | "expression_switch_statement"
+                    | "type_switch_statement"
+                    | "select_statement"
+                    | "block"
+                    | "block_statement" => {
                         if !(node.start_byte() <= byte && byte < node.end_byte()) {
                             continue;
                         }
-                        // Go's implicit ForStmt block owns both its initializer
-                        // and a RangeClause `:=`; an explicit block owns its
-                        // preceding declarations. Only scopes containing the
-                        // cutoff are entered.
+                        // Go's implicit blocks (each if/for/switch/select
+                        // statement) own their initializers and a RangeClause
+                        // `:=`; an explicit block owns its preceding
+                        // declarations. Clauses are handled below. Only scopes
+                        // containing the cutoff are entered.
                         locals.enter_scope();
                         frames.push(GoShadowFrame::ExitScope);
                     }

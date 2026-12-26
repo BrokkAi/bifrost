@@ -2,9 +2,10 @@ pub use brokk_bifrost_core::analyzer::common::node_source_text as node_text;
 use brokk_bifrost_core::analyzer::fq_name::{
     FqName, SegmentKind, joined_segments, segment_interner,
 };
+use brokk_bifrost_core::analyzer::model::ParseCompleteness;
 use brokk_bifrost_core::analyzer::model::{
     CallableArity, CallableOverrideModifier, DispatchExtensibility, JavaTypeConstructorShape,
-    SignatureMetadata,
+    SignatureMetadata, StructuredTypeIdentity, StructuredTypeIdentityBuilder, StructuredTypeName,
 };
 use brokk_bifrost_core::analyzer::model::{DeclarationInfo, DeclarationKind};
 use brokk_bifrost_core::analyzer::parsed_file::{
@@ -15,8 +16,10 @@ use brokk_bifrost_core::analyzer::source_facts::{
     SourceImportId,
 };
 use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollector;
+use brokk_bifrost_core::analyzer::structural::recovered_words::attach_recovered_words;
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use brokk_bifrost_core::analyzer::structural::spec::{CompiledKinds, StructuralSpec};
+use brokk_bifrost_core::analyzer::tree_walk::OWNER_SCOPE_MARKER;
 use brokk_bifrost_core::analyzer::tree_walk::{
     ParentIndex, TreeWalkAction, WalkControl, walk_named_tree_preorder,
 };
@@ -407,7 +410,7 @@ pub fn class_like_code_unit(
     }
     let local_name = parent.filter(|parent| parent.is_function()).map(|parent| {
         format!(
-            "owner${}{}",
+            "{OWNER_SCOPE_MARKER}${}{}",
             parent.declaration_id(),
             java_synthetic_name(node)
         )
@@ -605,9 +608,12 @@ fn visit_callable<'tree>(
         return None;
     }
 
-    let signature = node
-        .child_by_field_name("parameters")
-        .map(|parameters| canonical_parameters_signature(parameters, source));
+    let signature = if node.kind() == "annotation_type_element_declaration" {
+        Some("()".to_string())
+    } else {
+        node.child_by_field_name("parameters")
+            .map(|parameters| canonical_parameters_signature(parameters, source))
+    };
     let short_name = format!("{}.{}", parent.short_name(), name);
     let callable_sig = callable_signature(node, source);
     let parameter_labels = node
@@ -641,7 +647,7 @@ fn visit_callable<'tree>(
         && modifiers.explicit_visibility != Some(DeclaredVisibility::Private)
         && node
             .parent()
-            .is_some_and(|body| body.kind() == "interface_body")
+            .is_some_and(|body| matches!(body.kind(), "interface_body" | "annotation_type_body"))
         && node.child_by_field_name("body").is_none();
     let override_modifier = if modifiers.is_abstract || implicit_abstract {
         CallableOverrideModifier::Abstract
@@ -794,6 +800,53 @@ pub fn enclosing_java_type_is_final(node: Node<'_>) -> bool {
     false
 }
 
+// Java array dimensions may follow either the type or an individual declarator.
+fn java_field_type_identity(
+    ty: Node<'_>,
+    declarator_dimensions: Option<Node<'_>>,
+    repeated: bool,
+    source: &str,
+) -> Option<StructuredTypeIdentity> {
+    if ty.has_error() || declarator_dimensions.is_some_and(|node| node.has_error()) {
+        return None;
+    }
+    let name = crate::java::graph::return_type::java_type_name_from_node(ty, source)?;
+    let path = brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path(
+        brokk_bifrost_core::analyzer::model::Language::Java,
+        &name,
+    );
+    let mut builder = StructuredTypeIdentityBuilder::default();
+    let mut root = builder.named(StructuredTypeName::new(path, Vec::new(), false)?)?;
+    let mut dimensions = Vec::new();
+    let mut current = ty;
+    loop {
+        if current.kind() == "array_type" {
+            dimensions.push(current.child_by_field_name("dimensions")?);
+            current = current.child_by_field_name("element")?;
+        } else if current.kind() == "annotated_type" {
+            let mut cursor = current.walk();
+            current = current.named_children(&mut cursor).find(|node| {
+                crate::java::graph::return_type::is_java_nominal_type_node(node.kind())
+            })?;
+        } else {
+            break;
+        }
+    }
+    dimensions.extend(declarator_dimensions);
+    for dim in dimensions {
+        let mut cursor = dim.walk();
+        for child in dim.children(&mut cursor) {
+            if child.kind() == "[" {
+                root = builder.array(root)?;
+            }
+        }
+    }
+    if repeated {
+        root = builder.array(root)?;
+    }
+    builder.finish(root)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn visit_field_declaration<'tree>(
     file: &ProjectFile,
@@ -855,6 +908,14 @@ fn visit_field_declaration<'tree>(
             &code_unit,
             SignatureMetadata::new(signature, Vec::new())
                 .with_return_type_text(field_type)
+                .with_return_type_identity(node.child_by_field_name("type").and_then(|ty| {
+                    java_field_type_identity(
+                        ty,
+                        child.child_by_field_name("dimensions"),
+                        false,
+                        source,
+                    )
+                }))
                 .with_field_modifiers(shape.is_static, shape.is_final)
                 .with_field_initializer(has_initializer),
             visibility,
@@ -1008,6 +1069,12 @@ fn visit_record_components(
             &field,
             SignatureMetadata::new(format!("private final {ty} {name}"), Vec::new())
                 .with_return_type_text(Some(ty.clone()))
+                .with_return_type_identity(java_field_type_identity(
+                    component.ty,
+                    None,
+                    component.repeated,
+                    source,
+                ))
                 .with_field_modifiers(false, true)
                 .with_field_initializer(false),
             DeclaredVisibility::Private,
@@ -1127,7 +1194,7 @@ fn lambda_code_unit(
 fn java_anonymous_scope_identity(parent: &CodeUnit, node: Node<'_>) -> (String, FqName) {
     let name = java_synthetic_name(node);
     let name = if parent.is_function() {
-        format!("$owner${}{name}", parent.declaration_id())
+        format!("${OWNER_SCOPE_MARKER}${}{name}", parent.declaration_id())
     } else {
         name
     };
@@ -1237,6 +1304,23 @@ pub fn is_class_like_declaration_kind(kind: &str) -> bool {
             | "record_declaration"
             | "annotation_type_declaration"
     )
+}
+
+/// Whether the nearest enclosing type declaration places this reference in its header.
+pub fn source_reference_is_in_type_header(node: Node<'_>) -> bool {
+    std::iter::successors(node.parent(), |ancestor| ancestor.parent())
+        .find(|ancestor| is_class_like_declaration_kind(ancestor.kind()))
+        .is_some_and(|owner| {
+            !owner.child_by_field_name("body").is_some_and(|body| {
+                body.start_byte() <= node.start_byte() && node.end_byte() <= body.end_byte()
+            }) && !(owner.kind() == "record_declaration"
+                && owner
+                    .child_by_field_name("parameters")
+                    .is_some_and(|parameters| {
+                        parameters.start_byte() <= node.start_byte()
+                            && node.end_byte() <= parameters.end_byte()
+                    }))
+        })
 }
 
 /// The member declarations one class-like body holds, reversed so a stack pops
@@ -2270,7 +2354,10 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
     fn capture_source_type_facts(&mut self, node: Node<'tree>) {
         let is_callable = matches!(
             node.kind(),
-            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration"
+            "method_declaration"
+                | "constructor_declaration"
+                | "compact_constructor_declaration"
+                | "annotation_type_element_declaration"
         );
         let is_class = is_class_like_declaration_kind(node.kind());
         if !is_callable && !is_class {
@@ -2489,7 +2576,11 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
             kind if is_class_like_declaration_kind(kind) => {
                 pushed = self.add_class_scope(node);
             }
-            "method_declaration" | "constructor_declaration" if self.current_owner().is_some() => {
+            "method_declaration"
+            | "constructor_declaration"
+            | "annotation_type_element_declaration"
+                if self.current_owner().is_some() =>
+            {
                 let parent = self.current_owner().cloned().expect("callable owner");
                 let top_level = self.current_top_level().expect("callable top level");
                 let visibility = self.source_visibility(node);
@@ -2771,6 +2862,14 @@ impl<'tree, 'source, 'parsed> JavaPrimaryParseState<'tree, 'source, 'parsed> {
             .structural
             .finish(root)
             .expect("complete Java preparation has no structural admission limit");
+        let structural = attach_recovered_words(
+            structural,
+            root,
+            self.source,
+            self.parsed.completeness == ParseCompleteness::Partial,
+            None,
+        )
+        .expect("an uncancellable word walk completes");
         let native: JavaResolutionExtraction = self.resolution.finish(root);
         let source_imports = std::mem::take(&mut self.source_imports);
         let generic_imports = std::mem::take(&mut self.generic_imports);
@@ -2968,7 +3067,13 @@ fn collect_supertype_nodes(node: Node<'_>, source: &str, raw: &mut Vec<String>) 
             "type_identifier" | "scoped_type_identifier" => {
                 let text = node_text(node, source).trim();
                 if !text.is_empty() {
-                    raw.push(text.to_string());
+                    let name = (!node.has_error())
+                        .then(|| {
+                            crate::java::graph::return_type::java_type_name_from_node(node, source)
+                        })
+                        .flatten()
+                        .unwrap_or_else(|| text.to_string());
+                    raw.push(name);
                 }
                 // The selected type already includes its qualified name.
                 // Its nested type nodes are name components, not more supertypes.
@@ -3061,26 +3166,33 @@ fn java_overload_discriminator(parameters: Option<Node<'_>>, source: &str) -> [u
     overload_discriminator(tokens)
 }
 
+/// The kind labels `java_synthetic_name` gives synthetic scopes. The name tools
+/// derive the words a generated Java identity can hold from these (#21856).
+pub const JAVA_LAMBDA_KIND: &str = "lambda";
+pub const JAVA_LOCAL_KIND: &str = "local";
+pub const JAVA_ENUM_BODY_KIND: &str = "enum";
+pub const JAVA_ANONYMOUS_KIND: &str = "anon";
+
 /// Grammar classification shared by public declarations and native bodies.
 pub(crate) fn java_synthetic_name(node: Node<'_>) -> String {
     brokk_bifrost_core::analyzer::tree_walk::synthetic_name(
         node,
         |candidate| match candidate.kind() {
-            "lambda_expression" => Some("lambda"),
+            "lambda_expression" => Some(JAVA_LAMBDA_KIND),
             "class_declaration"
             | "interface_declaration"
             | "enum_declaration"
             | "record_declaration"
-            | "annotation_type_declaration" => Some("local"),
+            | "annotation_type_declaration" => Some(JAVA_LOCAL_KIND),
             "object_creation_expression" | "enum_constant" => {
                 let mut cursor = candidate.walk();
                 candidate
                     .named_children(&mut cursor)
                     .any(|child| child.kind() == "class_body")
                     .then_some(if candidate.kind() == "enum_constant" {
-                        "enum"
+                        JAVA_ENUM_BODY_KIND
                     } else {
-                        "anon"
+                        JAVA_ANONYMOUS_KIND
                     })
             }
             _ => None,
@@ -3162,6 +3274,53 @@ mod source_shape_tests {
             "src/Fixture.java",
         );
         parse_java_file(&file, source, &tree)
+    }
+
+    #[test]
+    fn method_retains_trailing_array_return() {
+        use brokk_bifrost_core::analyzer::java_facts::JavaTypeSyntaxShape;
+        let parsed = parse("class C { int m()[] { return null; } }");
+        let (declaration, _) = parsed
+            .source_declaration_units
+            .iter()
+            .find(|(_, unit)| unit.identifier() == "m")
+            .unwrap();
+        let java = parsed.source_facts.as_ref().unwrap().java.as_ref().unwrap();
+        let result = java
+            .callable_returns
+            .iter()
+            .find(|row| row.callable == *declaration)
+            .unwrap()
+            .ty
+            .unwrap();
+        assert!(matches!(
+            java.types[result.index()].shape,
+            JavaTypeSyntaxShape::Array { dimensions: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn annotation_element_retains_trailing_array_return() {
+        use brokk_bifrost_core::analyzer::java_facts::JavaTypeSyntaxShape;
+        let parsed = parse("package api; @interface Ann { int x()[] default {}; }");
+        let (declaration, unit) = parsed
+            .source_declaration_units
+            .iter()
+            .find(|(_, unit)| unit.fq_name() == "api.Ann.x")
+            .expect("published element");
+        assert_eq!(unit.signature(), Some("()"));
+        let java = parsed.source_facts.as_ref().unwrap().java.as_ref().unwrap();
+        let result = java
+            .callable_returns
+            .iter()
+            .find(|row| row.callable == *declaration)
+            .unwrap()
+            .ty
+            .unwrap();
+        assert!(matches!(
+            java.types[result.index()].shape,
+            JavaTypeSyntaxShape::Array { dimensions: 1, .. }
+        ));
     }
 
     #[test]
@@ -3255,6 +3414,10 @@ mod source_shape_tests {
         for (syntax, expected) in [
             ("extends org.example.Base", "org.example.Base"),
             ("extends Outer.Inner", "Outer.Inner"),
+            ("extends p.Outer<String>.Inner", "p.Outer.Inner"),
+            ("extends Outer<String>.Inner", "Outer.Inner"),
+            ("implements p.A<X>.B<Y>", "p.A.B"),
+            ("extends p.Outer<,>.Inner", "p.Outer<,>.Inner"),
             ("extends a.b.Outer.Inner<T>", "a.b.Outer.Inner"),
             ("implements @Ann a.b.C", "a.b.C"),
         ] {
@@ -3358,6 +3521,43 @@ mod source_shape_tests {
             .flat_map(|rows| rows.iter())
             .find(|metadata| metadata.label().starts_with(prefix))
             .unwrap_or_else(|| panic!("missing Java metadata beginning with {prefix:?}"))
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22200: Java declared types written p.Outer<T>.Inner resolved to the outer class"
+    )]
+    fn java_field_identity_keeps_nominal_and_array_shape() {
+        let parsed = parse(
+            "class C { p.Outer<String>.Inner scalar, post[], deep[][]; p.Outer<String>.Inner[] prefix; } record R(p.Outer<String>.Inner item, p.Outer<String>.Inner... many) {}",
+        );
+        for (name, depth) in [
+            ("scalar", 0),
+            ("post", 1),
+            ("deep", 2),
+            ("prefix", 1),
+            ("item", 0),
+            ("many", 1),
+        ] {
+            let (_, rows) = parsed
+                .signature_metadata
+                .iter()
+                .find(|(unit, _)| unit.is_field() && unit.identifier() == name)
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let mut identity = rows[0]
+                .return_type_identity()
+                .unwrap_or_else(|| panic!("missing type for {name}"))
+                .clone();
+            for _ in 0..depth {
+                assert!(identity.is_array(), "{name}");
+                identity = identity.into_container_element_with(|| true).unwrap();
+            }
+            assert_eq!(
+                identity.nominal_name().unwrap().path(),
+                ["p", "Outer", "Inner"],
+                "{name}"
+            );
+        }
     }
 
     #[test]

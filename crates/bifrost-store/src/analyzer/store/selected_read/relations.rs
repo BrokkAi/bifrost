@@ -470,6 +470,7 @@ relations! {
         "source_scala_declarations",
         "source_structural_facts",
         "source_structural_recovered_regions",
+        "source_structural_recovered_words",
         "sqlite_master",
         "sqlite_schema",
         "structural_source_facts",
@@ -510,6 +511,7 @@ relations! {
         "workspace_selected_set_completeness",
         "workspace_selection_epochs",
         "workspace_source_refusals",
+        "workspace_unavailable_configuration_inputs",
     ],
     Selection => "temp": &[
         "_async_body_semantic_ir_call_control_classes",

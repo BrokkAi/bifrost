@@ -313,7 +313,7 @@ impl JavaAnalyzer {
         member: &CodeUnit,
     ) -> Option<Vec<MemberFamilyParameterType>> {
         use brokk_bifrost_jvm::java::declarations::spread_parameter_type_node;
-        let source = self.inner.project().read_source(member.source()).ok()?;
+        let source = self.inner.file_source(member.source())?;
         let tree = parse_tree(&source)?;
         let callable = self.java_declaration_node(
             &tree,
@@ -361,7 +361,7 @@ impl JavaAnalyzer {
         use brokk_bifrost_jvm::java::graph_support::java_type_argument_nodes;
         let scope = AnalyzerQueryScope::new(self);
         let token = scope.token();
-        let source = self.inner.project().read_source(subtype.source()).ok()?;
+        let source = self.inner.file_source(subtype.source())?;
         let tree = parse_tree(&source)?;
         let declaration =
             self.java_declaration_node(&tree, subtype, JAVA_TYPE_DECLARATION_KINDS)?;
@@ -1323,6 +1323,34 @@ mod tests {
     use brokk_bifrost_analysis::analyzer::read_ledger::{LookupKind, LookupQuestion, ReadKey};
     use brokk_bifrost_test_macros::hardwon;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    #[hardwon(
+        "#22364: Java exception smells parsed edited disk bytes instead of generation source"
+    )]
+    fn exception_smells_use_generation_source_until_update() {
+        use brokk_bifrost_core::analyzer::model::{
+            ExceptionHandlingAnalysis, ExceptionSmellWeights,
+        };
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Example.java", "class Example { void f() { try { work(); } catch (Exception e) {} } void work() {} }")
+            .build();
+        let java = JavaAnalyzer::new(project.project_arc());
+        let file = project.file("Example.java");
+        let ask = |analyzer: &JavaAnalyzer| {
+            analyzer.find_exception_handling_smells(&file, ExceptionSmellWeights::defaults())
+        };
+        let original = ask(&java);
+        assert!(
+            matches!(&original, ExceptionHandlingAnalysis::Analyzed(findings) if !findings.is_empty())
+        );
+        file.write("class Example { void f() {} }").unwrap();
+        assert_eq!(ask(&java), original);
+        let updated = java.update(&std::collections::BTreeSet::from([file.clone()]));
+        assert!(
+            matches!(ask(&updated), ExceptionHandlingAnalysis::Analyzed(findings) if findings.is_empty())
+        );
+    }
 
     #[test]
     #[hardwon("#10497: an unrelated unresolved supertype erased known Java and Kotlin overrides")]

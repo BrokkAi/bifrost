@@ -925,6 +925,28 @@ pub fn execute_workspace_request_with_all_analysis_registrations_and_build_cance
     )
 }
 
+/// Execute source-root reachability from an exact semantic procedure.
+#[doc(hidden)]
+pub fn execute_exact_call_reachability_workspace(
+    workspace: &WorkspaceAnalyzer,
+    flow_state: impl Into<SemanticFlowResources>,
+    file: &ProjectFile,
+    procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+) -> Option<DetailedCodeQueryResult> {
+    engine().execute_exact_call_reachability_workspace(
+        workspace,
+        flow_state.into(),
+        file,
+        procedure,
+        query,
+        limits,
+        cancellation,
+    )
+}
+
 pub fn execute_code_query_detailed_eager_index_workspace(
     workspace: &WorkspaceAnalyzer,
     flow_state: impl Into<SemanticFlowResources> + Clone,

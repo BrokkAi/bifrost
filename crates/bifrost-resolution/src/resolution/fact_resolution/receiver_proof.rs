@@ -283,13 +283,20 @@ impl ProofRow for SelectedTypedRow<LoweredTypeArgument> {
         trace.identity(session, "application", row.application())?;
         trace.identity(session, "argument", row.argument())?;
         trace.hash.field("ordinal", &row.ordinal().to_le_bytes());
-        trace
-            .hash
-            .field("indirection_delta", &row.indirection_delta().to_le_bytes());
+        trace.hash.field(
+            "indirection_delta",
+            &(row.layers().indirection() as i8).to_le_bytes(),
+        );
         trace.hash.field(
             "reference_indirection_delta",
-            &row.reference_indirection_delta().to_le_bytes(),
+            &(row.layers().references() as i8).to_le_bytes(),
         );
+        if row.layers().mutable_references() != 0 {
+            trace.hash.field(
+                "mutable_references",
+                &row.layers().mutable_references().to_le_bytes(),
+            );
+        }
         Ok(())
     }
 }
@@ -661,8 +668,7 @@ impl FactReadSession<'_> {
                         let argument = argument.row();
                         formal.ordinal() as usize == position
                             && argument.ordinal() as usize == position
-                            && argument.indirection_delta() == 0
-                            && argument.reference_indirection_delta() == 0
+                            && argument.layers().is_empty()
                             && identities
                                 .iter()
                                 .filter(|row| {
@@ -1001,13 +1007,29 @@ impl ProofRow for SelectedTypedRow<LoweredTypeTransfer> {
         trace.identity(session, "target", rule.target_slot())?;
         trace.identity(session, "rule", rule.semantic())?;
         trace.hash.field("kind", row.kind().label().as_bytes());
-        trace
-            .hash
-            .field("indirection_delta", &rule.indirection_delta().to_le_bytes());
+        trace.hash.field(
+            "indirection_delta",
+            &rule.change().indirection_delta().to_le_bytes(),
+        );
         trace.hash.field(
             "reference_indirection_delta",
-            &rule.reference_indirection_delta().to_le_bytes(),
+            &rule.change().reference_delta().to_le_bytes(),
         );
+        if !rule.change().determined_by_deltas() {
+            for (side, layers) in [
+                ("strip", rule.change().stripped()),
+                ("push", rule.change().pushed()),
+            ] {
+                trace.hash.field(side, &layers.indirection().to_le_bytes());
+                trace
+                    .hash
+                    .field("references", &layers.references().to_le_bytes());
+                trace.hash.field(
+                    "mutable_references",
+                    &layers.mutable_references().to_le_bytes(),
+                );
+            }
+        }
         // These are existing value-transform variants, not a proof mode.
         let (transform, addressable) = match rule.value_transform() {
             TypeTransferValueTransform::Preserve => ("preserve", false),
@@ -1696,8 +1718,7 @@ impl FactReadSession<'_> {
             || transfer.kind() != ResolutionTypeTransferKind::Receiver
             || transfer.rule().value_transform()
                 != (TypeTransferValueTransform::ToRuntime { addressable: false })
-            || transfer.rule().indirection_delta() != 0
-            || transfer.rule().reference_indirection_delta() != 0
+            || !transfer.rule().change().is_empty()
         {
             finish!();
         }

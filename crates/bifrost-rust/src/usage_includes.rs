@@ -349,7 +349,10 @@ impl<'a> RustIncludeRoutes<'a> {
 /// is why this is the reader's job and not the writer's.
 pub fn resolve_include_target(host: &ProjectFile, relative_path: &str) -> Option<ProjectFile> {
     let relative = Path::new(relative_path);
-    if relative_path.is_empty() || relative.is_absolute() {
+    if relative_path.is_empty()
+        || relative.is_absolute()
+        || !crate::cargo_routes::rust_source_literal_is_lexical(relative, true)
+    {
         return None;
     }
     Some(ProjectFile::new(

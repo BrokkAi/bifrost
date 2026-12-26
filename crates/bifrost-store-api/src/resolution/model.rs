@@ -1,5 +1,6 @@
 //! Immutable algebra values for compositional name resolution.
 
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use std::collections::BTreeSet;
 
 use std::fmt;
@@ -2267,9 +2268,7 @@ pub struct ResolutionTypeRef {
     #[doc(hidden)]
     pub identity: SemanticId,
     #[doc(hidden)]
-    pub indirection: u32,
-    #[doc(hidden)]
-    pub reference_indirection: u32,
+    pub layers: TypeLayers,
     #[doc(hidden)]
     pub unwrap_indirection: u32,
 }
@@ -2278,8 +2277,11 @@ impl std::fmt::Debug for ResolutionTypeRef {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("ResolutionTypeRef");
         s.field("identity", &self.identity)
-            .field("indirection", &self.indirection)
-            .field("reference_indirection", &self.reference_indirection);
+            .field("indirection", &self.indirection())
+            .field("reference_indirection", &self.reference_indirection());
+        if self.layers.mutable_references() != 0 {
+            s.field("mutable_references", &self.layers.mutable_references());
+        }
         if self.unwrap_indirection != 0 {
             s.field("unwrap_indirection", &self.unwrap_indirection);
         }
@@ -2292,8 +2294,7 @@ impl std::fmt::Debug for ResolutionTypeRef {
 impl Hash for ResolutionTypeRef {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.identity.hash(state);
-        self.indirection.hash(state);
-        self.reference_indirection.hash(state);
+        self.layers.hash(state);
         if self.unwrap_indirection != 0 {
             b"resolution-unwrap-indirection".hash(state);
             self.unwrap_indirection.hash(state);
@@ -2303,37 +2304,28 @@ impl Hash for ResolutionTypeRef {
 
 impl ResolutionTypeRef {
     pub const fn new(identity: SemanticId, indirection: u32) -> Self {
-        Self::new_with_indirections(identity, indirection, 0, 0)
+        Self::with_layers(identity, TypeLayers::pointers(indirection))
     }
-
-    pub const fn new_with_reference_indirection(
-        identity: SemanticId,
-        indirection: u32,
-        reference_indirection: u32,
-    ) -> Self {
-        Self::new_with_indirections(identity, indirection, reference_indirection, 0)
+    pub const fn with_layers(identity: SemanticId, layers: TypeLayers) -> Self {
+        Self::with_layers_and_unwrap(identity, layers, 0)
     }
-
-    pub const fn new_with_indirections(
+    pub const fn with_layers_and_unwrap(
         identity: SemanticId,
-        indirection: u32,
-        reference_indirection: u32,
+        layers: TypeLayers,
         unwrap_indirection: u32,
     ) -> Self {
         assert!(
-            reference_indirection <= indirection,
-            "reference indirection must not exceed total indirection"
-        );
-        debug_assert!(
-            reference_indirection as u64 + unwrap_indirection as u64 <= indirection as u64,
+            layers.references() as u64 + unwrap_indirection as u64 <= layers.indirection() as u64,
             "reference and unwrap indirection must not exceed total indirection"
         );
         Self {
             identity,
-            indirection,
-            reference_indirection,
+            layers,
             unwrap_indirection,
         }
+    }
+    pub const fn layers(self) -> TypeLayers {
+        self.layers
     }
 
     pub const fn identity(self) -> SemanticId {
@@ -2341,11 +2333,11 @@ impl ResolutionTypeRef {
     }
 
     pub const fn indirection(self) -> u32 {
-        self.indirection
+        self.layers.indirection()
     }
 
     pub const fn reference_indirection(self) -> u32 {
-        self.reference_indirection
+        self.layers.references()
     }
 
     /// The outermost contiguous verified `Option`/`Result` layers.
@@ -2354,7 +2346,7 @@ impl ResolutionTypeRef {
     }
 
     pub const fn has_only_reference_indirection(self) -> bool {
-        self.indirection > 0 && self.reference_indirection == self.indirection
+        self.layers.is_only_references()
     }
 }
 
@@ -2556,19 +2548,14 @@ impl UnwrapAdjustment {
         }
     }
 
-    fn apply(
-        self,
-        unwrap: u32,
-        rule_indirection_delta: i64,
-        rule_reference_indirection_delta: i64,
-    ) -> Option<u32> {
+    fn apply(self, unwrap: u32, change: LayerChange) -> Option<u32> {
         match self {
             Self::Peel(layers) => {
                 let remaining = unwrap.checked_sub(layers)?;
-                let layer_delta = rule_indirection_delta.checked_add(i64::from(layers))?;
+                let layer_delta = change.indirection_delta().checked_add(i64::from(layers))?;
                 // Swapping a pointer layer for a reference layer (or back) is
                 // a change beneath any verified layer that remains.
-                if layer_delta == 0 && rule_reference_indirection_delta != 0 && remaining > 0 {
+                if layer_delta == 0 && change.reference_delta() != 0 && remaining > 0 {
                     return None;
                 }
                 Self::layer(remaining, layer_delta)
@@ -2577,7 +2564,8 @@ impl UnwrapAdjustment {
                 argument_indirection_delta,
                 head_indirection_delta,
             } => {
-                let own_delta = rule_indirection_delta
+                let own_delta = change
+                    .indirection_delta()
                     .checked_sub(argument_indirection_delta)?
                     .checked_sub(head_indirection_delta)?;
                 let argument = Self::layer(unwrap, argument_indirection_delta)?;
@@ -2601,70 +2589,54 @@ impl UnwrapAdjustment {
 /// are explicit in `value_transform`, while pointer/reference indirection is
 /// adjusted with checked arithmetic. `semantic` is both the stable identity of
 /// the rule and the evidence attached to an unrepresentable adjustment.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TypeTransferRule {
     #[doc(hidden)]
     pub semantic: SemanticId,
     #[doc(hidden)]
     pub target_slot: SemanticId,
     #[doc(hidden)]
-    pub indirection_delta: i64,
-    #[doc(hidden)]
-    pub reference_indirection_delta: i64,
+    pub change: LayerChange,
     #[doc(hidden)]
     pub value_transform: TypeTransferValueTransform,
     #[doc(hidden)]
     pub completion: ResolutionCompletion,
 }
 
+impl fmt::Debug for TypeTransferRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("TypeTransferRule");
+        s.field("semantic", &self.semantic)
+            .field("target_slot", &self.target_slot)
+            .field("indirection_delta", &self.change.indirection_delta())
+            .field(
+                "reference_indirection_delta",
+                &self.change.reference_delta(),
+            );
+        if !self.change.determined_by_deltas() {
+            s.field("change", &self.change);
+        }
+        s.field("value_transform", &self.value_transform)
+            .field("completion", &self.completion)
+            .finish()
+    }
+}
 impl TypeTransferRule {
-    pub const MIN_INDIRECTION_DELTA: i64 = -(u32::MAX as i64);
-    pub const MAX_INDIRECTION_DELTA: i64 = u32::MAX as i64;
-
     pub fn new(
         semantic: SemanticId,
         target_slot: SemanticId,
-        indirection_delta: i64,
+        change: LayerChange,
         value_transform: TypeTransferValueTransform,
         completion: ResolutionCompletion,
     ) -> Self {
-        Self::new_with_reference_indirection(
-            semantic,
-            target_slot,
-            indirection_delta,
-            0,
-            value_transform,
-            completion,
-        )
-    }
-
-    pub fn new_with_reference_indirection(
-        semantic: SemanticId,
-        target_slot: SemanticId,
-        indirection_delta: i64,
-        reference_indirection_delta: i64,
-        value_transform: TypeTransferValueTransform,
-        completion: ResolutionCompletion,
-    ) -> Self {
-        for (name, delta) in [
-            ("indirection", indirection_delta),
-            ("reference indirection", reference_indirection_delta),
-        ] {
-            assert!(
-                (Self::MIN_INDIRECTION_DELTA..=Self::MAX_INDIRECTION_DELTA).contains(&delta),
-                "type-transfer {name} delta {delta} is outside the representable u32 range"
-            );
-        }
         assert!(
-            value_transform != TypeTransferValueTransform::ToNoValue
-                || (indirection_delta == 0 && reference_indirection_delta == 0),
+            value_transform != TypeTransferValueTransform::ToNoValue || change.is_empty(),
             "a no-value transfer must not carry a meaningless indirection delta"
         );
         Self {
             semantic,
             target_slot,
-            indirection_delta,
-            reference_indirection_delta,
+            change,
             value_transform,
             completion,
         }
@@ -2678,12 +2650,35 @@ impl TypeTransferRule {
         self.target_slot
     }
 
-    pub const fn indirection_delta(&self) -> i64 {
-        self.indirection_delta
+    pub const fn change(&self) -> LayerChange {
+        self.change
     }
 
-    pub const fn reference_indirection_delta(&self) -> i64 {
-        self.reference_indirection_delta
+    pub fn with_target_slot(mut self, target_slot: SemanticId) -> Self {
+        self.target_slot = target_slot;
+        self
+    }
+
+    pub fn with_completion(&self, completion: ResolutionCompletion) -> Self {
+        Self {
+            completion,
+            ..*self
+        }
+    }
+
+    pub fn with_change(self, change: LayerChange) -> Self {
+        Self::new(
+            self.semantic,
+            self.target_slot,
+            change,
+            self.value_transform,
+            self.completion,
+        )
+    }
+
+    pub fn followed_by(&self, next: LayerChange) -> Option<Self> {
+        let change = self.change.then(next)?;
+        Some(self.clone().with_change(change))
     }
 
     pub const fn value_transform(&self) -> TypeTransferValueTransform {
@@ -2734,38 +2729,17 @@ impl TypeTransferRule {
             return TypeTransferApplication::NoValue;
         }
         let ty = value.ty();
-        let Some(indirection) = i64::from(ty.indirection()).checked_add(self.indirection_delta)
-        else {
+        let Some(layers) = self.change.apply(ty.layers()) else {
             return TypeTransferApplication::IndirectionOutOfRange;
         };
-        let Ok(indirection) = u32::try_from(indirection) else {
+        let Some(unwrap_indirection) = unwrap.apply(ty.unwrap_indirection(), self.change) else {
             return TypeTransferApplication::IndirectionOutOfRange;
         };
-        let Some(reference_indirection) =
-            i64::from(ty.reference_indirection()).checked_add(self.reference_indirection_delta)
-        else {
-            return TypeTransferApplication::IndirectionOutOfRange;
-        };
-        let Ok(reference_indirection) = u32::try_from(reference_indirection) else {
-            return TypeTransferApplication::IndirectionOutOfRange;
-        };
-        let Some(unwrap_indirection) = unwrap.apply(
-            ty.unwrap_indirection(),
-            self.indirection_delta,
-            self.reference_indirection_delta,
-        ) else {
-            return TypeTransferApplication::IndirectionOutOfRange;
-        };
-        if u64::from(reference_indirection) + u64::from(unwrap_indirection) > u64::from(indirection)
-        {
+        if unwrap_indirection > layers.indirection() - layers.references() {
             return TypeTransferApplication::IndirectionOutOfRange;
         }
-        let adjusted = ResolutionTypeRef::new_with_indirections(
-            ty.identity(),
-            indirection,
-            reference_indirection,
-            unwrap_indirection,
-        );
+        let adjusted =
+            ResolutionTypeRef::with_layers_and_unwrap(ty.identity(), layers, unwrap_indirection);
         TypeTransferApplication::Value(
             (match self.value_transform {
                 TypeTransferValueTransform::Preserve => match value {
@@ -5643,14 +5617,14 @@ mod tests {
         let pointer = TypeTransferRule::new(
             semantic("pointer-type-rule"),
             semantic("pointer-output"),
-            1,
+            LayerChange::pointers(1).unwrap(),
             TypeTransferValueTransform::TypeObjectOnly,
             ResolutionCompletion::Complete,
         );
         let dereference = TypeTransferRule::new(
             semantic("dereference-rule"),
             semantic("pointer-output"),
-            -1,
+            LayerChange::pointers(-1).unwrap(),
             TypeTransferValueTransform::AddressableRuntimeOnly,
             ResolutionCompletion::Complete,
         );
@@ -5770,7 +5744,7 @@ mod tests {
             let rule = TypeTransferRule::new(
                 semantic("receiver-transfer"),
                 slot,
-                0,
+                LayerChange::NONE,
                 transform,
                 ResolutionCompletion::Complete,
             );
@@ -5800,7 +5774,7 @@ mod tests {
         let rule = TypeTransferRule::new(
             semantic("declared-type-rule"),
             semantic("declared-value-slot"),
-            2,
+            LayerChange::pointers(2).unwrap(),
             TypeTransferValueTransform::ToRuntime { addressable: false },
             ResolutionCompletion::Complete,
         );
@@ -5827,32 +5801,31 @@ mod tests {
     #[test]
     fn type_transfer_rule_preserves_and_checks_reference_provenance() {
         let ty = semantic("borrowed-type");
-        let borrowed = ResolutionTypeRef::new_with_reference_indirection(ty, 2, 2);
+        let borrowed =
+            ResolutionTypeRef::with_layers(ty, TypeLayers::from_counts(2, 2, 0).unwrap());
         assert!(borrowed.has_only_reference_indirection());
         assert!(!ResolutionTypeRef::new(ty, 2).has_only_reference_indirection());
 
-        let add_reference = TypeTransferRule::new_with_reference_indirection(
+        let add_reference = TypeTransferRule::new(
             semantic("add-reference-rule"),
             semantic("add-reference-target"),
-            1,
-            1,
+            LayerChange::push(TypeLayers::SHARED_REFERENCE),
             TypeTransferValueTransform::Preserve,
             ResolutionCompletion::Complete,
         );
-        assert_eq!(add_reference.reference_indirection_delta(), 1);
+        assert_eq!(add_reference.change().reference_delta(), 1);
         assert_eq!(
             add_reference.apply(ResolutionSlotValue::runtime(borrowed, false)),
             TypeTransferApplication::Value(ResolutionSlotValue::runtime(
-                ResolutionTypeRef::new_with_reference_indirection(ty, 3, 3),
+                ResolutionTypeRef::with_layers(ty, TypeLayers::from_counts(3, 3, 0).unwrap()),
                 false,
             ))
         );
 
-        let discard_nonreference_layer = TypeTransferRule::new_with_reference_indirection(
+        let discard_nonreference_layer = TypeTransferRule::new(
             semantic("discard-nonreference-rule"),
             semantic("discard-nonreference-target"),
-            -1,
-            0,
+            LayerChange::pointers(-1).unwrap(),
             TypeTransferValueTransform::Preserve,
             ResolutionCompletion::Complete,
         );
@@ -5861,18 +5834,17 @@ mod tests {
             TypeTransferApplication::IndirectionOutOfRange,
         );
 
-        let remove_reference = TypeTransferRule::new_with_reference_indirection(
+        let remove_reference = TypeTransferRule::new(
             semantic("remove-reference-rule"),
             semantic("remove-reference-target"),
-            -1,
-            -1,
+            LayerChange::strip(TypeLayers::SHARED_REFERENCE),
             TypeTransferValueTransform::Preserve,
             ResolutionCompletion::Complete,
         );
         assert_eq!(
             remove_reference.apply(ResolutionSlotValue::runtime(borrowed, false)),
             TypeTransferApplication::Value(ResolutionSlotValue::runtime(
-                ResolutionTypeRef::new_with_reference_indirection(ty, 1, 1),
+                ResolutionTypeRef::with_layers(ty, TypeLayers::from_counts(1, 1, 0).unwrap()),
                 false,
             ))
         );
@@ -5881,73 +5853,82 @@ mod tests {
     #[test]
     fn unwrap_indirection_counts_only_outermost_verified_layers() {
         let ty = semantic("unwrap-owner");
-        let rule = |delta: i64, reference_delta: i64| {
-            TypeTransferRule::new_with_reference_indirection(
+        let rule = |change| {
+            TypeTransferRule::new(
                 semantic("unwrap-rule"),
                 semantic("unwrap-target"),
-                delta,
-                reference_delta,
+                change,
                 TypeTransferValueTransform::Preserve,
                 ResolutionCompletion::Complete,
             )
         };
         let runtime = |indirection, reference, unwrap| {
             ResolutionSlotValue::runtime(
-                ResolutionTypeRef::new_with_indirections(ty, indirection, reference, unwrap),
+                ResolutionTypeRef::with_layers_and_unwrap(
+                    ty,
+                    TypeLayers::from_counts(indirection, reference, 0).unwrap(),
+                    unwrap,
+                ),
                 false,
             )
         };
         let unwrap = UnwrapAdjustment::Peel(1);
+        let strip = rule(LayerChange::strip(TypeLayers::pointers(1)));
 
         // `Option<A>` peels to `A`; `Option<Option<A>>` to `Option<A>`.
         assert_eq!(
-            rule(-1, 0).apply_with_unwrap(runtime(1, 0, 1), unwrap),
+            strip.apply_with_unwrap(runtime(1, 0, 1), unwrap),
             TypeTransferApplication::Value(runtime(0, 0, 0))
         );
         assert_eq!(
-            rule(-1, 0).apply_with_unwrap(runtime(2, 0, 2), unwrap),
+            strip.apply_with_unwrap(runtime(2, 0, 2), unwrap),
             TypeTransferApplication::Value(runtime(1, 0, 1))
         );
         // `Option<&A>` peels to `&A`.
         assert_eq!(
-            rule(-1, 0).apply_with_unwrap(runtime(2, 1, 1), unwrap),
+            strip.apply_with_unwrap(runtime(2, 1, 1), unwrap),
             TypeTransferApplication::Value(runtime(1, 1, 0))
         );
         // A raw pointer, a reference and a `Box<Option<A>>` have no verified
         // layer to peel, and an `Option<*const A>` has one only.
         for unverified in [runtime(1, 0, 0), runtime(1, 1, 0), runtime(2, 0, 0)] {
             assert_eq!(
-                rule(-1, 0).apply_with_unwrap(unverified, unwrap),
+                strip.apply_with_unwrap(unverified, unwrap),
                 TypeTransferApplication::IndirectionOutOfRange
             );
         }
         assert_eq!(
-            rule(-1, 0).apply_with_unwrap(runtime(1, 0, 0), UnwrapAdjustment::Peel(0)),
+            strip.apply_with_unwrap(runtime(1, 0, 0), UnwrapAdjustment::Peel(0)),
             TypeTransferApplication::Value(runtime(0, 0, 0))
         );
         assert_eq!(
-            rule(-1, 0).apply_with_unwrap(runtime(2, 0, 1), unwrap),
+            strip.apply_with_unwrap(runtime(2, 0, 1), unwrap),
             TypeTransferApplication::Value(runtime(1, 0, 0))
         );
         assert_eq!(
-            rule(-1, 0).apply(runtime(2, 0, 1)),
+            strip.apply(runtime(2, 0, 1)),
             TypeTransferApplication::IndirectionOutOfRange,
             "an ordinary strip cannot reach beneath a verified layer"
         );
 
         // A pointer-for-reference swap cannot reach beneath a verified layer.
         assert_eq!(
-            rule(0, 1).apply(runtime(2, 0, 1)),
+            rule(
+                LayerChange::strip(TypeLayers::pointers(1))
+                    .then(LayerChange::push(TypeLayers::SHARED_REFERENCE))
+                    .unwrap()
+            )
+            .apply(runtime(2, 0, 1)),
             TypeTransferApplication::IndirectionOutOfRange
         );
 
         // Wrapping hides verified layers; an unchanged layer count keeps them.
         assert_eq!(
-            rule(1, 1).apply(runtime(1, 0, 1)),
+            rule(LayerChange::push(TypeLayers::SHARED_REFERENCE)).apply(runtime(1, 0, 1)),
             TypeTransferApplication::Value(runtime(2, 1, 0))
         );
         assert_eq!(
-            rule(0, 0).apply(runtime(1, 0, 1)),
+            rule(LayerChange::NONE).apply(runtime(1, 0, 1)),
             TypeTransferApplication::Value(runtime(1, 0, 1))
         );
     }
@@ -5957,25 +5938,28 @@ mod tests {
         let ty = semantic("wrapper-owner");
         let runtime = |indirection, reference, unwrap| {
             ResolutionSlotValue::runtime(
-                ResolutionTypeRef::new_with_indirections(ty, indirection, reference, unwrap),
+                ResolutionTypeRef::with_layers_and_unwrap(
+                    ty,
+                    TypeLayers::from_counts(indirection, reference, 0).unwrap(),
+                    unwrap,
+                ),
                 false,
             )
         };
         // The rule carries the summed deltas: own + argument + head.
-        let project = |value, argument: i64, reference: i64, head: i64| {
-            TypeTransferRule::new_with_reference_indirection(
+        let project = |value, argument: u32, reference: u32, head: u32| {
+            TypeTransferRule::new(
                 semantic("wrapper-rule"),
                 semantic("wrapper-target"),
-                argument + head,
-                reference,
+                LayerChange::push(TypeLayers::from_counts(argument + head, reference, 0).unwrap()),
                 TypeTransferValueTransform::Preserve,
                 ResolutionCompletion::Complete,
             )
             .apply_with_unwrap(
                 value,
                 UnwrapAdjustment::WrapperPayload {
-                    argument_indirection_delta: argument,
-                    head_indirection_delta: head,
+                    argument_indirection_delta: argument.into(),
+                    head_indirection_delta: head.into(),
                 },
             )
         };
@@ -6030,18 +6014,24 @@ mod tests {
         let previous = hashed(&|bytes| PreviousTypeRef(identity, 3, 2).hash(bytes));
         assert_eq!(
             previous,
-            hashed(
-                &|bytes| ResolutionTypeRef::new_with_reference_indirection(identity, 3, 2)
-                    .hash(bytes)
+            hashed(&|bytes| ResolutionTypeRef::with_layers(
+                identity,
+                TypeLayers::from_counts(3, 2, 0).unwrap()
             )
+            .hash(bytes))
         );
-        let unwrapped = ResolutionTypeRef::new_with_indirections(identity, 3, 2, 1);
+        let unwrapped = ResolutionTypeRef::with_layers_and_unwrap(
+            identity,
+            TypeLayers::from_counts(3, 2, 0).unwrap(),
+            1,
+        );
         assert_ne!(previous, hashed(&|bytes| unwrapped.hash(bytes)));
         assert_ne!(
             unwrapped,
-            ResolutionTypeRef::new_with_reference_indirection(identity, 3, 2)
+            ResolutionTypeRef::with_layers(identity, TypeLayers::from_counts(3, 2, 0).unwrap())
         );
-        let plain = ResolutionTypeRef::new_with_reference_indirection(identity, 3, 2);
+        let plain =
+            ResolutionTypeRef::with_layers(identity, TypeLayers::from_counts(3, 2, 0).unwrap());
         assert!(!format!("{plain:?}").contains("unwrap_indirection"));
         assert!(format!("{unwrapped:?}").contains("unwrap_indirection: 1"));
     }

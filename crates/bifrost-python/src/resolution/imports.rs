@@ -97,6 +97,21 @@ pub(super) fn produce(
             p.omitted_reference(leaf.leaf, scope);
             continue;
         };
+        if leaf.member.is_some() && route.len() != module.len() + 1 {
+            // `from a import b.c as d` parses, but selects no single member.
+            if let Some(event) = event {
+                let event = p.facts.binding_events[event as usize];
+                for site in [Some(event.target), event.authored_declaration]
+                    .into_iter()
+                    .flatten()
+                {
+                    p.facts
+                        .add_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+                }
+            }
+            p.omitted_reference(leaf.leaf, scope);
+            continue;
+        }
         p.facts.import_routes.push(ResolutionImportRouteFact {
             site,
             root_scope: scope,

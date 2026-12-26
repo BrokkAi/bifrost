@@ -59,9 +59,22 @@ pub(super) fn push_rust_toolchain_evidence(
     root: &Path,
     selected: &[(ProjectFile, ProjectSourceSnapshot)],
     configuration: &RustCargoConfiguration,
+    unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<'_>,
     limits: &DependencyFileEvidenceLimits,
     result: &mut DependencyFileEvidence,
 ) {
+    let mut unavailable_toolchains = HashMap::default();
+    let mut unavailable_manifests = HashMap::default();
+    for (path, kind) in unavailable.paths {
+        if rust_toolchain_input(path) {
+            unavailable_toolchains
+                .entry(path.as_path())
+                .or_insert(*kind);
+        }
+        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            unavailable_manifests.entry(path.as_path()).or_insert(*kind);
+        }
+    }
     let mut inputs = HashMap::<PathBuf, Input<'_>>::default();
     let mut manifests = HashMap::default();
     for (file, snapshot) in selected {
@@ -116,7 +129,14 @@ pub(super) fn push_rust_toolchain_evidence(
         let manifest_path = directory.join("Cargo.toml");
         let manifest_input = &inputs[&manifest_path];
         // Cargo and rustup run where a workspace build starts: its root.
-        let workspace = cargo_selected_workspace_directory(root, directory, manifest, &manifests);
+        let workspace = selected_workspace_directory(
+            root,
+            directory,
+            manifest,
+            &manifests,
+            &unavailable_manifests,
+            unavailable.truncated,
+        );
         let mut conditions = vec![
             condition("cargo.member_manifest", &display(&manifest_path)),
             condition("cargo.member_package", package),
@@ -153,7 +173,13 @@ pub(super) fn push_rust_toolchain_evidence(
         if let Some(workspace) = workspace.as_deref() {
             rows.push(toolchain_row(
                 &owner,
-                toolchain_file(workspace, &inputs),
+                toolchain_file(
+                    workspace,
+                    &inputs,
+                    &unavailable_toolchains,
+                    unavailable.truncated,
+                    &manifest_path,
+                ),
                 &manifest_path,
                 manifest_input,
                 result,
@@ -181,9 +207,16 @@ pub(super) fn push_rust_toolchain_evidence(
             row.complete = false;
             rows.push(row);
         }
-        if let Some(minimum) =
+        let minimum = if workspace.is_some() {
             cargo_package_string(root, directory, manifest, &manifests, "rust-version")
-        {
+        } else {
+            manifest
+                .get("package")
+                .and_then(|p| p.get("rust-version"))
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned)
+        };
+        if let Some(minimum) = minimum {
             rows.push(owner.row(
                 DependencyEvidenceKind::Constraint,
                 Some(minimum),
@@ -250,38 +283,131 @@ pub(super) fn push_rust_toolchain_evidence(
     result.rows.sort_by_key(DependencyEvidence::id);
 }
 
-/// The toolchain file rustup reads for a build started in `directory`: the
-/// nearest level that has one, the legacy file winning where a level has
-/// both.
+fn selected_workspace_directory(
+    root: &Path,
+    directory: &Path,
+    manifest: &RustCargoManifestDocument,
+    manifests: &HashMap<PathBuf, RustCargoManifestDocument>,
+    unavailable: &HashMap<&Path, DependencyEvidenceGapKind>,
+    truncated: bool,
+) -> Option<PathBuf> {
+    if truncated
+        && manifest
+            .get("package")
+            .and_then(|p| p.get("workspace"))
+            .is_none()
+        && manifest.get("workspace").is_none()
+    {
+        return None;
+    }
+    let resolved = cargo_selected_workspace_directory(root, directory, manifest, manifests)?;
+    if unavailable.is_empty() {
+        return Some(resolved);
+    }
+    if unavailable.contains_key(resolved.join("Cargo.toml").as_path()) {
+        return None;
+    }
+    if manifest
+        .get("package")
+        .and_then(|p| p.get("workspace"))
+        .is_none()
+        && manifest.get("workspace").is_none()
+    {
+        for ancestor in directory.ancestors().skip(1) {
+            if unavailable.contains_key(ancestor.join("Cargo.toml").as_path()) {
+                return None;
+            }
+            if ancestor == resolved.as_path() {
+                break;
+            }
+        }
+    }
+    Some(resolved)
+}
+
+enum ToolchainFile<'a> {
+    None,
+    Found(PathBuf, &'a Input<'a>),
+    Unavailable(PathBuf, DependencyEvidenceGapKind),
+}
+
+/// Find the nearest rustup selector, preserving legacy-first precedence.
 fn toolchain_file<'a>(
     directory: &Path,
     inputs: &'a HashMap<PathBuf, Input<'a>>,
-) -> Option<(PathBuf, &'a Input<'a>)> {
-    directory.ancestors().find_map(|level| {
-        ["rust-toolchain", "rust-toolchain.toml"]
-            .into_iter()
-            .map(|name| level.join(name))
-            .find_map(|path| inputs.get(&path).map(|input| (path, input)))
-    })
+    unavailable: &HashMap<&Path, DependencyEvidenceGapKind>,
+    truncated: bool,
+    manifest_path: &Path,
+) -> ToolchainFile<'a> {
+    if truncated {
+        let path = directory.join("rust-toolchain");
+        if !unavailable.contains_key(path.as_path())
+            && let Some(input) = inputs.get(&path)
+        {
+            return ToolchainFile::Found(path, input);
+        }
+        return ToolchainFile::Unavailable(
+            manifest_path.to_path_buf(),
+            DependencyEvidenceGapKind::Limit,
+        );
+    }
+    for level in directory.ancestors() {
+        for name in ["rust-toolchain", "rust-toolchain.toml"] {
+            let path = level.join(name);
+            if let Some(&kind) = unavailable.get(path.as_path()) {
+                return ToolchainFile::Unavailable(path, kind);
+            }
+            if let Some(input) = inputs.get(&path) {
+                return ToolchainFile::Found(path, input);
+            }
+        }
+    }
+    ToolchainFile::None
 }
 
 fn toolchain_row(
     owner: &Owner,
-    file: Option<(PathBuf, &Input<'_>)>,
+    file: ToolchainFile<'_>,
     manifest_path: &Path,
     manifest_input: &Input<'_>,
     result: &mut DependencyFileEvidence,
 ) -> DependencyEvidence {
-    let Some((path, input)) = file else {
-        return owner.row(
-            DependencyEvidenceKind::Constraint,
-            None,
-            None,
-            vec![condition("rust.toolchain_evidence", "no_toolchain_file")],
-            manifest_path,
-            manifest_input,
-            &["package"],
-        );
+    let (path, input) = match file {
+        ToolchainFile::None => {
+            return owner.row(
+                DependencyEvidenceKind::Constraint,
+                None,
+                None,
+                vec![condition("rust.toolchain_evidence", "no_toolchain_file")],
+                manifest_path,
+                manifest_input,
+                &["package"],
+            );
+        }
+        ToolchainFile::Unavailable(path, kind) => {
+            gap(
+                result,
+                &path,
+                0..0,
+                kind,
+                "rustup toolchain file is unavailable; nearer selector cannot be skipped",
+            );
+            let mut row = owner.row(
+                DependencyEvidenceKind::Constraint,
+                None,
+                None,
+                vec![condition(
+                    "rust.toolchain_evidence",
+                    "toolchain_file_unavailable",
+                )],
+                manifest_path,
+                manifest_input,
+                &["package"],
+            );
+            row.complete = false;
+            return row;
+        }
+        ToolchainFile::Found(path, input) => (path, input),
     };
     let mut conditions = vec![
         condition("rust.toolchain_evidence", "toolchain_file"),
@@ -450,6 +576,264 @@ mod tests {
     use super::*;
     use brokk_bifrost_rust::cargo_config::RustCargoConfigDocument;
 
+    fn evidence(
+        files: &[(&str, &str)],
+        unavailable: &[(&str, DependencyEvidenceGapKind)],
+    ) -> DependencyFileEvidence {
+        evidence_with_truncation(files, unavailable, false)
+    }
+
+    fn evidence_with_truncation(
+        files: &[(&str, &str)],
+        unavailable: &[(&str, DependencyEvidenceGapKind)],
+        truncated: bool,
+    ) -> DependencyFileEvidence {
+        let root = std::env::temp_dir().join("selected-toolchains");
+        let selected: Vec<_> = files
+            .iter()
+            .map(|(path, source)| {
+                (
+                    ProjectFile::new(root.clone(), *path),
+                    ProjectSourceSnapshot::disk(*source),
+                )
+            })
+            .collect();
+        let unavailable: Vec<_> = unavailable
+            .iter()
+            .map(|(path, kind)| (PathBuf::from(path), *kind))
+            .collect();
+        let configuration = RustCargoConfiguration::from_files(
+            files
+                .iter()
+                .filter(|(path, _)| is_cargo_configuration_path(Path::new(path)))
+                .map(|(path, source)| {
+                    (
+                        PathBuf::from(path),
+                        RustCargoConfigDocument::from_source_bytes(source.as_bytes()).unwrap(),
+                    )
+                }),
+        )
+        .with_acquisition_complete(true);
+        let mut result = DependencyFileEvidence::default();
+        push_rust_toolchain_evidence(
+            Path::new(""),
+            &selected,
+            &configuration,
+            brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs {
+                paths: &unavailable,
+                truncated,
+            },
+            &DependencyFileEvidenceLimits::default(),
+            &mut result,
+        );
+        result
+    }
+
+    fn has_condition(row: &DependencyEvidence, kind: &str, value: &str) -> bool {
+        row.conditions
+            .iter()
+            .any(|condition| condition.kind == kind && condition.value == value)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable toolchain selectors cannot be skipped for a farther file"
+    )]
+    fn unavailable_toolchain_files_preserve_nearest_and_legacy_precedence() {
+        let member = ("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n");
+        let outer = ("rust-toolchain.toml", "[toolchain]\nchannel='1.70.0'\n");
+        let near = ("app/rust-toolchain.toml", "[toolchain]\nchannel='1.80.0'\n");
+        let legacy = ("app/rust-toolchain", "1.90.0\n");
+        for kind in [
+            DependencyEvidenceGapKind::Limit,
+            DependencyEvidenceGapKind::Unresolved,
+        ] {
+            for files in [vec![member, outer], vec![member]] {
+                let actual = evidence(&files, &[(near.0, kind)]);
+                assert!(
+                    actual.rows.iter().any(|row| !row.complete
+                        && has_condition(
+                            row,
+                            "rust.toolchain_evidence",
+                            "toolchain_file_unavailable"
+                        )),
+                    "{actual:?}"
+                );
+                assert!(
+                    actual
+                        .gaps
+                        .iter()
+                        .any(|gap| gap.build_file == Path::new(near.0) && gap.kind == kind)
+                );
+                assert!(
+                    !actual
+                        .rows
+                        .iter()
+                        .any(|row| row.exact_version.as_deref() == Some("1.70.0")
+                            || has_condition(row, "rust.toolchain_evidence", "no_toolchain_file"))
+                );
+            }
+        }
+        let good = evidence(
+            &[member, legacy],
+            &[(near.0, DependencyEvidenceGapKind::Limit)],
+        );
+        assert!(
+            good.rows
+                .iter()
+                .any(|row| row.exact_version.as_deref() == Some("1.90.0"))
+        );
+        let blocked = evidence(
+            &[member, near],
+            &[(legacy.0, DependencyEvidenceGapKind::Limit)],
+        );
+        assert!(blocked.rows.iter().any(|row| !row.complete
+            && has_condition(row, "rust.toolchain_evidence", "toolchain_file_unavailable")));
+        let good = evidence(
+            &[member, near],
+            &[(outer.0, DependencyEvidenceGapKind::Limit)],
+        );
+        assert!(
+            good.rows
+                .iter()
+                .any(|row| row.exact_version.as_deref() == Some("1.80.0"))
+        );
+        assert_eq!(
+            evidence(&[member, near], &[]),
+            evidence(
+                &[member, near],
+                &[("unrelated.txt", DependencyEvidenceGapKind::Limit),]
+            )
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable ancestor manifests block inherited workspace toolchain evidence"
+    )]
+    fn unavailable_ancestor_manifest_blocks_workspace_inheritance() {
+        let outer = (
+            "Cargo.toml",
+            "[workspace]\nmembers=['middle/app']\n[workspace.package]\nrust-version='1.70'\n",
+        );
+        let member = (
+            "middle/app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nrust-version={workspace=true}\n",
+        );
+        let toolchain = ("rust-toolchain.toml", "[toolchain]\nchannel='1.80.0'\n");
+        let config = (
+            ".cargo/config.toml",
+            "[build]\ntarget='wasm32-unknown-unknown'\n",
+        );
+        let files = [outer, member, toolchain, config];
+        let baseline = evidence(&files, &[]);
+        assert!(
+            baseline.rows.iter().any(|row| has_condition(
+                row,
+                "rust.toolchain_evidence",
+                "cargo_build_target"
+            )),
+            "{baseline:?}"
+        );
+        let unavailable = [("middle/Cargo.toml", DependencyEvidenceGapKind::Unresolved)];
+        let result = evidence(&files, &unavailable);
+        assert!(
+            result.rows.iter().any(|row| !row.complete
+                && has_condition(row, "rust.toolchain_evidence", "workspace_unavailable")
+                && has_condition(row, "rust.stdlib_build_mode", "unknown")),
+            "{result:?}"
+        );
+        assert!(!result.rows.iter().any(|row| has_condition(
+            row,
+            "rust.toolchain_evidence",
+            "minimum_supported_rust_version"
+        ) || has_condition(
+            row,
+            "rust.toolchain_evidence",
+            "cargo_build_target"
+        )));
+        let direct = (
+            member.0,
+            "[package]\nname='app'\nversion='0.1.0'\nrust-version='1.65'\n",
+        );
+        assert!(
+            evidence(&[outer, direct, toolchain], &unavailable)
+                .rows
+                .iter()
+                .any(|row| row.version_requirement.as_deref() == Some("1.65"))
+        );
+        let inner = ("middle/Cargo.toml", "[workspace]\nmembers=['app']\n");
+        let shielded = evidence(
+            &[outer, inner, member, toolchain],
+            &[("Cargo.toml", DependencyEvidenceGapKind::Unresolved)],
+        );
+        assert!(
+            shielded.rows.iter().any(|row| row.complete
+                && has_condition(row, "rust.toolchain_evidence", "toolchain_file")),
+            "{shielded:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: truncated unavailable inputs cannot certify workspace or toolchain absence"
+    )]
+    fn truncated_unavailable_inputs_fail_closed() {
+        let root = (
+            "Cargo.toml",
+            "[workspace]\nmembers=['app']\n[workspace.package]\nrust-version='1.70'\n",
+        );
+        let member = (
+            "app/Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nrust-version={workspace=true}\n",
+        );
+        let toolchain = ("rust-toolchain.toml", "[toolchain]\nchannel='1.80.0'\n");
+        let result = evidence_with_truncation(&[root, member, toolchain], &[], true);
+        assert!(result.rows.iter().any(|row| !row.complete
+            && has_condition(row, "rust.toolchain_evidence", "workspace_unavailable")));
+        assert!(!result.rows.iter().any(|row| has_condition(
+            row,
+            "rust.toolchain_evidence",
+            "minimum_supported_rust_version"
+        )));
+        let direct = (
+            member.0,
+            "[package]\nname='app'\nversion='0.1.0'\nrust-version='1.65'\n",
+        );
+        assert!(
+            evidence_with_truncation(&[root, direct], &[], true)
+                .rows
+                .iter()
+                .any(|row| row.version_requirement.as_deref() == Some("1.65"))
+        );
+        let rooted = (
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\n[workspace]\n",
+        );
+        for files in [vec![rooted], vec![rooted, toolchain]] {
+            let result = evidence_with_truncation(&files, &[], true);
+            assert!(
+                result.rows.iter().any(|row| !row.complete
+                    && has_condition(row, "rust.toolchain_evidence", "toolchain_file_unavailable")),
+                "{result:?}"
+            );
+            assert!(!result.rows.iter().any(|row| has_condition(
+                row,
+                "rust.toolchain_evidence",
+                "no_toolchain_file"
+            )));
+        }
+        let legacy = ("rust-toolchain", "1.90.0\n");
+        let result = evidence_with_truncation(&[rooted, toolchain, legacy], &[], true);
+        assert!(
+            result
+                .rows
+                .iter()
+                .any(|row| row.complete && row.exact_version.as_deref() == Some("1.90.0")),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn invalid_workspace_does_not_certify_member_toolchain_or_target() {
         let project_root = std::env::temp_dir().join("selected");
@@ -492,6 +876,7 @@ mod tests {
                     root,
                     &selected,
                     &configuration,
+                    Default::default(),
                     &DependencyFileEvidenceLimits::default(),
                     &mut result,
                 );

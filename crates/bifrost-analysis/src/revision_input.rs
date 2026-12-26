@@ -1267,7 +1267,8 @@ mod tests {
         // no source bytes at all.
         assert!(
             b1.pinned_source_bytes()
-                .is_none_or(PinnedSourceBytes::is_empty)
+                .is_none_or(PinnedSourceBytes::is_empty),
+            "an immutable tree view needs no captured overlay sources"
         );
         assert!(!b1.pins_source_against_live_disk());
     }

@@ -595,7 +595,7 @@ pub(super) fn classify(
             member_owner: None,
             ordered_range: context.super_ordered_range(access, row.receiver),
             alternative: super::python_members::receiver_world_alternative(row.receiver),
-            group: AccessGroupId(0),
+            group: AccessGroup::ClassDictionary,
             within_group: Box::new([key]),
             between_groups,
             provider: row.provider.clone(),

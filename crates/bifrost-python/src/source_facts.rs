@@ -12,7 +12,9 @@ use std::sync::Arc;
 use tree_sitter::Node;
 
 mod hazards;
+use hazards::OriginGraph;
 pub(crate) use hazards::PythonDynamicHazards;
+pub use hazards::{PythonFrameAccess, is_python_frame_spelling};
 
 /// Syntax names that can expose or modify a Python module namespace.
 pub const PYTHON_MODULE_NAMESPACE_NAMES: &[&str] = &[
@@ -56,6 +58,16 @@ impl PythonModuleGlobalSourceFacts {
 
     /// The initializer's RHS range only when every local syntactic proof holds.
     pub fn initializer_range(&self, name: &str) -> Option<Range> {
+        self.sole_binding(name)?.initializer
+    }
+
+    /// Whether one module-scope statement is the only syntax in this file that
+    /// can bind `name`, whatever kind of statement it is.
+    pub fn module_binds_name_once(&self, name: &str) -> bool {
+        self.sole_binding(name).is_some()
+    }
+
+    fn sole_binding(&self, name: &str) -> Option<&PythonModuleGlobalBindingFact> {
         if self.has_dynamic_write || self.has_exec || self.global_declarations.contains(name) {
             return None;
         }
@@ -70,7 +82,7 @@ impl PythonModuleGlobalSourceFacts {
         {
             return None;
         }
-        binding.initializer
+        Some(binding)
     }
 
     /// Approximate retained bytes for the analyzer's weighted per-file cache.
@@ -231,13 +243,46 @@ impl PythonModuleMutationFacts {
         source: &str,
         mut scope_step: impl FnMut() -> bool,
     ) -> Option<Self> {
-        use brokk_bifrost_core::analyzer::tree_walk::{
-            WalkControl, node_range, try_walk_named_tree_preorder,
-        };
         if !scope_step() || !python_module_mutation_facts_root_supported(root) {
             return None;
         }
         let hazards = PythonDynamicHazards::collect_bounded(root, source, &mut scope_step)?;
+        Self::from_hazards(root, source, &hazards, scope_step)
+    }
+
+    /// The same facts at the same step count, and the frame-access facts, from
+    /// one origin graph. A root that
+    /// [`python_module_mutation_facts_root_supported`] refuses has only the
+    /// second part. Work that serves only that part calls `frame_step`.
+    pub fn collect_with_frame_access(
+        root: Node<'_>,
+        source: &str,
+        mut scope_step: impl FnMut() -> bool,
+        mut frame_step: impl FnMut() -> bool,
+    ) -> Option<(Option<Self>, PythonFrameAccess)> {
+        if !scope_step() {
+            return None;
+        }
+        if !python_module_mutation_facts_root_supported(root) {
+            let graph = OriginGraph::build(root, source, &mut frame_step)?;
+            return Some((None, PythonFrameAccess::project(&graph, frame_step)?));
+        }
+        let graph = OriginGraph::build(root, source, &mut scope_step)?;
+        let hazards = PythonDynamicHazards::project(&graph, &mut scope_step)?;
+        let facts = Self::from_hazards(root, source, &hazards, scope_step)?;
+        let frame_access = PythonFrameAccess::project(&graph, frame_step)?;
+        Some((Some(facts), frame_access))
+    }
+
+    fn from_hazards(
+        root: Node<'_>,
+        source: &str,
+        hazards: &PythonDynamicHazards,
+        mut scope_step: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        use brokk_bifrost_core::analyzer::tree_walk::{
+            WalkControl, node_range, try_walk_named_tree_preorder,
+        };
         let mut facts = Self {
             global_binding_events: HashSet::new(),
             dynamic_hazards: Vec::new(),
@@ -247,7 +292,7 @@ impl PythonModuleMutationFacts {
             if !scope_step() {
                 return Err(());
             }
-            match python_module_mutation_hazard_bounded(node, source, &hazards, &mut scope_step)
+            match python_module_mutation_hazard_bounded(node, source, hazards, &mut scope_step)
                 .ok_or(())?
             {
                 Some(PythonModuleMutationHazard::Global(_)) => {

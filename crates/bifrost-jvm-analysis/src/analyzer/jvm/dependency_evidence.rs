@@ -95,6 +95,44 @@ pub(crate) fn include_runtime_pins(
     Ok(())
 }
 
+pub(crate) fn include_runtime_pins_capturing_unavailable(
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    inputs: &mut BTreeSet<ProjectFile>,
+    unavailable: &mut std::collections::BTreeMap<
+        ProjectFile,
+        brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+    >,
+) {
+    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::{
+        OptionalMetadata, classify_optional_metadata_rel, metadata_ancestor_directories,
+    };
+    let directories = metadata_ancestor_directories(
+        inputs
+            .iter()
+            .chain(unavailable.keys())
+            .filter(|file| build_definition_system(file.rel_path()).is_some()),
+    );
+    for directory in directories {
+        for name in RUNTIME_FILES {
+            let file = ProjectFile::new(project.root(), directory.join(name));
+            if unavailable.contains_key(&file) {
+                inputs.remove(&file);
+                continue;
+            }
+            match classify_optional_metadata_rel(project, file.rel_path()) {
+                OptionalMetadata::Present(file) => {
+                    inputs.insert(file);
+                }
+                OptionalMetadata::Absent => {}
+                OptionalMetadata::Unavailable(cause) => {
+                    inputs.remove(&file);
+                    unavailable.insert(file, cause);
+                }
+            }
+        }
+    }
+}
+
 pub(super) struct Input<'a> {
     pub(super) path: &'a Path,
     pub(super) source: &'a str,
@@ -204,10 +242,20 @@ pub(super) fn row(
 
 /// Acquire Maven and JDK rows from the selected configuration snapshots of
 /// one JVM language revision. Nothing survives the return but the rows.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn collect_jvm_dependency_evidence(
     selected: &[(ProjectFile, ProjectSourceSnapshot)],
     limits: &DependencyFileEvidenceLimits,
 ) -> DependencyFileEvidence {
+    collect_jvm_dependency_evidence_with_unavailable(selected, Default::default(), limits)
+}
+
+pub(crate) fn collect_jvm_dependency_evidence_with_unavailable(
+    selected: &[(ProjectFile, ProjectSourceSnapshot)],
+    unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<'_>,
+    limits: &DependencyFileEvidenceLimits,
+) -> DependencyFileEvidence {
+    let unavailable = UnavailableEvidenceInputs::new(unavailable);
     let mut result = DependencyFileEvidence::default();
     let inputs = selected
         .iter()
@@ -278,14 +326,24 @@ pub(crate) fn collect_jvm_dependency_evidence(
                 project.system == BuildSystem::Maven && project.declaration == pom.input.path
             })
             .map(|project| project.id.as_str());
-        let model = EffectiveModel::new(&poms, index, &mut result.gaps);
+        let model =
+            EffectiveModel::new_with_unavailable(&poms, index, &unavailable, &mut result.gaps);
         pom_rows(pom, owner, &model, &poms, &mut rows, &mut result.gaps);
-        toolchain_rows(pom, owner, &model, &poms, &runtime_pins, &mut rows);
+        toolchain_rows(
+            pom,
+            owner,
+            &model,
+            &poms,
+            &runtime_pins,
+            &unavailable,
+            &mut rows,
+        );
     }
     super::gradle_sbt_evidence::gradle_rows(
         &inputs,
         &projects,
         &runtime_pins,
+        &unavailable,
         &mut rows,
         &mut result.gaps,
     );
@@ -293,10 +351,15 @@ pub(crate) fn collect_jvm_dependency_evidence(
         &inputs,
         &projects,
         &runtime_pins,
+        &unavailable,
         &mut rows,
         &mut result.gaps,
     );
-    if poms.is_empty() && projects.is_empty() {
+    if poms.is_empty()
+        && projects.is_empty()
+        && !unavailable.has_any_build_definition()
+        && !unavailable.truncated()
+    {
         result.gaps.push(gap(
             DependencyEvidenceGapKind::Missing,
             Path::new(POM),
@@ -321,12 +384,60 @@ pub(crate) fn collect_jvm_dependency_evidence(
 
 /// Whether this producer reads `path`: a build definition, a Gradle lockfile
 /// or version catalog, an sbt lock, or a JDK pin.
-fn is_dependency_evidence_input(path: &Path) -> bool {
+pub(crate) fn is_dependency_evidence_input(path: &Path) -> bool {
     build_definition_system(path).is_some()
         || is_jvm_runtime_pin(path)
         || path.file_name().is_some_and(|name| {
             name == "gradle.lockfile" || name == "libs.versions.toml" || name == "build.sbt.lock"
         })
+}
+
+#[derive(Default)]
+pub(super) struct UnavailableEvidenceInputs<'a> {
+    paths: BTreeMap<&'a Path, DependencyEvidenceGapKind>,
+    truncated: bool,
+}
+
+impl<'a> UnavailableEvidenceInputs<'a> {
+    fn new(
+        unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<
+            'a,
+        >,
+    ) -> Self {
+        Self {
+            paths: unavailable
+                .paths
+                .iter()
+                .map(|(path, kind)| (path.as_path(), *kind))
+                .collect(),
+            truncated: unavailable.truncated,
+        }
+    }
+
+    pub(super) fn kind(&self, path: &Path) -> Option<DependencyEvidenceGapKind> {
+        self.paths.get(path).copied()
+    }
+
+    pub(super) fn is_unavailable(&self, path: &Path) -> bool {
+        self.kind(path).is_some()
+    }
+
+    pub(super) fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn has_any_build_definition(&self) -> bool {
+        self.paths
+            .keys()
+            .any(|path| build_definition_system(path).is_some())
+    }
+
+    pub(super) fn has_any_gradle_settings(&self) -> bool {
+        self.paths.keys().any(|path| {
+            path.file_name()
+                .is_some_and(|name| name == "settings.gradle.kts" || name == "settings.gradle")
+        })
+    }
 }
 
 /// What Maven keys a managed version by: `groupId`, `artifactId`, `type`
@@ -410,6 +521,7 @@ struct EffectiveModel<'a> {
     /// The parent outside the workspace, the only place an undefined
     /// property may come from; BOMs supply managed versions only.
     unseen_parent: Option<String>,
+    unseen_local_parent_unavailable: bool,
     /// Properties some profile of the chain redefines.
     profile_properties: BTreeSet<String>,
     /// The first precedence rank at which a pom of the chain could manage
@@ -457,8 +569,18 @@ pub(super) fn local_parent_pom_paths(inputs: &[Input<'_>]) -> Vec<PathBuf> {
 
 impl<'a> EffectiveModel<'a> {
     fn new(poms: &'a [Pom<'a>], index: usize, gaps: &mut Vec<DependencyEvidenceGap>) -> Self {
+        Self::new_with_unavailable(poms, index, &UnavailableEvidenceInputs::default(), gaps)
+    }
+
+    fn new_with_unavailable(
+        poms: &'a [Pom<'a>],
+        index: usize,
+        unavailable: &UnavailableEvidenceInputs<'_>,
+        gaps: &mut Vec<DependencyEvidenceGap>,
+    ) -> Self {
         let mut chain = vec![index];
         let mut unseen = Vec::new();
+        let mut unseen_local_parent_unavailable = false;
         while let Some(parent) = poms[*chain.last().expect("nonempty")].node.child("parent") {
             let child = &poms[*chain.last().expect("nonempty")];
             let text = |name: &'static str| parent.child_text(name).unwrap_or("");
@@ -486,14 +608,57 @@ impl<'a> EffectiveModel<'a> {
                 }
                 Some(found) => chain.push(found),
                 None => {
-                    gaps.push(gap(
-                        DependencyEvidenceGapKind::Unresolved,
-                        child.input.path,
-                        parent.range.clone(),
-                        format!(
-                            "the parent {coordinates} is not in the workspace, so the dependencies, managed versions and properties it supplies are unknown"
-                        ),
-                    ));
+                    let local_path = local_parent_pom_path(child.directory(), parent);
+                    if let Some((path, kind)) = local_path
+                        .as_ref()
+                        .and_then(|path| unavailable.kind(path).map(|kind| (path, kind)))
+                    {
+                        unseen_local_parent_unavailable = true;
+                        gaps.push(gap(
+                            kind,
+                            child.input.path,
+                            parent.range.clone(),
+                            format!(
+                                concat!(
+                                    "the parent {coordinates} at {} is unavailable, so the ",
+                                    "dependencies, managed versions and ",
+                                    "properties it supplies are unknown"
+                                ),
+                                path.display(),
+                                coordinates = coordinates
+                            ),
+                        ));
+                    } else if local_path.is_some() && unavailable.truncated() {
+                        unseen_local_parent_unavailable = true;
+                        gaps.push(gap(
+                            DependencyEvidenceGapKind::Unresolved,
+                            child.input.path,
+                            parent.range.clone(),
+                            format!(
+                                concat!(
+                                    "the parent {coordinates} is unavailable or not in the ",
+                                    "workspace (unavailable inputs truncated), so the ",
+                                    "dependencies, managed versions and ",
+                                    "properties it supplies are unknown"
+                                ),
+                                coordinates = coordinates
+                            ),
+                        ));
+                    } else {
+                        gaps.push(gap(
+                            DependencyEvidenceGapKind::Unresolved,
+                            child.input.path,
+                            parent.range.clone(),
+                            format!(
+                                concat!(
+                                    "the parent {coordinates} is not in the workspace, so the ",
+                                    "dependencies, managed versions and ",
+                                    "properties it supplies are unknown"
+                                ),
+                                coordinates = coordinates
+                            ),
+                        ));
+                    }
                     unseen.push(format!("parent {coordinates}"));
                     break;
                 }
@@ -520,6 +685,7 @@ impl<'a> EffectiveModel<'a> {
             // chain and before the BOMs the chain imports.
             opaque_rank: (!unseen.is_empty()).then_some(chain.len()),
             unseen_parent: unseen.first().cloned(),
+            unseen_local_parent_unavailable,
             unseen,
             profile_properties,
             unknown_managed: BTreeMap::new(),
@@ -1265,6 +1431,7 @@ fn toolchain_rows(
     model: &EffectiveModel<'_>,
     poms: &[Pom<'_>],
     runtime_pins: &BTreeMap<&Path, &Input<'_>>,
+    unavailable: &UnavailableEvidenceInputs<'_>,
     rows: &mut Vec<DependencyEvidence>,
 ) {
     let mut runtime = false;
@@ -1337,28 +1504,47 @@ fn toolchain_rows(
             rows.push(target);
         }
     }
-    runtime_rows(pom.input, owner, runtime, runtime_pins, rows);
+    runtime_rows(
+        pom.input,
+        owner,
+        runtime || model.unseen_local_parent_unavailable,
+        runtime_pins,
+        unavailable,
+        rows,
+    );
 }
 
-/// The nearest runtime pin from `project`'s directory upward, else, when the
-/// project also requests no JDK (`requested`), a `java.runtime_evidence=none`
-/// constraint citing `project`.
+/// The nearest runtime pin from `project`'s declaring directory upward, else,
+/// when the project also requests no JDK (`requested`), a
+/// `java.runtime_evidence=none` constraint citing `project`.
 pub(super) fn runtime_rows(
     project: &Input<'_>,
     owner: Option<&str>,
     requested: bool,
     runtime_pins: &BTreeMap<&Path, &Input<'_>>,
+    unavailable: &UnavailableEvidenceInputs<'_>,
     rows: &mut Vec<DependencyEvidence>,
 ) {
     let directory = project.path.parent().unwrap_or(Path::new(""));
-    let pin = directory.ancestors().find_map(|level| {
-        RUNTIME_FILES
-            .iter()
-            .find_map(|name| runtime_pins.get(level.join(name).as_path()))
-    });
-    if let Some(pin_row) = pin.and_then(|pin| runtime_pin_row(pin, owner)) {
-        rows.push(pin_row);
-    } else if !requested {
+    'search: for level in directory.ancestors() {
+        for name in RUNTIME_FILES {
+            let candidate = level.join(name);
+            if unavailable.is_unavailable(&candidate) {
+                return;
+            }
+            if let Some(input) = runtime_pins.get(candidate.as_path()) {
+                if unavailable.truncated() && (level != directory || name != RUNTIME_FILES[0]) {
+                    return;
+                }
+                if let Some(pin_row) = runtime_pin_row(input, owner) {
+                    rows.push(pin_row);
+                    return;
+                }
+                break 'search;
+            }
+        }
+    }
+    if !requested && !unavailable.truncated() {
         let mut none = row(
             project,
             owner,
@@ -1688,5 +1874,513 @@ mod tests {
                 "{invalid}"
             );
         }
+    }
+
+    fn selected_inputs(
+        root: &Path,
+        entries: &[(&str, &str)],
+    ) -> Vec<(ProjectFile, ProjectSourceSnapshot)> {
+        entries
+            .iter()
+            .map(|(path, source)| {
+                (
+                    ProjectFile::new(root, path),
+                    ProjectSourceSnapshot::disk(*source),
+                )
+            })
+            .collect()
+    }
+
+    fn evidence_with_unavailable(
+        selected: &[(ProjectFile, ProjectSourceSnapshot)],
+        paths: &[(&str, DependencyEvidenceGapKind)],
+        truncated: bool,
+    ) -> DependencyFileEvidence {
+        let paths = paths
+            .iter()
+            .map(|(path, kind)| (PathBuf::from(path), *kind))
+            .collect::<Vec<_>>();
+        collect_jvm_dependency_evidence_with_unavailable(
+            selected,
+            brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs {
+                paths: &paths,
+                truncated,
+            },
+            &DependencyFileEvidenceLimits::default(),
+        )
+    }
+
+    fn runtime_conditions(evidence: &DependencyFileEvidence) -> Vec<String> {
+        evidence
+            .rows
+            .iter()
+            .flat_map(|row| row.conditions.iter())
+            .filter(|condition| condition.kind == "java.runtime_evidence")
+            .map(|condition| condition.value.clone())
+            .collect()
+    }
+
+    fn subproject_owner(selected: &[(ProjectFile, ProjectSourceSnapshot)]) -> String {
+        let (projects, _) = declared_build_projects(
+            selected
+                .iter()
+                .filter(|(file, _)| build_definition_system(file.rel_path()).is_some())
+                .map(|(file, source)| (file.rel_path(), source.source())),
+        );
+        projects
+            .into_iter()
+            .find(|project| project.directory == Path::new("sub"))
+            .expect("fixture must declare a `sub` build project")
+            .id
+    }
+
+    fn owner_runtime_conditions(evidence: &DependencyFileEvidence, owner: &str) -> Vec<String> {
+        evidence
+            .rows
+            .iter()
+            .filter(|row| row.declared_by.as_deref() == Some(owner))
+            .flat_map(|row| row.conditions.iter())
+            .filter(|condition| condition.kind == "java.runtime_evidence")
+            .map(|condition| condition.value.clone())
+            .collect()
+    }
+
+    const SIMPLE_POM: &str = concat!(
+        "<project><groupId>example</groupId><artifactId>sub</artifactId>",
+        "<version>1</version></project>"
+    );
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: an unavailable nearer runtime pin allowed fallback pins and runtime_evidence=none"
+    )]
+    fn unavailable_runtime_pin_blocks_fallbacks_for_all_builds() {
+        let root = Path::new("/fixture");
+        let sub_pins = [
+            ("sub/.sdkmanrc", "java=17.0.1\n"),
+            (".java-version", "21.0.1\n"),
+        ];
+        for build in [
+            ("sub/pom.xml", SIMPLE_POM),
+            ("settings.gradle.kts", "include(\":sub\")\n"),
+        ] {
+            let selected = selected_inputs(
+                root,
+                &[build, ("sub/build.gradle.kts", "")]
+                    .into_iter()
+                    .chain(sub_pins)
+                    .collect::<Vec<_>>(),
+            );
+            let sub = subproject_owner(&selected);
+            let healthy = evidence_with_unavailable(&selected, &[], false);
+            assert_eq!(
+                owner_runtime_conditions(&healthy, &sub),
+                [".sdkmanrc".to_owned()],
+                "positive control {}: {:?}",
+                build.0,
+                healthy.rows
+            );
+            let evidence = evidence_with_unavailable(
+                &selected,
+                &[("sub/.java-version", DependencyEvidenceGapKind::Limit)],
+                false,
+            );
+            assert!(
+                owner_runtime_conditions(&evidence, &sub).is_empty(),
+                "{}: {:?} {:?}",
+                build.0,
+                evidence.rows,
+                evidence.gaps
+            );
+        }
+
+        // sbt subprojects declare from the outer `build.sbt`, so an
+        // unavailable pin at the build root blocks fallback pins there.
+        let sbt_selected = selected_inputs(
+            root,
+            &[
+                ("build.sbt", "lazy val sub = project\n"),
+                (".sdkmanrc", "java=17.0.1\n"),
+            ],
+        );
+        let sbt_sub = subproject_owner(&sbt_selected);
+        let sbt_healthy = evidence_with_unavailable(&sbt_selected, &[], false);
+        assert_eq!(
+            owner_runtime_conditions(&sbt_healthy, &sbt_sub),
+            [".sdkmanrc".to_owned()],
+            "sbt positive control: {:?}",
+            sbt_healthy.rows
+        );
+        let sbt_evidence = evidence_with_unavailable(
+            &sbt_selected,
+            &[(".java-version", DependencyEvidenceGapKind::Limit)],
+            false,
+        );
+        assert!(
+            runtime_conditions(&sbt_evidence).is_empty(),
+            "sbt: {:?} {:?}",
+            sbt_evidence.rows,
+            sbt_evidence.gaps
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: truncated unavailable evidence allowed ancestor and lower-priority runtime pins"
+    )]
+    fn truncated_runtime_pins_allow_only_the_exact_java_version() {
+        let selected = selected_inputs(
+            Path::new("/fixture"),
+            &[
+                ("sub/pom.xml", SIMPLE_POM),
+                ("sub/.java-version", "17.0.1\n"),
+                ("sub/.sdkmanrc", "java=17.0.1\n"),
+                (".java-version", "21.0.1\n"),
+            ],
+        );
+        let evidence = evidence_with_unavailable(&selected, &[], true);
+        assert_eq!(runtime_conditions(&evidence), [".java-version".to_owned()]);
+
+        let selected = selected_inputs(
+            Path::new("/fixture"),
+            &[
+                ("sub/pom.xml", SIMPLE_POM),
+                ("sub/.sdkmanrc", "java=17.0.1\n"),
+                (".java-version", "21.0.1\n"),
+            ],
+        );
+        let evidence = evidence_with_unavailable(&selected, &[], true);
+        assert!(runtime_conditions(&evidence).is_empty());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable Gradle catalogs, build scripts and lockfiles produced contradictory \
+         gaps"
+    )]
+    fn unavailable_gradle_catalog_build_and_lockfiles_do_not_fall_through() {
+        let selected = selected_inputs(
+            Path::new("/fixture"),
+            &[
+                ("settings.gradle.kts", "include(\":sub\")\n"),
+                (
+                    "sub/build.gradle.kts",
+                    "dependencies { implementation(libs.foo) }\n",
+                ),
+                (
+                    "gradle/libs.versions.toml",
+                    "[libraries]\nfoo = \"org.example:foo:1.0\"\n",
+                ),
+                ("sub/.sdkmanrc", "java=17.0.1\n"),
+            ],
+        );
+        let evidence = evidence_with_unavailable(
+            &selected,
+            &[
+                (
+                    "sub/gradle/libs.versions.toml",
+                    DependencyEvidenceGapKind::Unresolved,
+                ),
+                ("sub/gradle.lockfile", DependencyEvidenceGapKind::Limit),
+            ],
+            false,
+        );
+        assert!(
+            evidence.gaps.iter().any(|gap| {
+                gap.message.contains("version catalog") && gap.message.contains("unavailable")
+            }),
+            "{:?}",
+            evidence.gaps
+        );
+        assert!(
+            evidence.gaps.iter().all(|gap| {
+                !gap.message.contains("names no library")
+                    && !gap.message.contains("no gradle.lockfile")
+            }),
+            "{:?}",
+            evidence.gaps
+        );
+
+        let selected_without_script = selected_inputs(
+            Path::new("/fixture"),
+            &[
+                ("settings.gradle.kts", "include(\":sub\")\n"),
+                (".java-version", "21.0.1\n"),
+            ],
+        );
+        let sub = subproject_owner(&selected_without_script);
+        let healthy = evidence_with_unavailable(&selected_without_script, &[], false);
+        assert_eq!(
+            owner_runtime_conditions(&healthy, &sub),
+            [".java-version".to_owned()],
+            "positive control: {:?}",
+            healthy.rows
+        );
+        let evidence = evidence_with_unavailable(
+            &selected_without_script,
+            &[(
+                "sub/build.gradle.kts",
+                DependencyEvidenceGapKind::Unresolved,
+            )],
+            false,
+        );
+        assert!(
+            owner_runtime_conditions(&evidence, &sub).is_empty(),
+            "{:?}",
+            evidence.rows
+        );
+
+        let selected = selected_inputs(
+            Path::new("/fixture"),
+            &[(
+                "build.sbt",
+                "libraryDependencies += \"org.example\" % \"foo\" % \"1.0\"\n",
+            )],
+        );
+        let evidence = evidence_with_unavailable(
+            &selected,
+            &[("build.sbt.lock", DependencyEvidenceGapKind::Limit)],
+            false,
+        );
+        assert!(
+            evidence
+                .gaps
+                .iter()
+                .all(|gap| !gap.message.contains("no build.sbt.lock")),
+            "{:?}",
+            evidence.gaps
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable local parents and builds were reported as absent"
+    )]
+    fn unavailable_local_parent_and_empty_build_do_not_emit_absence_gaps() {
+        let selected = selected_inputs(
+            Path::new("/fixture"),
+            &[(
+                "sub/pom.xml",
+                concat!(
+                    "<project><groupId>example</groupId><artifactId>sub</artifactId>",
+                    "<version>1</version><parent><groupId>example</groupId>",
+                    "<artifactId>parent</artifactId><version>1</version></parent></project>"
+                ),
+            )],
+        );
+        let evidence = evidence_with_unavailable(
+            &selected,
+            &[("pom.xml", DependencyEvidenceGapKind::Unresolved)],
+            false,
+        );
+        assert!(
+            evidence.gaps.iter().any(|gap| {
+                gap.message.contains("at pom.xml is unavailable")
+                    && !gap.message.contains("not in the workspace")
+            }),
+            "{:?}",
+            evidence.gaps
+        );
+        let sub = subproject_owner(&selected);
+        assert!(
+            owner_runtime_conditions(&evidence, &sub).is_empty(),
+            "{:?}",
+            evidence.rows
+        );
+
+        let evidence = evidence_with_unavailable(
+            &[],
+            &[("bad/pom.xml", DependencyEvidenceGapKind::Unresolved)],
+            false,
+        );
+        assert!(
+            evidence.gaps.iter().all(|gap| {
+                !gap.message
+                    .contains("no pom.xml, Gradle build or build.sbt was supplied")
+            }),
+            "{:?}",
+            evidence.gaps
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: settings-only Gradle and sbt subprojects must keep declaring-directory pins"
+    )]
+    fn settings_only_gradle_and_sbt_subprojects_keep_declaring_directory_runtime_pins() {
+        let root = Path::new("/fixture");
+        let pins = [
+            (".java-version", "21.0.1\n"),
+            ("sub/.java-version", "17.0.1\n"),
+        ];
+        for build in [
+            ("settings.gradle.kts", "include(\":sub\")\n"),
+            ("build.sbt", "lazy val sub = project\n"),
+        ] {
+            let selected =
+                selected_inputs(root, &[build].into_iter().chain(pins).collect::<Vec<_>>());
+            let sub = subproject_owner(&selected);
+            let evidence = evidence_with_unavailable(&selected, &[], false);
+            let sub_pins = evidence
+                .rows
+                .iter()
+                .filter(|row| {
+                    row.declared_by.as_deref() == Some(sub.as_str()) && row.package == JAVA
+                })
+                .map(|row| (row.build_file.clone(), row.exact_version.clone()))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                sub_pins,
+                vec![(PathBuf::from(".java-version"), Some("21.0.1".to_owned()))],
+                "{}: {:?}",
+                build.0,
+                evidence.rows
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: nested build.sbt certified an invented owner across an unavailable outer build.sbt"
+    )]
+    fn nested_sbt_build_withholds_rows_across_unavailable_or_truncated_outer_build() {
+        let root = Path::new("/fixture");
+        let nested_sbt = concat!(
+            "scalaVersion := \"2.13.16\"\n",
+            "libraryDependencies += \"org.example\" % \"foo\" % \"1.0\"\n"
+        );
+        let lock = concat!(
+            "{\"dependencies\":[{\"org\":\"org.example\",",
+            "\"name\":\"foo\",\"version\":\"1.0\",\"configurations\":[\"compile\"]}]}"
+        );
+        let selected = selected_inputs(
+            root,
+            &[
+                ("sub/build.sbt", nested_sbt),
+                ("sub/build.sbt.lock", lock),
+                ("sub/.java-version", "17.0.1\n"),
+            ],
+        );
+
+        let unavailable_outer = evidence_with_unavailable(
+            &selected,
+            &[("build.sbt", DependencyEvidenceGapKind::Unresolved)],
+            false,
+        );
+        assert!(
+            unavailable_outer.rows.is_empty(),
+            "{:?}",
+            unavailable_outer.rows
+        );
+        assert!(
+            unavailable_outer.gaps.iter().any(|gap| {
+                gap.kind == DependencyEvidenceGapKind::Unresolved
+                    && gap.build_file == Path::new("sub/build.sbt")
+            }),
+            "{:?}",
+            unavailable_outer.gaps
+        );
+
+        let truncated_outer = evidence_with_unavailable(&selected, &[], true);
+        assert!(
+            truncated_outer.rows.is_empty(),
+            "{:?}",
+            truncated_outer.rows
+        );
+        assert!(
+            truncated_outer.gaps.iter().any(|gap| {
+                gap.kind == DependencyEvidenceGapKind::Unresolved
+                    && gap.build_file == Path::new("sub/build.sbt")
+            }),
+            "{:?}",
+            truncated_outer.gaps
+        );
+
+        let healthy = evidence_with_unavailable(
+            &selected_inputs(
+                root,
+                &[
+                    ("build.sbt", "lazy val sub = project\n"),
+                    ("sub/build.sbt", nested_sbt),
+                    ("sub/build.sbt.lock", lock),
+                ],
+            ),
+            &[],
+            false,
+        );
+        assert!(
+            healthy
+                .rows
+                .iter()
+                .any(|row| row.package == "org.example:foo"),
+            "{:?}",
+            healthy.rows
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable or truncated Gradle settings invented standalone subproject owners"
+    )]
+    fn unavailable_or_truncated_gradle_settings_withholds_nested_gradle_rows() {
+        let root = Path::new("/fixture");
+        let build_script = concat!(
+            "dependencies { implementation(\"org.example:foo:1.0\") }\n",
+            "java { toolchain { languageVersion.set(JavaLanguageVersion.of(17)) } }\n"
+        );
+        let selected = selected_inputs(
+            root,
+            &[
+                ("app/build.gradle.kts", build_script),
+                (
+                    "app/gradle.lockfile",
+                    "org.example:foo:1.0=compileClasspath\n",
+                ),
+                ("app/.java-version", "21.0.1\n"),
+            ],
+        );
+
+        for (label, unavailable, truncated) in [
+            (
+                "root settings.gradle.kts",
+                &[("settings.gradle.kts", DependencyEvidenceGapKind::Limit)][..],
+                false,
+            ),
+            (
+                "sibling settings.gradle",
+                &[(
+                    "other/settings.gradle",
+                    DependencyEvidenceGapKind::Unresolved,
+                )][..],
+                false,
+            ),
+            ("truncated", &[][..], true),
+        ] {
+            let evidence = evidence_with_unavailable(&selected, unavailable, truncated);
+            assert!(evidence.rows.is_empty(), "{label}: {:?}", evidence.rows);
+            assert!(
+                evidence.gaps.iter().any(|gap| {
+                    gap.kind == DependencyEvidenceGapKind::Unresolved
+                        && gap.build_file == Path::new("app/build.gradle.kts")
+                }),
+                "{label}: {:?}",
+                evidence.gaps
+            );
+        }
+
+        let healthy = evidence_with_unavailable(&selected, &[], false);
+        assert!(
+            healthy
+                .rows
+                .iter()
+                .any(|row| row.package == "org.example:foo"),
+            "{:?}",
+            healthy.rows
+        );
+        assert!(
+            healthy.rows.iter().any(|row| row.package == JAVA),
+            "{:?}",
+            healthy.rows
+        );
     }
 }

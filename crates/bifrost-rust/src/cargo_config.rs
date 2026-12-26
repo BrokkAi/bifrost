@@ -411,6 +411,9 @@ impl RustCargoConfigDocument {
                             _ => false,
                         })
                 }),
+                // `[profile.*].rustflags` (`-Zprofile-rustflags`) may hold
+                // any rustc flag, `--extern` included.
+                "profile" if profile_has_rustflags(value) => false,
                 "profile" | "gc" => known_table(value, |_, value| value.is_table()),
                 "doc" => known_table(value, |key, value| {
                     key == "browser" && string_or_array(value)
@@ -519,6 +522,12 @@ fn classified_rustflags(value: &toml::Value) -> bool {
         return false;
     }
     let flags = rustflags(Some(value.clone()));
+    // Rustc expands every `@path` argument file before it parses options, so
+    // one may sit where an option such as `--check-cfg` takes its operand.
+    // The file may hold any flag, `--extern` included.
+    if flags.iter().any(|flag| flag.starts_with('@')) {
+        return false;
+    }
     let mut arguments = flags.iter();
     while let Some(argument) = arguments.next() {
         if argument.starts_with("-Z") {
@@ -1054,16 +1063,20 @@ pub enum RustStandardRootConfigGap {
 }
 
 pub(crate) fn profile_has_rustflags(value: &toml::Value) -> bool {
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        if let Some(table) = value.as_table() {
-            if table.contains_key("rustflags") {
-                return true;
-            }
-            pending.extend(table.values());
-        }
-    }
-    false
+    // Cargo reads profile rustflags in a profile, its `build-override`, or a
+    // `package.<spec>` override. A profile or package that is only named
+    // `rustflags` sets none.
+    let sets = |table: &toml::Value| table.get("rustflags").is_some();
+    value.as_table().is_some_and(|profiles| {
+        profiles.values().any(|profile| {
+            sets(profile)
+                || profile.get("build-override").is_some_and(sets)
+                || profile
+                    .get("package")
+                    .and_then(toml::Value::as_table)
+                    .is_some_and(|packages| packages.values().any(sets))
+        })
+    })
 }
 
 /// The Cargo configuration files of one workspace, keyed by the directory
@@ -2746,6 +2759,8 @@ mod tests {
             "[term]\ncolor='never'\n[http]\ntimeout=30",
             "[resolver]\nincompatible-rust-versions='fallback'",
             "[net]\noffline=true\nretry=2\ngit-fetch-with-cli=true",
+            "[profile.rustflags]\nopt-level=1",
+            "[profile.dev.package.rustflags]\nopt-level=1",
         ] {
             assert_eq!(
                 configuration(&[(".cargo/config.toml", source)])
@@ -2792,6 +2807,13 @@ mod tests {
             "[env]\nX=1",
             "[env]\nX={value='1',unknown=true}",
             "[profile]\nrelease=1",
+            "[profile.dev]\nrustflags=['--cfg','x']",
+            "[profile.dev.package.'*']\nrustflags=['--extern','log=other.rlib']",
+            "[profile.dev.build-override]\nrustflags=['--extern','log=other.rlib']",
+            "[build]\nrustflags=['@rustc.args']",
+            "[build]\nrustflags='--cfg a @rustc.args'",
+            "[build]\nrustflags=['--check-cfg','@rustc.args']",
+            "[target.'cfg(unix)']\nrustflags=['@rustc.args']",
         ] {
             assert_eq!(
                 configuration(&[(".cargo/config.toml", source)])
@@ -2800,6 +2822,20 @@ mod tests {
                 RustCargoConfigSourceEffect::Unknown,
                 "{source}"
             );
+        }
+    }
+
+    #[test]
+    fn argument_files_and_profile_rustflags_withdraw_certification() {
+        for source in [
+            "[build]\nrustflags=['@rustc.args']",
+            "[target.x86_64-unknown-linux-gnu]\nrustflags='@rustc.args'",
+            "[profile.dev]\nrustflags=['--extern','str=missing.rlib']",
+        ] {
+            let facts = configuration(&[(".cargo/config.toml", source)])
+                .with_acquisition_complete(true)
+                .acquired_owner_facts(Path::new(""), PathBuf::new(), Vec::new());
+            assert!(!facts.complete && facts.has_extern_flags, "{source}");
         }
     }
 

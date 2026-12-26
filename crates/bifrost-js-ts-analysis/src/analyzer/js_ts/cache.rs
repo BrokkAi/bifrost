@@ -257,174 +257,47 @@ impl OmissionIndex {
     }
 }
 
-// Conservative path identity for platforms with case-insensitive lookup.
-// FileSetProject, Unicode NFC/NFD and Windows 8.3 boundaries: #22101.
-struct ListingFoldIndex {
-    exact_path_hashes: Box<[u64]>,
-    blocker_hashes: Box<[u64]>,
-    root_wildcard: bool,
-    _charge: Option<brokk_bifrost_core::retention_budget::AllocationCharge>,
-}
-
-#[derive(PartialEq, Eq)]
-enum PathFoldWalk {
-    Scoped,
-    RootWildcard,
-}
-
-fn visit_folded_path_prefixes(
-    path: &std::path::Path,
-    scratch: &mut Vec<u8>,
-    mut visit: impl FnMut(u64, bool),
-) -> PathFoldWalk {
-    use brokk_bifrost_core::analyzer::canonical_hash::{Digest, Sha256, write_length_prefixed};
-    let mut hash = Sha256::new();
-    write_length_prefixed(&mut hash, b"bifrost.js-ts.listing-fold-key.v1");
-    let mut last = None;
-    for component in path.components() {
-        let text = match component {
-            std::path::Component::Normal(part) => part.to_str(),
-            _ => None,
-        };
-        let Some(text) = text else {
-            if let Some(previous) = last {
-                visit(previous, true);
-                return PathFoldWalk::Scoped;
-            }
-            return PathFoldWalk::RootWildcard;
-        };
-        if let Some(previous) = last {
-            visit(previous, false);
-        }
-        write_length_prefixed(&mut hash, b"c");
-        if text.is_ascii() {
-            scratch.clear();
-            scratch.extend(text.bytes().map(|b| b.to_ascii_lowercase()));
-            write_length_prefixed(&mut hash, scratch);
-        } else {
-            write_length_prefixed(
-                &mut hash,
-                brokk_bifrost_core::analyzer::project::probe_case_fold_key(text).as_bytes(),
-            );
-        }
-        let digest = hash.clone().finalize();
-        last = Some(u64::from_le_bytes(digest[..8].try_into().expect("8 bytes")));
-    }
-    if let Some(final_hash) = last {
-        visit(final_hash, true);
-    }
-    PathFoldWalk::Scoped
-}
-
-fn visit_listing_prefixes(
+fn listing_may_alias(
     files: &std::collections::BTreeSet<ProjectFile>,
-    omissions: &[Omission],
-    mut visit: impl FnMut(u64, bool),
-) -> PathFoldWalk {
-    let mut scratch = Vec::new();
-    for file in files {
-        if visit_folded_path_prefixes(file.rel_path(), &mut scratch, &mut visit)
-            == PathFoldWalk::RootWildcard
-        {
-            return PathFoldWalk::RootWildcard;
-        }
-    }
-    for row in omissions {
-        if row.path.as_os_str().is_empty() {
-            continue;
-        }
-        let Some(path) = normalized_omission_path(&row.path) else {
-            return PathFoldWalk::RootWildcard;
-        };
-        if visit_folded_path_prefixes(path.as_ref(), &mut scratch, &mut visit)
-            == PathFoldWalk::RootWildcard
-        {
-            return PathFoldWalk::RootWildcard;
-        }
-    }
-    PathFoldWalk::Scoped
-}
-
-impl ListingFoldIndex {
-    fn matches(&self, target: u64, ancestors: &[u64]) -> bool {
-        self.root_wildcard
-            || self.exact_path_hashes.binary_search(&target).is_ok()
-            || ancestors
-                .iter()
-                .any(|h| self.blocker_hashes.binary_search(h).is_ok())
-    }
-    fn build(
-        files: &std::collections::BTreeSet<ProjectFile>,
-        omissions: &[Omission],
-        budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    ) -> Self {
-        let mut exact = Vec::new();
-        let mut blockers = Vec::new();
-        if visit_listing_prefixes(files, omissions, |hash, blocker| {
-            exact.push(hash);
-            if blocker {
-                blockers.push(hash);
-            }
-        }) == PathFoldWalk::RootWildcard
-        {
-            return Self {
-                exact_path_hashes: Box::default(),
-                blocker_hashes: Box::default(),
-                root_wildcard: true,
-                _charge: None,
-            };
-        }
-        exact.sort_unstable();
-        exact.dedup();
-        blockers.sort_unstable();
-        blockers.dedup();
-        let exact_path_hashes = exact.into_boxed_slice();
-        let blocker_hashes = blockers.into_boxed_slice();
-        let heap_bytes = exact_path_hashes
-            .len()
-            .saturating_add(blocker_hashes.len())
-            .saturating_mul(std::mem::size_of::<u64>());
-        let charge = (heap_bytes > 0).then(|| {
-            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required_with_control(
-                budget, heap_bytes,
-            )
-        });
-        Self {
-            exact_path_hashes,
-            blocker_hashes,
-            root_wildcard: false,
-            _charge: charge,
-        }
-    }
-}
-
-fn has_case_fold_collision(
-    files: &std::collections::BTreeSet<ProjectFile>,
-    omissions: &[Omission],
+    rows: &[Omission],
+    index: &OmissionIndex,
+    root: &std::path::Path,
     caches: &JsTsMemoCaches,
     path: &std::path::Path,
 ) -> bool {
-    let mut scratch = Vec::new();
-    let mut ancestors = Vec::new();
-    let mut target = None;
-    if visit_folded_path_prefixes(path, &mut scratch, |hash, final_component| {
-        if final_component {
-            target = Some(hash);
-        } else {
-            ancestors.push(hash);
-        }
-    }) == PathFoldWalk::RootWildcard
-        || path.to_str().is_none()
-    {
+    use brokk_bifrost_core::analyzer::project::{
+        ListingComponentEquivalenceIndex, direct_negative_path_may_alias,
+    };
+    if path.to_str().is_none() {
         return true;
     }
-    let Some(target) = target else {
-        return true;
+    debug_assert!(
+        !matches!(index, OmissionIndex::Invalid),
+        "Invalid omissions must return Indeterminate before alias lookup"
+    );
+    let paths = || {
+        files.iter().map(ProjectFile::rel_path).chain(
+            (0..index.len(rows))
+                .map(|i| index.path(rows, i))
+                .filter(|p| !p.as_os_str().is_empty()),
+        )
     };
-    caches
-        .listing_fold_index
-        .get_or_init(|| ListingFoldIndex::build(files, omissions, &caches.omission_budget))
-        .matches(target, &ancestors)
+    let exact = |prefix: &std::path::Path| {
+        files
+            .range(ProjectFile::new(root, prefix)..)
+            .next()
+            .is_some_and(|file| file.root() == root && file.rel_path().starts_with(prefix))
+            || {
+                let i = index.lower_bound(rows, prefix);
+                i < index.len(rows) && index.path(rows, i).starts_with(prefix)
+            }
+    };
+    caches.listing_equivalence.negative_path_may_alias(
+        path,
+        exact,
+        || ListingComponentEquivalenceIndex::new(paths()),
+        || direct_negative_path_may_alias(paths(), path, exact),
+    )
 }
 
 pub(super) enum FoldedModulePathDecision {
@@ -526,7 +399,9 @@ pub(crate) fn lookup_listing_path_indexed(
     if kind == Kind::Absent && omission_ancestor_dir {
         return Kind::Directory;
     }
-    if kind == Kind::Absent && has_case_fold_collision(listing.files(), rows, caches, &path) {
+    if kind == Kind::Absent
+        && listing_may_alias(listing.files(), rows, index, project.root(), caches, &path)
+    {
         return Kind::Indeterminate;
     }
     kind
@@ -1121,7 +996,8 @@ pub(crate) type ImportedUnitsCache =
 /// the reconciled shape.
 pub(crate) struct JsTsMemoCaches {
     omission_index: std::sync::OnceLock<OmissionIndex>,
-    listing_fold_index: std::sync::OnceLock<ListingFoldIndex>,
+    listing_equivalence: brokk_bifrost_core::analyzer::project::BudgetedEquivalenceSlot,
+    _listing_equivalence_lease: Option<Arc<dyn Send + Sync>>,
     omission_budget: brokk_bifrost_core::retention_budget::RetentionBudget,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) resolution_inputs_builds: Arc<std::sync::atomic::AtomicUsize>,
@@ -1200,9 +1076,13 @@ impl JsTsMemoCaches {
         budget_bytes: u64,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> Self {
+        let listing_equivalence =
+            brokk_bifrost_core::analyzer::project::BudgetedEquivalenceSlot::default();
+        let lease = listing_equivalence.adopt_retention_budget(budget, "jsts.listing_equivalence");
         Self {
             omission_index: std::sync::OnceLock::new(),
-            listing_fold_index: std::sync::OnceLock::new(),
+            listing_equivalence,
+            _listing_equivalence_lease: lease,
             omission_budget: budget.clone(),
             #[cfg(any(test, feature = "test-support"))]
             resolution_inputs_builds: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -1587,7 +1467,10 @@ mod tests {
             (
                 "assets/sub",
                 vec![
-                    ("ASSETS/other.ts", false),
+                    ("ASSETS/other.ts", true),
+                    ("assets/other.ts", false),
+                    ("assets/sub/other.ts", true),
+                    ("src/util.ts", false),
                     ("ASSETS/SUB", true),
                     ("ASSETS/SUB/other.ts", true),
                 ],
@@ -1648,9 +1531,9 @@ mod tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
-        "#21621: required listing indexes preserve answers under tight budgets"
+        "#21621: listing evidence preserves answers under tight budgets"
     )]
-    fn listing_fold_is_required_under_tight_budgets() {
+    fn listing_equivalence_survives_tight_budgets() {
         use brokk_bifrost_analysis::analyzer::IAnalyzer;
         use brokk_bifrost_core::analyzer::project::{
             FileSetProject, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason as R,
@@ -1702,7 +1585,6 @@ mod tests {
                     )
                 };
                 assert_eq!(probe("src/util.js"), Kind::File);
-                assert!(caches.listing_fold_index.get().is_none());
                 let resolver =
                     super::super::providers::alias_resolver(&analyzer.inner, Arc::clone(&caches));
                 for _ in 0..2 {
@@ -1716,7 +1598,6 @@ mod tests {
                     assert!(
                         matches!(result, JsTsModuleResolution::Resolved(files) if files.contains(&ProjectFile::new(dir.path(), "src/util.js")))
                     );
-                    assert!(caches.listing_fold_index.get().is_some());
                 }
                 assert!(matches!(
                     caches.omission_index.get(),
@@ -1781,7 +1662,6 @@ mod tests {
                 )
             };
             assert_eq!(probe("Message.txt"), Kind::File);
-            assert!(caches.listing_fold_index.get().is_none());
             for (path, expected) in [
                 ("message.txt", Kind::Indeterminate),
                 ("src/Utils", Kind::Indeterminate),
@@ -1794,20 +1674,132 @@ mod tests {
             ] {
                 assert_eq!(probe(path), expected, "capacity={capacity} path={path}");
             }
-            assert!(caches.listing_fold_index.get().is_some());
         }
-        for byte in 0..=127u8 {
-            let ascii = String::from_utf8(vec![byte]).unwrap();
-            assert_eq!(
-                ascii.to_ascii_lowercase(),
-                brokk_bifrost_core::analyzer::project::probe_case_fold_key(&ascii)
-            );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: portable listing aliases remain conservative at every retention budget"
+    )]
+    fn portable_listing_equivalence_matches_under_eviction() {
+        use brokk_bifrost_analysis::analyzer::IAnalyzer;
+        use brokk_bifrost_core::analyzer::project::{
+            FileSetProject, Project, WorkspaceFileOmission, WorkspaceFileOmissionReason as R,
+        };
+        use brokk_bifrost_core::retention_budget::AllocationCharge;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::{Path, PathBuf};
+        let dir = tempfile::tempdir().unwrap();
+        let files = [
+            "src/Foo.ts",
+            "unicode/caf\u{e9}.ts",
+            "inverse/cafe\u{301}.ts",
+            "sharp/Stra\u{df}e.ts",
+            "listed/LONGFI~1.ts",
+            "queried/LongFilename.ts",
+            "trail/Foo.ts.",
+            "other/Bar.ts",
+        ];
+        for name in files {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "export const x = 1;").unwrap();
         }
-        let ascii = (0..=127u8).map(char::from).collect::<String>();
-        assert_eq!(
-            ascii.to_ascii_lowercase(),
-            brokk_bifrost_core::analyzer::project::probe_case_fold_key(&ascii)
+        let mut paths: Vec<PathBuf> = files.into_iter().map(PathBuf::from).collect();
+        paths.push(PathBuf::from("opaque").join(std::ffi::OsString::from_vec(vec![255])));
+        let rows = ["a/missing", "a/../b/file", "./z_hidden/mod.ts"]
+            .into_iter()
+            .map(|path| WorkspaceFileOmission {
+                path: path.into(),
+                reason: R::WalkError,
+                link_target: None,
+                bounded: None,
+                directory_entries: None,
+            })
+            .collect();
+        let project: Arc<dyn Project> = Arc::new(
+            FileSetProject::from_listing(dir.path(), paths, rows).with_listing_certified(true),
         );
+        let analyzer = crate::TypescriptAnalyzer::new(Arc::clone(&project));
+        let membership = analyzer.generation_membership();
+        let cases = [
+            ("src/Foo.ts", Kind::File),
+            ("src/foo.ts", Kind::Indeterminate),
+            ("unicode/cafe\u{301}.ts", Kind::Indeterminate),
+            ("inverse/caf\u{e9}.ts", Kind::Indeterminate),
+            ("sharp/Strasse.ts", Kind::Indeterminate),
+            ("listed/other.ts", Kind::Indeterminate),
+            ("queried/LONGFI~1.ts", Kind::Indeterminate),
+            ("trail/Foo.ts", Kind::Indeterminate),
+            ("other/Bar.ts ", Kind::Indeterminate),
+            ("other/\u{0130}.ts", Kind::Indeterminate),
+            ("opaque/missing.ts", Kind::Indeterminate),
+            ("a/other.ts", Kind::Absent),
+            ("B", Kind::Indeterminate),
+            ("Z_HIDDEN/mod.ts", Kind::Indeterminate),
+            ("safe/missing.ts", Kind::Absent),
+        ];
+        for capacity in [0, 64, 1_000_000] {
+            let budget = RetentionBudget::for_test_capacity(capacity);
+            let caches = JsTsMemoCaches::new(capacity, &budget);
+            let probe = |path: &Path| {
+                lookup_listing_path_indexed(membership.as_ref(), project.as_ref(), &caches, path)
+            };
+            for (name, expected) in cases {
+                assert_eq!(
+                    probe(Path::new(name)),
+                    expected,
+                    "capacity={capacity}: {name}"
+                );
+            }
+            let opaque_probe =
+                PathBuf::from("missing").join(std::ffi::OsString::from_vec(vec![255]));
+            assert_eq!(probe(&opaque_probe), Kind::Indeterminate);
+            let snapshot = budget.snapshot();
+            let region = snapshot
+                .regions
+                .iter()
+                .find(|r| r.name == "jsts.listing_equivalence")
+                .unwrap();
+            if capacity == 1_000_000 {
+                assert_eq!(region.stats.entries, 1);
+                let pressure = AllocationCharge::acquire_required(&budget, capacity as usize);
+                assert_eq!(
+                    budget
+                        .snapshot()
+                        .regions
+                        .iter()
+                        .find(|r| r.name == "jsts.listing_equivalence")
+                        .unwrap()
+                        .stats
+                        .entries,
+                    0
+                );
+                for (name, expected) in cases {
+                    assert_eq!(probe(Path::new(name)), expected);
+                }
+                drop(pressure);
+                for _ in 0..33 {
+                    assert_eq!(probe(Path::new("src/foo.ts")), Kind::Indeterminate);
+                }
+                assert_eq!(
+                    budget
+                        .snapshot()
+                        .regions
+                        .iter()
+                        .find(|r| r.name == "jsts.listing_equivalence")
+                        .unwrap()
+                        .stats
+                        .entries,
+                    1
+                );
+            } else {
+                assert_eq!(region.stats.entries, 0);
+            }
+            drop(caches);
+            assert_eq!(budget.accounted_bytes(), 0);
+        }
     }
 
     #[test]
@@ -1858,6 +1850,62 @@ mod tests {
             Some(&resolver),
         );
         assert_eq!(answer, JsTsModuleResolution::InventoryUnavailable);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: portable aliases in an earlier wildcard must block later targets"
+    )]
+    fn portable_wildcard_alias_blocks_later_target() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, FilesystemProject, Project};
+        use brokk_bifrost_js_ts::imports::{JsTsModuleResolution, resolve_js_ts_binder_module};
+        use std::path::PathBuf;
+        let (_dir, root) = canonical_tempdir();
+        std::fs::create_dir_all(root.join("first")).unwrap();
+        std::fs::create_dir_all(root.join("second")).unwrap();
+        for (path, text) in [
+            ("app.ts", "import '@/foo';"),
+            ("first/FOO~1.txt", "asset"),
+            ("second/foo.ts", "export const y=1;"),
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"paths":{"@/*":["first/*","second/*"]}}}"#,
+            ),
+        ] {
+            std::fs::write(root.join(path), text).unwrap();
+        }
+        for alias in [true, false] {
+            let mut files = vec!["app.ts", "second/foo.ts", "tsconfig.json"];
+            if alias {
+                files.push("first/FOO~1.txt");
+            }
+            let project: Arc<dyn Project> = Arc::new(
+                FileSetProject::from_listing(&root, files.into_iter().map(PathBuf::from), vec![])
+                    .with_listing_certified(true)
+                    .with_project_build(Arc::new(FilesystemProject::new(&root).unwrap()))
+                    .with_live_sources_subset(),
+            );
+            let analyzer = crate::TypescriptAnalyzer::new(Arc::clone(&project));
+            let resolver = super::super::providers::alias_resolver(
+                &analyzer.inner,
+                Arc::clone(&analyzer.memo_caches),
+            );
+            let answer = resolve_js_ts_binder_module(
+                project.as_ref(),
+                &ProjectFile::new(&root, "app.ts"),
+                "@/foo",
+                Language::TypeScript,
+                Some(&resolver),
+            );
+            if alias {
+                assert_eq!(answer, JsTsModuleResolution::InventoryUnavailable);
+            } else {
+                assert!(
+                    matches!(answer, JsTsModuleResolution::Resolved(files) if files.contains(&ProjectFile::new(&root, "second/foo.ts")))
+                );
+            }
+        }
     }
 
     #[test]
@@ -3157,37 +3205,137 @@ mod tests {
         };
         let first = crate::TypescriptAnalyzer::new(make_project(None));
         let absent = inspect(&first);
-        let second_project = make_project(Some("node_modules/Thing.txt"));
-        let second = first
-            .clone_with_project_impl(Arc::clone(&second_project))
-            .update_all_with_progress(None);
+        let second = crate::TypescriptAnalyzer::new(make_project(Some("node_modules/Thing.txt")));
         let present = inspect(&second);
-        assert_eq!(
-            present,
-            inspect(&crate::TypescriptAnalyzer::new(second_project))
-        );
-        let third_project = make_project(Some("node_modules/Other.txt"));
-        let third = second
-            .clone_with_project_impl(Arc::clone(&third_project))
-            .update_all_with_progress(None);
+        let third = crate::TypescriptAnalyzer::new(make_project(Some("node_modules/Other.txt")));
         let renamed = inspect(&third);
-        assert_eq!(
-            renamed,
-            inspect(&crate::TypescriptAnalyzer::new(third_project))
-        );
         assert_eq!(absent.1, Kind::Absent);
         assert_eq!(present.1, Kind::Indeterminate);
         assert_ne!(absent.0, present.0);
         assert_ne!(present.0, renamed.0);
-        let last_project = make_project(None);
-        let last = third
-            .clone_with_project_impl(Arc::clone(&last_project))
-            .update_all_with_progress(None);
-        assert_eq!(absent, inspect(&last));
-        assert_eq!(
-            absent,
-            inspect(&crate::TypescriptAnalyzer::new(last_project))
-        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: portable blockers rekey warm and reopened JS/TS path answers"
+    )]
+    fn portable_blockers_rekey_warm_and_reopened_paths() {
+        use super::super::providers::resolve_js_ts_source;
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+        use brokk_bifrost_analysis::analyzer::{
+            AnalyzerConfig, ChangedFacts, FactSubject, LookupMemo, LookupQuestion,
+            LookupReplayLimits, NoSummaryAnswers, ReadKey, ReadVerdict, WorkspaceFactFamily,
+            capture_query_reads,
+        };
+        use brokk_bifrost_analysis::inline_project::InlineTestProject;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_js_ts::imports::resolve_js_ts_binder_module;
+        let variants = [
+            ("assets/caf\u{e9}.txt", "assets/cafe\u{301}.txt"),
+            ("assets/LONGFI~1.txt", "assets/LongFilename.txt"),
+            ("assets/Foo.txt.", "assets/Foo.txt"),
+        ];
+        for (actual, query) in variants {
+            let project = InlineTestProject::with_language(Language::TypeScript)
+                .file("app.ts", "export const app = 1;")
+                .file("assets/base.txt", "asset")
+                .build();
+            let languages = std::collections::BTreeSet::from([Language::TypeScript]);
+            let mut workspace = WorkspaceAnalyzer::build_persisted_for_languages(
+                project.certified_project_dyn(),
+                AnalyzerConfig::default(),
+                &languages,
+            )
+            .unwrap();
+            let inspect = |workspace: &WorkspaceAnalyzer| {
+                let host =
+                    resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+                let digest = resolution_inputs(host.analyzer(), host.project())
+                    .unwrap()
+                    .digest;
+                let kind = lookup_listing_path_indexed(
+                    host.analyzer().generation_membership().as_ref(),
+                    host.project(),
+                    host.memo_caches(),
+                    std::path::Path::new(query),
+                );
+                (digest, kind)
+            };
+            let initial = inspect(&workspace);
+            assert_eq!(initial.1, Kind::Absent);
+            let host = resolve_js_ts_source(workspace.analyzer(), Language::TypeScript).unwrap();
+            let specifier = format!("./{query}");
+            let (_, reads) = capture_query_reads(workspace.analyzer(), || {
+                resolve_js_ts_binder_module(
+                    host.project(),
+                    &project.file("app.ts"),
+                    &specifier,
+                    Language::TypeScript,
+                    Some(host.alias_resolver()),
+                )
+            });
+            let keys = reads.keys();
+            assert!(keys.iter().any(|key| matches!(key, ReadKey::Lookup { question: LookupQuestion::WorkspaceFact { family: WorkspaceFactFamily::JsTsModulePaths, subject: FactSubject::FileNamedMember { rel_path, owner, .. }, .. }, .. } if rel_path.as_ref() == query && owner.as_ref() == super::super::workspace_facts::FOLDED_MODULE_PATH_OWNER)), "{query}: {keys:?}");
+            std::fs::write(project.root().join(actual), "asset").unwrap();
+            let changed = std::collections::BTreeSet::from([project.file(actual)]);
+            let updated = workspace.update(&changed);
+            let warm = inspect(&updated);
+            assert_eq!(warm.1, Kind::Indeterminate, "{query}");
+            assert_ne!(initial.0, warm.0);
+            let verdict = brokk_bifrost_analysis::analyzer::read_verification::verify_read_set(
+                &updated,
+                &ChangedFacts::between(&workspace, &updated),
+                &brokk_bifrost_analysis::test_support::read_ledger_test_inputs(),
+                &keys,
+                LookupReplayLimits::default(),
+                &NoSummaryAnswers,
+                &mut LookupMemo::new(),
+            );
+            assert_ne!(verdict, ReadVerdict::Unchanged);
+            let reopened = WorkspaceAnalyzer::build_persisted_for_languages(
+                project.certified_project_dyn(),
+                AnalyzerConfig::default(),
+                &languages,
+            )
+            .unwrap();
+            let fresh = project.certified_workspace_analyzer(AnalyzerConfig::default());
+            assert_eq!(warm, inspect(&reopened));
+            assert_eq!(warm, inspect(&fresh));
+            let renamed_path = "assets/renamed.txt";
+            std::fs::rename(
+                project.root().join(actual),
+                project.root().join(renamed_path),
+            )
+            .unwrap();
+            let renamed_changes = std::collections::BTreeSet::from([
+                project.file(actual),
+                project.file(renamed_path),
+            ]);
+            let renamed = updated.update(&renamed_changes);
+            let renamed_answer = inspect(&renamed);
+            assert_eq!(renamed_answer.1, Kind::Absent);
+            assert_ne!(warm.0, renamed_answer.0);
+            let reopened = WorkspaceAnalyzer::build_persisted_for_languages(
+                project.certified_project_dyn(),
+                AnalyzerConfig::default(),
+                &languages,
+            )
+            .unwrap();
+            assert_eq!(renamed_answer, inspect(&reopened));
+            std::fs::remove_file(project.root().join(renamed_path)).unwrap();
+            workspace = renamed.update(&std::collections::BTreeSet::from([
+                project.file(renamed_path)
+            ]));
+            assert_eq!(initial, inspect(&workspace));
+            let reopened = WorkspaceAnalyzer::build_persisted_for_languages(
+                project.certified_project_dyn(),
+                AnalyzerConfig::default(),
+                &languages,
+            )
+            .unwrap();
+            assert_eq!(initial, inspect(&reopened));
+        }
     }
 
     #[cfg(unix)]

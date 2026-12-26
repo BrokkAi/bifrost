@@ -37,6 +37,7 @@ use tree_sitter::Tree;
 #[derive(Clone)]
 #[doc(hidden)]
 pub struct RustAdapter {
+    project: Option<Arc<dyn brokk_bifrost_core::analyzer::project::Project>>,
     pub(crate) naming: Arc<RustCrateNamingCaches>,
     pub(crate) lexical: Arc<RustLexicalCaches>,
 }
@@ -47,9 +48,59 @@ impl std::fmt::Debug for RustAdapter {
     }
 }
 
+use brokk_bifrost_analysis::analyzer::store::{StoreError, WithheldDeclarationIdentity};
+use brokk_bifrost_core::analyzer::fq_name::FqName;
+use brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads;
+use brokk_bifrost_rust::crate_naming::{
+    RustManifestBlock, rust_manifest_blocker_with, rust_package_using,
+};
+
+fn blocked_manifest(path: std::path::PathBuf) -> WithheldDeclarationIdentity {
+    WithheldDeclarationIdentity {
+        input_path: Some(brokk_bifrost_core::path_utils::workspace_relative_slash_path(&path)),
+        detail: None,
+    }
+}
+
+fn unresolved_manifest(path: std::path::PathBuf) -> StoreError {
+    StoreError::unresolved_anchor(format!("Rust manifest unavailable: {}", path.display()))
+}
+
+fn manifest_block_error(block: RustManifestBlock) -> StoreError {
+    match block {
+        RustManifestBlock::Unavailable(path) => unresolved_manifest(path),
+        RustManifestBlock::Failed(error) => error,
+    }
+}
+
 impl RustAdapter {
+    fn held_package(
+        &self,
+        conn: &dyn PinnedSelectionReads,
+        anchor: PackageAnchor,
+        file: &ProjectFile,
+    ) -> Result<FqName, StoreError> {
+        let Some(project) = &self.project else {
+            if let Some(block) = rust_manifest_blocker_with(&self.naming, file) {
+                return Err(manifest_block_error(block));
+            }
+            use brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter;
+            return Ok(self
+                .resolve_package_anchor(anchor, "", file)
+                .expect("Rust anchor"));
+        };
+        rust_package_using(&self.naming, file, anchor, &|path| {
+            project.selected_configuration_bytes_with_conn(conn, path.rel_path())
+        })
+        .map_err(manifest_block_error)
+    }
+
     pub fn new(naming: Arc<RustCrateNamingCaches>, lexical: Arc<RustLexicalCaches>) -> Self {
-        Self { naming, lexical }
+        Self {
+            naming,
+            lexical,
+            project: None,
+        }
     }
 
     /// An adapter with no owner to charge, for parsing outside any analyzer.
@@ -190,11 +241,12 @@ impl LanguageAdapter for RustAdapter {
         &self,
         project: Arc<dyn brokk_bifrost_core::analyzer::project::Project>,
     ) -> Option<Self> {
-        let source = Arc::new(SelectedManifestSource(project));
-        Some(Self::new(
-            Arc::new(self.naming.for_source(source)),
-            Arc::clone(&self.lexical),
-        ))
+        let source = Arc::new(SelectedManifestSource(Arc::clone(&project)));
+        Some(Self {
+            naming: Arc::new(self.naming.for_source(source)),
+            lexical: Arc::clone(&self.lexical),
+            project: Some(project),
+        })
     }
 
     fn record_file_identity_inputs(
@@ -516,11 +568,65 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageAdapter for RustAdapt
         content_qualifier: &str,
         file: &ProjectFile,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<String> {
+        if let Some(block) = rust_manifest_blocker_with(&self.naming, file) {
+            return Err(manifest_block_error(block));
+        }
         Ok(if content_qualifier.is_empty() {
             rust_package_name_with(&self.naming, file)
         } else {
             content_qualifier.to_string()
         })
+    }
+
+    fn tracks_unresolved_anchor_inventory(&self) -> bool {
+        true
+    }
+
+    fn withheld_declaration_identity(
+        &self,
+        file: &ProjectFile,
+    ) -> Result<Option<WithheldDeclarationIdentity>, StoreError> {
+        match rust_manifest_blocker_with(&self.naming, file) {
+            Some(RustManifestBlock::Unavailable(path)) => Ok(Some(blocked_manifest(path))),
+            Some(RustManifestBlock::Failed(error)) => Err(error),
+            None => Ok(None),
+        }
+    }
+
+    fn hydrate_content_qualifier_with_conn(
+        &self,
+        conn: &dyn PinnedSelectionReads,
+        qualifier: &str,
+        file: &ProjectFile,
+    ) -> Result<String, StoreError> {
+        let package = self.held_package(conn, PackageAnchor::OwnModule { pop: 0 }, file)?;
+        Ok(if qualifier.is_empty() {
+            package.display(brokk_bifrost_core::analyzer::fq_name::segment_interner())
+        } else {
+            qualifier.to_owned()
+        })
+    }
+
+    fn hydrate_package_anchor(
+        &self,
+        anchor: PackageAnchor,
+        qualifier: &str,
+        file: &ProjectFile,
+    ) -> Result<Option<FqName>, StoreError> {
+        if let Some(block) = rust_manifest_blocker_with(&self.naming, file) {
+            return Err(manifest_block_error(block));
+        }
+        Ok(self.resolve_package_anchor(anchor, qualifier, file))
+    }
+
+    fn hydrate_package_anchor_with_conn(
+        &self,
+        conn: &dyn PinnedSelectionReads,
+        anchor: PackageAnchor,
+        _qualifier: &str,
+        file: &ProjectFile,
+    ) -> Result<Option<FqName>, StoreError> {
+        self.held_package(conn, anchor, file).map(Some)
     }
 
     fn default_package_anchor(&self) -> Option<PackageAnchor> {

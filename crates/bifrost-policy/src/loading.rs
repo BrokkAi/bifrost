@@ -30,7 +30,9 @@ pub(crate) use directory::{
     EndpointDirectoryError, MatchDirectoryLimitError, MatchDirectoryLimits,
     enumerate_endpoint_directory,
 };
-pub(crate) use selector::{ResolvedReferencedRql, SelectorLoadError, resolve_parsed_selector};
+pub(crate) use selector::{
+    ResolvedReferencedRql, SelectorLoadError, inline_selector_query, resolve_parsed_selector,
+};
 
 pub(crate) const MAX_POLICY_DOCUMENT_BYTES: u64 = MAX_RQLP_SOURCE_BYTES as u64;
 
@@ -124,10 +126,17 @@ pub(crate) fn load_endpoint_closure(
         }
     };
     let locators = locators.endpoints();
+    let pre_binding = inline_selector_query(&definition.selector).cloned();
     resolve_selector_locators(&mut definition.selector, locators)?;
     let selector_path = PolicySelectorPath::new("/endpoint/selector")?;
-    let resolved =
-        resolve_parsed_selector(root, &parsed, selector_path, &definition.selector, locators)?;
+    let resolved = resolve_parsed_selector(
+        root,
+        &parsed,
+        selector_path,
+        &definition.selector,
+        pre_binding,
+        locators,
+    )?;
     let referenced_bytes = resolved
         .referenced
         .as_ref()

@@ -99,7 +99,7 @@ SELECT EXISTS(SELECT 1 FROM main.go_package_files source
  WHERE source.rel_path=?1 AND package.context_id=?2)
 ";
 
-const TRANSIENT_PLACEMENT: &str =
+pub(in crate::analyzer::store) const TRANSIENT_PLACEMENT: &str =
     "SELECT file_version_id FROM temp.selected_go_transient_placements WHERE mount_ordinal = ?1";
 
 // A transient Go source without a proven placement leaves only its containing
@@ -184,55 +184,34 @@ WHERE c.context_id = ?1 AND s.derivation_identity = ?2
 // admitted Go files. No package-name or path-suffix lookup is authority here.
 pub(crate) static DOT_IMPORT_TARGET_MOUNTS: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
-        format!(
-            r#"
+        r#"
 SELECT mounted.mount_ordinal
-FROM ({}) AS caller
-JOIN main.go_package_instances AS package
-  ON package.context_id=caller.context_id AND package.package_id=caller.package_id
- AND ((?3='go' AND package.for_test='')
-   OR (?3 IN ('test','xtest') AND package.for_test<>'')
-   OR (?3 IN ('test','xtest') AND package.provider_provenance='source_inventory'))
-JOIN main.go_package_imports AS imports
-  ON imports.context_id = caller.context_id
- AND imports.importer_package_id = caller.package_id
- AND imports.import_role = ?3 AND imports.source_spelling = ?4
+FROM main.go_package_imports AS imports
 JOIN temp.selected_go_context_source_files AS provider
-  ON provider.context_id = caller.context_id
+  ON provider.context_id = imports.context_id
  AND provider.package_id = imports.target_package_id
 JOIN main.go_package_instances AS target_package
   ON target_package.context_id=provider.context_id AND target_package.package_id=provider.package_id
  AND (provider.source_role='go' OR (provider.source_role='test' AND target_package.for_test<>''))
 JOIN temp.selected_resolution_mounts AS mounted
   ON mounted.file_version_id = provider.file_version_id
-WHERE caller.context_id = ?1 AND caller.file_version_id = ?2
-  AND caller.source_role = ?3
+WHERE imports.context_id = ?1 AND imports.importer_package_id = ?2
+  AND imports.import_role = ?3 AND imports.source_spelling = ?4
 UNION ALL
 SELECT placed.mount_ordinal
-FROM ({}) AS caller
-JOIN main.go_package_instances AS package
-  ON package.context_id=caller.context_id AND package.package_id=caller.package_id
- AND ((?3='go' AND package.for_test='')
-   OR (?3 IN ('test','xtest') AND package.for_test<>'')
-   OR (?3 IN ('test','xtest') AND package.provider_provenance='source_inventory'))
-JOIN main.go_package_imports AS imports
-  ON imports.context_id = caller.context_id
- AND imports.importer_package_id = caller.package_id
- AND imports.import_role = ?3 AND imports.source_spelling = ?4
+FROM main.go_package_imports AS imports
 JOIN temp.selected_go_context_source_files AS provider
-  ON provider.context_id = caller.context_id
+  ON provider.context_id = imports.context_id
  AND provider.package_id = imports.target_package_id
 JOIN main.go_package_instances AS target_package
   ON target_package.context_id=provider.context_id AND target_package.package_id=provider.package_id
  AND (provider.source_role='go' OR (provider.source_role='test' AND target_package.for_test<>''))
 JOIN temp.selected_go_transient_placements AS placed
   ON placed.file_version_id = provider.file_version_id
-WHERE caller.context_id = ?1 AND caller.file_version_id = ?2
-  AND caller.source_role = ?3
-"#,
-            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str(),
-            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
-        )
+WHERE imports.context_id = ?1 AND imports.importer_package_id = ?2
+  AND imports.import_role = ?3 AND imports.source_spelling = ?4
+"#
+        .to_owned()
     });
 
 pub use brokk_bifrost_resolution::operation::go::GoPackageInventoryState;
@@ -303,6 +282,31 @@ pub enum GoDotImportContext {
 }
 
 impl SelectedResolutionOperation<'_, '_> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_resolve_reference_in_world_for_test(
+        &self,
+        context_id: i64,
+        world: crate::analyzer::resolution::go_external_authority::GoBuildWorld,
+        caller_path: &str,
+        span: std::ops::Range<usize>,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Vec<SemanticId>>> {
+        let Some(selection) =
+            go_read_or!(self.select_go_world(context_id, world, cancellation), None)
+        else {
+            return Ok(None);
+        };
+        let _guard = self.enter_go_world(selection);
+        self.go_resolve_reference_in_caller_for_test(
+            context_id,
+            caller_path,
+            span.start,
+            span.end,
+            cancellation,
+        )
+    }
+
     /// Failure metadata is independent of whether package membership admits a file.
     #[doc(hidden)]
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -581,14 +585,10 @@ impl SelectedResolutionOperation<'_, '_> {
         let Some(file_version) = go_placement_file_version(connection, &source_record)? else {
             return Ok(GoDotImportContext::Unavailable);
         };
-        let package_id: Option<i64> = connection
-            .prepare_cached(&super::go_same_package::CALLER_PACKAGE)?
-            .query_row(
-                rusqlite::params![context_id, file_version, source_role],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(package_id) = package_id else {
+        let Some(package_id) = go_read_or!(
+            self.go_selected_package_id(context_id, file_version, source_role, cancellation),
+            GoDotImportContext::Cancelled
+        ) else {
             return Ok(GoDotImportContext::Unavailable);
         };
         let Some(GoSelectedPackageInventory {
@@ -682,16 +682,26 @@ impl SelectedResolutionOperation<'_, '_> {
             )
         };
         let lexical = self.ready.lexical_source();
+        let witness = go_read_or!(
+            self.go_world_witness(context_id, source.ordinal(), cancellation),
+            GoDotImportContext::Cancelled
+        );
         let authority = super::go_named::GoImportAuthority::new(
             source.ordinal(),
             context_id,
             file_version,
             source_role,
+            witness,
         );
         if !self.go_import_inputs_loaded(&authority)
             && !self.load_go_import_inputs(
                 context_id,
-                &[(source.ordinal(), file_version, source_role)],
+                &[(
+                    source.ordinal(),
+                    file_version,
+                    source_role,
+                    authority.clone(),
+                )],
                 cancellation,
             )?
         {
@@ -704,6 +714,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 source: &source,
                 lexical: &lexical,
                 context_id,
+                package_id,
                 file_version,
                 source_role,
                 completion: &completion,
@@ -859,7 +870,14 @@ impl SelectedResolutionOperation<'_, '_> {
             }
         }
         drop(fragments);
-        if changed {
+        if changed
+            && self
+                .ready
+                .go_definition_contexts
+                .borrow()
+                .partial_inventory_depth
+                == 0
+        {
             self.go_prepared_contexts.invalidate_blueprint_witnesses();
         }
     }
@@ -881,12 +899,18 @@ impl SelectedResolutionOperation<'_, '_> {
         if cancellation.is_cancelled() {
             return Ok(None);
         }
-        let authority =
-            super::go_named::GoImportAuthority::new(mount, context_id, file_version, source_role);
+        let witness = go_read_or!(self.go_world_witness(context_id, mount, cancellation), None);
+        let authority = super::go_named::GoImportAuthority::new(
+            mount,
+            context_id,
+            file_version,
+            source_role,
+            witness,
+        );
         if !self.go_import_inputs_loaded(&authority)
             && !self.load_go_import_inputs(
                 context_id,
-                &[(mount, file_version, source_role)],
+                &[(mount, file_version, source_role, authority.clone())],
                 cancellation,
             )?
         {
@@ -1007,10 +1031,44 @@ struct GoDefinitionContextAuthority {
     scope: [u8; 32],
     stage: (u64, u64),
     base_profile: [u8; 32],
+    world: Option<crate::analyzer::resolution::go_external_authority::GoBuildWorld>,
 }
+
+type GoTopLevelWorldKey = (i64, u32, String, [u8; 32], (u64, u64));
+type GoTopLevelWorldValue = (
+    crate::analyzer::resolution::go_external_authority::GoBuildWorld,
+    i64,
+);
+type GoWorldInventory = (Option<bool>, HashMap<BindingFragmentId, bool>);
 
 #[derive(Default)]
 pub(super) struct GoDefinitionContextMemo {
+    pub(super) active_world: Option<std::sync::Arc<super::go_world::GoBuildWorldSelection>>,
+    pub(super) default_world_key: Option<super::go_world::GoWorldMemoKey>,
+    pub(super) active_world_keys: Vec<super::go_world::GoWorldMemoKey>,
+    pub(super) partial_inventory_depth: usize,
+    pub(super) partial_inventory: HashMap<super::go_world::GoPartialInventoryKey, GoWorldInventory>,
+    pub(super) partial_inventory_order:
+        std::collections::VecDeque<super::go_world::GoPartialInventoryKey>,
+    pub(super) active_partial_keys: Vec<super::go_world::GoPartialInventoryKey>,
+    pub(super) top_level_worlds: HashMap<GoTopLevelWorldKey, GoTopLevelWorldValue>,
+    pub(super) production_versions: HashMap<
+        (super::go_world::GoWorldMemoKey, i64),
+        Option<crate::analyzer::resolution::go_external_authority::GoWorldPlacement>,
+    >,
+    pub(super) production_placements: HashMap<
+        (super::go_world::GoWorldMemoKey, u32),
+        (
+            crate::analyzer::resolution::go_external_authority::GoDeclaringPackage,
+            Option<crate::analyzer::resolution::go_external_authority::GoWorldPlacement>,
+        ),
+    >,
+    pub(super) worlds: std::collections::VecDeque<(
+        super::go_world::GoWorldMemoKey,
+        std::sync::Arc<super::go_world::GoBuildWorldSelection>,
+    )>,
+    pub(super) world_inventory: HashMap<super::go_world::GoWorldMemoKey, GoWorldInventory>,
+    pub(super) world_inventory_order: std::collections::VecDeque<super::go_world::GoWorldMemoKey>,
     authority: Option<GoDefinitionContextAuthority>,
     contexts: Vec<Option<Option<super::super::GoContextIdentity>>>,
     // Whether a caller context publishes a file. A context's package files are
@@ -1022,7 +1080,21 @@ pub(super) struct GoDefinitionContextMemo {
 #[cfg(any(test, feature = "test-support"))]
 impl GoDefinitionContextMemo {
     pub(super) fn is_empty(&self) -> bool {
-        self.authority.is_none() && self.contexts.is_empty() && self.caller_context_files.is_empty()
+        self.active_world.is_none()
+            && self.default_world_key.is_none()
+            && self.active_world_keys.is_empty()
+            && self.partial_inventory_depth == 0
+            && self.partial_inventory.is_empty()
+            && self.partial_inventory_order.is_empty()
+            && self.active_partial_keys.is_empty()
+            && self.top_level_worlds.is_empty()
+            && self.production_placements.is_empty()
+            && self.production_versions.is_empty()
+            && self.worlds.is_empty()
+            && self.world_inventory.is_empty()
+            && self.authority.is_none()
+            && self.contexts.is_empty()
+            && self.caller_context_files.is_empty()
     }
 }
 
@@ -1033,6 +1105,99 @@ impl super::super::resolution_typed::GoDefinitionContextBinder
         self.go_active_package
             .get()
             .map(|(_, package, role)| (package, role))
+    }
+
+    fn active_world(
+        &self,
+    ) -> Option<(
+        i64,
+        crate::analyzer::resolution::go_external_authority::GoBuildWorld,
+    )> {
+        self.go_definition_contexts
+            .borrow()
+            .active_world
+            .as_ref()
+            .map(|world| (world.context_id, world.world))
+    }
+
+    fn world_package_members(
+        &self,
+        package_id: i64,
+        cancellation: &CancellationToken,
+    ) -> Option<Vec<SemanticId>> {
+        self.record_go_world_scope();
+        let memo = self.go_definition_contexts.borrow();
+        let world = memo.active_world.as_ref()?;
+        let members = world.complete_package_members(package_id)?;
+        let mut result = Vec::with_capacity(members.len());
+        for mount in members {
+            if cancellation.is_cancelled() {
+                return None;
+            }
+            result.push(SemanticId::local(*mount, 0));
+        }
+        Some(result)
+    }
+
+    fn selected_placement(
+        &self,
+        ordinal: SelectedResolutionMountOrdinal,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        Option<crate::analyzer::resolution::go_external_authority::GoWorldPlacement>,
+        super::go_world::GoReadError,
+    > {
+        if cancellation.is_cancelled() || self.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
+        let world = self.go_definition_contexts.borrow().active_world.clone();
+        let Some(world) = world else {
+            return Ok(None);
+        };
+        let (declaring, placement) = self.go_world_mount(&world, ordinal.get(), cancellation)?;
+        Ok(
+            if matches!(
+                declaring,
+                crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Selected(_)
+            ) {
+                placement
+            } else {
+                None
+            },
+        )
+    }
+
+    fn declaring_package(
+        &self,
+        ordinal: SelectedResolutionMountOrdinal,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        crate::analyzer::resolution::go_external_authority::GoDeclaringPackage,
+        super::go_world::GoReadError,
+    > {
+        if cancellation.is_cancelled() || self.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
+        let world = self.go_definition_contexts.borrow().active_world.clone();
+        let Some(world) = world else {
+            return Ok(crate::analyzer::resolution::go_external_authority::GoDeclaringPackage::Indeterminate);
+        };
+        Ok(self.go_world_mount(&world, ordinal.get(), cancellation)?.0)
+    }
+
+    fn production_placement(
+        &self,
+        context_id: i64,
+        ordinal: SelectedResolutionMountOrdinal,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        (
+            crate::analyzer::resolution::go_external_authority::GoDeclaringPackage,
+            Option<crate::analyzer::resolution::go_external_authority::GoWorldPlacement>,
+        ),
+        super::go_world::GoReadError,
+    > {
+        self.go_production_mount(context_id, ordinal.get(), cancellation)
     }
 
     // The caller has already selected this request's base profile. Candidate
@@ -1095,6 +1260,12 @@ impl super::super::resolution_typed::GoDefinitionContextBinder
             scope: self.inventory.scope_identity(),
             stage: self.inventory.staged_read_epoch(),
             base_profile: base,
+            world: self
+                .go_definition_contexts
+                .borrow()
+                .active_world
+                .as_ref()
+                .map(|world| world.world),
         };
         {
             let mut memo = self.go_definition_contexts.borrow_mut();
@@ -1133,6 +1304,7 @@ struct GoDotImportRules<'a, 'store, 'input> {
     source: &'a SelectedResolutionOperationMount,
     lexical: &'a SelectedResolutionLexicalSource<'a, 'store>,
     context_id: i64,
+    package_id: i64,
     file_version: i64,
     source_role: &'a str,
     completion: &'a ResolutionCompletion,
@@ -1239,7 +1411,7 @@ impl<'store, 'input> RootImportRules for GoDotImportRules<'_, 'store, 'input> {
         let rows = statement.query_map(
             rusqlite::params![
                 self.context_id,
-                self.file_version,
+                self.package_id,
                 self.source_role,
                 prepared.spelling
             ],

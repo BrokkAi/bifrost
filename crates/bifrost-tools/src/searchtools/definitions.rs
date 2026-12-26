@@ -79,6 +79,26 @@ fn definition_status_incomplete_reason(status: &str) -> Option<DefinitionLookupI
     }
 }
 
+/// Whether a complete lookup status establishes all targets or their absence.
+pub(crate) fn definition_status_proves_targets(status: &str) -> bool {
+    match status {
+        "resolved" | "no_definition" | "no_declaration" | "not_a_reference" => true,
+        "unresolvable_import_boundary"
+        | "ambiguous"
+        | "incomplete"
+        | "unavailable"
+        | "cancelled"
+        | "exceeded_budget"
+        | "unsupported_language"
+        | "invalid_location"
+        | "not_found" => false,
+        unknown => {
+            debug_assert!(false, "unclassified definition lookup status: {unknown}");
+            false
+        }
+    }
+}
+
 fn definition_lookup_diagnostics_incomplete_reason(
     diagnostics: &[brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupDiagnostic],
 ) -> Option<DefinitionLookupIncompleteReason> {
@@ -160,18 +180,24 @@ pub fn get_definitions_by_reference_with_cancellation(
                 .collect(),
         };
     }
-    let scope = cancellation.map_or_else(
+    let _batch_scope = cancellation.map_or_else(
         || AnalyzerQueryScope::new(analyzer),
         |cancellation| AnalyzerQueryScope::with_cancellation(analyzer, cancellation),
     );
-    let token = scope.token();
     let _scope = profiling::scope("searchtools::get_definitions_by_reference");
 
     let mut results = Vec::with_capacity(params.references.len());
 
     for query in params.references {
-        let mut result = resolve_definition_context_query(analyzer, token, query, cancellation);
-        if let Err(reason) = scope.read_completion() {
+        // A read gap belongs to the reference that hit it. The batch scope
+        // still collects every reason; each item reads its own.
+        let item_scope = cancellation.map_or_else(
+            || AnalyzerQueryScope::new(analyzer),
+            |cancellation| AnalyzerQueryScope::with_cancellation(analyzer, cancellation),
+        );
+        let mut result =
+            resolve_definition_context_query(analyzer, item_scope.token(), query, cancellation);
+        if let Err(reason) = item_scope.read_completion() {
             record_query_read_incomplete(
                 &mut result.completion,
                 &mut result.diagnostics,
@@ -467,9 +493,17 @@ pub(crate) fn resolve_definition_context_symbol(
     // path, so a top-level namesake can no longer silently win over a same-named
     // member (#1057), mirroring `exact_codeunit_resolution`.
     if !is_bare_symbol_query(analyzer, symbol) {
+        // A miss here is no answer: a file-anchored reference below answers
+        // from its anchor file, and only the lookup whose answer is returned
+        // records coverage (#21856).
         let exact = resolve_codeunit_exact(analyzer, symbol);
-        if !exact.is_empty() {
-            return group_definition_context_symbols(analyzer, token, symbol, exact);
+        if !exact.is(Vec::is_empty) {
+            return group_definition_context_symbols(
+                analyzer,
+                token,
+                symbol,
+                exact.answer(analyzer),
+            );
         }
     }
 
@@ -511,7 +545,21 @@ pub(crate) fn resolve_definition_context_symbol(
         }
     };
     if let Some((anchor, lookup)) = anchored {
-        let candidates = match anchor_scoped_codeunit_resolution(analyzer, &anchor, lookup) {
+        let scoped = anchor_scoped_codeunit_resolution(analyzer, &anchor, lookup);
+        let in_anchor = |resolution: &CodeUnitResolution| match resolution {
+            CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units
+                .iter()
+                .any(|unit| rel_path_string(unit.source()) == anchor),
+            CodeUnitResolution::NotFound => false,
+        };
+        // A guess counts only on a usable hit; deciding on the probe keeps a
+        // discarded guess from recording coverage (#21856).
+        let resolution = if anchored_is_dotted_guess {
+            scoped.answer_if(analyzer, in_anchor)
+        } else {
+            scoped.answer(analyzer)
+        };
+        let candidates = match resolution {
             CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units,
             CodeUnitResolution::NotFound => Vec::new(),
         };
@@ -524,7 +572,7 @@ pub(crate) fn resolve_definition_context_symbol(
         }
     }
 
-    match resolve_codeunit_fuzzy(analyzer, symbol) {
+    match resolve_codeunit_fuzzy(analyzer, symbol).answer(analyzer) {
         CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => {
             group_definition_context_symbols(analyzer, token, symbol, units)
         }

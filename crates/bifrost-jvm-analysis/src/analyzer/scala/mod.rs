@@ -408,6 +408,10 @@ impl ScalaRelationalDefinitionIndex {
     }
 
     fn identifier_query(&self, identifier: &str, file: Option<ProjectFile>) -> Vec<CodeUnit> {
+        // Recovery can leave a selected member without a name, which names nothing.
+        if identifier.is_empty() {
+            return Vec::new();
+        }
         let mut name = brokk_bifrost_core::analyzer::fq_name::FqName::new();
         name.push(
             brokk_bifrost_core::analyzer::fq_name::segment_interner().intern(
@@ -1532,99 +1536,6 @@ impl ScalaAnalyzer {
             signatures: state.signatures.get(code_unit).cloned().unwrap_or_default(),
             is_trait: state.scala_traits.contains(code_unit),
         })
-    }
-
-    pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        clone.selection_authority =
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
-                clone.java_config.clone(),
-                clone.inner.shared_project(),
-                clone.inner.analyzer_store(),
-            );
-        let budget = clone.inner.analyzer_store().retention_budget();
-        clone.imported_code_units = crate::analyzer::jvm::hierarchy::derived_memo(
-            budget,
-            "scala-imports",
-            self.memo_budget / 4,
-        );
-        clone.direct_ancestors = crate::analyzer::jvm::hierarchy::ancestor_memo(
-            budget,
-            "scala-ancestors",
-            self.memo_budget / 8,
-        );
-        clone.supertype_landings = crate::analyzer::jvm::hierarchy::derived_memo(
-            budget,
-            "scala-landings",
-            self.memo_budget / 16,
-        );
-        clone.external_index = crate::analyzer::jvm::authority::JvmExternalIndexSlot::new(
-            self.inner.analyzer_store().retention_budget(),
-            self.memo_budget,
-        );
-        clone.importable_declarations_by_package = new_scala_importable_declarations_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 16,
-        );
-        clone.package_namespaces = new_scala_package_namespaces_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 16,
-        );
-        clone.lazy_hierarchy_index = new_scala_lazy_hierarchy_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 16,
-        );
-        clone.file_dependency_index = new_scala_file_dependency_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 16,
-        );
-        clone.project_types =
-            new_scala_project_types_authority(clone.inner.analyzer_store().retention_budget());
-        clone.resolved_query_seed = new_scala_resolved_seed_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 16,
-        );
-        clone.referencing_files = new_scala_referencing_files_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 8,
-        );
-        clone.reverse_import_index = new_scala_reverse_import_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 16,
-        );
-        clone.same_package_reference_index = new_scala_same_package_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 16,
-        );
-        clone.dead_code_usage_edges = new_scala_dead_code_authority(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget,
-        );
-        clone.project_types_build_count = Arc::new(AtomicUsize::new(0));
-        clone.scala_query_file_facts_touched = Arc::new(AtomicUsize::new(0));
-        clone.scala_source_facts_by_file = new_scala_source_facts_cache_budgeted(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget / 8,
-        );
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            clone.scala_query_parse_count = Arc::new(AtomicUsize::new(0));
-            clone.scala_query_walk_count = Arc::new(AtomicUsize::new(0));
-        }
-        clone
-    }
-
-    pub(crate) fn clone_for_index_warm(&self, project: Arc<dyn Project>) -> Self {
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        clone.selection_authority =
-            crate::analyzer::jvm::catalog_reader::JvmSelectionAuthority::new(
-                clone.java_config.clone(),
-                clone.inner.shared_project(),
-                clone.inner.analyzer_store(),
-            );
-        clone
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2903,6 +2814,12 @@ impl CodeUnitIndex for ScalaAnalyzer {
 }
 
 impl IAnalyzer for ScalaAnalyzer {
+    delegate_inner_methods! {
+        fn indexed_source_files_of(&self, language: Language) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn selected_generation_ignore_rules(&self, language: Language) -> Option<[u8; 32]>;
+        fn selected_generation_source(&self, file: &ProjectFile, max_source_bytes: Option<usize>) -> Result<Option<(git2::Oid, brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot)>, brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSourceFailure>;
+    }
+
     fn ensure_resolution_for_tool(
         &self,
         build: &brokk_bifrost_analysis::CancellationToken,
@@ -3275,6 +3192,10 @@ impl brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerTestHooks for ScalaAn
     }
 
     delegate_inner_test_hook_methods! {
+        fn mark_workspace_inventory_unaccounted_for_test(&self);
+    }
+
+    delegate_inner_test_hook_methods! {
         fn relational_definition_batch_call_count_for_test(&self) -> usize;
     }
 
@@ -3383,20 +3304,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for Scal
         &self,
     ) -> &dyn brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider {
         self
-    }
-
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(ScalaAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(ScalaAnalyzer::clone_for_index_warm(self, project))
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
@@ -4008,6 +3915,7 @@ impl LanguageSupport for ScalaSupport {
         &self,
         analyzer: &dyn IAnalyzer,
         candidates: &[CodeUnit],
+        file_cap: usize,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage,
     > {
@@ -4018,7 +3926,7 @@ impl LanguageSupport for ScalaSupport {
                 "resolved Scala analyzer unavailable for dead-code vetoes",
             )
         })?;
-        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates)
+        crate::analyzer::jvm::dead_code_vetoes::coverage(analyzer, candidates, file_cap)
     }
 
     fn structural_receiver(&self) -> Option<&'static dyn StructuralReceiverResolver> {
@@ -4056,6 +3964,36 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for ScalaSupp
         Ok(())
     }
 
+    fn captures_unavailable_configuration_inputs(&self) -> bool {
+        true
+    }
+
+    fn configuration_input_max_bytes(&self, rel_path: &std::path::Path) -> Option<usize> {
+        crate::analyzer::jvm::jvm_configuration_input_max_bytes(rel_path)
+    }
+
+    fn include_native_metadata_paths_capturing_unavailable(
+        &self,
+        project: &dyn brokk_bifrost_analysis::analyzer::Project,
+        _files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+        unavailable: &mut std::collections::BTreeMap<
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+        >,
+    ) -> std::io::Result<()> {
+        crate::analyzer::jvm::dependency_evidence::include_runtime_pins_capturing_unavailable(
+            project,
+            inputs,
+            unavailable,
+        );
+        Ok(())
+    }
+
+    fn tracks_dependency_evidence_unavailable_path(&self, path: &std::path::Path) -> bool {
+        crate::analyzer::jvm::dependency_evidence::is_dependency_evidence_input(path)
+    }
+
     fn selected_dependency_file_evidence(
         &self,
         _root: &std::path::Path,
@@ -4070,8 +4008,34 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for ScalaSupp
             .iter()
             .map(|(file, source, _)| (file.clone(), source.clone()))
             .collect::<Vec<_>>();
-        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence(
-            &selected, limits,
+        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence_with_unavailable(
+            &selected,
+            Default::default(),
+            limits,
+        )
+    }
+
+    fn selected_dependency_file_evidence_with_unavailable(
+        &self,
+        _root: &std::path::Path,
+        selected: &[(
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::ProjectSourceSnapshot,
+            Option<bool>,
+        )],
+        unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<
+            '_,
+        >,
+        limits: &brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidenceLimits,
+    ) -> brokk_bifrost_analysis::analyzer::semantic_model::DependencyFileEvidence {
+        let selected = selected
+            .iter()
+            .map(|(file, source, _)| (file.clone(), source.clone()))
+            .collect::<Vec<_>>();
+        crate::analyzer::jvm::dependency_evidence::collect_jvm_dependency_evidence_with_unavailable(
+            &selected,
+            unavailable,
+            limits,
         )
     }
     fn no_applicable_call_diagnostic(&self) -> Option<&'static str> {
@@ -4189,46 +4153,6 @@ mod changed_content_usage_tests {
 
     use brokk_bifrost_core::analyzer::project::TestProject;
 
-    /// An immutable revision view over `root` with exactly `files` visible.
-    /// The view answers from its own tree, so the disk bytes under `root`
-    /// stay unchanged while an analyzer reads the selected content.
-    fn revision_project(root: &std::path::Path, files: &[(&str, &str)]) -> Arc<dyn Project> {
-        use brokk_bifrost_analysis::revision_input::image::{
-            RevisionImageProject, RevisionObjectDatabase,
-        };
-        use brokk_bifrost_analysis::revision_input::tree_builder::{
-            SyntheticTreeBuilder, TreeChange,
-        };
-        use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
-        let objects =
-            Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).expect("revision object database"));
-        let changes = files
-            .iter()
-            .map(|(rel_path, source)| TreeChange::UpsertBytes {
-                rel_path: std::path::PathBuf::from(rel_path),
-                bytes: source.as_bytes().to_vec(),
-                mode: 0o100644,
-            })
-            .collect::<Vec<_>>();
-        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).expect("revision tree");
-        Arc::new(
-            RevisionImageProject::from_tree(
-                objects,
-                tree,
-                root.to_path_buf(),
-                TreeScope::Whole,
-                HostExternalContext {
-                    host_root: Some(root.to_path_buf()),
-                    host_config_dir: None,
-                    ..Default::default()
-                },
-                Vec::new(),
-                None,
-            )
-            .expect("revision project"),
-        )
-    }
-
     /// The producer/SQLite boundary preserves written parent order, including
     /// swapped mixins. Read SQL ordinals as well as rehydrated source facts.
     #[test]
@@ -4325,18 +4249,8 @@ mod changed_content_usage_tests {
                 .canonical_source_facts(&file)
                 .expect("memoized disk publication")
         ));
-        let selected = revision_project(
-            fixture.root(),
-            &[(
-                "Types.scala",
-                "package app\nclass Shape(value: Int)\nobject Api { def build(value: Int)(label: String): Shape = new Shape(value) }\n",
-            )],
-        );
-        // The revision view supplies the bytes; re-deriving the selected file
-        // rebuilds the name index the declaration query reads.
-        let snapshot = disk
-            .clone_with_project(selected)
-            .update(&std::collections::BTreeSet::from([file.clone()]));
+        file.write("package app\nclass Shape(value: Int)\nobject Api { def build(value: Int)(label: String): Shape = new Shape(value) }\n").unwrap();
+        let snapshot = disk.update(&std::collections::BTreeSet::from([file.clone()]));
         let selected_shape = snapshot
             .get_definitions("app.Shape")
             .into_iter()
@@ -4424,23 +4338,22 @@ class Use(api: Api) { def call(): Int = api.choose(1) }
 class Api { def choose(value: Int)(label: String): Int = value }
 class Use(api: Api) { def call(): Int = api.choose(1)("changed") }
 "#;
-        let changed = revision_project(&root, &[("app/Calls.scala", changed_source)]);
-        let snapshot = disk.clone_with_project(changed);
+        file.write(changed_source).unwrap();
+        let snapshot = disk.update(&std::collections::BTreeSet::from([file.clone()]));
         assert!(
             snapshot
                 .project_types
                 .account(|cell| usize::from(cell.get().is_some()))
                 == 0,
-            "a clone over changed content needs an independent source-facts generation"
+            "an update needs an independent source-facts generation"
         );
         assert!(
             snapshot
                 .file_dependency_index
                 .account(|cell| usize::from(cell.get().is_some()))
                 == 0,
-            "a clone over changed content needs an independent file-dependency index"
+            "an update needs an independent file-dependency index"
         );
-        let snapshot = snapshot.update(&std::collections::BTreeSet::from([file.clone()]));
         let changed_target = snapshot
             .get_definitions("app.Api.choose")
             .into_iter()
@@ -4819,7 +4732,6 @@ mod dead_code_cache_tests {
             },
             |analyzer| analyzer.update(&BTreeSet::new()),
             |analyzer| analyzer.update_all(),
-            |analyzer| analyzer.clone_with_project(fixture.project_dyn()),
         );
     }
 }

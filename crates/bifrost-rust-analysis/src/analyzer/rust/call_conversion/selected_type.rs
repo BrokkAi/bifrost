@@ -2,7 +2,7 @@
 //! These nodes retain lexical provenance; canonical identities remain RustConversionType.
 use brokk_bifrost_analysis::analyzer::structural::provider::StructuralSyntaxLimitedOutcome;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::{
-    DefinitionLookupStatus, UnindexedClaimKind,
+    DefinitionLookupOutcome, DefinitionLookupStatus, UnindexedClaimKind,
 };
 use brokk_bifrost_analysis::analyzer::{IAnalyzer, Language, ProjectFile};
 use brokk_bifrost_rust::lexical_scope::RootBindingImport;
@@ -750,24 +750,25 @@ pub(crate) fn selected_external_route(
     use brokk_bifrost_analysis::analyzer::usages::get_definition::{
         DefinitionLookupRequest, resolve_definition_only_batch_with_source_tree,
     };
-    let mut answers = resolve_definition_only_batch_with_source_tree(
-        analyzer,
-        vec![DefinitionLookupRequest {
-            file: file.clone(),
-            line: None,
-            column: None,
-            start_byte: Some(leaf.start_byte()),
-            end_byte: Some(leaf.end_byte()),
-        }],
-        file.clone(),
-        source.clone(),
-        Some(tree.clone()),
-        Some(cancellation),
-    );
-    let answer = answers
+    let resolve = |name: Node<'_>| {
+        resolve_definition_only_batch_with_source_tree(
+            analyzer,
+            vec![DefinitionLookupRequest {
+                file: file.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(name.start_byte()),
+                end_byte: Some(name.end_byte()),
+            }],
+            file.clone(),
+            source.clone(),
+            Some(tree.clone()),
+            Some(cancellation),
+        )
         .pop()
-        .expect("one definition request has one outcome");
-    let answer = &answer;
+        .expect("one definition request has one outcome")
+    };
+    let answer = resolve(leaf);
     if matches!(
         answer.status,
         DefinitionLookupStatus::Cancelled
@@ -784,43 +785,15 @@ pub(crate) fn selected_external_route(
     {
         return ExternalRoute::LocalDefinition(answer.definitions[0].clone());
     }
-    if answer.status != DefinitionLookupStatus::UnresolvableImportBoundary
-        || !answer.definitions.is_empty()
-        || !answer.modeled_definitions.is_empty()
-    {
-        return ExternalRoute::Rejected;
-    }
-    let [diagnostic] = answer.diagnostics.as_slice() else {
-        return ExternalRoute::Rejected;
+    let leaf_claim = match boundary_claim(&answer) {
+        Ok(claim) => claim,
+        Err(route) => return route,
     };
-    if diagnostic.kind != "unindexed_import_boundary" {
-        return ExternalRoute::Rejected;
-    }
-    // A claim names the import the resolver bound the written root to. A member
-    // subject (`cbc.Encryptor` for `use cbc::Encryptor as E;`) is the whole
-    // route. A bare crate name (`use cbc;`, `use cbc as c;`) is only the root,
-    // and the written path supplies the rest.
-    let claim_subject = match diagnostic.claim.as_ref() {
-        None => None,
-        Some(claim) => {
-            // Several subjects mean the root has more than one candidate binding
-            // (for example two same-name imports). That is ambiguous, not a
-            // proven negative.
-            let [subject] = claim.subjects.as_slice() else {
-                return ExternalRoute::Unproven;
-            };
-            if claim.kind != UnindexedClaimKind::ExternalBoundary {
-                return ExternalRoute::Rejected;
-            }
-            Some(subject.as_str())
-        }
-    };
-    let member_claim = claim_subject.is_some_and(|subject| subject.contains('.'));
     // Explicit scoped paths can reach an unindexed declared dependency without
     // an import claim. The resolver still proves that no local or modeled
-    // declaration won. Use only the exact parsed route text. A member claim
-    // names its import, so the written path may be a single segment.
-    if !member_claim
+    // declaration won. Use only the exact parsed route text. A claim names its
+    // import, so the written path may be a single segment.
+    if leaf_claim.is_none()
         && !answer.reference.as_ref().is_some_and(|reference| {
             source.get(node.start_byte()..node.end_byte()) == Some(reference.text.as_str())
                 || reference_selects_owner(node, source, reference)
@@ -831,7 +804,7 @@ pub(crate) fn selected_external_route(
     let Some(parts) = structured_route(node, source) else {
         return ExternalRoute::Rejected;
     };
-    if parts.len() < 2 && !member_claim {
+    if parts.len() < 2 && leaf_claim.is_none() {
         return ExternalRoute::Rejected;
     }
     // An unindexed boundary is not proof that a block-local item or import did
@@ -930,13 +903,46 @@ pub(crate) fn selected_external_route(
         })
         .collect::<Vec<_>>();
     debug_assert_eq!(offset, cfg.activations.len());
-    let claim_route = |subject: &str| {
-        if member_claim {
-            return subject.to_owned();
+    // The import that the resolver stopped at, and the index of the segment it
+    // binds: the written root (`use cbc::sub;` then `sub::Encryptor`), or a
+    // member of a workspace module that re-exports it (`a::sub::Encryptor` with
+    // `pub use cbc::sub;` in `a`). Every segment before it is a workspace
+    // definition, and the route is the import followed by the segments after it.
+    // The leaf's own answer cannot say which segment that is, and it names no
+    // import when the path goes on far enough past it.
+    let claimed_import = || -> Result<Option<(String, usize)>, ExternalRoute> {
+        let segments = brokk_bifrost_rust::graph_support::rust_path_segments(node)
+            .expect("a structured route has path segments");
+        let (_, owners) = segments.split_last().expect("a path has a segment");
+        for (index, owner) in owners.iter().enumerate() {
+            let owner = resolve(*owner);
+            match owner.status {
+                DefinitionLookupStatus::Cancelled
+                | DefinitionLookupStatus::ExceededBudget(_)
+                | DefinitionLookupStatus::Unavailable
+                | DefinitionLookupStatus::Incomplete => return Err(ExternalRoute::Unavailable),
+                DefinitionLookupStatus::Resolved if !owner.definitions.is_empty() => {}
+                DefinitionLookupStatus::UnresolvableImportBoundary => {
+                    let claim = boundary_claim(&owner)?;
+                    // Two answers for one path must name one import.
+                    if leaf_claim.is_some() && claim != leaf_claim {
+                        return Err(ExternalRoute::Unproven);
+                    }
+                    return Ok(claim.map(|subject| (subject, index)));
+                }
+                _ if leaf_claim.is_some() => return Err(ExternalRoute::Unproven),
+                _ => return Ok(None),
+            }
         }
-        let mut route = vec![subject.to_owned()];
-        route.extend_from_slice(&parts[1..]);
-        super::super::crate_identity::RustOverlayCrates::pack_name(&route)
+        Ok(leaf_claim.clone().map(|subject| (subject, owners.len())))
+    };
+    let route_after = |subject: &str, index: usize| {
+        let route =
+            super::super::crate_identity::expand_import_reference(subject, &parts[index + 1..])
+                .expect("a crate name or a checked claim subject is a path");
+        ExternalRoute::Selected(super::super::crate_identity::RustOverlayCrates::pack_name(
+            &route,
+        ))
     };
     for (position, scope_live) in live.iter().enumerate() {
         // The nearest scope with a live binding decides; outer ones are shadowed.
@@ -969,84 +975,91 @@ pub(crate) fn selected_external_route(
         }
         // A named binding shadows a glob in its own scope, and a macro-expanded
         // item beside it is E0428/E0255 in compiling code, so a hazard in this
-        // scope does not block a live binding. A type item of the root is a
-        // local identity, never the external crate.
-        let [(binding, activation)] = scope_live.imports.as_slice() else {
-            return ExternalRoute::Rejected;
-        };
+        // scope does not block a live binding.
+        let import = scope_live.imports.first();
         // An expanding attribute on the declaration itself makes what it binds
         // untrusted too.
-        if binding.rewritten {
+        if import.is_some_and(|(binding, _)| binding.rewritten) {
             return ExternalRoute::Unproven;
         }
-        let extern_crate = binding.import.path.as_ref().is_some_and(|path| {
-            path.kind
-                == Some(brokk_bifrost_core::analyzer::model::StructuredImportPathKind::ExternCrate)
-        });
-        if *activation == RustSelectedActivation::Active {
-            return match (extern_crate, claim_subject) {
-                (true, _) => {
-                    // `extern crate X as R;` binds the dependency X under R.
-                    // `self` is the crate itself, not a dependency.
-                    let [name] = binding
-                        .import
-                        .path
-                        .as_ref()
-                        .expect("an extern crate has a path")
-                        .segments
-                        .as_slice()
-                    else {
-                        return ExternalRoute::Rejected;
-                    };
-                    let name =
-                        brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(
-                            name,
-                        );
-                    // A sysroot crate (`extern crate alloc;`) is in every
-                    // extern prelude without a Cargo dependency, so the
-                    // dependency inventory neither selects nor rejects it.
-                    if brokk_bifrost_rust::owner_proof::rust_sysroot_extern_prelude_name(name) {
-                        return ExternalRoute::Selected(claim_route(name));
-                    }
-                    let Ok(routes) = rust.file_routes(file, Some(&|| !cancellation.is_cancelled()))
-                    else {
-                        return ExternalRoute::Unavailable;
-                    };
-                    // The route inventory is three-valued: a declared dependency
-                    // selects the root, a complete inventory without one proves
-                    // it is not a dependency, and an incomplete inventory proves
-                    // neither. Incompleteness is reported as Unproven, never as
-                    // a definitive negative.
-                    match routes.has_available_declared_dependency(file, name) {
-                        Some(true) => ExternalRoute::Selected(claim_route(name)),
-                        Some(false) => ExternalRoute::Rejected,
-                        None => ExternalRoute::Unproven,
-                    }
-                }
-                // The resolver found no external boundary for a written import
-                // of the root, so it is not the external crate.
-                (false, None) => ExternalRoute::Rejected,
-                // The native claim names the import the resolver followed.
-                (false, Some(subject)) => ExternalRoute::Selected(claim_route(subject)),
+        let conditional =
+            import.is_some_and(|(_, activation)| *activation != RustSelectedActivation::Active);
+        let extern_crate = import
+            .and_then(|(binding, _)| binding.import.path.as_ref())
+            .filter(|path| {
+                path.kind
+                    == Some(
+                        brokk_bifrost_core::analyzer::model::StructuredImportPathKind::ExternCrate,
+                    )
+            });
+        if let Some(path) = extern_crate {
+            // An unknown-cfg extern crate cannot prove the root.
+            if conditional {
+                return ExternalRoute::Unproven;
+            }
+            // `extern crate X as R;` binds the dependency X under R.
+            // `self` is the crate itself, not a dependency.
+            let [name] = path.segments.as_slice() else {
+                return ExternalRoute::Rejected;
+            };
+            let name = brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(name);
+            // A sysroot crate (`extern crate alloc;`) is in every
+            // extern prelude without a Cargo dependency, so the
+            // dependency inventory neither selects nor rejects it.
+            if brokk_bifrost_rust::owner_proof::rust_sysroot_extern_prelude_name(name) {
+                return route_after(name, 0);
+            }
+            let Ok(routes) = rust.file_routes(file, Some(&|| !cancellation.is_cancelled())) else {
+                return ExternalRoute::Unavailable;
+            };
+            // The route inventory is three-valued: a declared dependency
+            // selects the root, a complete inventory without one proves
+            // it is not a dependency, and an incomplete inventory proves
+            // neither. Incompleteness is reported as Unproven, never as
+            // a definitive negative.
+            return match routes.has_available_declared_dependency(file, name) {
+                Some(true) => route_after(name, 0),
+                Some(false) => ExternalRoute::Rejected,
+                None => ExternalRoute::Unproven,
             };
         }
-        // An unknown-cfg extern crate cannot prove the root, and a claimless
-        // conditional import may shadow the extern prelude. Both are unproven:
-        // rejection is a definitive negative reserved for proven bindings.
-        let Some(subject) = claim_subject.filter(|_| !extern_crate) else {
-            return ExternalRoute::Unproven;
+        let claimed = match claimed_import() {
+            Ok(claimed) => claimed,
+            Err(route) => return route,
         };
+        let Some((subject, index)) = claimed else {
+            // The path reaches no external import, so it is not external. A
+            // conditional import may still shadow the extern prelude, so it is
+            // unproven: rejection is a definitive negative.
+            return if conditional {
+                ExternalRoute::Unproven
+            } else {
+                ExternalRoute::Rejected
+            };
+        };
+        // A type item of the root is a local identity. Only a module can lead on
+        // to an import.
+        if index == 0 && import.is_none() {
+            return ExternalRoute::Rejected;
+        }
+        let shadows = live[position + 1..]
+            .iter()
+            .any(|outer| outer.hazard || outer.bindings() > 0);
+        // For a member of a module, the resolver can follow the module that this
+        // binding shadows (`use crate::q as a;` in a block, beside `mod a`).
+        if index > 0 && shadows {
+            return ExternalRoute::Unproven;
+        }
+        if !conditional {
+            return route_after(&subject, index);
+        }
         // If no other binding or hazard exists at or outside this scope, and the
         // extern prelude and language prelude cannot bind the name either, then in
         // every configuration where this path compiles the import must be active,
         // so its claim stands. If it were inactive, any of those could bind the
         // written root instead (`#[cfg(f)] use cbc as ecb;` leaves `ecb` the
         // dependency `ecb`).
-        if scope_live.hazard
-            || live[position + 1..]
-                .iter()
-                .any(|outer| outer.hazard || outer.bindings() > 0)
-        {
+        if scope_live.hazard || shadows {
             return ExternalRoute::Unproven;
         }
         let may_bind = match extern_or_prelude_may_bind(
@@ -1054,7 +1067,7 @@ pub(crate) fn selected_external_route(
             file,
             cancellation,
             &parts[0],
-            (!member_claim).then_some(subject),
+            (index == 0).then_some(subject.as_str()),
             cfg.extern_prelude_open,
         ) {
             Ok(may_bind) => may_bind,
@@ -1063,10 +1076,10 @@ pub(crate) fn selected_external_route(
         return if may_bind {
             ExternalRoute::Unproven
         } else {
-            ExternalRoute::Selected(claim_route(subject))
+            route_after(&subject, index)
         };
     }
-    match claim_subject {
+    match leaf_claim {
         // No binding of the root in any scope: the extern prelude supplies it,
         // and the walk above found no glob, macro or expanding attribute that
         // could shadow it (derive and attribute proc macros are tracked in #15577).
@@ -1074,9 +1087,43 @@ pub(crate) fn selected_external_route(
             super::super::crate_identity::RustOverlayCrates::pack_name(&parts),
         ),
         // A claim without a visible import of the root is not one this code can
-        // place.
-        Some(_) => ExternalRoute::Rejected,
+        // place, such as an import in another workspace crate (`inner::Enc`).
+        Some(_) => ExternalRoute::Unproven,
     }
+}
+
+/// The import that an answer stopped at, when it stopped at an unindexed import
+/// boundary. `None` is a boundary that names no import: an explicit scoped path
+/// into a dependency. `Err` is the route of any other answer.
+fn boundary_claim(answer: &DefinitionLookupOutcome) -> Result<Option<String>, ExternalRoute> {
+    if answer.status != DefinitionLookupStatus::UnresolvableImportBoundary
+        || !answer.definitions.is_empty()
+        || !answer.modeled_definitions.is_empty()
+    {
+        return Err(ExternalRoute::Rejected);
+    }
+    let [diagnostic] = answer.diagnostics.as_slice() else {
+        return Err(ExternalRoute::Rejected);
+    };
+    if diagnostic.kind != "unindexed_import_boundary" {
+        return Err(ExternalRoute::Rejected);
+    }
+    let Some(claim) = diagnostic.claim.as_ref() else {
+        return Ok(None);
+    };
+    // Several subjects mean the name has more than one candidate binding (for
+    // example two same-name imports). That is ambiguous, not a proven negative.
+    let [subject] = claim.subjects.as_slice() else {
+        return Err(ExternalRoute::Unproven);
+    };
+    if claim.kind != UnindexedClaimKind::ExternalBoundary {
+        return Err(ExternalRoute::Rejected);
+    }
+    // Broken source (`use cbc:: as x;`) can name an empty segment.
+    if super::super::crate_identity::expand_import_reference(subject, &[]).is_none() {
+        return Err(ExternalRoute::Unproven);
+    }
+    Ok(Some(subject.clone()))
 }
 
 /// Whether something other than a cfg-unknown import of `root_name` could bind
@@ -1330,9 +1377,9 @@ mod tests {
         assert!(!reference_selects_owner(owner, source, &textual_near_miss));
     }
 
-    /// The route of `E` in `E::<D>::new` under a manifest that depends on `cbc`,
-    /// `des`, `cipher` and `rabbit` (none of them on disk).
-    fn route_of_e(lib_rs: &str) -> ExternalRoute {
+    /// The route of the last `written` path in `lib_rs`, under a manifest that
+    /// depends on `cbc`, `des`, `cipher` and `rabbit` (none of them on disk).
+    fn route_of(lib_rs: &str, written: &str) -> ExternalRoute {
         use crate::inline_project::InlineTestProject;
         use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
         use brokk_bifrost_core::analyzer::model::Language;
@@ -1354,10 +1401,10 @@ mod tests {
             .set_language(&tree_sitter_rust::LANGUAGE.into())
             .unwrap();
         let tree = parser.parse(lib_rs, None).unwrap();
-        let start = lib_rs.rfind("E::<D>::new").unwrap();
+        let start = lib_rs.rfind(written).unwrap();
         let path = tree
             .root_node()
-            .named_descendant_for_byte_range(start, start + "E::<D>::new".len())
+            .named_descendant_for_byte_range(start, start + written.len())
             .unwrap();
         let _scope = AnalyzerQueryScope::new(&analyzer);
         selected_external_route(
@@ -1368,6 +1415,87 @@ mod tests {
             path,
             &brokk_bifrost_core::cancellation::CancellationToken::default(),
         )
+    }
+
+    /// The route of the constructor's owner in `E::<D>::new`.
+    fn route_of_e(lib_rs: &str) -> ExternalRoute {
+        route_of(lib_rs, "E")
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#15847: a dotted import claim was the whole route, so the written path after the import was dropped"
+    )]
+    fn a_claimed_import_of_the_root_keeps_the_rest_of_the_written_path() {
+        for (items, written, expected) in [
+            ("use cbc::sub;", "sub::Encryptor", "cbc.sub.Encryptor"),
+            ("use des::sub2 as ds;", "ds::Des", "des.sub2.Des"),
+            ("use cbc::a;", "a::b::Encryptor", "cbc.a.b.Encryptor"),
+            (
+                "use cbc::r#async;",
+                "r#async::Encryptor",
+                "cbc.async.Encryptor",
+            ),
+            ("use cbc;", "cbc::sub::Encryptor", "cbc.sub.Encryptor"),
+            (
+                "use cbc::sub::{self};",
+                "sub::Encryptor",
+                "cbc.sub.Encryptor",
+            ),
+            (
+                "use cbc::sub::{self, Other};",
+                "sub::Encryptor",
+                "cbc.sub.Encryptor",
+            ),
+            (
+                "mod a { pub use cbc::sub; }\nuse crate::a::sub;",
+                "sub::Encryptor",
+                "cbc.sub.Encryptor",
+            ),
+            // The claimed import binds the leaf here, so it is the whole route.
+            (
+                "mod o { pub mod a { pub use cbc::Encryptor as Enc; } }\nuse crate::o::a;",
+                "a::Enc",
+                "cbc.Encryptor",
+            ),
+            (
+                "mod a { pub use cbc::Encryptor; }",
+                "a::Encryptor",
+                "cbc.Encryptor",
+            ),
+            // It binds a member of a workspace module here (#22914).
+            (
+                "mod a { pub use cbc::sub; }",
+                "a::sub::Encryptor",
+                "cbc.sub.Encryptor",
+            ),
+            (
+                "mod o { pub mod a { pub use cbc::sub as s; } }\nuse crate::o::a;",
+                "a::s::deep::Encryptor",
+                "cbc.sub.deep.Encryptor",
+            ),
+            (
+                "mod o { pub mod a { pub use cbc as c; } }",
+                "o::a::c::sub::Encryptor",
+                "cbc.sub.Encryptor",
+            ),
+            // The binder's name repeats in the path.
+            (
+                "mod sub { pub use cbc::sub; }",
+                "sub::sub::sub::Encryptor",
+                "cbc.sub.sub.Encryptor",
+            ),
+        ] {
+            let route = route_of(
+                &format!("{items}\nfn run(key: &[u8]) {{ let _ = {written}::new(key); }}\n"),
+                written,
+            );
+            assert!(
+                matches!(&route, ExternalRoute::Selected(route) if route == expected),
+                "{items} {written}: {}",
+                route_name(&route)
+            );
+        }
     }
 
     #[test]
@@ -1400,6 +1528,38 @@ mod tests {
             "{}",
             route_name(&route)
         );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22914: a member path through a block-local import was answered from the outer module that the import shadows"
+    )]
+    fn a_block_import_that_shadows_a_module_is_unproven() {
+        // rustc reads both paths through `q`. The resolver reads them through
+        // the module `a` that the block-local import shadows.
+        for (items, written) in [
+            (
+                "mod a { pub use cbc::Encryptor; }\nmod q { pub struct Encryptor; }",
+                "a::Encryptor",
+            ),
+            (
+                "mod p { pub mod a { pub use cbc::sub; } }\nuse crate::p::*;\n\
+                 mod q { pub use des::sub2 as sub; }",
+                "a::sub::Encryptor",
+            ),
+        ] {
+            let route = route_of(
+                &format!(
+                    "{items}\nfn run(key: &[u8]) {{ use crate::q as a; let _ = {written}::new(key); }}\n"
+                ),
+                written,
+            );
+            assert!(
+                matches!(route, ExternalRoute::Unproven),
+                "{items} {written}: {}",
+                route_name(&route)
+            );
+        }
     }
 
     fn route_name(route: &ExternalRoute) -> String {

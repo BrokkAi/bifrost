@@ -102,14 +102,14 @@ impl From<SemanticProviderError> for LoweringFailure {
 
 #[derive(Clone)]
 struct CachedLoweringFailure {
-    detail: Box<str>,
+    error: SemanticProviderError,
     work: SemanticWork,
 }
 
 impl RetainedBytes for CachedLoweringFailure {
     fn retained_bytes(&self) -> usize {
         brokk_bifrost_core::allocation_size::allocation_size(size_of::<Self>()).saturating_add(
-            brokk_bifrost_core::allocation_size::allocation_size(self.detail.len()),
+            brokk_bifrost_core::allocation_size::allocation_size(self.error.to_string().len()),
         )
     }
 }
@@ -440,13 +440,14 @@ impl CompleteSemanticArtifactCache {
         error: &SemanticProviderError,
         work: SemanticWork,
     ) {
-        let SemanticProviderError::Internal(detail) = error else {
-            unreachable!("classified lowering failure must preserve its internal error");
-        };
+        assert!(
+            error.is_file_scoped(),
+            "only a failure the source alone decides is cached: {error}"
+        );
         permit.publish_complete(CachedSemanticArtifact {
             artifact: None,
             failure: Some(Box::new(CachedLoweringFailure {
-                detail: detail.clone(),
+                error: error.clone(),
                 work,
             })),
         });
@@ -620,7 +621,8 @@ fn procedure_rows_bytes(
     )
 }
 
-/// Conservative retained size of a decoded procedure, including nested rows.
+/// Conservative retained size of a lowered or decoded procedure, including
+/// its inline header and frozen CFG index arrays.
 pub fn procedure_parts_retained_bytes(parts: &ProcedureSemanticsParts) -> usize {
     let (headers, _) = parts.retained_layout();
     let mut shared = SharedAllocations::default();
@@ -636,12 +638,30 @@ pub fn procedure_parts_retained_bytes(parts: &ProcedureSemanticsParts) -> usize 
     usize::try_from(bytes).unwrap_or(usize::MAX)
 }
 
+/// Live nested heap bytes of completed procedure parts before CFG freeze,
+/// excluding the outer inline header already charged to the owning vector and
+/// the freeze-only CFG index arrays reserved later during freeze.
+pub(crate) fn procedure_parts_live_nested_bytes(parts: &ProcedureSemanticsParts) -> usize {
+    let nested_headers = parts.nested_heap_header_bytes();
+    let mut shared = SharedAllocations::default();
+    let (body, _) = ProcedureRows::of_parts(parts).live_heap_bytes(&mut shared);
+    let mut bytes = (nested_headers as u64).saturating_add(body);
+    if let Some((alternate, candidates)) = parts.candidate_macro_alternate_parts() {
+        shared.begin_body();
+        let (alternate, _) = ProcedureRows::of_parts(alternate).live_heap_bytes(&mut shared);
+        bytes = bytes
+            .saturating_add(alternate)
+            .saturating_add(retained_weight::array(candidates));
+    }
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
 pub(crate) fn procedure_parts_weighing_scratch_bytes(parts: &ProcedureSemanticsParts) -> u64 {
     let mut visits = SharedAllocations::counting();
-    ProcedureRows::of_parts(parts).heap_bytes(&mut visits);
+    ProcedureRows::of_parts(parts).live_heap_bytes(&mut visits);
     if let Some((alternate, _)) = parts.candidate_macro_alternate_parts() {
         visits.begin_body();
-        ProcedureRows::of_parts(alternate).heap_bytes(&mut visits);
+        ProcedureRows::of_parts(alternate).live_heap_bytes(&mut visits);
     }
     visits.scratch_bytes()
 }
@@ -1858,11 +1878,11 @@ impl CachedSemanticArtifact {
     #[doc(hidden)]
     pub fn failure(&self) -> Option<(SemanticProviderError, SemanticWork)> {
         let failure = self.failure.as_ref()?;
-        // Reconstructing the error repeats its execution-dependence mark.
-        Some((
-            SemanticProviderError::internal(failure.detail.to_string()),
-            failure.work,
-        ))
+        // A replayed error repeats the execution-dependence mark of its
+        // construction.
+        // dual-write: failure
+        brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+        Some((failure.error.clone(), failure.work))
     }
 }
 

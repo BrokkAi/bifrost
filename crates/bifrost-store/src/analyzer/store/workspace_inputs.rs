@@ -13,6 +13,32 @@ pub(super) const SOURCE_ADMISSION_REFUSALS_SQL: &str =
        AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until)
      ORDER BY rel_path";
 
+/// Configuration inputs one opted-in storage language could neither capture
+/// nor prove absent at a selected revision.
+pub(crate) const SELECTED_UNAVAILABLE_CONFIGURATION_SQL: &str =
+    "SELECT rel_path, cause FROM workspace_unavailable_configuration_inputs
+     WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
+       AND valid_from <= ?4 AND (valid_until IS NULL OR ?4 < valid_until)
+     ORDER BY rel_path";
+
+/// The cause one configuration path is unavailable with at a selected
+/// revision: a bounded predecessor seek on the primary key. Intervals for one
+/// path do not overlap, so the latest interval starting at or before `?5`
+/// alone decides; a closed one yields NULL. It reads one row however many
+/// expired intervals the path has.
+pub(crate) const SELECTED_UNAVAILABLE_CONFIGURATION_FOR_PATH_SQL: &str =
+    "SELECT CASE WHEN valid_until IS NULL OR ?5 < valid_until THEN cause END
+     FROM workspace_unavailable_configuration_inputs
+     WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
+       AND rel_path = ?4 AND valid_from <= ?5
+     ORDER BY valid_from DESC
+     LIMIT 1";
+
+/// The open rows a publication replaces.
+pub(crate) const OPEN_UNAVAILABLE_CONFIGURATION_SQL: &str =
+    "SELECT rel_path, cause FROM workspace_unavailable_configuration_inputs
+     WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND valid_until IS NULL";
+
 pub(super) const SOURCE_ADMISSION_REFUSAL_FOR_PATH_SQL: &str = "SELECT blob_oid, json(reason) FROM workspace_source_refusals WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3 AND rel_path = ?4 AND valid_from <= ?5 AND (valid_until IS NULL OR ?5 < valid_until)";
 
 use git2::Oid;
@@ -30,7 +56,12 @@ pub use brokk_bifrost_store_api::snapshot::{
 
 pub use brokk_bifrost_resolution::workspace_inputs::WorkspaceConfigurationInput;
 pub use brokk_bifrost_resolution::workspace_inputs::{
-    admit_optional_metadata_rel, lookup_optional_metadata_rel, metadata_project,
+    OptionalMetadata, admit_optional_metadata_rel, classify_optional_metadata_rel,
+    lookup_optional_metadata_rel, metadata_project,
+};
+pub use brokk_bifrost_resolution::workspace_inputs::{
+    SelectedConfigurationBoundedRead, SelectedConfigurationLookup, UnavailableConfigurationCause,
+    UnavailableConfigurationInput, WorkspaceConfigurationCapture,
 };
 pub(super) trait WorkspaceConfigurationInputStorage {
     fn row(&self) -> WorkspaceInputRow<'_>;
@@ -255,6 +286,12 @@ impl AnalyzerStore {
 
     /// Reacquire membership and optional configuration before exact summary reuse.
     /// A stored revision alone does not certify the current provider's authority.
+    ///
+    /// Every configuration read is bounded by the language's capture limit, so
+    /// a retained file swapped for a larger one is refused before it is
+    /// allocated. A language that records unavailable configuration inputs
+    /// also matches only when the same paths are unavailable for the same
+    /// causes; other languages never read that relation.
     pub fn workspace_inputs_match_project(
         &self,
         project: &dyn crate::analyzer::Project,
@@ -264,6 +301,39 @@ impl AnalyzerStore {
         brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
             use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
             use std::collections::{BTreeMap, BTreeSet};
+            let support = super::store_language_support(language);
+            let captures_unavailable =
+                support.is_some_and(|support| support.captures_unavailable_configuration_inputs());
+            // A snapshot of a storage language that records no unavailable
+            // inputs cannot certify a language that does.
+            if captures_unavailable && !tracks_unavailable_configuration(&snapshot.lang) {
+                return Ok(false);
+            }
+            // `None` means the stored bytes are no longer within the limit.
+            let read_oid = |provider: &dyn crate::analyzer::Project,
+                            file: &brokk_bifrost_core::analyzer::ProjectFile|
+             -> std::io::Result<Option<Oid>> {
+                let max = support
+                    .and_then(|support| support.configuration_input_max_bytes(file.rel_path()));
+                if language == crate::analyzer::Language::Python {
+                    let snapshot = match max {
+                        Some(max) => provider.read_file_snapshot_limited(file, max)?,
+                        None => Some(provider.read_file_snapshot(file)?),
+                    };
+                    return Ok(snapshot
+                        .filter(|snapshot| max.is_none_or(|max| snapshot.bytes().len() <= max))
+                        .map(|snapshot| snapshot.oid()));
+                }
+                // Other native contexts retain the physical generation.
+                let bytes = match max {
+                    Some(max) => provider.read_disk_bytes_limited(file, max)?,
+                    None => Some(provider.read_disk_bytes(file)?),
+                };
+                bytes
+                    .map(|bytes| Oid::hash_object(git2::ObjectType::Blob, &bytes))
+                    .transpose()
+                    .map_err(std::io::Error::other)
+            };
             let files = project.authoritative_files()?;
             let mut configuration = files
                 .iter()
@@ -272,38 +342,102 @@ impl AnalyzerStore {
                 })
                 .cloned()
                 .collect::<BTreeSet<_>>();
-            WorkspaceConfigurationInput::include_native_metadata_paths(
-                project,
-                &files,
-                language,
-                &mut configuration,
-            )?;
-            let conn = self.checkout_read_conn()?;
-            let mut statement = conn.prepare_cached(
-                "SELECT rel_path, blob_oid, file_present, input_kind FROM workspace_file_versions
+            let mut current_unavailable = BTreeMap::<String, UnavailableConfigurationCause>::new();
+            if captures_unavailable {
+                // A path with no exact key is refused by capture, so no stored
+                // snapshot can certify it. Reject it rather than drop it.
+                let exact_key = brokk_bifrost_core::path_utils::exact_rel_path_key;
+                if configuration
+                    .iter()
+                    .any(|file| exact_key(file.rel_path()).is_none())
+                {
+                    return Ok(false);
+                }
+                // The same discovery capture runs, so the same paths are
+                // classified unavailable rather than failing the match.
+                let exact_files = files
+                    .iter()
+                    .filter(|file| {
+                        brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path())
+                            .is_some()
+                    })
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                let mut discovered = BTreeMap::new();
+                WorkspaceConfigurationInput::include_native_metadata_paths_capturing_unavailable(
+                    project,
+                    &exact_files,
+                    language,
+                    &mut configuration,
+                    &mut discovered,
+                )?;
+                if configuration
+                    .iter()
+                    .chain(discovered.keys())
+                    .any(|file| exact_key(file.rel_path()).is_none())
+                {
+                    return Ok(false);
+                }
+                current_unavailable =
+                    UnavailableConfigurationCause::fold_by_key(discovered, |file| {
+                        exact_key(file.rel_path()).expect("validated exact key")
+                    });
+            } else {
+                WorkspaceConfigurationInput::include_native_metadata_paths(
+                    project,
+                    &files,
+                    language,
+                    &mut configuration,
+                )?;
+            }
+            // `rel_path`, `blob_oid`, `file_present`, `input_kind`.
+            type StoredRow = (String, String, Option<bool>, String);
+            let read_rows = |conn: &Connection| -> Result<Vec<StoredRow>> {
+                let mut statement = conn.prepare_cached(
+                    "SELECT rel_path, blob_oid, file_present, input_kind
+             FROM workspace_file_versions
              WHERE workspace_id=?1 AND lang=?2 AND generation=?3
                AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)",
-            )?;
-            let rows = statement.query_map(
-                params![
-                    snapshot.workspace_id.as_str(),
-                    snapshot.lang,
-                    snapshot.generation.get(),
-                    snapshot.revision
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<bool>>(2)?,
-                        row.get::<_, String>(3)?,
-                    ))
-                },
-            )?;
+                )?;
+                let rows = statement.query_map(
+                    params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.lang,
+                        snapshot.generation.get(),
+                        snapshot.revision
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<bool>>(2)?,
+                            row.get::<_, String>(3)?,
+                        ))
+                    },
+                )?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            };
+            // Both relations are read at one point, and the reader is returned
+            // before any project callback, which may itself need one.
+            let (stored_unavailable, stored_rows) = if captures_unavailable {
+                let mut conn = self.revision_read(&super::WorkspaceSnapshots::from_iter([(
+                    snapshot.lang.clone(),
+                    snapshot.clone(),
+                )]))?;
+                conn.with_read_transaction(|conn| {
+                    let unavailable = read_selected_unavailable_configuration(conn, snapshot)?
+                        .into_iter()
+                        .map(|input| (input.rel_path, input.cause))
+                        .collect::<BTreeMap<_, _>>();
+                    Ok((unavailable, read_rows(conn)?))
+                })?
+            } else {
+                let conn = self.checkout_read_conn()?;
+                (BTreeMap::new(), read_rows(&conn)?)
+            };
             let mut retained_configuration = BTreeMap::new();
             let mut sources = BTreeSet::new();
-            for row in rows {
-                let (path, oid, present, kind) = row?;
+            for (path, oid, present, kind) in stored_rows {
                 if language == crate::analyzer::Language::Python
                     && kind == "configuration"
                     && path == PYTHON_RUNTIME_SELECTION_CONFIGURATION_PATH
@@ -316,6 +450,16 @@ impl AnalyzerStore {
                 } else {
                     metadata_project(project, coordinate)
                 };
+                // A view that records a retained input as unavailable disagrees
+                // with the row whatever the disk underneath still holds.
+                if captures_unavailable
+                    && kind == "configuration"
+                    && provider
+                        .selected_unavailable_configuration_cause(coordinate)?
+                        .is_some()
+                {
+                    return Ok(false);
+                }
                 let (file, observed) = provider.lookup_literal(coordinate);
                 if present == Some(false) {
                     if observed != WorkspacePathKind::Absent {
@@ -326,20 +470,22 @@ impl AnalyzerStore {
                         return Ok(false);
                     };
                     let current_oid = if kind == "source" {
-                        project.read_source_snapshot(&file)?.oid()
-                    } else if language == crate::analyzer::Language::Python {
-                        provider.read_file_snapshot(&file)?.oid()
+                        Some(project.read_source_snapshot(&file)?.oid())
+                    } else if captures_unavailable {
+                        // A retained input that is now unreadable or over the
+                        // limit has changed; it is not a failure to match.
+                        read_oid(provider, &file).unwrap_or(None)
                     } else {
-                        // Other native contexts retain the physical generation.
-                        Oid::hash_object(git2::ObjectType::Blob, &provider.read_disk_bytes(&file)?)?
+                        read_oid(provider, &file)?
                     };
-                    if current_oid.to_string() != oid {
+                    if current_oid.is_none_or(|current| current.to_string() != oid) {
                         return Ok(false);
                     }
                 }
-                retained_configuration
-                    .insert(std::path::PathBuf::from(&path), present != Some(false));
-                if kind == "source" {
+                if kind == "configuration" {
+                    retained_configuration
+                        .insert(std::path::PathBuf::from(&path), present != Some(false));
+                } else if kind == "source" {
                     sources.insert(std::path::PathBuf::from(path));
                 }
             }
@@ -348,10 +494,70 @@ impl AnalyzerStore {
                 .iter()
                 .map(|file| file.rel_path().to_path_buf())
                 .collect::<BTreeSet<_>>();
-            Ok(sources == current_sources
-                && configuration
-                    .iter()
-                    .all(|file| retained_configuration.get(file.rel_path()) == Some(&true)))
+            if sources != current_sources {
+                return Ok(false);
+            }
+            for file in &configuration {
+                if retained_configuration.get(file.rel_path()) == Some(&true) {
+                    continue;
+                }
+                // Not retained as present: new on disk, or unavailable when
+                // captured. Only a language that records unavailable inputs
+                // can match such a path, and only when it is still unavailable.
+                if !captures_unavailable {
+                    return Ok(false);
+                }
+                let provider = metadata_project(project, file.rel_path());
+                // A selected view that records the path unavailable states the
+                // cause itself; no read can recover it.
+                let cause = if let Some(cause) =
+                    provider.selected_unavailable_configuration_cause(file.rel_path())?
+                {
+                    cause
+                } else {
+                    match read_oid(provider, file) {
+                        Ok(Some(_)) => return Ok(false),
+                        Ok(None) => UnavailableConfigurationCause::Oversized,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::NotFound
+                                && support.is_some_and(|support| {
+                                    support.retains_absent_configuration_input(file.rel_path())
+                                }) =>
+                        {
+                            if retained_configuration.get(file.rel_path()) == Some(&false) {
+                                continue;
+                            }
+                            return Ok(false);
+                        }
+                        Err(error) => UnavailableConfigurationCause::from_io_error(&error),
+                    }
+                };
+                let key = brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path())
+                    .expect("validated exact key");
+                current_unavailable
+                    .entry(key)
+                    .and_modify(|existing| *existing = existing.merge(cause))
+                    .or_insert(cause);
+            }
+            if current_unavailable != stored_unavailable {
+                return Ok(false);
+            }
+            // Optional-metadata lookups fold a selected-status error into
+            // `Indeterminate`; recheck any matching `Indeterminate` path so a
+            // store failure or sibling-snapshot conflict cannot match a stored
+            // `Indeterminate` row.
+            for (path, cause) in &current_unavailable {
+                if *cause == UnavailableConfigurationCause::Indeterminate {
+                    let rel = std::path::Path::new(path);
+                    match metadata_project(project, rel)
+                        .selected_unavailable_configuration_cause(rel)?
+                    {
+                        None | Some(UnavailableConfigurationCause::Indeterminate) => {}
+                        Some(_) => return Ok(false),
+                    }
+                }
+            }
+            Ok(true)
         })
     }
 }
@@ -848,6 +1054,256 @@ impl super::AnalyzerStore {
         }
     }
 
+    /// One selected configuration read. A language that does not track
+    /// unavailable inputs runs exactly the plain read on one connection. One
+    /// that does pins the revision against collection; with
+    /// `check_unavailable` it also runs the unavailable probe for that path
+    /// and the plain read in one pinned transaction, so the two answers
+    /// describe one revision and cost one checkout.
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn selected_configuration_read<T>(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        check_unavailable: Option<&str>,
+        read: impl Fn(&Connection) -> Result<T>,
+    ) -> Result<std::result::Result<T, UnavailableConfigurationCause>> {
+        let result = (|| {
+            if !tracks_unavailable_configuration(&snapshot.lang) {
+                let conn = self.read_conn()?;
+                return read(&conn).map(Ok);
+            }
+            let mut conn = self.revision_read(&super::WorkspaceSnapshots::from_iter([(
+                snapshot.lang.clone(),
+                snapshot.clone(),
+            )]))?;
+            let Some(relative_path) = check_unavailable else {
+                return read(&conn).map(Ok);
+            };
+            conn.with_read_transaction(|conn| {
+                if let Some(cause) =
+                    read_selected_unavailable_configuration_for_path(conn, snapshot, relative_path)?
+                {
+                    return Ok(Err(cause));
+                }
+                read(conn).map(Ok)
+            })
+        })();
+        result.inspect_err(|error: &StoreError| {
+            if !error.is_cancelled() {
+                self.selected_failure_counter.bump();
+            }
+        })
+    }
+
+    /// [`Self::selected_configuration_read`] without an unavailable check.
+    fn selected_configuration_revision_read<T>(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        read: impl Fn(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.selected_configuration_read(snapshot, None, read)
+            .map(|read| {
+                read.unwrap_or_else(|cause| {
+                    unreachable!("no unavailable check was requested: {cause:?}")
+                })
+            })
+    }
+
+    /// [`Self::selected_configuration_source`] that first checks, in the same
+    /// pinned read, whether the selected revision holds the path as unavailable.
+    #[doc(hidden)]
+    pub fn selected_configuration_source_or_unavailable(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<SelectedConfigurationLookup<Vec<u8>>> {
+        self.selected_configuration_read(snapshot, Some(relative_path), |conn| {
+            Self::selected_configuration_source_with_conn_uncounted(conn, snapshot, relative_path)
+        })
+        .map(|read| match read {
+            Ok(bytes) => SelectedConfigurationLookup::Selected(bytes),
+            Err(cause) => SelectedConfigurationLookup::Unavailable(cause),
+        })
+    }
+
+    /// [`Self::selected_configuration_source_length`] with the same unavailable check.
+    #[doc(hidden)]
+    pub fn selected_configuration_source_length_or_unavailable(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<SelectedConfigurationLookup<u64>> {
+        self.selected_configuration_read(snapshot, Some(relative_path), |conn| {
+            Self::selected_configuration_source_length_with_conn_uncounted(
+                conn,
+                snapshot,
+                relative_path,
+            )
+        })
+        .map(|read| match read {
+            Ok(length) => SelectedConfigurationLookup::Selected(length),
+            Err(cause) => SelectedConfigurationLookup::Unavailable(cause),
+        })
+    }
+
+    /// The selected bytes when they fit `max_bytes`, decided on the stored
+    /// length before any BLOB is fetched, with the same unavailable check.
+    #[doc(hidden)]
+    pub fn selected_configuration_source_bounded_or_unavailable(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<SelectedConfigurationBoundedRead> {
+        let max = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        self.selected_configuration_read(snapshot, Some(relative_path), |conn| {
+            let Some(length) = Self::selected_configuration_source_length_with_conn_uncounted(
+                conn,
+                snapshot,
+                relative_path,
+            )?
+            else {
+                return Ok(SelectedConfigurationBoundedRead::Selected(None));
+            };
+            if length > max {
+                return Ok(SelectedConfigurationBoundedRead::TooLarge(length));
+            }
+            Self::selected_configuration_source_with_conn_uncounted(conn, snapshot, relative_path)
+                .map(SelectedConfigurationBoundedRead::Selected)
+        })
+        .map(|read| read.unwrap_or_else(SelectedConfigurationBoundedRead::Unavailable))
+    }
+
+    /// Load a complete unavailable map or decline it for point probing.
+    #[doc(hidden)]
+    pub fn selected_unavailable_configuration_map(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<Option<HashMap<String, UnavailableConfigurationCause>>> {
+        if !tracks_unavailable_configuration(&snapshot.lang) {
+            return Ok(Some(HashMap::default()));
+        }
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled(
+                "selected unavailable configuration map cancelled",
+            ));
+        }
+        let result = (|| {
+            let snapshots =
+                super::WorkspaceSnapshots::from_iter([(snapshot.lang.clone(), snapshot.clone())]);
+            let conn = self
+                .cancellable_general_read_conn(cancellation)?
+                .ok_or_else(|| {
+                    StoreError::cancelled("waiting for a selected configuration reader")
+                })?;
+            let _pin = self.pin_revisions_on_reader(&snapshots, &conn)?;
+            super::resolution::read_resolution_statement(&conn, cancellation, |conn| {
+                let mut statement = conn.prepare_cached(SELECTED_UNAVAILABLE_CONFIGURATION_SQL)?;
+                let mut rows = statement.query(params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.lang,
+                    snapshot.generation.0,
+                    snapshot.revision
+                ])?;
+                let mut map = HashMap::default();
+                let mut scanned = 0usize;
+                while let Some(row) = rows.next()? {
+                    if brokk_bifrost_core::cancellation::is_cancelled_at_checkpoint(
+                        Some(cancellation),
+                        scanned,
+                    ) {
+                        return Ok(None);
+                    }
+                    scanned = scanned.saturating_add(1);
+                    let (
+                        rusqlite::types::ValueRef::Text(path),
+                        rusqlite::types::ValueRef::Text(cause),
+                    ) = (row.get_ref(0)?, row.get_ref(1)?)
+                    else {
+                        return Ok(Some(None));
+                    };
+                    let (Ok(path), Ok(cause)) =
+                        (std::str::from_utf8(path), std::str::from_utf8(cause))
+                    else {
+                        return Ok(Some(None));
+                    };
+                    let Ok(cause) = decode_unavailable_cause(cause) else {
+                        return Ok(Some(None));
+                    };
+                    if map.insert(path.to_owned(), cause).is_some() {
+                        return Ok(Some(None));
+                    }
+                }
+                Ok(Some(Some(map)))
+            })?
+            .ok_or_else(|| {
+                StoreError::cancelled("selected unavailable configuration map scan cancelled")
+            })
+        })();
+        match result {
+            Err(error) if !error.is_cancelled() => Ok(None),
+            other => other,
+        }
+    }
+
+    /// [`Self::selected_configuration_source`] without the unavailable check,
+    /// for a caller that already holds the snapshot's unavailable map.
+    #[doc(hidden)]
+    pub fn selected_configuration_source_for_revision(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        self.selected_configuration_revision_read(snapshot, |conn| {
+            Self::selected_configuration_source_with_conn_uncounted(conn, snapshot, relative_path)
+        })
+    }
+
+    /// [`Self::selected_configuration_source_length`] without the unavailable
+    /// check, for a caller that already holds the snapshot's unavailable map.
+    #[doc(hidden)]
+    pub fn selected_configuration_source_length_for_revision(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<u64>> {
+        self.selected_configuration_revision_read(snapshot, |conn| {
+            Self::selected_configuration_source_length_with_conn_uncounted(
+                conn,
+                snapshot,
+                relative_path,
+            )
+        })
+    }
+
+    /// The selected bytes when they fit `max_bytes`, decided on the stored
+    /// length before any BLOB is fetched, without the unavailable check.
+    #[doc(hidden)]
+    pub fn selected_configuration_source_bounded_for_revision(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<SelectedConfigurationBoundedRead> {
+        let max = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        self.selected_configuration_revision_read(snapshot, |conn| {
+            let Some(length) = Self::selected_configuration_source_length_with_conn_uncounted(
+                conn,
+                snapshot,
+                relative_path,
+            )?
+            else {
+                return Ok(SelectedConfigurationBoundedRead::Selected(None));
+            };
+            if length > max {
+                return Ok(SelectedConfigurationBoundedRead::TooLarge(length));
+            }
+            Self::selected_configuration_source_with_conn_uncounted(conn, snapshot, relative_path)
+                .map(SelectedConfigurationBoundedRead::Selected)
+        })
+    }
+
     /// Native configuration overlays no longer exist: unsaved-buffer projects
     /// are deleted, so the selected disk revision is the only authority.
     #[doc(hidden)]
@@ -1052,6 +1508,179 @@ impl<'a> WorkspaceRefusalChanges<'a> {
     }
 }
 
+/// Whether capture of this storage language records unavailable configuration
+/// inputs. Every read, write, copy and verification of
+/// `workspace_unavailable_configuration_inputs` is gated on it, so a language
+/// that does not opt in runs no SQL against the relation.
+fn storage_language_to_language(lang: &str) -> Option<brokk_bifrost_core::analyzer::Language> {
+    use brokk_bifrost_core::analyzer::Language;
+    match lang {
+        "javascript:jsx" => Some(Language::JavaScript),
+        "typescript:ts" | "typescript:tsx" => Some(Language::TypeScript),
+        "cpp:c" => Some(Language::Cpp),
+        _ => Language::from_config_label(lang),
+    }
+}
+
+pub(crate) fn tracks_unavailable_configuration(lang: &str) -> bool {
+    storage_language_to_language(lang)
+        .and_then(super::store_language_support)
+        .is_some_and(|support| support.captures_unavailable_configuration_inputs())
+}
+
+/// Unavailable-configuration rows one publication closes and opens, applied
+/// at the revision that also carries its file-version changes.
+#[derive(Default)]
+pub(super) struct WorkspaceUnavailableConfigurationChanges<'a> {
+    closed_paths: Vec<String>,
+    opened: Vec<&'a UnavailableConfigurationInput>,
+}
+
+impl<'a> WorkspaceUnavailableConfigurationChanges<'a> {
+    fn is_empty(&self) -> bool {
+        self.closed_paths.is_empty() && self.opened.is_empty()
+    }
+
+    /// Replace every open unavailable row of one storage language with
+    /// `rows`: a withdrawn path or a changed cause closes, a new one opens.
+    /// A language that does not opt in captures nothing and reads nothing.
+    pub(super) fn replacing(
+        tx: &Transaction<'_>,
+        workspace_id: &WorkspaceId,
+        lang: &str,
+        generation: GenerationId,
+        rows: &'a [UnavailableConfigurationInput],
+    ) -> Result<Self> {
+        if !tracks_unavailable_configuration(lang) {
+            assert!(
+                rows.is_empty(),
+                "{lang} does not capture unavailable configuration inputs: {rows:?}"
+            );
+            return Ok(Self::default());
+        }
+        let mut incoming = HashMap::default();
+        for row in rows {
+            assert!(
+                incoming.insert(row.rel_path.as_str(), row).is_none(),
+                "unique unavailable configuration paths"
+            );
+        }
+        let mut changes = Self::default();
+        let mut statement = tx.prepare_cached(OPEN_UNAVAILABLE_CONFIGURATION_SQL)?;
+        let mut open = statement.query(params![workspace_id.as_str(), lang, generation.0])?;
+        while let Some(row) = open.next()? {
+            let path: String = row.get(0)?;
+            let cause = decode_unavailable_cause(&row.get::<_, String>(1)?)?;
+            match incoming.get(path.as_str()) {
+                Some(new) if new.cause == cause => {
+                    incoming.remove(path.as_str());
+                }
+                _ => changes.closed_paths.push(path),
+            }
+        }
+        changes.opened.extend(incoming.into_values());
+        Ok(changes)
+    }
+}
+
+pub(crate) fn decode_unavailable_cause(text: &str) -> Result<UnavailableConfigurationCause> {
+    UnavailableConfigurationCause::parse(text).ok_or_else(|| {
+        StoreError::corrupt(format!("unknown unavailable configuration cause {text:?}"))
+    })
+}
+
+/// The open rows of one storage language, in path order. The caller has
+/// already checked that the language opts in.
+pub(crate) fn read_open_unavailable_configuration(
+    tx: &Transaction<'_>,
+    workspace_id: &WorkspaceId,
+    lang: &str,
+    generation: GenerationId,
+) -> Result<Vec<UnavailableConfigurationInput>> {
+    let mut statement = tx.prepare_cached(OPEN_UNAVAILABLE_CONFIGURATION_SQL)?;
+    let mut rows = statement.query(params![workspace_id.as_str(), lang, generation.0])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        result.push(UnavailableConfigurationInput {
+            rel_path: row.get(0)?,
+            cause: decode_unavailable_cause(&row.get::<_, String>(1)?)?,
+        });
+    }
+    result.sort();
+    Ok(result)
+}
+
+pub(super) fn visit_selected_unavailable_configuration(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    mut visit: impl FnMut(String, UnavailableConfigurationCause),
+) -> Result<()> {
+    let mut statement = conn.prepare_cached(SELECTED_UNAVAILABLE_CONFIGURATION_SQL)?;
+    let mut rows = statement.query(params![
+        snapshot.workspace_id.as_str(),
+        snapshot.lang,
+        snapshot.generation.0,
+        snapshot.revision
+    ])?;
+    while let Some(row) = rows.next()? {
+        let path = row.get(0)?;
+        let cause = decode_unavailable_cause(&row.get::<_, String>(1)?)?;
+        visit(path, cause);
+    }
+    Ok(())
+}
+
+/// Read the unavailable configuration inputs selected at one snapshot, in
+/// path order. A storage language that does not opt in holds none; callers
+/// that serve every language check [`tracks_unavailable_configuration`] first.
+pub(crate) fn read_selected_unavailable_configuration(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+) -> Result<Vec<UnavailableConfigurationInput>> {
+    let mut statement = conn.prepare_cached(SELECTED_UNAVAILABLE_CONFIGURATION_SQL)?;
+    let mut rows = statement.query(params![
+        snapshot.workspace_id.as_str(),
+        snapshot.lang,
+        snapshot.generation.0,
+        snapshot.revision
+    ])?;
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        result.push(UnavailableConfigurationInput {
+            rel_path: row.get(0)?,
+            cause: decode_unavailable_cause(&row.get::<_, String>(1)?)?,
+        });
+    }
+    Ok(result)
+}
+
+/// The cause `rel_path` is unavailable with at one snapshot, by a point seek.
+/// Callers that serve every language check [`tracks_unavailable_configuration`]
+/// first.
+pub(crate) fn read_selected_unavailable_configuration_for_path(
+    conn: &Connection,
+    snapshot: &WorkspaceSnapshotId,
+    rel_path: &str,
+) -> Result<Option<UnavailableConfigurationCause>> {
+    let mut statement = conn.prepare_cached(SELECTED_UNAVAILABLE_CONFIGURATION_FOR_PATH_SQL)?;
+    let cause = statement
+        .query_row(
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.lang,
+                snapshot.generation.0,
+                rel_path,
+                snapshot.revision
+            ],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    cause
+        .map(|cause| decode_unavailable_cause(&cause))
+        .transpose()
+}
+
 /// Admission is a function of the bytes and the process's admission policy,
 /// which not every language folds into its epoch, so the reason is compared
 /// as well as the blob.
@@ -1183,6 +1812,7 @@ pub(super) fn replace_workspace_input_partitions(
     generation: GenerationId,
     partitions: &[WorkspaceInputPartition<'_>],
     refusals: &WorkspaceRefusalChanges<'_>,
+    unavailable: &WorkspaceUnavailableConfigurationChanges<'_>,
     acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
 ) -> Result<PublishedWorkspaceInputChanges> {
     super::require_current_generation(tx, lang, generation)?;
@@ -1241,6 +1871,7 @@ pub(super) fn replace_workspace_input_partitions(
         &closed_ids,
         &replacements,
         refusals,
+        unavailable,
         acquired,
     )
 }
@@ -1514,6 +2145,7 @@ pub(super) fn publish_workspace_input_changes(
     closed_ids: &[i64],
     replacements: &[(WorkspaceInputKind, &WorkspaceInputRow<'_>)],
     refusals: &WorkspaceRefusalChanges<'_>,
+    unavailable: &WorkspaceUnavailableConfigurationChanges<'_>,
     acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
 ) -> Result<PublishedWorkspaceInputChanges> {
     // A complete predecessor plus the explicitly published replacement decisions
@@ -1592,6 +2224,7 @@ pub(super) fn publish_workspace_input_changes(
             if closed_ids.is_empty()
                 && replacements.is_empty()
                 && refusals.is_empty()
+                && unavailable.is_empty()
                 && super::dependency_file_evidence::disk_evidence_identity_matches(
                     tx,
                     &WorkspaceSnapshotId {
@@ -1619,12 +2252,31 @@ pub(super) fn publish_workspace_input_changes(
             )?;
             {
                 let mut insert_files = || -> Result<()> {
-                    let mut insert = tx.prepare_cached(
+                    // File after blob: the candidate bit is set from the blob's
+                    // stored words inside this statement. Only a JVM language
+                    // carries it, so every other language inserts as before
+                    // (#21856).
+                    let (candidate_column, candidate_value) =
+                        if super::recovered_words::stores_recovered_words(lang) {
+                            (
+                                ", recovered_words_candidate",
+                                format!(
+                                    ", {}",
+                                    super::recovered_words::candidate_for_inserted_file_sql(
+                                        6, 2, 3, 4, 10
+                                    )
+                                ),
+                            )
+                        } else {
+                            ("", String::new())
+                        };
+                    let mut insert = tx.prepare_cached(&format!(
                         "INSERT INTO workspace_file_versions(
                    workspace_id, lang, generation, input_kind, rel_path, blob_oid,
                    projection_digest, valid_from, file_present, decision_digest, assignment_digest
-                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    )?;
+                   {candidate_column}
+                 ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11{candidate_value})"
+                    ))?;
                     for (kind, row) in replacements {
                         if row.csharp_decision.is_some() {
                             assert!(
@@ -1693,6 +2345,45 @@ pub(super) fn publish_workspace_input_changes(
                         row.rel_path,
                         row.blob_oid.to_string(),
                         row.reason_json().to_string(),
+                        revision,
+                    ])?;
+                }
+            }
+            if !unavailable.is_empty() {
+                assert!(
+                    tracks_unavailable_configuration(lang),
+                    "{lang} does not capture unavailable configuration inputs"
+                );
+                let mut close = tx.prepare_cached(
+                    "UPDATE workspace_unavailable_configuration_inputs SET valid_until = ?5
+                     WHERE workspace_id = ?1 AND lang = ?2 AND generation = ?3
+                       AND rel_path = ?4 AND valid_until IS NULL",
+                )?;
+                for path in &unavailable.closed_paths {
+                    assert_eq!(
+                        close.execute(params![
+                            workspace_id.as_str(),
+                            lang,
+                            generation.0,
+                            path,
+                            revision
+                        ])?,
+                        1,
+                        "one open unavailable configuration row for {path}"
+                    );
+                }
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO workspace_unavailable_configuration_inputs(
+                       workspace_id, lang, generation, rel_path, cause, valid_from
+                     ) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+                )?;
+                for row in &unavailable.opened {
+                    insert.execute(params![
+                        workspace_id.as_str(),
+                        lang,
+                        generation.0,
+                        row.rel_path,
+                        row.cause.as_str(),
                         revision,
                     ])?;
                 }
@@ -2237,7 +2928,9 @@ fn selected_decisions_complete(
 
 /// Acquisition is part of selection identity, including external-only edits.
 #[doc(hidden)]
-pub use brokk_bifrost_store_api::workspace_inputs::bind_acquired_configuration_digest;
+pub use brokk_bifrost_store_api::workspace_inputs::{
+    bind_acquired_configuration_digest, bind_unavailable_configuration_digest,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2764,6 +3457,34 @@ mod tests {
                 brokk_bifrost_core::analyzer::project::ConfigurationListingError,
             > {
                 Ok(keep("fixed", brokk_bifrost_core::analyzer::project::BoundedConfigurationEntry::UnmaterializedFile))
+            }
+            fn any_omitted_named_entry(
+                &self,
+                _: &[&str],
+                _: &[&str],
+                _: &brokk_bifrost_core::CancellationToken,
+            ) -> std::result::Result<
+                bool,
+                brokk_bifrost_core::analyzer::project::ConfigurationListingError,
+            > {
+                Err(ListingUnknown {
+                    reason: "test resolver has no named-entry census".into(),
+                }
+                .into())
+            }
+            fn dirs_with_omitted_direct_files(
+                &self,
+                _: &[&str],
+                _: &dyn Fn(&str) -> bool,
+                _: &brokk_bifrost_core::CancellationToken,
+            ) -> std::result::Result<
+                Vec<String>,
+                brokk_bifrost_core::analyzer::project::ConfigurationListingError,
+            > {
+                Err(ListingUnknown {
+                    reason: "test resolver has no direct-entry census".into(),
+                }
+                .into())
             }
             fn omitted_files(
                 &self,
@@ -3723,6 +4444,26 @@ mod rust_manifest_set_tests {
                          SET {col} = 'known'
                          WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2"
                     ),
+                    params![s.workspace_id.as_str(), s.generation.get()],
+                )
+                .unwrap();
+                assert!(matches!(
+                    read_rust_snapshot_manifest_set_digest(conn, &s).unwrap(),
+                    RetainedManifestSet::Recorded(_)
+                ));
+                assert_eq!(selection_epoch(conn, &s), before_epoch);
+            }
+        });
+
+        // 1b. So is the name tools' candidate bit (#21856): marking a version is
+        // not a change of what it selects, whichever writer sets it.
+        store.execute_selection_publication({
+            let s = snap.clone();
+            move |conn| {
+                conn.execute(
+                    "UPDATE workspace_file_versions
+                     SET recovered_words_candidate = 1
+                     WHERE workspace_id = ?1 AND lang = 'rust' AND generation = ?2",
                     params![s.workspace_id.as_str(), s.generation.get()],
                 )
                 .unwrap();
@@ -5717,5 +6458,1288 @@ pub(super) mod projection_incarnation_tests {
                 .unwrap();
             assert_eq!(rows, (0, 0));
         });
+    }
+}
+
+#[cfg(test)]
+mod unavailable_configuration_tests {
+    use super::*;
+    use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+    use crate::analyzer::store::{
+        AnalyzerStore, GenerationId, WorkspaceFileRow, WorkspaceId, WorkspaceSnapshotId,
+    };
+    use brokk_bifrost_core::analyzer::Language;
+    use brokk_bifrost_test_macros::hardwon;
+
+    struct OptIn;
+    impl StoreLanguageSupport for OptIn {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+    }
+
+    fn ws(seed: &str) -> WorkspaceId {
+        WorkspaceId(format!(
+            "{:0>64}",
+            seed.bytes().map(|b| format!("{b:02x}")).collect::<String>()
+        ))
+    }
+
+    fn file(path: &str, text: &str) -> WorkspaceFileRow {
+        WorkspaceFileRow {
+            rel_path: path.to_owned(),
+            blob_oid: Oid::hash_object(git2::ObjectType::Blob, text.as_bytes()).unwrap(),
+            decision: None,
+        }
+    }
+
+    fn gap(path: &str, cause: UnavailableConfigurationCause) -> UnavailableConfigurationInput {
+        UnavailableConfigurationInput {
+            rel_path: path.to_owned(),
+            cause,
+        }
+    }
+
+    fn sync(
+        store: &AnalyzerStore,
+        workspace: &WorkspaceId,
+        lang: &str,
+        files: &[WorkspaceFileRow],
+        configuration: &[WorkspaceConfigurationInput],
+        unavailable: &[UnavailableConfigurationInput],
+    ) -> WorkspaceSnapshotId {
+        store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                workspace,
+                lang,
+                GenerationId::BOOTSTRAP,
+                files,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                configuration,
+                unavailable,
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap()
+    }
+
+    fn selected(store: &AnalyzerStore, snapshot: &WorkspaceSnapshotId) -> Vec<(String, String)> {
+        let snapshot = snapshot.clone();
+        store.execute_selection_publication(move |conn| {
+            read_selected_unavailable_configuration(conn, &snapshot)
+                .unwrap()
+                .into_iter()
+                .map(|gap| (gap.rel_path, gap.cause.as_str().to_owned()))
+                .collect()
+        })
+    }
+
+    #[test]
+    #[hardwon(
+        "#22308: oversized configuration rows must survive publication and close on recovery"
+    )]
+    fn oversized_configuration_rows_follow_recovery() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let path = store
+            .execute_selection_publication(|conn| std::path::PathBuf::from(conn.path().unwrap()));
+        let workspace = ws("oversized-lifecycle");
+        let files = [file("pkg/a.py", "x = 1\n")];
+        let oversized = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[],
+            &[gap(
+                "pkg/pyproject.toml",
+                UnavailableConfigurationCause::Oversized,
+            )],
+        );
+        assert_eq!(
+            selected(&store, &oversized),
+            [("pkg/pyproject.toml".to_owned(), "oversized".to_owned())]
+        );
+        let reopened = AnalyzerStore::open_persistent(&path).unwrap();
+        assert_eq!(
+            selected(&reopened, &oversized),
+            [("pkg/pyproject.toml".to_owned(), "oversized".to_owned())]
+        );
+        drop(reopened);
+        let valid = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[WorkspaceConfigurationInput::new(
+                "pkg/pyproject.toml".into(),
+                b"[project]".to_vec().into_boxed_slice(),
+            )],
+            &[],
+        );
+        assert!(selected(&store, &valid).is_empty());
+        assert_eq!(selected(&store, &oversized).len(), 1);
+        let absent = sync(&store, &workspace, "python", &files, &[], &[]);
+        assert!(selected(&store, &absent).is_empty());
+    }
+
+    #[test]
+    #[hardwon("#21881: refused and non-regular manifests were published as absent")]
+    fn unavailable_rows_open_replace_close_and_stay_pinned_to_their_revision() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-lifecycle");
+        let files = [file("healthy/a.py", "x = 1\n"), file("pkg/b.py", "y = 2\n")];
+
+        let absent = sync(&store, &workspace, "python", &files, &[], &[]);
+        assert!(selected(&store, &absent).is_empty());
+
+        let refused = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[],
+            &[gap(
+                "pkg/pyproject.toml",
+                UnavailableConfigurationCause::Refused,
+            )],
+        );
+        assert!(
+            refused.revision > absent.revision,
+            "a new gap opens a revision"
+        );
+        assert_eq!(
+            selected(&store, &refused),
+            [("pkg/pyproject.toml".to_owned(), "refused".to_owned())]
+        );
+
+        // The identical publication keeps the head.
+        let again = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[],
+            &[gap(
+                "pkg/pyproject.toml",
+                UnavailableConfigurationCause::Refused,
+            )],
+        );
+        assert_eq!(again.revision, refused.revision);
+
+        // A different cause replaces the row.
+        let changed = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[],
+            &[gap(
+                "pkg/pyproject.toml",
+                UnavailableConfigurationCause::Indeterminate,
+            )],
+        );
+        assert!(changed.revision > refused.revision);
+        assert_eq!(
+            selected(&store, &changed),
+            [("pkg/pyproject.toml".to_owned(), "indeterminate".to_owned())]
+        );
+
+        // The path becomes a valid manifest: the row closes.
+        let valid_manifest = WorkspaceConfigurationInput::new(
+            "pkg/pyproject.toml".to_owned(),
+            b"[project]\nname = \"pkg\"\n".to_vec().into_boxed_slice(),
+        );
+        let valid = sync(&store, &workspace, "python", &files, &[valid_manifest], &[]);
+        assert!(selected(&store, &valid).is_empty());
+
+        // It disappears again: still absent, not unavailable.
+        let gone = sync(&store, &workspace, "python", &files, &[], &[]);
+        assert!(selected(&store, &gone).is_empty());
+
+        // Earlier revisions keep their own answer.
+        assert_eq!(selected(&store, &refused).len(), 1);
+        assert_eq!(selected(&store, &changed).len(), 1);
+        assert_eq!(selected(&store, &absent).len(), 0);
+    }
+
+    #[test]
+    #[hardwon("#21881: a head with no unavailable rows was reused after a manifest became refused")]
+    fn a_newly_unavailable_path_never_reuses_a_head_published_without_it() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-fence");
+        let files = [file("pkg/b.py", "y = 2\n")];
+        // A database written before the relation existed has this shape: a
+        // head, identical files, and no unavailable rows.
+        let before = sync(&store, &workspace, "python", &files, &[], &[]);
+        let after = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[],
+            &[gap(
+                "pkg/setup.py",
+                UnavailableConfigurationCause::NonRegular,
+            )],
+        );
+        assert!(after.revision > before.revision, "{before:?} {after:?}");
+        assert_eq!(selected(&store, &after).len(), 1);
+    }
+
+    #[test]
+    fn an_unrecognized_stored_cause_is_corruption_not_a_panic() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-corrupt");
+        let snapshot = sync(
+            &store,
+            &workspace,
+            "python",
+            &[file("a.py", "x = 1\n")],
+            &[],
+            &[gap(
+                "pyproject.toml",
+                UnavailableConfigurationCause::Refused,
+            )],
+        );
+        store.execute_selection_publication(move |conn| {
+            conn.execute(
+                "UPDATE workspace_unavailable_configuration_inputs SET cause = 'bogus'",
+                [],
+            )
+            .unwrap();
+            let error = read_selected_unavailable_configuration(conn, &snapshot).unwrap_err();
+            assert!(error.to_string().contains("bogus"), "{error:?}");
+        });
+    }
+
+    #[test]
+    #[hardwon("#21881: a pinned path probe read every unavailable row of the snapshot")]
+    fn the_path_probe_answers_one_path_and_only_for_an_opted_in_language() {
+        use brokk_bifrost_resolution::store_api::AnalyzerStoreApi;
+
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-path-probe");
+        let files = [file("pkg1/a.py", "x = 1\n")];
+        let python = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[],
+            &[
+                gap(
+                    "pkg1/pyproject.toml",
+                    UnavailableConfigurationCause::Refused,
+                ),
+                gap("pkg2/setup.py", UnavailableConfigurationCause::NonRegular),
+            ],
+        );
+        let token = brokk_bifrost_core::cancellation::CancellationToken::default();
+        let probe = |snapshot: &WorkspaceSnapshotId, path: &str| {
+            store
+                .selected_unavailable_configuration_input_at_path(snapshot, path, &token)
+                .unwrap()
+        };
+        assert_eq!(
+            probe(&python, "pkg1/pyproject.toml"),
+            Some(UnavailableConfigurationCause::Refused)
+        );
+        assert_eq!(
+            probe(&python, "pkg2/setup.py"),
+            Some(UnavailableConfigurationCause::NonRegular)
+        );
+        assert_eq!(probe(&python, "pkg1/setup.py"), None, "only the named path");
+        assert_eq!(probe(&python, "pkg3/pyproject.toml"), None);
+
+        // A language that does not opt in answers none without reading the
+        // relation, even if a row for it were present.
+        let rust = sync(
+            &store,
+            &workspace,
+            "rust",
+            &[file("src/lib.rs", "")],
+            &[],
+            &[],
+        );
+        let planted = rust.clone();
+        store.execute_selection_publication(move |conn| {
+            conn.execute(
+                "INSERT INTO workspace_unavailable_configuration_inputs(
+                     workspace_id, lang, generation, rel_path, cause, valid_from)
+                 VALUES(?1, ?2, ?3, 'pkg1/pyproject.toml', 'refused', ?4)",
+                rusqlite::params![
+                    planted.workspace_id.as_str(),
+                    planted.lang,
+                    planted.generation.0,
+                    planted.revision
+                ],
+            )
+            .unwrap();
+        });
+        assert_eq!(probe(&rust, "pkg1/pyproject.toml"), None);
+    }
+
+    #[test]
+    #[hardwon("#21881: languages that do not opt in must not touch the unavailable-input relation")]
+    fn a_language_without_the_opt_in_issues_no_unavailable_input_sql() {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use std::sync::{Arc, Mutex};
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-rust-zero-sql");
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&seen);
+        let _listener = store.conn.execute_fixture(move |conn| {
+            attach_listener(
+                conn,
+                Arc::new(move |event| {
+                    if let ListenerEvent::Statement { sql: Some(sql), .. } = event {
+                        captured.lock().unwrap().push(sql.to_owned());
+                    }
+                }),
+            )
+        });
+        let files = [file("src/lib.rs", "pub fn a() {}")];
+        let first = sync(&store, &workspace, "rust", &files, &[], &[]);
+        // Second publication takes the head-reuse path; third changes a file.
+        let second = sync(&store, &workspace, "rust", &files, &[], &[]);
+        let third = sync(
+            &store,
+            &workspace,
+            "rust",
+            &[file("src/lib.rs", "pub fn b() {}")],
+            &[],
+            &[],
+        );
+        assert_eq!(first.revision, second.revision);
+        assert!(third.revision > second.revision);
+        let statements = seen.lock().unwrap();
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("workspace_file_versions")),
+            "the publication path ran: {statements:?}"
+        );
+        let touching: Vec<_> = statements
+            .iter()
+            .filter(|sql| sql.contains("workspace_unavailable_configuration_inputs"))
+            .collect();
+        assert!(touching.is_empty(), "{touching:?}");
+    }
+
+    #[test]
+    #[hardwon(
+        "#21881: a borrowed pinned read answered an unavailable configuration path as absent"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: the test drives the borrowed pinned-read surface with the raw connection"
+    )]
+    fn the_borrowed_pinned_unavailable_probe_is_a_point_read_and_free_for_other_languages() {
+        use brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads;
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use std::sync::{Arc, Mutex};
+
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-pinned-borrowed");
+        let python = sync(
+            &store,
+            &workspace,
+            "python",
+            &[file("pkg/a.py", "x = 1\n")],
+            &[],
+            &[gap(
+                "pkg/pyproject.toml",
+                UnavailableConfigurationCause::Refused,
+            )],
+        );
+        let rust = sync(
+            &store,
+            &workspace,
+            "rust",
+            &[file("src/lib.rs", "")],
+            &[],
+            &[],
+        );
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&seen);
+        let reader = store.read_conn().unwrap();
+        let _listener = attach_listener(
+            &reader,
+            Arc::new(move |event| {
+                if let ListenerEvent::Statement { sql: Some(sql), .. } = event {
+                    captured.lock().unwrap().push(sql.to_owned());
+                }
+            }),
+        );
+        let reads: &dyn PinnedSelectionReads = &reader;
+        let failures = store.selected_failure_counter.current();
+        assert!(
+            reads
+                .selected_configuration_unavailable(python.as_pinned_ref(), "pkg/pyproject.toml")
+                .unwrap()
+        );
+        assert!(
+            !reads
+                .selected_configuration_unavailable(python.as_pinned_ref(), "other/pyproject.toml")
+                .unwrap()
+        );
+        let after_python = seen.lock().unwrap().len();
+        assert!(
+            !reads
+                .selected_configuration_unavailable(rust.as_pinned_ref(), "pkg/pyproject.toml")
+                .unwrap()
+        );
+        let statements = seen.lock().unwrap();
+        assert!(
+            statements[..after_python]
+                .iter()
+                .any(|sql| sql.contains("rel_path = ?4")
+                    && sql.contains("workspace_unavailable_configuration_inputs")),
+            "the opted-in probe is the point lookup: {statements:?}"
+        );
+        assert!(
+            statements[after_python..].is_empty(),
+            "a language without the opt-in issues no statement: {:?}",
+            &statements[after_python..]
+        );
+        assert_eq!(store.selected_failure_counter.current(), failures);
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: dialect config gaps use the language capture gate"
+    )]
+    fn unavailable_configuration_tracks_js_ts_dialect_keys() {
+        use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+        struct OptIn;
+        impl StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+        }
+        use brokk_bifrost_core::analyzer::Language;
+        let _js = neutral_fixture::demand_installer_fixture(Language::JavaScript, &OptIn);
+        let _ts = neutral_fixture::demand_installer_fixture(Language::TypeScript, &OptIn);
+        for (key, language) in [
+            ("javascript", Language::JavaScript),
+            ("javascript:jsx", Language::JavaScript),
+            ("typescript", Language::TypeScript),
+            ("typescript:ts", Language::TypeScript),
+            ("typescript:tsx", Language::TypeScript),
+        ] {
+            assert_eq!(storage_language_to_language(key), Some(language));
+            assert!(tracks_unavailable_configuration(key), "{key}");
+        }
+        for key in ["rust", "cpp", "cpp:c", "javascript:unknown"] {
+            assert!(!tracks_unavailable_configuration(key), "{key}");
+        }
+    }
+
+    /// The SQL one closure runs on this thread.
+    pub(super) fn statements_of(_store: &AnalyzerStore, run: impl FnOnce()) -> Vec<String> {
+        use brokk_bifrost_core::attribution::{StatementObserver, observe_statements};
+        use std::sync::{Arc, Mutex};
+        struct Seen(Mutex<Vec<String>>);
+        impl StatementObserver for Seen {
+            fn statement(&self, sql: &str) {
+                self.0.lock().unwrap().push(sql.to_owned());
+            }
+        }
+        let seen = Arc::new(Seen(Mutex::new(Vec::new())));
+        let guard = observe_statements(seen.clone());
+        run();
+        drop(guard);
+        std::mem::take(&mut *seen.0.lock().unwrap())
+    }
+
+    fn touching_unavailable(statements: &[String]) -> usize {
+        statements
+            .iter()
+            .filter(|sql| sql.contains("workspace_unavailable_configuration_inputs"))
+            .count()
+    }
+
+    #[test]
+    fn the_unavailable_map_is_one_read_per_snapshot_and_immutable_per_revision() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-map");
+        let files = [file("pkg/a.py", "x = 1\n")];
+        let first = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[],
+            &[
+                gap("a/pyproject.toml", UnavailableConfigurationCause::Refused),
+                gap("b/setup.py", UnavailableConfigurationCause::Oversized),
+            ],
+        );
+        let second = sync(
+            &store,
+            &workspace,
+            "python",
+            &files,
+            &[],
+            &[
+                gap("b/setup.py", UnavailableConfigurationCause::NonRegular),
+                gap(
+                    "c/pyproject.toml",
+                    UnavailableConfigurationCause::Indeterminate,
+                ),
+            ],
+        );
+        assert!(second.revision > first.revision, "{first:?} {second:?}");
+        let sorted = |snapshot: &WorkspaceSnapshotId| {
+            let mut rows = store
+                .selected_unavailable_configuration_map(
+                    snapshot,
+                    &brokk_bifrost_core::CancellationToken::new(),
+                )
+                .unwrap()
+                .unwrap()
+                .into_iter()
+                .collect::<Vec<_>>();
+            rows.sort();
+            rows
+        };
+
+        let mut first_map = Vec::new();
+        let statements = statements_of(&store, || first_map = sorted(&first));
+        assert_eq!(touching_unavailable(&statements), 1, "{statements:?}");
+        assert_eq!(
+            first_map,
+            vec![
+                (
+                    "a/pyproject.toml".to_owned(),
+                    UnavailableConfigurationCause::Refused
+                ),
+                (
+                    "b/setup.py".to_owned(),
+                    UnavailableConfigurationCause::Oversized
+                ),
+            ]
+        );
+        // The later revision's rows do not alter the earlier revision's answer.
+        assert_eq!(
+            sorted(&second),
+            vec![
+                (
+                    "b/setup.py".to_owned(),
+                    UnavailableConfigurationCause::NonRegular
+                ),
+                (
+                    "c/pyproject.toml".to_owned(),
+                    UnavailableConfigurationCause::Indeterminate
+                ),
+            ]
+        );
+        assert_eq!(sorted(&first), first_map);
+    }
+
+    #[test]
+    fn a_language_without_the_opt_in_reads_no_unavailable_map() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-map-rust");
+        let rust = sync(
+            &store,
+            &workspace,
+            "rust",
+            &[file("src/lib.rs", "")],
+            &[],
+            &[],
+        );
+        let mut map = None;
+        let statements = statements_of(&store, || {
+            map = Some(
+                store
+                    .selected_unavailable_configuration_map(
+                        &rust,
+                        &brokk_bifrost_core::CancellationToken::new(),
+                    )
+                    .unwrap()
+                    .unwrap(),
+            );
+        });
+        assert!(map.unwrap().is_empty());
+        assert!(
+            statements.is_empty(),
+            "no SQL and no checkout: {statements:?}"
+        );
+    }
+
+    #[test]
+    fn revision_reads_answer_bounds_without_touching_the_unavailable_relation() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-revision-reads");
+        let body = b"[project]\nname = \"pkg\"\n".to_vec();
+        let snapshot = sync(
+            &store,
+            &workspace,
+            "python",
+            &[file("pkg/a.py", "x = 1\n")],
+            &[WorkspaceConfigurationInput::new(
+                "pyproject.toml".to_owned(),
+                body.clone().into_boxed_slice(),
+            )],
+            &[gap(
+                "bad/pyproject.toml",
+                UnavailableConfigurationCause::Refused,
+            )],
+        );
+        let len = u64::try_from(body.len()).unwrap();
+        let statements = statements_of(&store, || {
+            assert_eq!(
+                store
+                    .selected_configuration_source_bounded_for_revision(
+                        &snapshot,
+                        "pyproject.toml",
+                        body.len() - 1
+                    )
+                    .unwrap(),
+                SelectedConfigurationBoundedRead::TooLarge(len)
+            );
+            assert_eq!(
+                store
+                    .selected_configuration_source_bounded_for_revision(
+                        &snapshot,
+                        "pyproject.toml",
+                        body.len()
+                    )
+                    .unwrap(),
+                SelectedConfigurationBoundedRead::Selected(Some(body.clone()))
+            );
+            assert_eq!(
+                store
+                    .selected_configuration_source_bounded_for_revision(
+                        &snapshot,
+                        "other/pyproject.toml",
+                        1 << 20
+                    )
+                    .unwrap(),
+                SelectedConfigurationBoundedRead::Selected(None)
+            );
+            assert_eq!(
+                store
+                    .selected_configuration_source_for_revision(&snapshot, "pyproject.toml")
+                    .unwrap(),
+                Some(body.clone())
+            );
+            assert_eq!(
+                store
+                    .selected_configuration_source_length_for_revision(&snapshot, "pyproject.toml")
+                    .unwrap(),
+                Some(len)
+            );
+            assert_eq!(
+                store
+                    .selected_configuration_source_length_for_revision(
+                        &snapshot,
+                        "bad/pyproject.toml"
+                    )
+                    .unwrap(),
+                None,
+                "the plain reader does not consult the unavailable relation"
+            );
+        });
+        assert!(!statements.is_empty());
+        assert_eq!(touching_unavailable(&statements), 0, "{statements:?}");
+    }
+
+    #[test]
+    fn an_undecodable_cause_stays_in_the_map_as_raw_text_without_failing_the_load() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("unavailable-map-corrupt");
+        let snapshot = sync(
+            &store,
+            &workspace,
+            "python",
+            &[file("a.py", "x = 1\n")],
+            &[],
+            &[gap(
+                "ok/pyproject.toml",
+                UnavailableConfigurationCause::Refused,
+            )],
+        );
+        let planted = snapshot.clone();
+        store.execute_selection_publication(move |conn| {
+            conn.execute(
+                "INSERT INTO workspace_unavailable_configuration_inputs(
+                     workspace_id, lang, generation, rel_path, cause, valid_from)
+                 VALUES(?1, ?2, ?3, 'far/pyproject.toml', 'bogus', ?4)",
+                rusqlite::params![
+                    planted.workspace_id.as_str(),
+                    planted.lang,
+                    planted.generation.0,
+                    planted.revision
+                ],
+            )
+            .unwrap();
+        });
+        let map = store
+            .selected_unavailable_configuration_map(
+                &snapshot,
+                &brokk_bifrost_core::CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(map.is_none());
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: malformed unavailable rows decline the whole snapshot map"
+    )]
+    fn malformed_unavailable_rows_decline_the_map() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        for (path, cause) in [
+            ("'bad/pyproject.toml'", "'bogus'"),
+            ("'bad/pyproject.toml'", "CAST(x'80' AS TEXT)"),
+            ("CAST(x'80' AS TEXT)", "'refused'"),
+        ] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let snapshot = sync(
+                &store,
+                &ws("bad-map"),
+                "python",
+                &[file("a.py", "")],
+                &[],
+                &[],
+            );
+            let planted = snapshot.clone();
+            let sql = format!(
+                "INSERT INTO workspace_unavailable_configuration_inputs \
+                (workspace_id,lang,generation,rel_path,cause,valid_from) \
+                VALUES(?1,?2,?3,{path},{cause},?4)"
+            );
+            store.execute_selection_publication(move |conn| {
+                conn.execute(
+                    &sql,
+                    rusqlite::params![
+                        planted.workspace_id.as_str(),
+                        planted.lang,
+                        planted.generation.0,
+                        planted.revision
+                    ],
+                )
+                .unwrap();
+            });
+            let before = store.selected_failure_counter.current();
+            assert!(
+                store
+                    .selected_unavailable_configuration_map(
+                        &snapshot,
+                        &brokk_bifrost_core::CancellationToken::new(),
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(store.selected_failure_counter.current(), before);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: overlapping unavailable rows decline the whole snapshot map"
+    )]
+    fn duplicate_unavailable_paths_decline_the_map() {
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let workspace = ws("duplicate-map");
+        let gaps = [gap(
+            "bad/pyproject.toml",
+            UnavailableConfigurationCause::Refused,
+        )];
+        let first = sync(
+            &store,
+            &workspace,
+            "python",
+            &[file("a.py", "old")],
+            &[],
+            &gaps,
+        );
+        let snapshot = sync(
+            &store,
+            &workspace,
+            "python",
+            &[file("a.py", "new")],
+            &[],
+            &gaps,
+        );
+        assert!(snapshot.revision > first.revision);
+        let planted = snapshot.clone();
+        store.execute_selection_publication(move |conn| {
+            conn.execute(
+                "INSERT INTO workspace_unavailable_configuration_inputs \
+                 (workspace_id,lang,generation,rel_path,cause,valid_from,valid_until) \
+                 VALUES(?1,?2,?3,'bad/pyproject.toml','refused',?4,?4+1)",
+                rusqlite::params![
+                    planted.workspace_id.as_str(),
+                    planted.lang,
+                    planted.generation.0,
+                    planted.revision
+                ],
+            )
+            .unwrap();
+        });
+        let failures = store.selected_failure_counter.current();
+        assert!(
+            store
+                .selected_unavailable_configuration_map(
+                    &snapshot,
+                    &brokk_bifrost_core::CancellationToken::new(),
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(store.selected_failure_counter.current(), failures);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable map checkout respects cancellation when readers are saturated"
+    )]
+    fn unavailable_map_saturated_reader_cancels() {
+        use std::time::Duration;
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+        let store = std::sync::Arc::new(AnalyzerStore::open_ephemeral().unwrap());
+        let snapshot = sync(
+            &store,
+            &ws("saturated-map"),
+            "python",
+            &[file("a.py", "")],
+            &[],
+            &[],
+        );
+        let (release, holder) = store.saturate_readers_for_test();
+        let worker = std::sync::Arc::clone(&store);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _rules = neutral_fixture::demand_installer_fixture(Language::Python, &OptIn);
+            let token =
+                brokk_bifrost_core::CancellationToken::new().with_timeout(Duration::from_secs(2));
+            tx.send(worker.selected_unavailable_configuration_map(&snapshot, &token))
+                .unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(10));
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        thread.join().unwrap();
+        assert!(
+            result
+                .expect("reader wait did not cancel")
+                .unwrap_err()
+                .is_cancelled()
+        );
+    }
+}
+
+#[cfg(test)]
+mod bounded_match_tests {
+    use super::*;
+    use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+    use crate::analyzer::store::{
+        AnalyzerStore, GenerationId, WorkspaceFileRow, WorkspaceId, WorkspaceSnapshotId,
+    };
+    use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+    use brokk_bifrost_core::analyzer::project::{Project, TestProject};
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    use brokk_bifrost_core::analyzer::{Language, ProjectFile};
+
+    const CAP: usize = 8;
+
+    /// One configuration file, `cfg.toml`, read within eight bytes.
+    struct Gated {
+        records_unavailable: bool,
+    }
+    impl StoreLanguageSupport for Gated {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            self.records_unavailable
+        }
+        fn is_configuration_input_path(&self, path: &std::path::Path) -> bool {
+            path.file_name() == Some(std::ffi::OsStr::new("cfg.toml"))
+        }
+        fn configuration_input_max_bytes(&self, _: &std::path::Path) -> Option<usize> {
+            Some(CAP)
+        }
+    }
+
+    struct Fixture {
+        _rules: neutral_fixture::NeutralRulesFixture,
+        _dir: tempfile::TempDir,
+        store: AnalyzerStore,
+        project: TestProject,
+        language: Language,
+        snapshot: WorkspaceSnapshotId,
+    }
+
+    impl Fixture {
+        /// Persist `source` and either `retained` configuration bytes or the
+        /// `unavailable` cause for `cfg.toml`, then leave `disk` on disk.
+        fn new(
+            language: Language,
+            records_unavailable: bool,
+            retained: Option<&[u8]>,
+            unavailable: Option<UnavailableConfigurationCause>,
+            disk: &[u8],
+        ) -> Self {
+            let support: &'static Gated = Box::leak(Box::new(Gated {
+                records_unavailable,
+            }));
+            let rules = neutral_fixture::demand_installer_fixture(language, support);
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let (name, lang) = match language {
+                Language::Python => ("a.py", "python"),
+                _ => ("A.java", "java"),
+            };
+            std::fs::write(root.join(name), "x\n").unwrap();
+            std::fs::write(root.join("cfg.toml"), disk).unwrap();
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let workspace = WorkspaceId(format!("{:0>64}", "b0"));
+            let files = [WorkspaceFileRow {
+                rel_path: name.to_owned(),
+                blob_oid: Oid::hash_object(git2::ObjectType::Blob, b"x\n").unwrap(),
+                decision: None,
+            }];
+            let configuration = retained
+                .map(|bytes| WorkspaceConfigurationInput::new("cfg.toml".into(), bytes.into()))
+                .into_iter()
+                .collect::<Vec<_>>();
+            let unavailable = unavailable
+                .map(|cause| UnavailableConfigurationInput {
+                    rel_path: "cfg.toml".to_owned(),
+                    cause,
+                })
+                .into_iter()
+                .collect::<Vec<_>>();
+            let snapshot = store
+                .sync_workspace_inputs_with_unavailable_configuration(
+                    &workspace,
+                    lang,
+                    GenerationId::BOOTSTRAP,
+                    &files,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &configuration,
+                    &unavailable,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            Self {
+                _rules: rules,
+                _dir: dir,
+                store,
+                project: TestProject::new(root, language),
+                language,
+                snapshot,
+            }
+        }
+
+        fn matches(&self) -> bool {
+            self.store
+                .workspace_inputs_match_project(&self.project, &self.snapshot, self.language)
+                .unwrap()
+        }
+
+        fn set_disk(&self, bytes: &[u8]) {
+            std::fs::write(self.project.root().join("cfg.toml"), bytes).unwrap();
+        }
+    }
+
+    const LANGUAGES: [Language; 2] = [Language::Python, Language::Java];
+    const WITHIN: &[u8] = b"within";
+    const OVER: &[u8] = b"over the cap";
+
+    #[test]
+    fn a_retained_input_matches_until_it_grows_past_the_limit() {
+        for records_unavailable in [false, true] {
+            for language in LANGUAGES {
+                let fixture =
+                    Fixture::new(language, records_unavailable, Some(WITHIN), None, WITHIN);
+                assert!(fixture.matches(), "{language:?} {records_unavailable}");
+                fixture.set_disk(OVER);
+                assert!(!fixture.matches(), "{language:?} {records_unavailable}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unchanged_unavailable_input_matches() {
+        for language in LANGUAGES {
+            let fixture = Fixture::new(
+                language,
+                true,
+                None,
+                Some(UnavailableConfigurationCause::Oversized),
+                OVER,
+            );
+            assert!(fixture.matches(), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn an_unavailable_input_that_changed_state_does_not_match() {
+        for language in LANGUAGES {
+            let oversized = || {
+                Fixture::new(
+                    language,
+                    true,
+                    None,
+                    Some(UnavailableConfigurationCause::Oversized),
+                    OVER,
+                )
+            };
+            // Recovered to a readable file within the limit.
+            let recovered = oversized();
+            recovered.set_disk(WITHIN);
+            assert!(!recovered.matches(), "recovered {language:?}");
+            // Deleted.
+            let deleted = oversized();
+            std::fs::remove_file(deleted.project.root().join("cfg.toml")).unwrap();
+            assert!(!deleted.matches(), "deleted {language:?}");
+            // Unavailable for another cause than the stored one.
+            let other = Fixture::new(
+                language,
+                true,
+                None,
+                Some(UnavailableConfigurationCause::Refused),
+                OVER,
+            );
+            assert!(!other.matches(), "cause {language:?}");
+        }
+    }
+
+    #[test]
+    fn a_language_that_does_not_record_unavailable_inputs_never_matches_one() {
+        for language in LANGUAGES {
+            let fixture = Fixture::new(language, false, None, None, OVER);
+            assert!(!fixture.matches(), "{language:?}");
+        }
+    }
+
+    type StatusOf<'a> =
+        dyn Fn(&std::path::Path) -> std::io::Result<Option<Status>> + Send + Sync + 'a;
+
+    /// The fixture's project, with the selected status of each coordinate
+    /// stated by the test, and a check run before every literal lookup.
+    struct View<'a> {
+        inner: &'a TestProject,
+        status: Box<StatusOf<'a>>,
+        on_lookup: Box<dyn Fn() + Send + Sync + 'a>,
+    }
+
+    impl<'a> View<'a> {
+        fn new(
+            inner: &'a TestProject,
+            status: impl Fn(&std::path::Path) -> std::io::Result<Option<Status>> + Send + Sync + 'a,
+        ) -> Self {
+            Self {
+                inner,
+                status: Box::new(status),
+                on_lookup: Box::new(|| {}),
+            }
+        }
+
+        /// `cfg.toml` recorded unavailable, as a pinned revision view does.
+        fn unavailable(inner: &'a TestProject, cause: UnavailableConfigurationCause) -> Self {
+            Self::new(inner, move |path| {
+                Ok(
+                    (path == std::path::Path::new("cfg.toml"))
+                        .then_some(Status::Unavailable(cause)),
+                )
+            })
+        }
+    }
+
+    impl Project for View<'_> {
+        fn root(&self) -> &std::path::Path {
+            self.inner.root()
+        }
+        fn analyzer_languages(&self) -> std::collections::BTreeSet<Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(
+            &self,
+            language: Language,
+        ) -> std::io::Result<std::collections::BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, rel_path: &std::path::Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(rel_path)
+        }
+        fn lookup_literal(
+            &self,
+            rel_path: &std::path::Path,
+        ) -> (Option<ProjectFile>, WorkspacePathKind) {
+            (self.on_lookup)();
+            self.inner.lookup_literal(rel_path)
+        }
+        fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
+            self.inner.read_source(file)
+        }
+        fn read_disk_bytes(&self, file: &ProjectFile) -> std::io::Result<Vec<u8>> {
+            self.inner.read_disk_bytes(file)
+        }
+        fn read_disk_bytes_limited(
+            &self,
+            file: &ProjectFile,
+            max_bytes: usize,
+        ) -> std::io::Result<Option<Vec<u8>>> {
+            self.inner.read_disk_bytes_limited(file, max_bytes)
+        }
+        fn selected_configuration_coordinate_status(
+            &self,
+            path: &std::path::Path,
+        ) -> std::io::Result<Option<Status>> {
+            (self.status)(path)
+        }
+    }
+
+    fn matches_view(fixture: &Fixture, view: &dyn Project) -> bool {
+        fixture
+            .store
+            .workspace_inputs_match_project(view, &fixture.snapshot, fixture.language)
+            .unwrap()
+    }
+
+    #[test]
+    fn a_selected_unavailable_cause_is_compared_without_reading_the_file() {
+        for language in LANGUAGES {
+            for stored in UnavailableConfigurationCause::ALL {
+                // The file on disk is readable and within the limit, so only the
+                // view's statement of the cause can match the stored row.
+                let fixture = Fixture::new(language, true, None, Some(stored), WITHIN);
+                for current in UnavailableConfigurationCause::ALL {
+                    let view = View::unavailable(&fixture.project, current);
+                    assert_eq!(
+                        matches_view(&fixture, &view),
+                        stored == current,
+                        "{language:?} {stored:?} {current:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_retained_input_the_view_calls_unavailable_does_not_match() {
+        for language in LANGUAGES {
+            let fixture = Fixture::new(language, true, Some(WITHIN), None, WITHIN);
+            assert!(fixture.matches(), "{language:?}");
+            let view =
+                View::unavailable(&fixture.project, UnavailableConfigurationCause::Oversized);
+            assert!(!matches_view(&fixture, &view), "{language:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_listed_configuration_path_without_an_exact_key_does_not_match() {
+        for language in LANGUAGES {
+            let fixture = Fixture::new(language, true, Some(WITHIN), None, WITHIN);
+            assert!(fixture.matches(), "{language:?}");
+            let directory = fixture.project.root().join("legacy\\name");
+            std::fs::create_dir(&directory).unwrap();
+            std::fs::write(directory.join("cfg.toml"), WITHIN).unwrap();
+            assert!(!fixture.matches(), "{language:?}");
+            let view =
+                View::unavailable(&fixture.project, UnavailableConfigurationCause::Oversized);
+            assert!(!matches_view(&fixture, &view), "{language:?}");
+        }
+    }
+
+    #[test]
+    fn stored_inputs_are_read_in_one_transaction_and_released_before_callbacks() {
+        use super::unavailable_configuration_tests::statements_of;
+        for records_unavailable in [false, true] {
+            let fixture = Fixture::new(
+                Language::Java,
+                records_unavailable,
+                Some(WITHIN),
+                None,
+                WITHIN,
+            );
+            let lookups = std::sync::atomic::AtomicUsize::new(0);
+            let readers = &fixture.store.readers;
+            let mut view = View::new(&fixture.project, |_| {
+                assert!(!readers.held_by_current_thread());
+                Ok(None)
+            });
+            view.on_lookup = Box::new(|| {
+                assert!(!readers.held_by_current_thread());
+                lookups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            });
+            let statements = statements_of(&fixture.store, || {
+                assert!(matches_view(&fixture, &view));
+            });
+            assert!(lookups.load(std::sync::atomic::Ordering::Relaxed) > 0);
+            let position = |needle: &str| statements.iter().position(|sql| sql.contains(needle));
+            let rows = position("SELECT rel_path, blob_oid, file_present, input_kind").unwrap();
+            let unavailable = position("workspace_unavailable_configuration_inputs");
+            if !records_unavailable {
+                assert_eq!(unavailable, None, "{statements:?}");
+                continue;
+            }
+            let unavailable = unavailable.unwrap();
+            let begin = statements[..unavailable]
+                .iter()
+                .rposition(|sql| sql.starts_with("BEGIN"))
+                .expect("a transaction opens before the unavailable read");
+            let end = begin
+                + statements[begin..]
+                    .iter()
+                    .position(|sql| sql.starts_with("COMMIT") || sql.starts_with("ROLLBACK"))
+                    .expect("the transaction closes");
+            assert!(unavailable < rows && rows < end, "{statements:?}");
+        }
+    }
+
+    #[test]
+    fn a_failing_selected_status_never_matches_as_absence() {
+        let fixture = Fixture::new(Language::Java, true, Some(WITHIN), None, WITHIN);
+        let toolchains = std::path::Path::new(".bifrost/jvm-toolchains.json");
+        assert!(fixture.matches());
+        let failures = std::sync::atomic::AtomicUsize::new(0);
+        let view = View::new(&fixture.project, |path| {
+            if path == toolchains {
+                failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Err(std::io::Error::other("injected"));
+            }
+            Ok(None)
+        });
+        assert_eq!(
+            view.lookup_literal(toolchains),
+            (None, WorkspacePathKind::Absent)
+        );
+        let result = fixture.store.workspace_inputs_match_project(
+            &view,
+            &fixture.snapshot,
+            fixture.language,
+        );
+        assert!(!matches!(result, Ok(true)), "{result:?}");
+        assert!(failures.load(std::sync::atomic::Ordering::Relaxed) > 0);
     }
 }

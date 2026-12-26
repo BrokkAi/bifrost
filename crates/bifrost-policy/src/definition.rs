@@ -31,7 +31,7 @@ use super::identity::EndpointSetSemanticHash;
 
 // #11466: catalog return-value ports preserve optional typed component paths.
 // Version 5 adds resolved-value access vocabulary without changing older catalogs.
-pub const POLICY_DOCUMENT_SCHEMA_VERSION: u32 = 8;
+pub const POLICY_DOCUMENT_SCHEMA_VERSION: u32 = 9;
 
 /// First catalog schema that can represent projected return ports.
 pub(crate) const PROJECTED_RETURN_VALUE_CATALOG_SCHEMA_VERSION: u32 = 2;
@@ -1944,8 +1944,26 @@ pub struct PolicyGuardConfiguration {
 pub struct TaintGuardBarrierSpec {
     pub id: TaintEntryId,
     pub predicate: TaintGuardPredicate,
+    /// What the policy author states about the guarded operand. The engine does
+    /// not check the statement.
+    pub assume_operand: Option<TaintGuardOperandAssumption>,
     pub clean_when: bool,
     pub removes: Vec<TaintLabel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaintGuardOperandAssumption {
+    /// Ordinary text of the analyzed language. For a comparison guard this
+    /// covers both compared values.
+    Text,
+}
+
+impl TaintGuardOperandAssumption {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

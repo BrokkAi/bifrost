@@ -61,6 +61,16 @@ pub struct GoWorkspacePathIndex {
     /// Why the inventory is not whole; empty when it is. Structural gaps come
     /// first in discovery order, then the read gaps in their stable order.
     gaps: Vec<GoWorkspacePathGap>,
+    opaque_listing_omissions: Box<
+        [(
+            PathBuf,
+            brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason,
+        )],
+    >,
+    has_bounded_listing_omissions: bool,
+    /// Whether the bounded omission carries a resolver, so a per-import or
+    /// per-directory proof can replace the whole-listing one.
+    bounded_listing_certified: bool,
 }
 
 /// One reason the workspace path inventory cannot prove a package absent.
@@ -68,6 +78,9 @@ pub struct GoWorkspacePathIndex {
 pub enum GoWorkspacePathGap {
     /// The whole-workspace file listing failed.
     FileListing,
+    /// The whole-workspace file listing succeeded, but one or more listing
+    /// omissions may hide Go sources or module metadata.
+    UnlistedInputs,
     /// A listed `go.mod` was unreadable or lexically invalid, or a named
     /// module's path violates Go's module-path element restrictions.
     ModuleRoots,
@@ -315,6 +328,19 @@ impl GoWorkspacePathIndex {
                     .map(String::capacity)
                     .sum::<usize>(),
             )
+            .saturating_add(
+                self.opaque_listing_omissions.len()
+                    * std::mem::size_of::<(
+                        PathBuf,
+                        brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason,
+                    )>(),
+            )
+            .saturating_add(
+                self.opaque_listing_omissions
+                    .iter()
+                    .map(|(path, _)| path.capacity())
+                    .sum::<usize>(),
+            )
             .saturating_add(self.gaps.capacity() * std::mem::size_of::<GoWorkspacePathGap>())
             .saturating_add(
                 self.gaps
@@ -338,8 +364,8 @@ impl GoWorkspacePathIndex {
     pub fn read_answer(&self) -> [u8; 32] {
         use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
         use brokk_bifrost_core::path_utils::{rel_path_string, workspace_relative_slash_path};
-        let mut hash = CanonicalHasher::new(b"go-workspace-paths-v3");
-        // The v3 layout keeps structural completeness as a leading byte and
+        let mut hash = CanonicalHasher::new(b"go-workspace-paths-v4");
+        // The v4 layout keeps structural completeness as a leading byte and
         // lists only the read gaps at the end.
         let structurally_complete = self
             .gaps
@@ -426,6 +452,32 @@ impl GoWorkspacePathIndex {
             .any(|gap| matches!(gap, GoWorkspacePathGap::HistoricalModuleMetadataUnavailable))
         {
             hash.value(b"historical-module-metadata-unavailable");
+        }
+        if self
+            .gaps
+            .iter()
+            .any(|gap| matches!(gap, GoWorkspacePathGap::FileListing))
+        {
+            hash.value(b"file-listing-gap");
+        }
+        if self.has_unlisted_inputs() {
+            hash.value(b"unlisted-inputs-gap");
+        }
+        if self.has_bounded_listing_omissions {
+            hash.value(b"bounded-listing-omissions");
+            if self.bounded_listing_certified {
+                hash.value(b"bounded-listing-certified");
+            }
+        }
+        if !self.opaque_listing_omissions.is_empty() {
+            hash.sequence(
+                "opaque-listing-omissions",
+                &self.opaque_listing_omissions,
+                |hash, (path, reason)| {
+                    hash.value(path.as_os_str().as_encoded_bytes());
+                    hash.value(format!("{reason:?}").as_bytes());
+                },
+            );
         }
         if !self.uncertain_import_directories.is_empty() {
             let mut dirs = self
@@ -554,10 +606,21 @@ impl GoWorkspacePathIndex {
         captured_read_gaps: impl FnOnce() -> Vec<GoReadGap>,
     ) -> Self {
         let mut gaps = Vec::new();
-        let files = project.all_files().unwrap_or_else(|_| {
-            gaps.push(GoWorkspacePathGap::FileListing);
-            Default::default()
-        });
+        let listing = project.all_files_with_omissions();
+        let mut omissions = GoWorkspaceListingOmissions::default();
+        let files = match &listing {
+            Ok(listing) => {
+                omissions = classify_go_workspace_listing_omissions(project.root(), listing);
+                if !omissions.opaque.is_empty() || omissions.has_bounded {
+                    gaps.push(GoWorkspacePathGap::UnlistedInputs);
+                }
+                Arc::clone(listing.files())
+            }
+            Err(_) => {
+                gaps.push(GoWorkspacePathGap::FileListing);
+                Arc::default()
+            }
+        };
         let mut module_dir_cache = HashMap::default();
         let mut probes = HashMap::default();
         let metadata_files = go_metadata_files_for_selected_sources(
@@ -638,12 +701,13 @@ impl GoWorkspacePathIndex {
             }
         }
         let mut go_files = files
-            .into_iter()
+            .iter()
             .filter(|file| {
                 file.rel_path()
                     .extension()
                     .is_some_and(|extension| extension == "go")
             })
+            .cloned()
             .collect::<Vec<_>>();
         go_files.sort();
         let multiple_source_directories = go_files
@@ -855,6 +919,9 @@ impl GoWorkspacePathIndex {
             multiple_source_directories,
             exact_import_paths: HashSet::default(),
             gaps: Vec::new(),
+            opaque_listing_omissions: omissions.opaque.into_boxed_slice(),
+            has_bounded_listing_omissions: omissions.has_bounded,
+            bounded_listing_certified: omissions.bounded_certified,
         };
         let mut exact_import_paths = HashSet::default();
         for file in &go_files {
@@ -912,12 +979,53 @@ impl GoWorkspacePathIndex {
         self.gaps.is_empty()
     }
 
+    /// Whether the only gaps are bounded-tree omissions the caller can still
+    /// prove absent through the bounded listing resolver, with no live opaque
+    /// omission and no structural gap.
+    pub fn only_bounded_unlisted_gaps(&self) -> bool {
+        self.has_bounded_listing_omissions
+            && self.opaque_listing_omissions.is_empty()
+            && !self
+                .gaps
+                .iter()
+                .any(|gap| !matches!(gap, GoWorkspacePathGap::UnlistedInputs))
+    }
+
+    /// Whether the whole-workspace listing succeeded but an omission may hide
+    /// Go sources or module metadata.
+    pub fn has_unlisted_inputs(&self) -> bool {
+        !self.opaque_listing_omissions.is_empty() || self.has_bounded_listing_omissions
+    }
+
+    pub fn opaque_listing_omissions(
+        &self,
+    ) -> &[(
+        PathBuf,
+        brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason,
+    )] {
+        &self.opaque_listing_omissions
+    }
+
+    pub fn has_bounded_listing_omissions(&self) -> bool {
+        self.has_bounded_listing_omissions
+    }
+
     /// Inventory authority for a usage graph that reports these source
     /// exclusions by name. Resolution, hierarchy and reverse imports keep
     /// `is_complete`: an excluded source can still hold a declaration that
     /// shadows a selected target, an implementation, or a reference.
+    ///
+    /// Listing omissions that may hide inputs ([`GoWorkspacePathGap::UnlistedInputs`])
+    /// do not fail this check, which only gates package identity: that
+    /// identity comes from ancestor `go.mod` probes and not from the listing,
+    /// so native projection can run for listed and selected callers. The
+    /// projection itself (`build_go_native_workspace_graph_for_files`) reads
+    /// [`Self::has_unlisted_inputs`] and reports an incomplete graph with open
+    /// inbound names. A failed listing ([`GoWorkspacePathGap::FileListing`])
+    /// still fails this check.
     pub fn is_complete_excluding_sources(&self, excluded: &HashSet<ProjectFile>) -> bool {
         self.gaps.iter().all(|gap| match gap {
+            GoWorkspacePathGap::UnlistedInputs => true,
             GoWorkspacePathGap::Read(gap) if gap.kind == GoReadGapKind::StructureUnavailable => {
                 excluded
                     .iter()
@@ -1393,6 +1501,7 @@ impl GoWorkspacePathIndex {
                 .gaps
                 .iter()
                 .any(|gap| matches!(gap, GoWorkspacePathGap::FileListing))
+            || self.has_unlisted_inputs()
             || !result.unavailable.is_empty()
             || result
                 .representatives
@@ -1848,9 +1957,11 @@ pub fn go_vendor_root(path: &Path) -> Option<&Path> {
 /// the vendored package holding `file`, when the file's nearest module anchor
 /// is a vendor tree (#11322). The go command builds that package from exactly
 /// this copy of that module version, so a model activated for the same module
-/// and version describes the code in `file`. A replaced module, a package the
-/// listing does not name, or an unreadable or incomplete listing names no
-/// version: the file is then not known to be a dependency's copy.
+/// and version describes the code in `file`. A module replaced by another
+/// version of itself has the replacement's version. A module replaced by a fork
+/// or a directory, a package the listing does not name, or an unreadable or
+/// incomplete listing names no version: the file is then not known to be a
+/// dependency's copy.
 pub fn go_vendored_module_in_project(
     project: &dyn Project,
     file: &ProjectFile,
@@ -1939,12 +2050,9 @@ pub fn go_vendored_module_in_project(
             else {
                 return None;
             };
-            if module.replacement.is_some() {
-                return None;
-            }
             return Some((
                 module.module.value.clone(),
-                module.version.as_ref()?.value.clone(),
+                module.compiled_version()?.value.clone(),
             ));
         }
         cursor = parent;
@@ -2005,13 +2113,227 @@ pub fn go_vendored_module(
     else {
         return None;
     };
-    if module.replacement.is_some() {
-        return None;
-    }
     Some((
         module.module.value.clone(),
-        module.version.as_ref()?.value.clone(),
+        module.compiled_version()?.value.clone(),
     ))
+}
+
+/// Whether `rel_path` is a file kind the workspace path index reads: Go
+/// sources, `go.mod`, and `vendor/modules.txt`. Compares `OsStr` values so
+/// non-UTF-8 names still match.
+fn is_go_workspace_path_index_input(rel_path: &Path) -> bool {
+    rel_path.extension().is_some_and(|ext| ext == "go")
+        || rel_path.file_name().is_some_and(|name| name == "go.mod")
+        || go_vendor_root(rel_path).is_some()
+}
+
+/// How a listing's bounded-tree omission can be read: not bounded, bounded but
+/// not provable, or bounded with the resolver that answers per-directory and
+/// per-name questions over its immutable tree.
+#[derive(Clone)]
+pub enum BoundedGoListing {
+    NotBounded,
+    Unprovable,
+    Certified(Arc<dyn brokk_bifrost_core::analyzer::project::BoundedListingResolver>),
+}
+
+pub fn classify_bounded_go_listing(
+    listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+) -> BoundedGoListing {
+    use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason;
+    let mut rows = listing
+        .omissions()
+        .iter()
+        .filter(|row| row.reason == WorkspaceFileOmissionReason::BoundedTree);
+    let Some(row) = rows.next() else {
+        return BoundedGoListing::NotBounded;
+    };
+    if rows.next().is_some() || !row.path.as_os_str().is_empty() {
+        return BoundedGoListing::Unprovable;
+    }
+    let Some(record) = row.bounded.as_deref() else {
+        return BoundedGoListing::Unprovable;
+    };
+    let Some(resolver) = record.resolver() else {
+        return BoundedGoListing::Unprovable;
+    };
+    BoundedGoListing::Certified(Arc::clone(resolver))
+}
+
+/// Whether no omitted entry can be a `go.mod`, `go.work` or `vendor` entry.
+/// Cancellation and resolver failures are errors, never a negative answer.
+pub fn bounded_go_manifest_and_vendor_complete(
+    resolver: &dyn brokk_bifrost_core::analyzer::project::BoundedListingResolver,
+    cancellation: &brokk_bifrost_core::CancellationToken,
+) -> Result<bool, brokk_bifrost_core::analyzer::project::ConfigurationListingError> {
+    if cancellation.is_cancelled() {
+        return Err(brokk_bifrost_core::analyzer::project::ConfigurationListingError::Cancelled);
+    }
+    resolver
+        .any_omitted_named_entry(&["go.mod", "go.work"], &["vendor"], cancellation)
+        .map(|omitted| !omitted)
+}
+
+pub fn is_go_source_file_name(name: &str) -> bool {
+    Path::new(name.trim_end_matches(['.', ' ']))
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("go"))
+}
+
+pub fn bounded_go_candidate_package_directories(
+    module_roots: &[GoModuleRoot],
+    unnamed_module_roots: &[PathBuf],
+    import_path: &str,
+) -> Option<Vec<String>> {
+    use brokk_bifrost_core::path_utils::workspace_relative_slash_path;
+    let valid = |path: &str| {
+        !path.is_empty()
+            && path
+                .split('/')
+                .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains('\\'))
+    };
+    let mut targets = vec![import_path];
+    if let Some(base) = import_path
+        .strip_suffix("_test")
+        .filter(|base| !base.is_empty())
+    {
+        targets.push(base);
+    }
+    let no_named_root = !module_roots
+        .iter()
+        .any(|root| root.workspace_dir.as_os_str().is_empty());
+    let mut dirs = std::collections::BTreeSet::new();
+    for target in targets {
+        for root in module_roots {
+            if target == root.import_path {
+                dirs.insert(workspace_relative_slash_path(&root.workspace_dir));
+            } else if let Some(suffix) = target
+                .strip_prefix(&root.import_path)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                if !valid(suffix) {
+                    return None;
+                }
+                dirs.insert(workspace_relative_slash_path(
+                    &root.workspace_dir.join(suffix),
+                ));
+            }
+        }
+        if no_named_root || !unnamed_module_roots.is_empty() {
+            if !valid(target) {
+                return None;
+            }
+            dirs.insert(target.to_owned());
+            if no_named_root && !target.contains('/') {
+                dirs.insert(String::new());
+            }
+        }
+    }
+    Some(dirs.into_iter().collect())
+}
+
+pub fn bounded_go_dirs_have_no_omitted_go_files(
+    resolver: &dyn brokk_bifrost_core::analyzer::project::BoundedListingResolver,
+    dirs: &[String],
+    cancellation: &brokk_bifrost_core::CancellationToken,
+) -> Result<bool, brokk_bifrost_core::analyzer::project::ConfigurationListingError> {
+    if cancellation.is_cancelled() {
+        return Err(brokk_bifrost_core::analyzer::project::ConfigurationListingError::Cancelled);
+    }
+    if dirs.is_empty() {
+        return Ok(true);
+    }
+    let names: Vec<_> = dirs.iter().map(String::as_str).collect();
+    resolver
+        .dirs_with_omitted_direct_files(&names, &is_go_source_file_name, cancellation)
+        .map(|found| found.is_empty())
+}
+
+/// Named module roots and unnamed module root directories of a bounded listing.
+pub type BoundedGoModuleRoots = (Vec<GoModuleRoot>, Vec<PathBuf>);
+
+pub fn bounded_go_module_roots_from_listing(
+    project: &dyn Project,
+    listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+    cancellation: &brokk_bifrost_core::CancellationToken,
+) -> Result<
+    Option<BoundedGoModuleRoots>,
+    brokk_bifrost_core::analyzer::project::ConfigurationListingError,
+> {
+    use brokk_bifrost_core::analyzer::project::ConfigurationListingError as Error;
+    if cancellation.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let mut probes = HashMap::default();
+    let mut visited = 0usize;
+    let mut stopped = false;
+    let files = listing.files().iter().take_while(|_| {
+        visited = visited.wrapping_add(1);
+        stopped = stopped
+            || brokk_bifrost_core::cancellation::is_cancelled_at_checkpoint(
+                Some(cancellation),
+                visited,
+            );
+        !stopped
+    });
+    let (roots, unnamed, complete) = go_module_roots_from_files(project, files, &mut probes);
+    if stopped || cancellation.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    Ok(complete.then_some((roots, unnamed)))
+}
+
+/// Whether a listing omission may hide a file the path index reads. An
+/// omission hides inputs the listing cannot name, so the index cannot certify
+/// package completeness over it (#21069).
+#[derive(Default)]
+pub struct GoWorkspaceListingOmissions {
+    pub opaque: Vec<(
+        PathBuf,
+        brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason,
+    )>,
+    pub has_bounded: bool,
+    /// Whether the bounded omission is one the resolver can answer for
+    /// ([`BoundedGoListing::Certified`]), as opposed to one nothing can prove.
+    pub bounded_certified: bool,
+}
+
+pub fn classify_go_workspace_listing_omissions(
+    root: &Path,
+    listing: &brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing,
+) -> GoWorkspaceListingOmissions {
+    use brokk_bifrost_core::analyzer::project::{
+        ListingOmissionMatcher, WorkspaceFileOmissionReason,
+    };
+    let omissions = listing.omissions();
+    let mut matcher = ListingOmissionMatcher::new(omissions);
+    let mut rows: Vec<_> = omissions.iter().collect();
+    rows.sort_unstable();
+    let mut result = GoWorkspaceListingOmissions::default();
+    for row in rows {
+        if matches!(
+            row.reason,
+            WorkspaceFileOmissionReason::Symlink | WorkspaceFileOmissionReason::NonUtf8Name
+        ) && listing.files().contains(&ProjectFile::new(root, &row.path))
+        {
+            continue;
+        }
+        if matcher.omission_may_hide(row, |_| true, is_go_workspace_path_index_input) {
+            if row.reason == WorkspaceFileOmissionReason::BoundedTree {
+                result.has_bounded = true;
+                result.bounded_certified = matches!(
+                    classify_bounded_go_listing(listing),
+                    BoundedGoListing::Certified(_)
+                );
+            } else {
+                result.opaque.push((row.path.clone(), row.reason));
+            }
+        }
+    }
+    result.opaque.sort_unstable();
+    result.opaque.dedup();
+    result
 }
 
 fn go_metadata_files_for_selected_sources(
@@ -3184,6 +3506,26 @@ pub(crate) fn valid_go_module_path(path: &str) -> bool {
     valid_go_module_path_element(&path[segment_start..])
 }
 
+/// Whether `path` is a module path Go accepts for a module download, as in a
+/// `go: downloading <module> <version>` progress line.
+///
+/// This is `valid_go_module_path` plus Go's module-path first-element rules:
+/// the first `/`-separated element must contain `.`, must not start with `-`,
+/// and may contain only lowercase ASCII letters, ASCII digits, `.`, or `-`.
+/// Later elements retain `valid_go_module_path`'s rules, including uppercase
+/// letters that Go escapes in cache paths.
+pub fn valid_go_downloaded_module_path(path: &str) -> bool {
+    if !valid_go_module_path(path) {
+        return false;
+    }
+    let first = path.split_once('/').map_or(path, |(first, _)| first);
+    first.contains('.')
+        && !first.starts_with('-')
+        && first.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+        })
+}
+
 fn valid_go_module_path_element(element: &str) -> bool {
     if element.is_empty() || element.starts_with('.') || element.ends_with('.') {
         return false;
@@ -3267,6 +3609,17 @@ mod tests {
                     .into_iter()
                     .map(|path| ProjectFile::new(&self.root, path))
                     .collect())
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                Ok(
+                    brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                        std::sync::Arc::new(self.all_files()?),
+                        std::sync::Arc::default(),
+                    ),
+                )
             }
             fn analyzable_files(&self, _: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.all_files()
@@ -3370,6 +3723,17 @@ mod tests {
         fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
             Ok(BTreeSet::new())
         }
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            Ok(
+                brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                    std::sync::Arc::new(self.all_files()?),
+                    std::sync::Arc::default(),
+                ),
+            )
+        }
         fn analyzable_files(&self, _: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.all_files()
         }
@@ -3426,12 +3790,13 @@ mod tests {
         let file = ProjectFile::new(repo.as_path(), "cmd/app/main.go");
         let other = ProjectFile::new(repo.as_path(), "pkg/other.go");
         let full = Arc::new(FilesystemProject::new(repo.as_path()).unwrap());
-        let scoped = FileSetProject::new(
+        let scoped = FileSetProject::from_listing(
             repo.as_path(),
             [
                 file.rel_path().to_path_buf(),
                 other.rel_path().to_path_buf(),
             ],
+            Vec::new(),
         )
         .with_project_build(full)
         .with_live_sources_subset();
@@ -3481,6 +3846,12 @@ mod tests {
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.sources.all_files()
             }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.sources.all_files_with_omissions()
+            }
             fn analyzable_files(
                 &self,
                 language: Language,
@@ -3504,7 +3875,11 @@ mod tests {
         // The build provider owns the request's unsaved bytes; the disk still
         // contains example.test/disk and the source subset excludes go.mod.
         let overlay = ScopedSnapshot {
-            sources: FileSetProject::new(repo.path(), [file.rel_path().to_path_buf()]),
+            sources: FileSetProject::from_listing(
+                repo.path(),
+                [file.rel_path().to_path_buf()],
+                Vec::new(),
+            ),
             full: PinnedModuleProject {
                 root: repo.path().to_path_buf(),
                 manifest: "module example.test/edited\n",
@@ -3527,8 +3902,9 @@ mod tests {
             overlay_index.canonical_package_name(&file, "main"),
             "example.test/edited/pkg"
         );
-        let historical = FileSetProject::new(repo.path(), [file.rel_path().to_path_buf()])
-            .with_missing_revision_build_authority();
+        let historical =
+            FileSetProject::from_listing(repo.path(), [file.rel_path().to_path_buf()], Vec::new())
+                .with_missing_revision_build_authority();
         assert!(matches!(
             super::nearest_go_module_lookup_in_project(&historical, &file),
             super::GoModuleLookup::Indeterminate
@@ -3576,8 +3952,12 @@ mod tests {
     impl HistoricalSources {
         fn new(root: &Path, rel_paths: impl IntoIterator<Item = PathBuf>) -> Self {
             Self {
-                files: brokk_bifrost_core::analyzer::project::FileSetProject::new(root, rel_paths)
-                    .with_missing_revision_build_authority(),
+                files: brokk_bifrost_core::analyzer::project::FileSetProject::from_listing(
+                    root,
+                    rel_paths,
+                    Vec::new(),
+                )
+                .with_missing_revision_build_authority(),
                 snapshot_reads: std::sync::atomic::AtomicUsize::new(0),
             }
         }
@@ -3592,6 +3972,12 @@ mod tests {
         }
         fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.files.all_files()
+        }
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            self.files.all_files_with_omissions()
         }
         fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.files.analyzable_files(language)
@@ -4376,9 +4762,10 @@ mod tests {
         assert!(route.uncertain && route.vendor_unconfirmed);
         assert_eq!(route.representatives, vec![far.clone()]);
 
-        let current = brokk_bifrost_core::analyzer::project::FileSetProject::new(
+        let current = brokk_bifrost_core::analyzer::project::FileSetProject::from_listing(
             repo.path(),
             paths.map(PathBuf::from),
+            Vec::new(),
         );
         let current_index = GoWorkspacePathIndex::build(&current, clause, &denied, Vec::new);
         assert!(
@@ -4405,6 +4792,12 @@ mod tests {
             }
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.0.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.0.all_files_with_omissions()
             }
             fn analyzable_files(
                 &self,
@@ -4540,9 +4933,10 @@ mod tests {
             .unwrap();
         assert!(route.uncertain && route.vendor_unconfirmed);
         assert_eq!(route.representatives, vec![target.clone()]);
-        let current = brokk_bifrost_core::analyzer::project::FileSetProject::new(
+        let current = brokk_bifrost_core::analyzer::project::FileSetProject::from_listing(
             repo.path(),
             paths.map(PathBuf::from),
+            Vec::new(),
         );
         let current = build(&current);
         assert!(
@@ -4569,6 +4963,12 @@ mod tests {
             }
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.0.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.0.all_files_with_omissions()
             }
             fn analyzable_files(
                 &self,
@@ -4663,9 +5063,10 @@ mod tests {
             .unwrap();
         assert!(route.vendor_unconfirmed && route.uncertain);
         assert_eq!(route.representatives, vec![target.clone()]);
-        let current = brokk_bifrost_core::analyzer::project::FileSetProject::new(
+        let current = brokk_bifrost_core::analyzer::project::FileSetProject::from_listing(
             repo.path(),
             selected.map(PathBuf::from),
+            Vec::new(),
         );
         let current = build(&current);
         assert!(
@@ -5127,9 +5528,10 @@ mod tests {
             .unwrap();
         assert!(!route.uncertain && !route.vendor_unconfirmed);
         assert_eq!(route.representatives, vec![own_vendor]);
-        let current = brokk_bifrost_core::analyzer::project::FileSetProject::new(
+        let current = brokk_bifrost_core::analyzer::project::FileSetProject::from_listing(
             repo.path(),
             paths.map(PathBuf::from),
+            Vec::new(),
         );
         let current = build(&current);
         assert!(
@@ -5159,6 +5561,12 @@ mod tests {
             }
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.inner.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.inner.all_files_with_omissions()
             }
             fn analyzable_files(
                 &self,
@@ -5888,9 +6296,13 @@ mod tests {
         );
         let file = ProjectFile::new(repo.as_path(), "vendor/example.test/dep/pkg/pkg.go");
         let full = Arc::new(FilesystemProject::new(repo.as_path()).unwrap());
-        let scope = FileSetProject::new(repo.as_path(), [file.rel_path().to_path_buf()])
-            .with_project_build(full)
-            .with_live_sources_subset();
+        let scope = FileSetProject::from_listing(
+            repo.as_path(),
+            [file.rel_path().to_path_buf()],
+            Vec::new(),
+        )
+        .with_project_build(full)
+        .with_live_sources_subset();
         let index = GoWorkspacePathIndex::build(
             &scope,
             |_| Some("pkg".to_owned()),
@@ -6209,6 +6621,17 @@ mod tests {
                 "injected workspace listing failure",
             ))
         }
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            Ok(
+                brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                    std::sync::Arc::new(self.all_files()?),
+                    std::sync::Arc::default(),
+                ),
+            )
+        }
 
         fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.delegate.analyzable_files(language)
@@ -6230,6 +6653,12 @@ mod tests {
 
         fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
             self.delegate.all_files()
+        }
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            self.delegate.all_files_with_omissions()
         }
 
         fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
@@ -6297,7 +6726,8 @@ mod tests {
         use brokk_bifrost_core::analyzer::project::FileSetProject;
 
         let repo = tempfile::tempdir().unwrap();
-        let empty = FileSetProject::new(repo.path(), std::iter::empty::<PathBuf>());
+        let empty =
+            FileSetProject::from_listing(repo.path(), std::iter::empty::<PathBuf>(), Vec::new());
         let historical = HistoricalSources::new(repo.path(), std::iter::empty());
         let failed = |historical| UnlistableProject {
             delegate: TestProject::new(repo.path(), Language::Go),
@@ -6996,5 +7426,462 @@ mod tests {
         assert!(index.exact_package_exists("rootpkg"));
         assert!(index.exact_package_exists("child"));
         assert!(!index.exact_package_exists("root"));
+    }
+
+    struct OmissionListingProject {
+        delegate: TestProject,
+        omissions: Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>,
+    }
+
+    impl Project for OmissionListingProject {
+        fn root(&self) -> &Path {
+            self.delegate.root()
+        }
+
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.delegate.analyzer_languages()
+        }
+
+        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.all_files()
+        }
+
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            Ok(
+                brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                    std::sync::Arc::new(self.all_files()?),
+                    std::sync::Arc::new(self.omissions.clone()),
+                ),
+            )
+        }
+
+        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.analyzable_files(language)
+        }
+
+        fn file_by_rel_path(&self, rel_path: &Path) -> Option<ProjectFile> {
+            self.delegate.file_by_rel_path(rel_path)
+        }
+    }
+
+    fn omission(
+        path: &str,
+        reason: brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason,
+        entries: Option<&[&str]>,
+    ) -> brokk_bifrost_core::analyzer::project::WorkspaceFileOmission {
+        brokk_bifrost_core::analyzer::project::WorkspaceFileOmission {
+            path: PathBuf::from(path),
+            reason,
+            link_target: entries.map(|_| PathBuf::from(format!("target-of-{path}"))),
+            bounded: None,
+            directory_entries: entries
+                .map(|entries| entries.iter().map(PathBuf::from).collect::<Vec<_>>().into()),
+        }
+    }
+
+    /// The index over a real `go.mod` + `pkg/foo.go` workspace (and an admitted
+    /// regular file `linked.go`) whose listing carries `omissions`.
+    fn index_with_omissions(
+        omissions: Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>,
+    ) -> GoWorkspacePathIndex {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        write_file(&root, "go.mod", "module example.com/repo\n");
+        write_file(&root, "pkg/foo.go", "package pkg\n");
+        write_file(&root, "linked.go", "package repo\n");
+        let project = OmissionListingProject {
+            delegate: TestProject::new(root, Language::Go),
+            omissions,
+        };
+        GoWorkspacePathIndex::build(
+            &project,
+            |_| Some("pkg".to_owned()),
+            &brokk_bifrost_core::hash::HashSet::default(),
+            Vec::new,
+        )
+    }
+
+    fn has_unlisted_inputs_gap(index: &GoWorkspacePathIndex) -> bool {
+        index
+            .gaps
+            .iter()
+            .any(|gap| matches!(gap, super::GoWorkspacePathGap::UnlistedInputs))
+    }
+
+    #[test]
+    #[hardwon(
+        "#21069: workspace listing omissions that may hide Go inputs left the path index complete"
+    )]
+    fn workspace_path_index_is_incomplete_when_omissions_may_hide_go_inputs() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+        let baseline = index_with_omissions(Vec::new());
+        assert!(baseline.is_complete());
+
+        let hiding: Vec<(&str, Vec<_>)> = vec![
+            (
+                "certified link holding a .go file",
+                vec![omission("dir", Reason::SymlinkToDirectory, Some(&["a.go"]))],
+            ),
+            (
+                "certified link holding go.mod",
+                vec![omission(
+                    "dir",
+                    Reason::SymlinkToDirectory,
+                    Some(&["go.mod"]),
+                )],
+            ),
+            (
+                "certified link holding vendor/modules.txt",
+                vec![omission(
+                    "dir",
+                    Reason::SymlinkToDirectory,
+                    Some(&["vendor/modules.txt"]),
+                )],
+            ),
+            (
+                "uncertified directory link",
+                vec![omission("dir", Reason::SymlinkToDirectory, None)],
+            ),
+            (
+                "dangling link at a .go path",
+                vec![omission("gone.go", Reason::DanglingSymlink, None)],
+            ),
+            (
+                "dangling link at go.mod",
+                vec![omission("sub/go.mod", Reason::DanglingSymlink, None)],
+            ),
+            (
+                "non-regular entry at vendor/modules.txt",
+                vec![omission("vendor/modules.txt", Reason::NonRegular, None)],
+            ),
+            (
+                "link not admitted to the listing",
+                vec![omission("ghost.go", Reason::Symlink, None)],
+            ),
+            (
+                "walk error",
+                vec![omission("locked", Reason::WalkError, None)],
+            ),
+            ("unknown", vec![omission("", Reason::Unknown, None)]),
+        ];
+        for (label, omissions) in hiding {
+            let index = index_with_omissions(omissions);
+            assert!(!index.is_complete(), "{label}");
+            assert!(has_unlisted_inputs_gap(&index), "{label}");
+            assert!(
+                index.is_complete_excluding_sources(&Default::default()),
+                "{label}: listed files keep their package identity"
+            );
+            assert_ne!(index.read_answer(), baseline.read_answer(), "{label}");
+        }
+
+        let harmless: Vec<(&str, Vec<_>)> = vec![
+            (
+                "certified link holding only docs",
+                vec![omission(
+                    "docs",
+                    Reason::SymlinkToDirectory,
+                    Some(&["README.md"]),
+                )],
+            ),
+            (
+                "dangling link at a non-Go path",
+                vec![omission("README.md", Reason::DanglingSymlink, None)],
+            ),
+            (
+                "non-regular entry at a non-Go path",
+                vec![omission("pipe", Reason::NonRegular, None)],
+            ),
+            (
+                "admitted regular-file link",
+                vec![omission("linked.go", Reason::Symlink, None)],
+            ),
+            (
+                "not selected",
+                vec![omission("other", Reason::NotSelected, None)],
+            ),
+        ];
+        for (label, omissions) in harmless {
+            let index = index_with_omissions(omissions);
+            assert!(index.is_complete(), "{label}");
+            assert_eq!(index.read_answer(), baseline.read_answer(), "{label}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#21069: omission order must not change the path index answer")]
+    fn workspace_path_index_omission_answer_is_order_independent() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+        let rows = vec![
+            omission("docs", Reason::SymlinkToDirectory, Some(&["README.md"])),
+            omission("dir", Reason::SymlinkToDirectory, Some(&["a.go"])),
+            omission("locked", Reason::WalkError, None),
+            omission("pipe", Reason::NonRegular, None),
+        ];
+        let forward = index_with_omissions(rows.clone());
+        let reversed = index_with_omissions(rows.into_iter().rev().collect());
+        assert!(!forward.is_complete());
+        assert_eq!(forward.read_answer(), reversed.read_answer());
+        assert_eq!(forward.gaps.len(), reversed.gaps.len());
+    }
+
+    struct HistoricalWithOmissions {
+        inner: HistoricalSources,
+        omissions: Vec<brokk_bifrost_core::analyzer::project::WorkspaceFileOmission>,
+    }
+
+    impl Project for HistoricalWithOmissions {
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.inner.analyzer_languages()
+        }
+
+        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            Ok(
+                brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                    std::sync::Arc::new(self.all_files()?),
+                    std::sync::Arc::new(self.omissions.clone()),
+                ),
+            )
+        }
+
+        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(path)
+        }
+
+        fn lookup_literal(
+            &self,
+            path: &Path,
+        ) -> (
+            Option<ProjectFile>,
+            brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind,
+        ) {
+            self.inner.lookup_literal(path)
+        }
+
+        fn read_file_snapshot(
+            &self,
+            file: &ProjectFile,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
+            self.inner.read_file_snapshot(file)
+        }
+
+        fn build_authority(
+            &self,
+        ) -> brokk_bifrost_core::analyzer::project::ProjectBuildAuthority<'_> {
+            self.inner.build_authority()
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#21069: FileListing omission must change read_answer even when another structural gap is present"
+    )]
+    fn file_listing_omission_changes_answer_beside_another_structural_gap() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+        let repo = tempfile::tempdir().unwrap();
+        write_file(repo.path(), "go.mod", "module example.test/app\n");
+        write_file(repo.path(), "main.go", "package main\n");
+        let source = ProjectFile::new(repo.path(), "main.go");
+        let build = |omissions| {
+            let project = HistoricalWithOmissions {
+                inner: HistoricalSources::new(
+                    repo.path(),
+                    ["go.mod", "main.go"].map(PathBuf::from),
+                ),
+                omissions,
+            };
+            GoWorkspacePathIndex::build(
+                &project,
+                |_| Some("main".to_owned()),
+                &Default::default(),
+                Vec::new,
+            )
+        };
+        let baseline = build(Vec::new());
+        // A historical image already has a structural gap, so the leading
+        // completeness byte cannot tell a FileListing gap apart.
+        assert!(!baseline.is_complete());
+        assert!(baseline.has_missing_revision_build_authority());
+        assert!(!has_unlisted_inputs_gap(&baseline));
+        let certain = |index: &GoWorkspacePathIndex| {
+            !index
+                .historical_import_route(&source, "example.test/app")
+                .unwrap()
+                .uncertain
+        };
+        assert!(certain(&baseline));
+
+        let docs = build(vec![omission(
+            "docs",
+            Reason::SymlinkToDirectory,
+            Some(&["README.md"]),
+        )]);
+        assert!(!has_unlisted_inputs_gap(&docs));
+        assert_eq!(docs.read_answer(), baseline.read_answer());
+        assert!(certain(&docs));
+
+        let hiding = build(vec![omission(
+            "dir",
+            Reason::SymlinkToDirectory,
+            Some(&["a.go"]),
+        )]);
+        assert!(has_unlisted_inputs_gap(&hiding));
+        assert_ne!(hiding.read_answer(), baseline.read_answer());
+        assert!(!certain(&hiding));
+    }
+
+    #[test]
+    #[hardwon("#22312: bounded omissions must not mask live hiding witnesses")]
+    fn listing_omission_classes_keep_live_and_bounded_evidence() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+        let clean = index_with_omissions(Vec::new());
+        let docs = index_with_omissions(vec![omission(
+            "docs",
+            Reason::SymlinkToDirectory,
+            Some(&["README.md"]),
+        )]);
+        assert!(clean.opaque_listing_omissions().is_empty());
+        assert!(!clean.has_bounded_listing_omissions());
+        assert_eq!(clean.read_answer(), docs.read_answer());
+        let live = index_with_omissions(vec![omission(
+            "linked",
+            Reason::SymlinkToDirectory,
+            Some(&["x.go"]),
+        )]);
+        assert_eq!(
+            live.opaque_listing_omissions(),
+            &[(PathBuf::from("linked"), Reason::SymlinkToDirectory)]
+        );
+        assert!(!live.has_bounded_listing_omissions());
+        let walk = index_with_omissions(vec![omission("lost", Reason::WalkError, None)]);
+        assert_eq!(
+            walk.opaque_listing_omissions(),
+            &[(PathBuf::from("lost"), Reason::WalkError)]
+        );
+        assert_ne!(live.read_answer(), walk.read_answer());
+        let bounded = index_with_omissions(vec![omission("", Reason::BoundedTree, None)]);
+        assert!(bounded.opaque_listing_omissions().is_empty());
+        assert!(bounded.has_bounded_listing_omissions());
+        let mixed = index_with_omissions(vec![
+            omission("", Reason::BoundedTree, None),
+            omission("linked", Reason::SymlinkToDirectory, Some(&["x.go"])),
+        ]);
+        assert!(mixed.has_bounded_listing_omissions());
+        assert_eq!(
+            mixed.opaque_listing_omissions(),
+            live.opaque_listing_omissions()
+        );
+        assert_ne!(mixed.read_answer(), bounded.read_answer());
+    }
+
+    #[test]
+    #[hardwon(
+        "#21069: a BoundedTree omission on a bounded diff image rejected the whole Go pass instead of reporting unlisted inputs"
+    )]
+    fn bounded_tree_omission_is_unlisted_inputs_not_a_failed_listing() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+        let repo = tempfile::tempdir().unwrap();
+        write_file(repo.path(), "go.mod", "module example.test/app\n");
+        write_file(repo.path(), "main.go", "package main\n");
+        let source = ProjectFile::new(repo.path(), "main.go");
+        let build = |omissions| {
+            let project = HistoricalWithOmissions {
+                inner: HistoricalSources::new(
+                    repo.path(),
+                    ["go.mod", "main.go"].map(PathBuf::from),
+                ),
+                omissions,
+            };
+            GoWorkspacePathIndex::build(
+                &project,
+                |_| Some("main".to_owned()),
+                &Default::default(),
+                Vec::new,
+            )
+        };
+        let clean = build(Vec::new());
+        let bounded = build(vec![omission("", Reason::BoundedTree, None)]);
+        assert!(has_unlisted_inputs_gap(&bounded));
+        assert!(!bounded.is_complete());
+        // On a current-authority project the listed files keep their package
+        // identity, so the usage graph's inventory check passes while the
+        // strict check does not.
+        let current = index_with_omissions(vec![omission("", Reason::BoundedTree, None)]);
+        assert!(has_unlisted_inputs_gap(&current));
+        assert!(!current.is_complete());
+        assert!(current.is_complete_excluding_sources(&Default::default()));
+        assert!(bounded.has_missing_revision_build_authority());
+        let route = bounded
+            .historical_import_route(&source, "example.test/app")
+            .unwrap();
+        assert!(route.uncertain);
+
+        // A historical image already carries BuildAuthorityUnavailable, so the
+        // leading completeness byte is false in all three; the gap tags must
+        // still keep clean, unlisted-inputs and failed-listing apart.
+        let mut failed_listing = build(vec![omission("", Reason::BoundedTree, None)]);
+        for gap in &mut failed_listing.gaps {
+            if matches!(gap, super::GoWorkspacePathGap::UnlistedInputs) {
+                *gap = super::GoWorkspacePathGap::FileListing;
+            }
+        }
+        let answers = [
+            clean.read_answer(),
+            bounded.read_answer(),
+            failed_listing.read_answer(),
+        ];
+        assert_ne!(answers[0], answers[1]);
+        assert_ne!(answers[0], answers[2]);
+        assert_ne!(answers[1], answers[2]);
+        assert!(!failed_listing.is_complete_excluding_sources(&Default::default()));
+    }
+
+    #[test]
+    #[hardwon(
+        "#21069: unlisted inputs must pass the named-refusal check while a failed listing does not"
+    )]
+    fn unlisted_inputs_pass_named_refusal_check_but_failed_listing_does_not() {
+        use brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason as Reason;
+        let hiding = index_with_omissions(vec![omission("locked", Reason::WalkError, None)]);
+        assert!(has_unlisted_inputs_gap(&hiding));
+        assert!(!hiding.is_complete());
+        assert!(hiding.is_complete_excluding_sources(&Default::default()));
+
+        let repo = tempfile::tempdir().unwrap();
+        let failed = GoWorkspacePathIndex::build(
+            &UnlistableProject {
+                delegate: TestProject::new(repo.path(), Language::Go),
+                historical: false,
+            },
+            |_| None,
+            &Default::default(),
+            Vec::new,
+        );
+        assert!(
+            failed
+                .gaps
+                .iter()
+                .any(|gap| matches!(gap, super::GoWorkspacePathGap::FileListing))
+        );
+        assert!(!failed.is_complete());
+        assert!(!failed.is_complete_excluding_sources(&Default::default()));
     }
 }

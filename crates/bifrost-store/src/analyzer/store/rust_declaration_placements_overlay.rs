@@ -714,6 +714,18 @@ fn append_module_chain(root_module: &str, chain: &[String]) -> String {
     out
 }
 
+/// The `module_dir` and `path_dir` an inline module opens: the walk's inline
+/// step (`rust_crate_module_walk.sql`).
+fn inline_module_dirs(
+    module_dir: Option<&str>,
+    path_dir: Option<&str>,
+    name: &str,
+    path_attribute: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let directory = |suffix| module_candidate(module_dir, path_dir, name, path_attribute, suffix);
+    (directory(""), directory("/"))
+}
+
 fn advance_dirs_for_chain(
     mut module_dir: Option<String>,
     mut path_dir: Option<String>,
@@ -721,15 +733,12 @@ fn advance_dirs_for_chain(
     inline_paths: &[Option<String>],
 ) -> (Option<String>, Option<String>) {
     for (name, path_attr) in chain.iter().zip(inline_paths.iter()) {
-        let next = module_candidate(
+        (module_dir, path_dir) = inline_module_dirs(
             module_dir.as_deref(),
             path_dir.as_deref(),
             name,
             path_attr.as_deref(),
-            "",
         );
-        module_dir = next.clone();
-        path_dir = next;
     }
     (module_dir, path_dir)
 }
@@ -1995,15 +2004,12 @@ fn container_dirs(
     let mut module_dir = module_file_dir(&opener.0, &opener.1);
     let mut path_dir = Some(parent_dir(&opener.1).to_owned());
     for (name, path_attr) in inline_steps {
-        let next = module_candidate(
+        (module_dir, path_dir) = inline_module_dirs(
             module_dir.as_deref(),
             path_dir.as_deref(),
             &name,
             path_attr.as_deref(),
-            "",
         );
-        module_dir = next.clone();
-        path_dir = next;
     }
     Ok((module_dir, path_dir))
 }

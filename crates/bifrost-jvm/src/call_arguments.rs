@@ -5,6 +5,7 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionTypeSlotId, ResolutionTypeSlotRole, ResolutionTypeTransferFact,
     ResolutionTypeTransferKind, ResolutionTypeTransferValueTransform,
 };
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
 /// Publish the call-owned argument state and its expression transfer.
 ///
@@ -25,8 +26,7 @@ pub(crate) fn publish_jvm_call_argument(
             input,
             value,
             ResolutionTypeTransferKind::Argument,
-            0,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::Preserve,
         ));
     }
@@ -53,8 +53,7 @@ pub(crate) fn publish_jvm_declared_type_transfer(
         input,
         output,
         ResolutionTypeTransferKind::DeclaredType,
-        0,
-        0,
+        LayerChange::NONE,
         value_transform,
     ));
 }
@@ -82,8 +81,7 @@ pub(crate) fn publish_jvm_expression_type(
         declared,
         output,
         ResolutionTypeTransferKind::Contextual,
-        0,
-        0,
+        LayerChange::NONE,
         ResolutionTypeTransferValueTransform::Preserve,
     ));
 }
@@ -113,8 +111,7 @@ pub(crate) fn publish_jvm_expression_refinement(
         original,
         identity,
         ResolutionTypeTransferKind::TypeIdentity,
-        0,
-        0,
+        LayerChange::NONE,
         ResolutionTypeTransferValueTransform::StaticTypeObject,
     ));
     let union = facts.allocate_type_slot(site, ResolutionTypeSlotRole::TargetTypeIdentity);
@@ -135,8 +132,7 @@ pub(crate) fn publish_jvm_type_union_transfer(
         input,
         output,
         ResolutionTypeTransferKind::TypeUnion,
-        0,
-        0,
+        LayerChange::NONE,
         ResolutionTypeTransferValueTransform::Preserve,
     ));
 }
@@ -160,8 +156,7 @@ pub(crate) fn publish_jvm_function_type_arguments(
             input,
             identity,
             ResolutionTypeTransferKind::TypeIdentity,
-            0,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::Preserve,
         ));
         let value = facts.allocate_type_slot(site, ResolutionTypeSlotRole::DeclaredValue);
@@ -176,8 +171,7 @@ pub(crate) fn publish_jvm_function_type_arguments(
                 application: owner,
                 ordinal: u32::try_from(ordinal).expect("function type argument count fits u32"),
                 argument: identity,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                layers: TypeLayers::NONE,
             },
         );
     }

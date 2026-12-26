@@ -27,7 +27,10 @@ use std::sync::Arc;
 // v12: #17950 Composer dependency evidence excludes configured vendor roots.
 // v15: #21267 dependency evidence names exact build-project identities.
 // v16: #21267 withhold Gradle owners when settings are unsafe or unacquired.
-const PRODUCER: &[u8] = b"bifrost.static-dependency-evidence.v16";
+// v17: #21446 Go vendor listings validate against prerelease and omitted `go`
+// lines and verbatim local replacement paths, and report one gap per listing.
+// v18: #22918 recognize Go build directives and refresh vendor consistency.
+const PRODUCER: &[u8] = b"bifrost.static-dependency-evidence.v18";
 pub(super) const READ_ROWS_SQL: &str = "SELECT ecosystem,package,kind,version_requirement,exact_version,source,locator,declared_by,scope,conditions,build_file,source_digest,start_byte,end_byte,complete FROM dependency_file_evidence WHERE set_id = ?1 ORDER BY id";
 
 pub use brokk_bifrost_resolution::store_dependency_evidence_api::{
@@ -122,6 +125,9 @@ fn prepare_selected(
     root: &std::path::Path,
     selected: &[(ProjectFile, ProjectSourceSnapshot)],
     presence: &[Option<bool>],
+    unavailable: brokk_bifrost_resolution::language_support::SelectedUnavailableDependencyInputs<
+        '_,
+    >,
     limits: &DependencyFileEvidenceLimits,
     acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
 ) -> DependencyFileEvidence {
@@ -144,6 +150,7 @@ fn prepare_selected(
             .map(|((file, source), presence)| (file.clone(), source.clone(), *presence))
             .collect::<Vec<_>>(),
         acquired,
+        unavailable,
         limits,
     )
 }
@@ -153,6 +160,7 @@ fn is_overlay_identity(identity: &str) -> bool {
 }
 
 struct PreparedDiskIdentity {
+    has_unavailable: bool,
     digest: String,
     incomplete: Option<brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
 }
@@ -197,6 +205,18 @@ fn prepare_disk_input_identity(
             }],
         );
     }
+    let mut has_unavailable = false;
+    if super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang) {
+        super::workspace_inputs::visit_selected_unavailable_configuration(
+            tx,
+            snapshot,
+            |path, cause| {
+                has_unavailable = true;
+                hash.field("unavailable_path", path.as_bytes());
+                hash.field("unavailable_cause", cause.as_str().as_bytes());
+            },
+        )?;
+    }
     let digest = lower_hex_string(&hash.finish());
     // The selected input record is an admission certificate. Verify all local
     // references against this immutable revision once here, so hot owner reads
@@ -227,7 +247,11 @@ fn prepare_disk_input_identity(
     } else {
         digest
     };
-    Ok(PreparedDiskIdentity { digest, incomplete })
+    Ok(PreparedDiskIdentity {
+        has_unavailable,
+        digest,
+        incomplete,
+    })
 }
 
 pub(super) fn disk_evidence_identity_matches(
@@ -275,8 +299,14 @@ pub(super) fn publish_with_acquired(
         // All paths, source identities and ownership are workspace relative;
         // no file under this synthetic absolute root is opened.
         let root = std::env::temp_dir().join("bifrost-selected-dependency-inputs");
-        let (selected, presence, gaps, unread_settings) =
-            selected_inputs(tx, snapshot, &root, &limits)?;
+        let SelectedInputs {
+            selected,
+            presence,
+            gaps,
+            unread_settings,
+            unavailable,
+            unavailable_truncated,
+        } = selected_inputs(tx, snapshot, &root, &limits, prepared.has_unavailable)?;
         let mut evidence = if let Some(settings_path) = unread_settings {
             let mut filtered = Vec::new();
             let mut filtered_presence = Vec::new();
@@ -306,6 +336,10 @@ pub(super) fn publish_with_acquired(
                 &root,
                 &filtered,
                 &filtered_presence,
+                brokk_bifrost_resolution::language_support::SelectedUnavailableDependencyInputs {
+                    paths: &unavailable,
+                    truncated: unavailable_truncated,
+                },
                 &limits,
                 effective_acquired,
             );
@@ -323,6 +357,10 @@ pub(super) fn publish_with_acquired(
                 &root,
                 &selected,
                 &presence,
+                brokk_bifrost_resolution::language_support::SelectedUnavailableDependencyInputs {
+                    paths: &unavailable,
+                    truncated: unavailable_truncated,
+                },
                 &limits,
                 effective_acquired,
             )
@@ -359,12 +397,14 @@ pub(super) fn publish_with_acquired(
     Ok(())
 }
 
-type SelectedInputs = (
-    Vec<(ProjectFile, ProjectSourceSnapshot)>,
-    Vec<Option<bool>>,
-    Vec<DependencyEvidenceGap>,
-    Option<PathBuf>,
-);
+struct SelectedInputs {
+    selected: Vec<(ProjectFile, ProjectSourceSnapshot)>,
+    presence: Vec<Option<bool>>,
+    gaps: Vec<DependencyEvidenceGap>,
+    unread_settings: Option<PathBuf>,
+    unavailable: Vec<(PathBuf, DependencyEvidenceGapKind)>,
+    unavailable_truncated: bool,
+}
 
 fn is_gradle_settings(path: &std::path::Path) -> bool {
     path.file_name()
@@ -377,11 +417,14 @@ fn selected_inputs(
     snapshot: &WorkspaceSnapshotId,
     root: &std::path::Path,
     limits: &DependencyFileEvidenceLimits,
+    has_unavailable: bool,
 ) -> Result<SelectedInputs> {
     let mut selected = Vec::new();
     let mut presence = Vec::new();
     let mut gaps = Vec::new();
     let mut unread_settings = None;
+    let mut unavailable = Vec::new();
+    let mut unavailable_truncated = false;
     let is_jvm = matches!(snapshot.lang.as_str(), "java" | "kotlin" | "scala");
     let settings_after = |rel_path: &str| -> Result<Option<PathBuf>> {
         if !is_jvm {
@@ -476,7 +519,86 @@ fn selected_inputs(
             }
         }
     }
-    Ok((selected, presence, gaps, unread_settings))
+    if has_unavailable {
+        use super::workspace_inputs::UnavailableConfigurationCause as Cause;
+        let support = PUBLISHING_LANGUAGES
+            .iter()
+            .find(|(key, _)| *key == snapshot.lang)
+            .and_then(|(_, lang)| {
+                crate::analyzer::store::store_language_support_for_hook(
+                    *lang,
+                    "selected_dependency_file_evidence",
+                )
+            });
+        let mut unavailable_count = 0usize;
+        super::workspace_inputs::visit_selected_unavailable_configuration(
+            conn,
+            snapshot,
+            |path, cause| {
+                if is_jvm
+                    && unread_settings.is_none()
+                    && is_gradle_settings(std::path::Path::new(&path))
+                {
+                    unread_settings = Some(PathBuf::from(&path));
+                }
+                let (kind, message) = match cause {
+                    Cause::Oversized => (
+                        DependencyEvidenceGapKind::Limit,
+                        "configuration input exceeds capture byte limit",
+                    ),
+                    Cause::ReadUnavailable => (
+                        DependencyEvidenceGapKind::Unresolved,
+                        "configuration input could not be read during capture",
+                    ),
+                    Cause::Refused => (
+                        DependencyEvidenceGapKind::Unresolved,
+                        "configuration input was refused during capture",
+                    ),
+                    Cause::NonRegular => (
+                        DependencyEvidenceGapKind::Unresolved,
+                        "configuration input is not a regular file",
+                    ),
+                    Cause::Indeterminate => (
+                        DependencyEvidenceGapKind::Unresolved,
+                        "configuration input is indeterminate",
+                    ),
+                };
+                if support.is_some_and(|s| {
+                    s.tracks_dependency_evidence_unavailable_path(std::path::Path::new(&path))
+                }) {
+                    if unavailable.len() < limits.max_files {
+                        unavailable.push((PathBuf::from(&path), kind));
+                    } else {
+                        unavailable_truncated = true;
+                    }
+                }
+                if unavailable_count < limits.max_files {
+                    gaps.push(DependencyEvidenceGap {
+                        kind,
+                        build_file: PathBuf::from(&path),
+                        byte_range: 0..0,
+                        message: message.into(),
+                    });
+                } else if unavailable_count == limits.max_files {
+                    gaps.push(DependencyEvidenceGap {
+                        kind: DependencyEvidenceGapKind::Limit,
+                        build_file: PathBuf::from(&path),
+                        byte_range: 0..0,
+                        message: "unavailable configuration input gap cap exceeded".into(),
+                    });
+                }
+                unavailable_count = unavailable_count.saturating_add(1);
+            },
+        )?;
+    }
+    Ok(SelectedInputs {
+        selected,
+        presence,
+        gaps,
+        unread_settings,
+        unavailable,
+        unavailable_truncated,
+    })
 }
 
 fn insert_set(
@@ -924,10 +1046,594 @@ fn gap_kind(label: &str) -> rusqlite::Result<DependencyEvidenceGapKind> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::workspace_inputs::tracks_unavailable_configuration;
     use super::*;
     use crate::analyzer::Language;
     use crate::analyzer::store::{WorkspaceConfigurationInput, WorkspaceId};
+    use brokk_bifrost_core::attribution::{StatementObserver, observe_statements};
     use brokk_bifrost_test_macros::hardwon;
+    use std::sync::Mutex;
+
+    struct Seen(Mutex<Vec<String>>);
+
+    impl StatementObserver for Seen {
+        fn statement(&self, sql: &str) {
+            self.0.lock().unwrap().push(sql.to_owned());
+        }
+    }
+
+    fn observe_statements_for<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
+        let seen = Arc::new(Seen(Mutex::new(Vec::new())));
+        let guard = observe_statements(seen.clone());
+        let value = run();
+        drop(guard);
+        let statements = seen.0.lock().unwrap().clone();
+        (value, statements)
+    }
+
+    fn assert_observed_without_unavailable<T>(expected: &str, run: impl FnOnce() -> T) -> T {
+        let (value, statements) = observe_statements_for(run);
+        assert!(
+            statements.iter().any(|sql| sql.contains(expected)),
+            "{statements:?}"
+        );
+        assert!(
+            statements.iter().all(|sql| !sql
+                .to_ascii_lowercase()
+                .contains("workspace_unavailable_configuration_inputs")),
+            "{statements:?}"
+        );
+        value
+    }
+
+    fn insert_unavailable(
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+        path: &str,
+        cause: &str,
+    ) {
+        conn.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs \
+             (workspace_id,lang,generation,rel_path,cause,valid_from) \
+             VALUES(?1,?2,?3,?4,?5,1)",
+            params![
+                snapshot.workspace_id.as_str(),
+                snapshot.lang,
+                snapshot.generation.0,
+                path,
+                cause
+            ],
+        )
+        .unwrap();
+    }
+
+    fn update_unavailable_cause(conn: &Connection, path: &str, cause: &str) {
+        conn.execute(
+            "UPDATE workspace_unavailable_configuration_inputs SET cause=?1 WHERE rel_path=?2",
+            params![cause, path],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[hardwon("#22308: unavailable inputs must change evidence identity and remain bounded gaps")]
+    fn unavailable_configuration_evidence_identity_and_gaps() {
+        use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+        struct OptIn;
+        impl StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+        }
+        let _rules = neutral_fixture::demand_installer_fixture(Language::TypeScript, &OptIn);
+        assert!(tracks_unavailable_configuration("typescript:ts"));
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.execute_selection_publication(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            let snapshot = WorkspaceSnapshotId {
+                workspace_id: WorkspaceId("a".repeat(64)),
+                lang: "typescript:ts".into(),
+                generation: super::super::GenerationId(0),
+                revision: 1,
+            };
+            let tx = conn.transaction().unwrap();
+            let initial = prepare_disk_input_identity(&tx, &snapshot, None).unwrap();
+            assert!(!initial.has_unavailable);
+            assert_eq!(
+                initial.digest,
+                lower_hex_string(&CanonicalHasher::new(PRODUCER).finish())
+            );
+            for (path, cause) in [
+                ("a", "oversized"),
+                ("b", "read_unavailable"),
+                ("c", "refused"),
+                ("d", "non_regular"),
+                ("settings.gradle", "indeterminate"),
+            ] {
+                insert_unavailable(&tx, &snapshot, path, cause);
+            }
+            let (uncaptured, statements) = observe_statements_for(|| {
+                selected_inputs(
+                    &tx,
+                    &snapshot,
+                    std::path::Path::new("/"),
+                    &DependencyFileEvidenceLimits::default(),
+                    false,
+                )
+                .unwrap()
+            });
+            assert!(uncaptured.unavailable.is_empty());
+            assert!(
+                statements
+                    .iter()
+                    .all(|sql| !sql.contains("workspace_unavailable_configuration_inputs")),
+                "{statements:?}"
+            );
+            let (changed, statements) = observe_statements_for(|| {
+                prepare_disk_input_identity(&tx, &snapshot, None).unwrap()
+            });
+            assert!(
+                statements
+                    .iter()
+                    .any(|sql| sql.contains("workspace_unavailable_configuration_inputs")),
+                "{statements:?}"
+            );
+            assert!(changed.has_unavailable);
+            assert_ne!(changed.digest, initial.digest);
+            let limits = DependencyFileEvidenceLimits {
+                max_files: 2,
+                ..Default::default()
+            };
+            let SelectedInputs {
+                gaps,
+                unavailable,
+                unavailable_truncated,
+                ..
+            } = selected_inputs(&tx, &snapshot, std::path::Path::new("/"), &limits, true).unwrap();
+            assert_eq!(gaps.len(), 3);
+            assert!(unavailable.is_empty());
+            assert!(!unavailable_truncated);
+            assert_eq!(gaps[0].kind, DependencyEvidenceGapKind::Limit);
+            assert_eq!(
+                gaps[0].message,
+                "configuration input exceeds capture byte limit"
+            );
+            assert_eq!(gaps[1].kind, DependencyEvidenceGapKind::Unresolved);
+            assert_eq!(
+                gaps[1].message,
+                "configuration input could not be read during capture"
+            );
+            assert_eq!(
+                gaps[2].message,
+                "unavailable configuration input gap cap exceeded"
+            );
+            assert!(gaps.iter().all(|gap| gap.byte_range == (0..0)));
+            assert!(
+                !DependencyFileEvidence {
+                    gaps,
+                    ..Default::default()
+                }
+                .complete()
+            );
+            update_unavailable_cause(&tx, "settings.gradle", "refused");
+            assert_ne!(
+                prepare_disk_input_identity(&tx, &snapshot, None)
+                    .unwrap()
+                    .digest,
+                changed.digest
+            );
+            update_unavailable_cause(&tx, "d", "invalid");
+            assert!(prepare_disk_input_identity(&tx, &snapshot, None).is_err());
+        });
+    }
+
+    #[test]
+    #[hardwon("#22308: unavailable Gradle settings beyond the gap cap withhold ownership")]
+    fn unavailable_gradle_settings_are_not_hidden_by_gap_cap() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.execute_selection_publication(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            let snapshot = WorkspaceSnapshotId {
+                workspace_id: WorkspaceId("b".repeat(64)),
+                lang: "java".into(),
+                generation: super::super::GenerationId(0),
+                revision: 1,
+            };
+            for path in ["a", "nested/settings.gradle"] {
+                insert_unavailable(conn, &snapshot, path, "refused");
+            }
+            let limits = DependencyFileEvidenceLimits {
+                max_files: 1,
+                ..Default::default()
+            };
+            let SelectedInputs {
+                gaps,
+                unread_settings: settings,
+                ..
+            } = selected_inputs(conn, &snapshot, std::path::Path::new("/"), &limits, true).unwrap();
+            assert_eq!(gaps.len(), 2);
+            assert_eq!(settings, Some(PathBuf::from("nested/settings.gradle")));
+        });
+    }
+
+    #[test]
+    #[hardwon("#22308: unavailable barrier collection is filtered and bounded")]
+    fn unavailable_barriers_only_retain_relevant_paths_up_to_cap() {
+        use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+        struct Relevant;
+        impl StoreLanguageSupport for Relevant {
+            fn tracks_dependency_evidence_unavailable_path(&self, path: &std::path::Path) -> bool {
+                path.to_str().is_some_and(|name| name.starts_with('z'))
+            }
+        }
+        let _rules = neutral_fixture::demand_installer_fixture(Language::TypeScript, &Relevant);
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.execute_selection_publication(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            let snapshot = WorkspaceSnapshotId {
+                workspace_id: WorkspaceId("b".repeat(64)),
+                lang: "typescript:ts".into(),
+                generation: super::super::GenerationId(0),
+                revision: 1,
+            };
+            for path in ["a", "b", "z1", "z2", "z3", "z4", "z5"] {
+                insert_unavailable(conn, &snapshot, path, "refused");
+            }
+            let limits = DependencyFileEvidenceLimits {
+                max_files: 2,
+                ..Default::default()
+            };
+            let result =
+                selected_inputs(conn, &snapshot, std::path::Path::new("/"), &limits, true).unwrap();
+            assert_eq!(result.unavailable.len(), 2);
+            assert_eq!(result.unavailable[0].0, PathBuf::from("z1"));
+            assert_eq!(result.unavailable[1].0, PathBuf::from("z2"));
+            assert!(result.unavailable_truncated);
+            assert_eq!(result.gaps.len(), 3);
+        });
+    }
+
+    #[test]
+    #[hardwon("#22308: non-opted-in publisher identities ignore unavailable rows")]
+    fn unavailable_rows_preserve_non_opted_in_publisher_digests() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.execute_selection_publication(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            let tx = conn.transaction().unwrap();
+            for (key, _) in PUBLISHING_LANGUAGES {
+                assert!(!tracks_unavailable_configuration(key), "{key}");
+                let snapshot = WorkspaceSnapshotId {
+                    workspace_id: WorkspaceId("c".repeat(64)),
+                    lang: key.into(),
+                    generation: super::super::GenerationId(0),
+                    revision: 1,
+                };
+                let before = prepare_disk_input_identity(&tx, &snapshot, None).unwrap();
+                assert_eq!(
+                    before.digest,
+                    lower_hex_string(&CanonicalHasher::new(PRODUCER).finish())
+                );
+                insert_unavailable(&tx, &snapshot, "x", "oversized");
+                let after = prepare_disk_input_identity(&tx, &snapshot, None).unwrap();
+                assert!(!after.has_unavailable);
+                assert_eq!(after.digest, before.digest, "{key}");
+            }
+        });
+    }
+
+    #[test]
+    #[hardwon("#22308: unavailable causes must persist as distinct evidence gaps")]
+    fn unavailable_configuration_all_causes_emit_gaps() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.execute_selection_publication(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            let snapshot = WorkspaceSnapshotId {
+                workspace_id: WorkspaceId("d".repeat(64)),
+                lang: "javascript".into(),
+                generation: super::super::GenerationId(0),
+                revision: 1,
+            };
+            for (path, cause) in [
+                ("a", "oversized"),
+                ("b", "read_unavailable"),
+                ("c", "refused"),
+                ("d", "non_regular"),
+                ("e", "indeterminate"),
+            ] {
+                insert_unavailable(conn, &snapshot, path, cause);
+            }
+            let SelectedInputs { gaps, .. } = selected_inputs(
+                conn,
+                &snapshot,
+                std::path::Path::new("/"),
+                &Default::default(),
+                true,
+            )
+            .unwrap();
+            let expected = [
+                (
+                    DependencyEvidenceGapKind::Limit,
+                    "configuration input exceeds capture byte limit",
+                ),
+                (
+                    DependencyEvidenceGapKind::Unresolved,
+                    "configuration input could not be read during capture",
+                ),
+                (
+                    DependencyEvidenceGapKind::Unresolved,
+                    "configuration input was refused during capture",
+                ),
+                (
+                    DependencyEvidenceGapKind::Unresolved,
+                    "configuration input is not a regular file",
+                ),
+                (
+                    DependencyEvidenceGapKind::Unresolved,
+                    "configuration input is indeterminate",
+                ),
+            ];
+            assert_eq!(gaps.len(), expected.len());
+            for (gap, (kind, message)) in gaps.iter().zip(expected) {
+                assert_eq!(gap.kind, kind);
+                assert_eq!(gap.message, message);
+                assert_eq!(gap.byte_range, 0..0);
+            }
+        });
+    }
+
+    #[test]
+    #[hardwon("#22308: evidence publication must rekey on unavailable inputs and recover")]
+    fn unavailable_evidence_publication_reopens_and_recovers() {
+        use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+        struct OptIn;
+        impl StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+            fn selected_dependency_file_evidence(
+                &self,
+                _root: &std::path::Path,
+                selected: &[(ProjectFile, ProjectSourceSnapshot, Option<bool>)],
+                _limits: &DependencyFileEvidenceLimits,
+            ) -> DependencyFileEvidence {
+                let rows = selected
+                    .iter()
+                    .map(|(file, source, _)| DependencyEvidence {
+                        ecosystem: "test".into(),
+                        package: file.rel_path().display().to_string(),
+                        kind: DependencyEvidenceKind::Declared,
+                        version_requirement: None,
+                        exact_version: None,
+                        source: None,
+                        locator: None,
+                        declared_by: None,
+                        scope: crate::analyzer::topology::DependencyScope::Compile,
+                        conditions: Vec::new(),
+                        build_file: file.rel_path().to_path_buf(),
+                        source_digest: source.oid().to_string(),
+                        byte_range: 0..1,
+                        complete: true,
+                    })
+                    .collect();
+                DependencyFileEvidence {
+                    rows,
+                    ..Default::default()
+                }
+            }
+        }
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Java, &OptIn);
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cache.db");
+        let _store = AnalyzerStore::open_persistent(&db).unwrap();
+        let mut conn = Connection::open(&db).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let snapshot = |revision| WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("e".repeat(64)),
+            lang: "java".into(),
+            generation: super::super::GenerationId(0),
+            revision,
+        };
+        let tx = conn.transaction().unwrap();
+        let acquired = Default::default();
+        let source = b"x";
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source)
+            .unwrap()
+            .to_string();
+        tx.execute(
+            "INSERT INTO workspace_input_sources(content_oid,source_bytes) VALUES(?1,?2)",
+            params![oid, source.as_slice()],
+        )
+        .unwrap();
+        for path in ["pom.xml", "build.gradle"] {
+            tx.execute(
+                "INSERT INTO workspace_file_versions(\
+                 workspace_id,lang,generation,rel_path,blob_oid,input_kind,\
+                 valid_from,file_present) \
+                 VALUES(?1,'java',0,?2,?3,'configuration',1,1)",
+                params![snapshot(1).workspace_id.as_str(), path, oid],
+            )
+            .unwrap();
+        }
+        publish_with_acquired(&tx, &snapshot(1), &acquired).unwrap();
+        let initial = selected_set(&tx, &snapshot(1), &NonQueryEvidenceReadRecorder)
+            .unwrap()
+            .unwrap();
+        tx.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs \
+             (workspace_id,lang,generation,rel_path,cause,valid_from,valid_until) \
+             VALUES(?1,'java',0,'settings.gradle','oversized',2,3)",
+            [snapshot(1).workspace_id.as_str()],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs \
+             (workspace_id,lang,generation,rel_path,cause,valid_from,valid_until) \
+             VALUES(?1,'java',0,'settings.gradle','refused',3,4)",
+            [snapshot(1).workspace_id.as_str()],
+        )
+        .unwrap();
+        for revision in 2..=4 {
+            publish_with_acquired(&tx, &snapshot(revision), &acquired).unwrap();
+        }
+        let oversized = selected_set(&tx, &snapshot(2), &NonQueryEvidenceReadRecorder)
+            .unwrap()
+            .unwrap();
+        publish_with_acquired(&tx, &snapshot(2), &acquired).unwrap();
+        assert_eq!(
+            selected_set(&tx, &snapshot(2), &NonQueryEvidenceReadRecorder)
+                .unwrap()
+                .unwrap(),
+            oversized
+        );
+        tx.execute(
+            "UPDATE workspace_unavailable_configuration_inputs \
+             SET cause='refused' WHERE valid_from=2",
+            [],
+        )
+        .unwrap();
+        assert!(!disk_evidence_identity_matches(&tx, &snapshot(2), &acquired).unwrap());
+        tx.execute(
+            "UPDATE workspace_unavailable_configuration_inputs \
+             SET cause='invalid' WHERE valid_from=2",
+            [],
+        )
+        .unwrap();
+        assert!(publish_with_acquired(&tx, &snapshot(2), &acquired).is_err());
+        assert!(disk_evidence_identity_matches(&tx, &snapshot(2), &acquired).is_err());
+        tx.execute(
+            "UPDATE workspace_unavailable_configuration_inputs \
+             SET cause='oversized' WHERE valid_from=2",
+            [],
+        )
+        .unwrap();
+        let refused = selected_set(&tx, &snapshot(3), &NonQueryEvidenceReadRecorder)
+            .unwrap()
+            .unwrap();
+        let recovered = selected_set(&tx, &snapshot(4), &NonQueryEvidenceReadRecorder)
+            .unwrap()
+            .unwrap();
+        assert_ne!(initial.1, oversized.1);
+        assert_ne!(oversized.1, refused.1);
+        assert_eq!(initial.1, recovered.1);
+        assert_eq!(initial.0, recovered.0);
+        let limited = read_set(&tx, oversized.0).unwrap();
+        assert!(!limited.complete());
+        assert!(
+            limited
+                .rows
+                .iter()
+                .any(|row| row.build_file == std::path::Path::new("pom.xml"))
+        );
+        assert!(
+            !limited
+                .rows
+                .iter()
+                .any(|row| row.build_file == std::path::Path::new("build.gradle"))
+        );
+        assert!(
+            limited
+                .gaps
+                .iter()
+                .any(|gap| gap.message.contains("Gradle project ownership withheld"))
+        );
+        assert!(
+            read_set(&tx, refused.0)
+                .unwrap()
+                .gaps
+                .iter()
+                .any(|gap| gap.message == "configuration input was refused during capture")
+        );
+        tx.commit().unwrap();
+        drop(conn);
+        let reopened = Connection::open(&db).unwrap();
+        let selected = selected_set(&reopened, &snapshot(2), &NonQueryEvidenceReadRecorder)
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected, oversized);
+        assert_eq!(
+            read_set(&reopened, selected.0)
+                .unwrap()
+                .gaps
+                .iter()
+                .find(
+                    |gap| gap.build_file == std::path::Path::new("settings.gradle")
+                        && gap.kind == DependencyEvidenceGapKind::Limit
+                )
+                .map(|gap| gap.kind),
+            Some(DependencyEvidenceGapKind::Limit)
+        );
+    }
+
+    #[test]
+    #[hardwon("#22308: Rust evidence operations must not query unavailable configuration")]
+    fn rust_evidence_operations_do_not_query_unavailable_configuration() {
+        use super::super::resolution_selection::{
+            SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
+        };
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store
+            .ensure_resolution_producer_epoch("rust", Language::Rust)
+            .unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("f".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::GenerationId(0),
+            revision: 1,
+        };
+        let published = snapshot.clone();
+        store.execute_selection_publication(move |conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            conn.execute(
+                "INSERT INTO workspace_revisions \
+                 (workspace_id,lang,generation,revision) VALUES(?1,'rust',0,1)",
+                [published.workspace_id.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO workspace_heads \
+                 (workspace_id,lang,generation,revision) VALUES(?1,'rust',0,1)",
+                [published.workspace_id.as_str()],
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            let acquired = Default::default();
+            assert_observed_without_unavailable("workspace_file_versions", || {
+                publish_with_acquired(&tx, &published, &acquired).unwrap()
+            });
+            assert!(assert_observed_without_unavailable(
+                "workspace_file_versions",
+                || { disk_evidence_identity_matches(&tx, &published, &acquired).unwrap() }
+            ));
+            tx.commit().unwrap();
+        });
+        let workspace_id = snapshot.workspace_id.clone();
+        let snapshots = WorkspaceSnapshots::from_iter([("rust".into(), snapshot)]);
+        let languages = [SelectedResolutionLanguage::new("rust", Language::Rust)];
+        assert_observed_without_unavailable("dependency_evidence_selections", || {
+            let SelectedResolutionMountInventoryOutcome::Ready(inventory) = store
+                .open_selected_resolution_mount_inventory(
+                    &workspace_id,
+                    &snapshots,
+                    &languages,
+                    &[],
+                    &crate::CancellationToken::new(),
+                )
+                .unwrap()
+            else {
+                panic!("expected ready selected resolution mount inventory");
+            };
+            assert!(
+                selected_inventory_digest(&inventory, Language::Rust)
+                    .unwrap()
+                    .is_some()
+            );
+        });
+        assert_observed_without_unavailable("dependency_file_evidence", || {
+            store
+                .dependency_file_evidence(&snapshots, Language::Rust, &NonQueryEvidenceReadRecorder)
+                .unwrap()
+        });
+    }
 
     #[test]
     #[hardwon("#21506: location reads must not attribute unrelated or absent publisher selections")]
@@ -1106,6 +1812,8 @@ mod tests {
             b"bifrost.static-dependency-evidence.v11".as_slice(),
             b"bifrost.static-dependency-evidence.v12".as_slice(),
             b"bifrost.static-dependency-evidence.v15".as_slice(),
+            b"bifrost.static-dependency-evidence.v16".as_slice(),
+            b"bifrost.static-dependency-evidence.v17".as_slice(),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("cache.db");
@@ -1194,7 +1902,7 @@ mod tests {
                     };
                     assert_eq!(
                         current_identity,
-                        bind(b"bifrost.static-dependency-evidence.v16")
+                        bind(b"bifrost.static-dependency-evidence.v18")
                     );
                     let old_identity = bind(old_producer);
                     assert_ne!(old_identity, current_identity);
@@ -1216,7 +1924,7 @@ mod tests {
             assert_eq!(fresh_identity, current_identity);
             assert_eq!(set_count(&store), 2);
 
-            // Another reopen and sync reuses the v16 selection and creates no set.
+            // Another reopen and sync reuses the v18 selection and creates no set.
             drop(store);
             let store = AnalyzerStore::open_persistent(&db).unwrap();
             let reused_snapshot = sync(&store);

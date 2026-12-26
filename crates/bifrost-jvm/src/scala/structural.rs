@@ -1,7 +1,9 @@
 //! Scala structural spec for `query_code`.
 
 use crate::scala::ambient_use::scala_declaration_ambient_use;
+use crate::scala::declarations::{SCALA_ANONYMOUS_KIND, SCALA_ROOT_FILE_MARKER};
 use brokk_bifrost_core::analyzer::model::AmbientUseRole;
+use brokk_bifrost_core::analyzer::model::DECLARATION_ID_PREFIX;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     attach_argument_role_with_derived_name, attach_operator_role, attach_role_with_derived_name,
     attach_terminal_callee, chain_name_child, field_name_in_parent, first_named_child,
@@ -30,6 +32,7 @@ use brokk_bifrost_core::analyzer::structural::routes::{
 use brokk_bifrost_core::analyzer::structural::spec::{
     LoopChildFrequency, RoleSink, StructuralSpec,
 };
+use brokk_bifrost_core::analyzer::tree_walk::OWNER_SCOPE_MARKER;
 use brokk_bifrost_core::analyzer::{Language, Range};
 use tree_sitter::Node;
 
@@ -1065,6 +1068,38 @@ static SCALA_LEXICAL_ENVIRONMENT_SUPPORT: LexicalEnvironmentSupport =
         .supported(EnvironmentAxis::CallableApplicability);
 
 impl StructuralSpec for ScalaStructuralSpec {
+    /// Names Scala resolves or declares without a source token naming them
+    /// (#21856): the case-class and companion members, the `$`-suffixed module
+    /// form, and anonymous owners (`$file$<digest>$anon$0`).
+    fn is_synthesized_name(&self, terminal: &str) -> bool {
+        matches!(terminal, "apply" | "unapply" | "unapplySeq" | "copy")
+            || terminal.ends_with('$')
+            || (terminal.contains('$')
+                && terminal.split('$').any(|part| {
+                    [
+                        SCALA_ANONYMOUS_KIND,
+                        SCALA_ROOT_FILE_MARKER,
+                        OWNER_SCOPE_MARKER,
+                    ]
+                    .contains(&part)
+                }))
+    }
+
+    /// Every fixed word of a generated Scala identity, taken from the
+    /// generators' own constants, plus the case-class and companion helpers.
+    fn synthesized_name_vocabulary(&self) -> &'static [&'static str] {
+        &[
+            "apply",
+            "unapply",
+            "unapplySeq",
+            "copy",
+            SCALA_ANONYMOUS_KIND,
+            SCALA_ROOT_FILE_MARKER,
+            OWNER_SCOPE_MARKER,
+            DECLARATION_ID_PREFIX,
+        ]
+    }
+
     fn boolean_literal_is_reserved(&self) -> bool {
         true
     }

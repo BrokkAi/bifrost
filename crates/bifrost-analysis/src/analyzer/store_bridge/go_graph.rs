@@ -91,7 +91,13 @@ impl WorkerAnswer for GoGraphPayload {
 struct GoGraphStageAdapter<'callback> {
     analyzer: &'callback dyn IAnalyzer,
     base_profile: [u8; 32],
+    selected_starts: Option<&'callback GoSelectedStarts>,
 }
+
+/// For every admitted file, the sorted, disjoint byte ranges that its staged
+/// references start in.
+#[doc(hidden)]
+pub type GoSelectedStarts = crate::hash::HashMap<ProjectFile, Vec<std::ops::Range<usize>>>;
 
 impl GraphStageAdapter for GoGraphStageAdapter<'_> {
     // File-major staging below; persisted whole-package peers: go_same_package.rs:291-328.
@@ -139,11 +145,19 @@ impl GraphStageAdapter for GoGraphStageAdapter<'_> {
             let unit = if let Some(mount) = mounts.mount_for_path("go", &path)? {
                 assert_eq!(mount.semantic_language(), Language::Go);
                 if let Some(context) = &placement_context {
-                    operation.go_package_stage_unit_for_path(
+                    match operation.go_package_stage_unit_for_path(
                         context.context_id,
                         &path,
                         cancellation,
-                    )?
+                    ) {
+                        Ok(unit) => unit,
+                        Err(error) if error.is_cancelled() => {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                cancelled_completion(),
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 } else {
                     None
                 }
@@ -229,6 +243,11 @@ impl GraphStageAdapter for GoGraphStageAdapter<'_> {
                 )
             },
             demand: None,
+            selected_starts: self.selected_starts,
+        };
+        let mut projector = match self.selected_starts {
+            Some(_) => NativeReferenceEdgeBatchProjector::new_for_selected_lines(self.analyzer),
+            None => NativeReferenceEdgeBatchProjector::new(self.analyzer),
         };
         let previous_publications = operation
             .bound_go_context_publications()
@@ -243,7 +262,7 @@ impl GraphStageAdapter for GoGraphStageAdapter<'_> {
             maximum_batch_size.min(MAX_GRAPH_STAGE_READ_BATCH_SIZE),
             cancellation,
             context_metrics,
-            &mut NativeReferenceEdgeBatchProjector::new(self.analyzer),
+            &mut projector,
             &mut |file, source, edges, projections| {
                 batches.push(GoGraphBatch {
                     file: file.clone(),
@@ -310,6 +329,7 @@ pub trait GoGraphStageExt {
         analyzer: &dyn IAnalyzer,
         base_profile: [u8; 32],
         files: &HashSet<ProjectFile>,
+        selected_starts: Option<&GoSelectedStarts>,
         maximum_batch_size: usize,
         worker_count: usize,
         cancellation: &CancellationToken,
@@ -374,6 +394,7 @@ impl<'input> GoGraphStageExt
         analyzer: &dyn IAnalyzer,
         base_profile: [u8; 32],
         files: &HashSet<ProjectFile>,
+        selected_starts: Option<&GoSelectedStarts>,
         maximum_batch_size: usize,
         worker_count: usize,
         cancellation: &CancellationToken,
@@ -384,6 +405,7 @@ impl<'input> GoGraphStageExt
         let adapter = GoGraphStageAdapter {
             analyzer,
             base_profile,
+            selected_starts,
         };
         let outcome = run_analyzer_graph_stages(
             self,
@@ -436,6 +458,7 @@ impl<'input> GoGraphStageExt
             let mut rules = GoGraphUnitRules {
                 prepare: &mut prepare_file_context,
                 demand: None,
+                selected_starts: None,
             };
             match stage_go_unit(
                 self,
@@ -455,12 +478,13 @@ impl<'input> GoGraphStageExt
     }
 }
 
-struct GoGraphUnitRules<P> {
+struct GoGraphUnitRules<'selection, P> {
     prepare: P,
     demand: Option<GoDemandContext>,
+    selected_starts: Option<&'selection GoSelectedStarts>,
 }
 
-impl<P> GraphUnitRules for GoGraphUnitRules<P>
+impl<P> GraphUnitRules for GoGraphUnitRules<'_, P>
 where
     P: FnMut(&str, &CancellationToken) -> Result<GoGraphFileContext>,
 {
@@ -517,7 +541,15 @@ where
                 break;
             }
             let fragments = HashSet::from_iter([file.fragment]);
-            let lexical = operation.forward_lexical_source(&fragments);
+            let lexical = match self.selected_starts {
+                Some(selected) => operation.forward_lexical_source_for_starts(
+                    &fragments,
+                    selected
+                        .get(file.file)
+                        .expect("every admitted Go file has its selected starts"),
+                ),
+                None => operation.forward_lexical_source(&fragments),
+            };
             let observed_lexical = SeamProfiled::observing(&*lexical);
             let staged = operation.stage_go_reference_batches(
                 GoForwardOperationContext {
@@ -533,6 +565,15 @@ where
                 sink,
             )?;
             summary.accumulate(staged);
+            if summary
+                .completion
+                .contains_reason(ResolutionIncompleteReason::Cancelled)
+                || summary
+                    .reference_enumeration_completion
+                    .contains_reason(ResolutionIncompleteReason::Cancelled)
+            {
+                break;
+            }
         }
         Ok(summary)
     }
@@ -561,14 +602,13 @@ where
         cancellation,
         context_metrics,
         projector,
-        |projector, definitions, session, unprojected| {
+        |projector, definitions, session| {
             super::graph_unit::project_native_graph_definitions(
                 operation,
                 projector,
                 definitions,
                 cancellation,
                 session,
-                unprojected,
             )
         },
         |file, batch, projected, projector| {
@@ -683,6 +723,7 @@ impl GoGraphStageExt for dyn FullSelectedOperation<'_> + '_ {
         analyzer: &dyn IAnalyzer,
         base_profile: [u8; 32],
         files: &HashSet<ProjectFile>,
+        selected_starts: Option<&GoSelectedStarts>,
         maximum_batch_size: usize,
         worker_count: usize,
         cancellation: &CancellationToken,
@@ -694,6 +735,7 @@ impl GoGraphStageExt for dyn FullSelectedOperation<'_> + '_ {
                 analyzer,
                 base_profile,
                 files,
+                selected_starts,
                 maximum_batch_size,
                 worker_count,
                 cancellation,

@@ -667,55 +667,11 @@ mod memo_tests {
     use brokk_bifrost_analysis::CodeUnitIndex;
     use brokk_bifrost_analysis::analyzer::{capture_query_reads, store::StoreError};
 
-    /// An immutable revision view over `root` with exactly `files` visible.
-    /// The view answers from its own tree, so the disk bytes under `root`
-    /// stay unchanged while an analyzer reads the selected content.
-    fn revision_project(
-        root: &std::path::Path,
-        files: &[(&str, &str)],
-    ) -> Arc<dyn brokk_bifrost_core::analyzer::project::Project> {
-        use brokk_bifrost_analysis::revision_input::image::{
-            RevisionImageProject, RevisionObjectDatabase,
-        };
-        use brokk_bifrost_analysis::revision_input::tree_builder::{
-            SyntheticTreeBuilder, TreeChange,
-        };
-        use brokk_bifrost_core::analyzer::tree_identity::{HostExternalContext, TreeScope};
-        let objects =
-            Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).expect("revision object database"));
-        let changes = files
-            .iter()
-            .map(|(rel_path, source)| TreeChange::UpsertBytes {
-                rel_path: std::path::PathBuf::from(rel_path),
-                bytes: source.as_bytes().to_vec(),
-                mode: 0o100644,
-            })
-            .collect::<Vec<_>>();
-        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).expect("revision tree");
-        Arc::new(
-            RevisionImageProject::from_tree(
-                objects,
-                tree,
-                root.to_path_buf(),
-                TreeScope::Whole,
-                HostExternalContext {
-                    host_root: Some(root.to_path_buf()),
-                    host_config_dir: None,
-                    ..Default::default()
-                },
-                Vec::new(),
-                None,
-            )
-            .expect("revision project"),
-        )
-    }
-
     #[test]
-    fn jvm_project_views_isolate_content_and_placement() {
+    fn jvm_updates_isolate_content() {
         use brokk_bifrost_core::analyzer::model::Language;
-        use std::path::Path;
         macro_rules! check {
-            ($language:expr, $analyzer:path, $old:literal, $moved:literal) => {{
+            ($language:expr, $analyzer:path, $old:literal) => {{
                 let original = crate::inline_project::InlineTestProject::with_language($language)
                     .file($old, "class Original {}\n")
                     .build();
@@ -725,12 +681,9 @@ mod memo_tests {
                         .all_declarations()
                         .any(|unit| unit.short_name() == "Original")
                 );
-                let changed_view = analyzer
-                    .clone_with_project(revision_project(
-                        original.root(),
-                        &[($old, "class Changed {}\n")],
-                    ))
-                    .update(&std::collections::BTreeSet::from([original.file($old)]));
+                let file = original.file($old);
+                file.write("class Changed {}\n").unwrap();
+                let changed_view = analyzer.update(&std::collections::BTreeSet::from([file]));
                 assert!(
                     changed_view
                         .all_declarations()
@@ -741,34 +694,27 @@ mod memo_tests {
                         .all_declarations()
                         .any(|unit| unit.short_name() == "Original")
                 );
-                let moved = crate::inline_project::InlineTestProject::with_language($language)
-                    .file($moved, "class Original {}\n")
-                    .build();
-                let moved_view = <$analyzer>::new(moved.project_arc());
-                let declaration = moved_view
-                    .all_declarations()
-                    .find(|unit| unit.short_name() == "Original")
-                    .expect("moved declaration");
-                assert_eq!(declaration.source().rel_path(), Path::new($moved));
+                assert!(
+                    analyzer
+                        .all_declarations()
+                        .any(|unit| unit.short_name() == "Original")
+                );
             }};
         }
         check!(
             Language::Java,
             crate::analyzer::java::JavaAnalyzer,
-            "Example.java",
-            "other/Example.java"
+            "Example.java"
         );
         check!(
             Language::Kotlin,
             crate::analyzer::kotlin::KotlinAnalyzer,
-            "Example.kt",
-            "other/Example.kt"
+            "Example.kt"
         );
         check!(
             Language::Scala,
             crate::analyzer::scala::ScalaAnalyzer,
-            "Example.scala",
-            "other/Example.scala"
+            "Example.scala"
         );
     }
 

@@ -2303,10 +2303,14 @@ impl UnitSlice for IntersectPrefixSlice<'_> {
 
     fn encode(&self, prefix: &Self::Prefix) -> PolicyUnitProduct {
         PolicyUnitProduct::Prefix(
-            prefix
-                .encode_product_json(&self.query.plan)
-                .expect("publishable intersect prefix has an encodable product")
-                .to_string(),
+            crate::units::encode_with_shapes(
+                &prefix
+                    .encode_product_json(&self.query.plan)
+                    .expect("publishable intersect prefix has an encodable product"),
+                &[crate::units::compact_json_shape(&prefix.work).expect("work serializes")],
+                &[crate::units::max_code_query_execution_work_shape()],
+            )
+            .expect("intersect prefix shape"),
             prefix.budgeted_work.peak_tracked_bytes,
         )
     }
@@ -3496,9 +3500,8 @@ mod cache_fill_tests {
             )
             .file("src/lib.rs", "pub fn base() {}\n")
             .build();
-        let workspace = fixture.certified_workspace_analyzer(Default::default());
+        let mut workspace = fixture.certified_workspace_analyzer(Default::default());
         crate::test_support::prepare_test_resolution(workspace.analyzer());
-        let base = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
         for (source, topology_kept) in [
             ("pub fn changed() {}\n", true),
             (
@@ -3508,9 +3511,10 @@ mod cache_fill_tests {
         ] {
             let file = fixture.file("src/lib.rs");
             file.write(source).expect("write the changed source");
-            let rust = base.clone_with_project(fixture.project_dyn());
-            crate::test_support::prepare_test_resolution(&rust);
-            let analyzer: &dyn IAnalyzer = &rust;
+            workspace = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+            crate::test_support::prepare_test_resolution(workspace.analyzer());
+            let rust = resolve_analyzer::<RustAnalyzer>(workspace.analyzer()).unwrap();
+            let analyzer: &dyn IAnalyzer = rust;
             let files = vec![file.clone()];
             let query = CodeQuery::from_json(&serde_json::json!({
                 "languages": ["rust"], "match": {"kind": "function", "name": "changed"},
@@ -5251,9 +5255,9 @@ mod field_slot_verification_tests {
             SuffixFilter,
         }
         for (matching_file, sibling_file, expect_kept, shape, expect_widen) in [
-            // #14723 preserves the native Unix backslash during live-OID
-            // resolution. This source is now admitted to analyzed_files(), so
-            // #15246's nonportable-workspace guard intentionally widens it.
+            // #20816 refuses the non-exact Unix path as selected path evidence,
+            // so changed facts are incomplete and sliced execution widens before
+            // the nonportable-workspace guard.
             ("src\\keep.rs", None, false, CaseShape::Direct, true),
             (
                 "src/keep.rs",
@@ -5269,15 +5273,15 @@ mod field_slot_verification_tests {
                 CaseShape::Direct,
                 false,
             ),
-            // #14723 also admits this native row inside the nested difference.
-            // #15246 intentionally propagates its global withholding to the root.
-            ("src\\keep.rs", None, false, CaseShape::Nested, true),
-            // The admitted native row reaches the difference before the suffix
-            // filter, so the same #14723/#15246 global withholding applies.
+            // #20816 refuses this native row as path evidence inside the nested
+            // difference too, so slicing widens; the healthy file's row survives.
+            ("src\\keep.rs", None, true, CaseShape::Nested, true),
+            // The refused native sibling never enters the analyzed row set, so
+            // the healthy row survives the suffix; slicing still widens.
             (
                 "src/keep.rs",
                 Some("other\\drop.rs"),
-                false,
+                true,
                 CaseShape::SuffixFilter,
                 true,
             ),
@@ -5427,7 +5431,14 @@ mod field_slot_verification_tests {
                 &mut attempt,
             );
             if expect_widen {
-                assert!(matches!(sliced, Err(WidenReason::PlanCrossesSeeds)));
+                assert!(
+                    matches!(
+                        sliced,
+                        Err(WidenReason::PlanCrossesSeeds
+                            | WidenReason::ReverseDependencyEvidenceMissing)
+                    ),
+                    "matching={matching_file} sibling={sibling_file:?}"
+                );
                 assert_eq!(attempt.total, 0);
                 continue;
             }

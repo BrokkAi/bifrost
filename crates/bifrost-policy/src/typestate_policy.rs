@@ -5596,7 +5596,8 @@ fn typestate_selector_error(
                 incompleteness,
             }
         }
-        super::selector_compiler::PolicySelectorSessionError::Unavailable(detail) => {
+        super::selector_compiler::PolicySelectorSessionError::Unavailable(detail)
+        | super::selector_compiler::PolicySelectorSessionError::FileNotLowered(detail) => {
             TypestatePolicyCompileError::SemanticUnavailable(detail)
         }
         super::selector_compiler::PolicySelectorSessionError::Provider(detail) => {
@@ -7434,10 +7435,11 @@ impl<'a> TypestatePolicyCompiler<'a> {
         sites
             .into_iter()
             .map(|site| SelectedSite {
-                subject_span: site
-                    .call_binding
-                    .as_ref()
-                    .map_or_else(|| site.span.clone(), |binding| binding.call_span.clone()),
+                subject_span: match (&site.call_binding, &site.call_span) {
+                    (Some(_), Some(call)) => call.clone(),
+                    _ => site.span.clone(),
+                },
+                call_span: site.call_span.unwrap_or_else(|| site.span.clone()),
                 file: site.file,
                 span: site.span,
                 call_binding: site.call_binding,
@@ -9497,10 +9499,12 @@ struct SelectedSite {
     call_binding: Option<super::selector_compiler::PolicySelectedCallBinding>,
     file: ProjectFile,
     span: ByteRange<usize>,
-    /// The selected call's whole span when the row binds an argument of it,
-    /// so a subject verdict names the call, as an undecided candidate does,
-    /// and call lookup finds that call rather than one written as the actual.
+    /// Where a subject verdict is reported: the whole call for a call-binding
+    /// row, as for an undecided candidate, and the row itself otherwise.
     subject_span: ByteRange<usize>,
+    /// The call an operand row is written in, or the row itself. Call lookup
+    /// uses it so that it never finds a call written as the operand.
+    call_span: ByteRange<usize>,
     require_exact_call: bool,
     proof: ProofStatus,
     completeness: EvidenceCompleteness,
@@ -10990,7 +10994,7 @@ fn select_calls(
 ) -> Result<Vec<(ProcedureHandle, CallSiteHandle)>, TypestatePolicyCompileError> {
     // A call-binding row spans one actual, not its call; looking the call up
     // by that span would select a call written as the actual (#14295).
-    let selected_call_span = &selection.subject_span;
+    let selected_call_span = &selection.call_span;
     let mut candidates = Vec::new();
     for procedure in procedures {
         for call in procedure.semantics().call_sites() {
@@ -11019,9 +11023,15 @@ fn select_calls(
                 }
             }
             let exact = call_range == *selected_call_span;
-            let enclosing = call_range.start <= selected_call_span.start
-                && call_range.end >= selected_call_span.end;
-            if exact || (!selection.require_exact_call && enclosing) {
+            if exact
+                || (!selection.require_exact_call
+                    && crate::taint_policy::row_names_enclosing_call(
+                        procedure,
+                        call,
+                        &call_range,
+                        selected_call_span,
+                    ))
+            {
                 let handle = procedure
                     .call_site_handle(call.id)
                     .expect("validated semantic call has a scoped handle");

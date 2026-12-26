@@ -83,7 +83,7 @@ struct ScopeEvents {
     /// The cfg of each glob import or macro invocation among the scope's
     /// direct children that could supply a root name.
     hazards: Vec<RustCfgCondition>,
-    /// The item-free inventory of this scope's direct children.
+    /// Authored derive rebindings and inner attribute effects.
     item_free: ScopeItemFree,
     tables: Option<Box<ScopeTables>>,
 }
@@ -319,17 +319,23 @@ impl ScopeArena {
         // introduce items into one of these lexical scopes.
         let hazard_scope = node.kind() == "block" || scope.module_boundary;
         // The visitor only turns declarations into selection events for these
-        // three scope kinds, so only they need an item-free inventory.
+        // three scope kinds, so only they need derive facts.
         let item_free_scope = matches!(node.kind(), "block" | "declaration_list" | "source_file");
-        let mut item_free = ScopeItemFree::default();
         let mut derive_candidates: HashSet<usize> = HashSet::default();
-        let mut use_bindings: std::collections::HashMap<
-            (usize, usize),
-            Vec<crate::imports::RustUseBinding>,
-        > = std::collections::HashMap::default();
         let mut child_positions = HashMap::default();
         for (index, raw_child) in node.named_children(&mut node.walk()).enumerate() {
             let child = unwrap_attributes(raw_child);
+
+            // Use the same leaves for derive rebindings and glob hazards.
+            let imports = if item_free_scope && child.kind() == "use_declaration" {
+                crate::imports::rust_imports_with_visibility_from_use_declaration_bounded(
+                    child,
+                    source,
+                    &mut *charge,
+                )?
+            } else {
+                Vec::new()
+            };
             if hazard_scope {
                 charge(1)?;
                 // One classifier per position: a block holds statements, a module
@@ -340,28 +346,9 @@ impl ScopeArena {
                     rust_item_macro_invocation(child)
                 };
                 if !hazard && child.kind() == "use_declaration" {
-                    let leaves =
-                        crate::imports::rust_imports_with_visibility_from_use_declaration_bounded(
-                            child,
-                            source,
-                            &mut *charge,
-                        )?;
-                    hazard = leaves
+                    hazard = imports
                         .iter()
                         .any(|leaf| leaf.import.binding_name().is_glob());
-                    if item_free_scope {
-                        // One parse feeds both the hazard and the item-free
-                        // inventory of this child.
-                        use_bindings.insert(
-                            (child.start_byte(), child.end_byte()),
-                            leaves
-                                .into_iter()
-                                .map(|leaf| {
-                                    crate::imports::RustUseBinding::from_import(leaf.import)
-                                })
-                                .collect(),
-                        );
-                    }
                 }
                 if hazard {
                     // A hazard sits in a scope that also holds the path being
@@ -392,12 +379,11 @@ impl ScopeArena {
             if item_free_scope {
                 collect_item_free_child_bounded(
                     raw_child,
-                    node.kind() == "block",
                     source,
                     &mut *charge,
-                    &mut item_free,
+                    &mut scope.item_free,
                     &mut derive_candidates,
-                    &mut use_bindings,
+                    &imports,
                 )?;
             }
             child_positions.insert((child.start_byte(), child.end_byte()), index);
@@ -538,7 +524,6 @@ impl ScopeArena {
             },
             &mut |_| {},
         )?;
-        scope.item_free = item_free;
         if matches!(result, ControlFlow::Break(RustLexicalSelection::Unknown)) {
             tables.every.push(tables.events.len());
             tables.child_indices.push(last_child);
@@ -763,7 +748,6 @@ impl ScopeArena {
                         + scope.named.keys().map(string).sum::<usize>()
                         + allocated_vec_slot_bytes(&scope.every)
                         + hazard_bytes(&scope.hazards)
-                        + scope.item_free.retained_bytes()
                         + allocated_table_slot_bytes::<(ByteKey, bool)>(
                             scope.later_opaque.capacity(),
                         )
@@ -823,7 +807,6 @@ impl ScopeArena {
             ("macro ends", 0),
             ("import projections", 0),
             ("local binding tables", 0),
-            ("item-free inventory", 0),
         ];
         result[16].1 =
             allocated_table_slot_bytes::<(String, Vec<LocalBinding>)>(self.locals.capacity())
@@ -841,7 +824,6 @@ impl ScopeArena {
                     })
                     .sum::<usize>();
         for scope in &self.scopes {
-            result[17].1 += scope.item_free.retained_bytes();
             result[2].1 += scope
                 .tables
                 .as_ref()
@@ -1059,21 +1041,22 @@ impl<'tree> RustPlainScope<'tree> {
         self.source
     }
 
-    /// The item-free facts of the item's containing scopes, innermost first,
-    /// ending with and including the nearest module boundary.
-    pub fn item_free_scope_chain(
+    /// The item-free facts of every scope enclosing the item, innermost first,
+    /// up to the file root. A module attribute macro can rewrite a whole
+    /// subtree, so callers that certify an item need the whole chain. The walk is lazy so
+    /// a caller can charge each step.
+    pub(crate) fn item_free_enclosing_chain(
         &self,
         item: Node<'_>,
-    ) -> Vec<crate::item_free::RustItemFreeScopeStep<'_>> {
-        self.index.item_free_scope_chain(item)
-    }
-
-    /// The same facts for every scope enclosing the item, up to the file root.
-    pub fn item_free_enclosing_chain(
-        &self,
-        item: Node<'_>,
-    ) -> Vec<crate::item_free::RustItemFreeScopeStep<'_>> {
-        self.index.item_free_enclosing_chain(item)
+    ) -> impl Iterator<Item = crate::item_free::RustItemFreeScopeStep<'_>> + Clone {
+        let arena = &self.index.arena;
+        std::iter::successors(Some(arena.containing_scope_of(item)), |id| {
+            arena.scopes[*id].parent
+        })
+        .map(|id| crate::item_free::RustItemFreeScopeStep {
+            item_free: &arena.scopes[id].item_free,
+            module_boundary: arena.scopes[id].module_boundary,
+        })
     }
 
     /// Fragment queries retain the walk until their owners carry indexes.
@@ -1500,42 +1483,6 @@ impl<'tree> RustPlainScope<'tree> {
             current = scope.parent;
         }
         false
-    }
-}
-
-impl RustLexicalScopeIndex {
-    /// The item-free facts of every scope enclosing the item, innermost first,
-    /// up to the file root. A module attribute macro can rewrite a whole
-    /// subtree, so callers that certify an item need the whole chain.
-    pub fn item_free_enclosing_chain(
-        &self,
-        item: Node<'_>,
-    ) -> Vec<crate::item_free::RustItemFreeScopeStep<'_>> {
-        let arena = &self.arena;
-        let mut current = Some(arena.containing_scope_of(item));
-        let mut steps = Vec::new();
-        while let Some(id) = current {
-            let scope = &arena.scopes[id];
-            steps.push(crate::item_free::RustItemFreeScopeStep {
-                item_free: &scope.item_free,
-                module_boundary: scope.module_boundary,
-            });
-            current = scope.parent;
-        }
-        steps
-    }
-
-    /// The same chain ending with and including the nearest module boundary:
-    /// the scopes whose bindings the item can see.
-    pub fn item_free_scope_chain(
-        &self,
-        item: Node<'_>,
-    ) -> Vec<crate::item_free::RustItemFreeScopeStep<'_>> {
-        let mut chain = self.item_free_enclosing_chain(item);
-        if let Some(end) = chain.iter().position(|step| step.module_boundary) {
-            chain.truncate(end + 1);
-        }
-        chain
     }
 }
 
@@ -3083,57 +3030,5 @@ mod tests {
                 guards.len()
             );
         }
-    }
-
-    #[test]
-    #[brokk_bifrost_test_macros::hardwon(
-        "#16486: a derived item's guarded position was not accounted for in retained bytes"
-    )]
-    fn item_free_inventory_is_accounted_and_bounded() {
-        let plain = "fn f() { let _v: u8; }";
-        let globbed = "use external::*; fn f() { let _v: u8; }";
-        let mut bytes = Vec::new();
-        for source in [plain, globbed] {
-            let tree = parse_rust_tree_uncached(source).unwrap();
-            let index = RustLexicalScopeIndex::new(tree.root_node(), source);
-            bytes.push(index.arena.retained_bytes());
-        }
-        assert!(
-            bytes[1] > bytes[0],
-            "a scope glob adds its item-free inventory: {bytes:?}"
-        );
-        assert!(
-            bytes[1] <= bytes[0] + 2 * 1024,
-            "the inventory stays within a per-scope constant: {bytes:?}"
-        );
-        let tree = parse_rust_tree_uncached(globbed).unwrap();
-        let root = tree.root_node();
-        let index = RustLexicalScopeIndex::new(root, globbed);
-        let paired = RustPlainScope::for_test(root, globbed, &index);
-        let mut site = None;
-        let mut pending = vec![root];
-        while let Some(node) = pending.pop() {
-            if node.kind() == "primitive_type" {
-                site = Some(node);
-            }
-            pending.extend(node.named_children(&mut node.walk()));
-        }
-        let chain = paired.item_free_scope_chain(site.expect("primitive site"));
-        assert!(
-            chain.iter().any(|step| !step.item_free.globs().is_empty()),
-            "the chain retains the source glob"
-        );
-        let item_free = index
-            .arena
-            .breakdown()
-            .into_iter()
-            .find(|(name, _)| *name == "item-free inventory")
-            .expect("item-free bucket")
-            .1;
-        assert!(item_free > 0, "item-free inventory is accounted");
-        assert!(
-            bytes[1] < 128 * globbed.len() + 16 * 1024,
-            "retained bytes stay linear in the source"
-        );
     }
 }

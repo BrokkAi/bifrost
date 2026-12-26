@@ -1926,100 +1926,18 @@ impl ExternalSummaryTarget {
         }
         StableDigest::sha256(bytes)
     }
-
-    fn is_call_shape_alias_of(&self, formal: &Self) -> bool {
-        if self.mount != formal.mount
-            || self.path != formal.path
-            || self.language != formal.language
-        {
-            return false;
-        }
-        let actual = self.declaration.segments();
-        let formal = formal.declaration.segments();
-        let Some((actual_last, actual_prefix)) = actual.split_last() else {
-            return false;
-        };
-        let Some((formal_last, formal_prefix)) = formal.split_last() else {
-            return false;
-        };
-        actual_prefix == formal_prefix
-            && actual_last.kind() == formal_last.kind()
-            && actual_last.name() == formal_last.name()
-            && actual_last.anchor() == formal_last.anchor()
-    }
-
-    /// A reduced-form extension call's alias names the same declaration at
-    /// the same declared arity, behind a call-shape namespace. Its receiver
-    /// fills formal 0, so the written arguments map into the formals after it.
-    fn is_receiver_first_alias_of(&self, formal: &Self, mapping: &[u32]) -> bool {
-        if self.mount != formal.mount
-            || self.path != formal.path
-            || self.language != formal.language
-        {
-            return false;
-        }
-        let actual = self.declaration.segments();
-        let formal = formal.declaration.segments();
-        let (Some(actual_last), Some(formal_last)) = (actual.last(), formal.last()) else {
-            return false;
-        };
-        actual.len() == formal.len() + 1
-            && actual.ends_with(formal)
-            && is_valid_actual_to_formal_mapping(mapping, formal_last.sibling_ordinal())
-            && !mapping.contains(&0)
-            && actual_last.sibling_ordinal() == formal_last.sibling_ordinal()
-    }
-
-    fn is_mapped_call_shape_alias_of(&self, formal: &Self, mapping: &[u32]) -> bool {
-        if self.mount != formal.mount
-            || self.path != formal.path
-            || self.language != formal.language
-        {
-            return false;
-        }
-        let Some(actual_last) = self.declaration.segments().last() else {
-            return false;
-        };
-        let Some(formal_last) = formal.declaration.segments().last() else {
-            return false;
-        };
-        let Some(actual_arity) = u32::try_from(mapping.len()).ok() else {
-            return false;
-        };
-        let formal_arity = formal_last.sibling_ordinal();
-        if !is_valid_actual_to_formal_mapping(mapping, formal_arity) {
-            return false;
-        }
-        // The opaque Python binding relates an actual locator carrying a
-        // typed call-mapping namespace to its artifact-qualified formal
-        // locator. Their declaration prefixes intentionally differ. A default
-        // may leave formal slots without actuals, so the map need not be a
-        // full permutation. Several actuals may share one (rest) formal, but
-        // only if no port of the summary names that formal; the caller checks
-        // that with `mapped_summary_uses_supported_transfer_ports`.
-        actual_last.kind() == formal_last.kind()
-            && actual_last.name() == formal_last.name()
-            && actual_last.anchor() == formal_last.anchor()
-            && actual_last.sibling_ordinal() == actual_arity
-    }
 }
 
 /// Every entry names a formal slot. A rest formal binds any number of actuals,
 /// so entries may repeat and the map may be longer than the formal count; a
 /// repeated formal that a summary port names is rejected by
 /// `mapped_summary_uses_supported_transfer_ports`.
+#[cfg(test)]
 fn is_valid_actual_to_formal_mapping(mapping: &[u32], formal_parameter_count: u32) -> bool {
     u32::try_from(mapping.len()).is_ok()
         && mapping
             .iter()
             .all(|formal| *formal < formal_parameter_count)
-}
-
-fn is_identity_actual_to_formal_mapping(mapping: &[u32]) -> bool {
-    mapping
-        .iter()
-        .enumerate()
-        .all(|(actual, formal)| usize::try_from(*formal).ok() == Some(actual))
 }
 
 /// Whether a summary can be read through a non-identity actual-to-formal
@@ -2036,33 +1954,43 @@ fn mapped_summary_uses_supported_transfer_ports(
     formal_parameter_count: usize,
     mapping: &[u32],
 ) -> bool {
-    let supported = |port: &SummaryPort| match port.root() {
-        SummaryPort::Parameter(ordinal) => {
-            usize::try_from(*ordinal).is_ok_and(|index| index < formal_parameter_count)
-                && mapping.iter().filter(|formal| *formal == ordinal).count() <= 1
-        }
-        SummaryPort::Capture(_) | SummaryPort::Heap(_) => false,
-        SummaryPort::Receiver
-        | SummaryPort::NormalReturn
-        | SummaryPort::IndexedNormalReturn(_)
-        | SummaryPort::ExceptionalReturn => true,
-        SummaryPort::Projected { .. } => unreachable!("summary projection roots cannot be nested"),
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        MappedSummaryPortKind as Kind, mapped_summary_ports_supported,
     };
-    summary
-        .transfers()
-        .iter()
-        .all(|transfer| supported(transfer.input()) && supported(transfer.exit().port()))
-        && summary.effects().iter().all(|effect| match effect.key() {
-            SummaryEffectKey::Allocation { output: port, .. }
-            | SummaryEffectKey::Escape { input: port, .. }
-            | SummaryEffectKey::UnknownCall { input: port, .. }
-            | SummaryEffectKey::AmbiguousCall { input: port, .. } => supported(port),
-            SummaryEffectKey::Sanitize { input, output, .. } => {
-                supported(input) && supported(output)
+    let mut ports = Vec::new();
+    let mut add = |port: &SummaryPort| {
+        ports.push(match port.root() {
+            SummaryPort::Parameter(ordinal) => Kind::Parameter(*ordinal),
+            SummaryPort::Capture(_) | SummaryPort::Heap(_) => Kind::UnsupportedMappedRoot,
+            SummaryPort::Receiver => Kind::Receiver,
+            SummaryPort::NormalReturn
+            | SummaryPort::IndexedNormalReturn(_)
+            | SummaryPort::ExceptionalReturn => Kind::Return,
+            SummaryPort::Projected { .. } => {
+                unreachable!("summary projection roots cannot be nested")
             }
-            SummaryEffectKey::Call { .. } | SummaryEffectKey::UnknownCallBoundary { .. } => true,
-            SummaryEffectKey::Concurrency(_) => false,
         })
+    };
+    for transfer in summary.transfers() {
+        add(transfer.input());
+        add(transfer.exit().port());
+    }
+    let mut concurrency = false;
+    for effect in summary.effects() {
+        match effect.key() {
+            SummaryEffectKey::Allocation { output, .. } => add(output),
+            SummaryEffectKey::Escape { input, .. }
+            | SummaryEffectKey::UnknownCall { input, .. }
+            | SummaryEffectKey::AmbiguousCall { input, .. } => add(input),
+            SummaryEffectKey::Sanitize { input, output, .. } => {
+                add(input);
+                add(output);
+            }
+            SummaryEffectKey::Call { .. } | SummaryEffectKey::UnknownCallBoundary { .. } => {}
+            SummaryEffectKey::Concurrency(_) => concurrency = true,
+        }
+    }
+    mapped_summary_ports_supported(ports, concurrency, formal_parameter_count, mapping)
 }
 
 fn push_actual_to_formal_fingerprint(bytes: &mut Vec<u8>, mapping: &[u32]) {
@@ -2207,6 +2135,68 @@ struct ExternalSummaryEntry {
     authority: ExternalSummaryShapeAuthority,
 }
 
+/// Which external target of a call an authorization covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ExternalSummaryCallSlot {
+    Declared,
+    Executed,
+}
+
+/// Stable identity of a particular call occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExternalSummaryCallIdentity(StableDigest);
+
+impl ExternalSummaryCallIdentity {
+    pub fn for_call(call: &brokk_bifrost_analysis::analyzer::semantic::CallSiteHandle) -> Self {
+        Self(
+            brokk_bifrost_analysis::analyzer::semantic_model::receiver_adjustment_call_identity(
+                call,
+            ),
+        )
+    }
+
+    #[doc(hidden)]
+    pub const fn from_digest(digest: StableDigest) -> Self {
+        Self(digest)
+    }
+
+    pub const fn digest(self) -> StableDigest {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallAuthorizedUnmaterializedSummaryBinding {
+    pub call: ExternalSummaryCallIdentity,
+    pub slot: ExternalSummaryCallSlot,
+    pub binding: UnmaterializedExternalSummaryCallShapeBinding,
+}
+
+impl CallAuthorizedUnmaterializedSummaryBinding {
+    pub fn for_call(
+        call: &brokk_bifrost_analysis::analyzer::semantic::CallSiteHandle,
+        slot: ExternalSummaryCallSlot,
+        binding: UnmaterializedExternalSummaryCallShapeBinding,
+    ) -> Self {
+        Self {
+            call: ExternalSummaryCallIdentity::for_call(call),
+            slot,
+            binding,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExternalSummaryCallAuthorization {
+    call: ExternalSummaryCallIdentity,
+    target: ExternalSummaryTarget,
+    slot: ExternalSummaryCallSlot,
+    summary_index: u32,
+    actual_to_formal: Option<Box<[u32]>>,
+    receiver_binds_first_formal: bool,
+    authority: ExternalSummaryShapeAuthority,
+}
+
 /// Whether actual-to-formal applicability came from the resolver's binding.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum ExternalSummaryShapeAuthority {
@@ -2241,6 +2231,8 @@ pub struct ExternalSemanticSummarySet {
         )],
     >,
     entries: Box<[ExternalSummaryEntry]>,
+    unmaterialized_summaries: Box<[SemanticProcedureSummary]>,
+    call_authorizations: Box<[ExternalSummaryCallAuthorization]>,
     fingerprint: ExternalSummarySetFingerprint,
     compatibility: Option<ExternalSummaryCompatibilityKey>,
 }
@@ -2250,6 +2242,8 @@ impl Default for ExternalSemanticSummarySet {
         Self {
             receiver_adjustments: Box::default(),
             entries: Box::default(),
+            unmaterialized_summaries: Box::default(),
+            call_authorizations: Box::default(),
             fingerprint: ExternalSummarySetFingerprint::hash_bytes(
                 b"bifrost-external-summary-set/v1\0",
             ),
@@ -2290,30 +2284,64 @@ impl ExternalSemanticSummarySet {
     /// Several actual targets may map to identical clones of one semantic
     /// summary. A target still has at most one summary, and one summary key
     /// cannot carry differing bodies across aliases.
-    pub fn try_new_with_unmaterialized_call_shape_bindings(
+    pub fn try_new_with_call_authorized_unmaterialized_bindings(
         summaries: Vec<SemanticProcedureSummary>,
-        bindings: Vec<(
-            UnmaterializedExternalSummaryCallShapeBinding,
-            SemanticProcedureSummary,
-        )>,
+        mut unmaterialized_summaries: Vec<SemanticProcedureSummary>,
+        bindings: Vec<CallAuthorizedUnmaterializedSummaryBinding>,
         compatibility: ExternalSummaryCompatibilityKey,
     ) -> Result<Self, ExternalSummarySetError> {
-        let mut entries = Vec::with_capacity(summaries.len().saturating_add(bindings.len()));
-        entries.extend(summaries.into_iter().map(|summary| ExternalSummaryEntry {
-            target: ExternalSummaryTarget::from_summary(&summary),
-            summary,
-            actual_to_formal: None,
-            receiver_binds_first_formal: false,
-            authority: ExternalSummaryShapeAuthority::Unchecked,
-        }));
-        for (binding, summary) in bindings {
+        let entries: Vec<_> = summaries
+            .into_iter()
+            .map(|summary| ExternalSummaryEntry {
+                target: ExternalSummaryTarget::from_summary(&summary),
+                summary,
+                actual_to_formal: None,
+                receiver_binds_first_formal: false,
+                authority: ExternalSummaryShapeAuthority::Unchecked,
+            })
+            .collect();
+        let mut all_by_key: Vec<&SemanticProcedureSummary> = entries
+            .iter()
+            .map(|entry| &entry.summary)
+            .chain(unmaterialized_summaries.iter())
+            .collect();
+        for summary in &all_by_key {
+            if !matches!(summary.origin(), SummaryOrigin::External(_)) {
+                return Err(ExternalSummarySetError::InferredSummary);
+            }
+            if !compatibility.matches_key(summary.key()) {
+                return Err(ExternalSummarySetError::IncompatibleSummary);
+            }
+        }
+        all_by_key.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+        if all_by_key
+            .windows(2)
+            .any(|pair| pair[0].key() == pair[1].key() && pair[0] != pair[1])
+        {
+            return Err(ExternalSummarySetError::InconsistentSummaryKey);
+        }
+        unmaterialized_summaries.sort_unstable_by(|a, b| a.key().cmp(b.key()));
+        unmaterialized_summaries.dedup_by(|a, b| a.key() == b.key());
+        let mut by_target = std::collections::BTreeMap::new();
+        for (index, summary) in unmaterialized_summaries.iter().enumerate() {
+            if by_target
+                .insert(ExternalSummaryTarget::from_summary(summary), index)
+                .is_some()
+            {
+                return Err(ExternalSummarySetError::AmbiguousTarget);
+            }
+        }
+        let mut authorizations = Vec::with_capacity(bindings.len());
+        for CallAuthorizedUnmaterializedSummaryBinding {
+            call,
+            slot,
+            binding,
+        } in bindings
+        {
             let Some(actual) = ExternalSummaryTarget::from_locator(binding.actual_locator()) else {
                 return Err(ExternalSummarySetError::InvalidTargetAlias);
             };
             let Some(formal) = ExternalSummaryTarget::from_locator(binding.formal_locator()) else {
-                return Err(ExternalSummarySetError::InvalidTargetAlias);
-            };
-            let SummaryOrigin::External(origin) = summary.origin() else {
                 return Err(ExternalSummarySetError::InvalidTargetAlias);
             };
             let Some(internal_locator) = ExternalSummaryTarget::internal_summary_locator(
@@ -2323,6 +2351,13 @@ impl ExternalSemanticSummarySet {
                 return Err(ExternalSummarySetError::InvalidTargetAlias);
             };
             let Some(internal) = ExternalSummaryTarget::from_locator(&internal_locator) else {
+                return Err(ExternalSummarySetError::InvalidTargetAlias);
+            };
+            let Some(&index) = by_target.get(&internal) else {
+                return Err(ExternalSummarySetError::InvalidTargetAlias);
+            };
+            let summary = &unmaterialized_summaries[index];
+            let SummaryOrigin::External(origin) = summary.origin() else {
                 return Err(ExternalSummarySetError::InvalidTargetAlias);
             };
             let actual_to_formal = binding
@@ -2338,9 +2373,9 @@ impl ExternalSemanticSummarySet {
             let valid_alias = match actual_to_formal.as_deref() {
                 Some(mapping) if receiver_binds_first_formal => {
                     formal_parameter_count.is_some_and(|formal_count| {
-                        actual.is_receiver_first_alias_of(&formal, mapping)
+                        brokk_bifrost_analysis::analyzer::semantic_model::receiver_first_alias_supported(binding.actual_locator(), binding.formal_locator(), mapping)
                             && mapped_summary_uses_supported_transfer_ports(
-                                &summary,
+                                summary,
                                 formal_count,
                                 mapping,
                             )
@@ -2348,28 +2383,31 @@ impl ExternalSemanticSummarySet {
                 }
                 None if receiver_binds_first_formal => false,
                 Some(mapping) => formal_parameter_count.is_some_and(|formal_count| {
-                    actual.is_mapped_call_shape_alias_of(&formal, mapping)
-                        && (is_identity_actual_to_formal_mapping(mapping)
+                    brokk_bifrost_analysis::analyzer::semantic_model::summary_call_shape_alias_supported(binding.actual_locator(), binding.formal_locator(), Some(mapping))
+                        && (brokk_bifrost_analysis::analyzer::semantic_model::is_identity_actual_to_formal_mapping(mapping)
                             || mapped_summary_uses_supported_transfer_ports(
-                                &summary,
+                                summary,
                                 formal_count,
                                 mapping,
                             ))
                 }),
-                None => actual.is_call_shape_alias_of(&formal),
+                None => brokk_bifrost_analysis::analyzer::semantic_model::summary_call_shape_alias_supported(binding.actual_locator(), binding.formal_locator(), None),
             };
             if !valid_alias
                 || origin.model().as_str() != binding.model_id()
                 || origin.content().digest() != binding.content()
                 || origin.contract_version() != binding.contract_version()
                 || origin.covers_overrides() != binding.covers_overrides()
-                || internal != ExternalSummaryTarget::from_summary(&summary)
+                || internal != ExternalSummaryTarget::from_summary(summary)
             {
                 return Err(ExternalSummarySetError::InvalidTargetAlias);
             }
-            entries.push(ExternalSummaryEntry {
+            authorizations.push(ExternalSummaryCallAuthorization {
+                call,
                 target: actual,
-                summary,
+                slot,
+                summary_index: u32::try_from(index)
+                    .map_err(|_| ExternalSummarySetError::AmbiguousTarget)?,
                 actual_to_formal,
                 receiver_binds_first_formal,
                 authority: if binding.possible_runtime_target {
@@ -2379,7 +2417,61 @@ impl ExternalSemanticSummarySet {
                 },
             });
         }
-        Self::try_new_entries(entries, compatibility)
+        let mut referenced = vec![false; unmaterialized_summaries.len()];
+        for auth in &authorizations {
+            referenced[auth.summary_index as usize] = true;
+        }
+        let mut remap = vec![0u32; referenced.len()];
+        let mut unique = Vec::new();
+        for (index, summary) in unmaterialized_summaries.into_iter().enumerate() {
+            if referenced[index] {
+                remap[index] = u32::try_from(unique.len())
+                    .map_err(|_| ExternalSummarySetError::AmbiguousTarget)?;
+                unique.push(summary);
+            }
+        }
+        for auth in &mut authorizations {
+            auth.summary_index = remap[auth.summary_index as usize];
+        }
+        authorizations
+            .sort_unstable_by(|a, b| (a.call, &a.target, a.slot).cmp(&(b.call, &b.target, b.slot)));
+        if authorizations.windows(2).any(|pair| {
+            (pair[0].call, &pair[0].target, pair[0].slot)
+                == (pair[1].call, &pair[1].target, pair[1].slot)
+                && pair[0] != pair[1]
+        }) {
+            return Err(ExternalSummarySetError::AmbiguousTarget);
+        }
+        authorizations.dedup();
+        let mut set = Self::try_new_entries(entries, compatibility)?;
+        if !authorizations.is_empty() {
+            let mut bytes = set.fingerprint.as_bytes().to_vec();
+            bytes.extend_from_slice(b"bifrost-external-summary-call-authorizations/v1\0");
+            for summary in &unique {
+                bytes.extend_from_slice(summary.key().fingerprint().as_bytes());
+            }
+            for auth in &authorizations {
+                bytes.extend_from_slice(auth.call.digest().as_bytes());
+                bytes.extend_from_slice(auth.target.stable_fingerprint().as_bytes());
+                bytes.push(match auth.slot {
+                    ExternalSummaryCallSlot::Declared => 0,
+                    ExternalSummaryCallSlot::Executed => 1,
+                });
+                bytes.extend_from_slice(&auth.summary_index.to_le_bytes());
+                push_call_shape_fingerprint(
+                    &mut bytes,
+                    ExternalSummaryCallShape {
+                        actual_to_formal: auth.actual_to_formal.as_deref(),
+                        receiver_binds_first_formal: auth.receiver_binds_first_formal,
+                        authority: auth.authority,
+                    },
+                );
+            }
+            set.fingerprint = ExternalSummarySetFingerprint::hash_bytes(bytes);
+        }
+        set.unmaterialized_summaries = unique.into_boxed_slice();
+        set.call_authorizations = authorizations.into_boxed_slice();
+        Ok(set)
     }
 
     fn try_new_entries(
@@ -2465,6 +2557,8 @@ impl ExternalSemanticSummarySet {
         Ok(Self {
             receiver_adjustments: Box::default(),
             entries: entries.into_boxed_slice(),
+            unmaterialized_summaries: Box::default(),
+            call_authorizations: Box::default(),
             fingerprint: ExternalSummarySetFingerprint::hash_bytes(bytes),
             compatibility: Some(compatibility),
         })
@@ -2551,7 +2645,9 @@ impl ExternalSemanticSummarySet {
         &self,
         locator: &SemanticLocator,
     ) -> Option<(&SemanticProcedureSummary, ExternalSummaryCallShape<'_>)> {
-        if locator.role() != SemanticRole::Procedure {
+        if locator.role() != SemanticRole::Procedure
+            || is_unmaterialized_external_artifact_locator(locator)
+        {
             return None;
         }
         self.entries
@@ -2568,6 +2664,106 @@ impl ExternalSemanticSummarySet {
                     },
                 )
             })
+    }
+
+    pub fn summary_for_call_boundary(
+        &self,
+        call: &brokk_bifrost_analysis::analyzer::semantic::CallSiteHandle,
+        boundary: &DispatchBoundaryKind,
+    ) -> Option<(&SemanticProcedureSummary, ExternalSummaryCallShape<'_>)> {
+        if matches!(boundary, DispatchBoundaryKind::Deferred { .. }) {
+            return None;
+        }
+        self.summary_for_call_target(
+            call,
+            ExternalSummaryCallSlot::Declared,
+            boundary.target_locator()?,
+        )
+    }
+
+    pub fn summary_for_call_target(
+        &self,
+        call: &brokk_bifrost_analysis::analyzer::semantic::CallSiteHandle,
+        slot: ExternalSummaryCallSlot,
+        locator: &SemanticLocator,
+    ) -> Option<(&SemanticProcedureSummary, ExternalSummaryCallShape<'_>)> {
+        self.summary_for_call_identity_target(
+            ExternalSummaryCallIdentity::for_call(call),
+            slot,
+            locator,
+        )
+    }
+
+    pub fn summary_for_call_identity_target(
+        &self,
+        call: ExternalSummaryCallIdentity,
+        slot: ExternalSummaryCallSlot,
+        locator: &SemanticLocator,
+    ) -> Option<(&SemanticProcedureSummary, ExternalSummaryCallShape<'_>)> {
+        if locator.role() != SemanticRole::Procedure {
+            return None;
+        }
+        let index = self.call_authorizations.binary_search_by(|auth| {
+            auth.call
+                .cmp(&call)
+                .then_with(|| auth.target.compare_locator(locator))
+                .then_with(|| auth.slot.cmp(&slot))
+        });
+        match index {
+            Ok(index) => {
+                let auth = &self.call_authorizations[index];
+                Some((
+                    &self.unmaterialized_summaries[auth.summary_index as usize],
+                    ExternalSummaryCallShape {
+                        actual_to_formal: auth.actual_to_formal.as_deref(),
+                        receiver_binds_first_formal: auth.receiver_binds_first_formal,
+                        authority: auth.authority,
+                    },
+                ))
+            }
+            Err(_) => self.summary_and_actual_to_formal_for(locator),
+        }
+    }
+
+    pub fn fingerprint_for_call_target(
+        &self,
+        call: &brokk_bifrost_analysis::analyzer::semantic::CallSiteHandle,
+        slot: ExternalSummaryCallSlot,
+        locator: &SemanticLocator,
+    ) -> Option<ExternalSummarySetFingerprint> {
+        self.fingerprint_for_call_identity_target(
+            ExternalSummaryCallIdentity::for_call(call),
+            slot,
+            locator,
+        )
+    }
+
+    pub fn fingerprint_for_call_identity_target(
+        &self,
+        call: ExternalSummaryCallIdentity,
+        slot: ExternalSummaryCallSlot,
+        locator: &SemanticLocator,
+    ) -> Option<ExternalSummarySetFingerprint> {
+        self.summary_for_call_identity_target(call, slot, locator)
+            .map(|(summary, shape)| {
+                let mut bytes = b"bifrost.external-summary.call-target-fingerprint.v1\0".to_vec();
+                bytes.extend_from_slice(call.digest().as_bytes());
+                bytes.push(match slot {
+                    ExternalSummaryCallSlot::Declared => 0,
+                    ExternalSummaryCallSlot::Executed => 1,
+                });
+                bytes.extend_from_slice(
+                    summary_binding_fingerprint(summary.key().fingerprint(), shape).as_bytes(),
+                );
+                ExternalSummarySetFingerprint::hash_bytes(bytes)
+            })
+    }
+
+    pub fn all_summaries(&self) -> impl Iterator<Item = &SemanticProcedureSummary> {
+        self.entries
+            .iter()
+            .map(|entry| &entry.summary)
+            .chain(self.unmaterialized_summaries.iter())
     }
 
     pub fn entries(
@@ -2611,6 +2807,37 @@ impl ExternalSemanticSummarySet {
                 })
                 .sum::<usize>();
         adjustment_bytes
+            .saturating_add(size_of_val(self.unmaterialized_summaries.as_ref()))
+            .saturating_add(
+                self.unmaterialized_summaries
+                    .iter()
+                    .map(|summary| {
+                        summary
+                            .retained_bytes()
+                            .saturating_sub(size_of::<SemanticProcedureSummary>())
+                    })
+                    .sum::<usize>(),
+            )
+            .saturating_add(size_of_val(self.call_authorizations.as_ref()))
+            .saturating_add(
+                self.call_authorizations
+                    .iter()
+                    .map(|auth| {
+                        auth.target
+                            .path
+                            .as_str()
+                            .len()
+                            .saturating_add(declaration_locator_heap_bytes(
+                                &auth.target.declaration,
+                            ))
+                            .saturating_add(
+                                auth.actual_to_formal
+                                    .as_ref()
+                                    .map_or(0, |mapping| size_of_val(mapping.as_ref())),
+                            )
+                    })
+                    .sum::<usize>(),
+            )
             .saturating_add(size_of_val(self.entries.as_ref()))
             .saturating_add(
                 self.entries
@@ -3996,5 +4223,215 @@ mod external_summary_mapping_tests {
         assert!(is_valid_actual_to_formal_mapping(&[1; 7], 6));
         assert!(!is_valid_actual_to_formal_mapping(&[2], 2));
         assert!(!is_valid_actual_to_formal_mapping(&[0, 1, 2], 2));
+    }
+}
+
+#[cfg(test)]
+mod issue_22120_constructor_tests {
+    use super::*;
+    use crate::dataflow::call_model::UnmodeledCallBehavior;
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        AdapterSemanticsVersion, ConfigurationFingerprint, ContentIdentity, DependencyFingerprint,
+        SemanticIrVersion, SemanticLanguage, SourceAnchor, SourcePosition, SourceRevision,
+        SourceSpan, unmaterialized_external_mount, unmaterialized_external_path,
+    };
+    use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon(
+        "#22120: forged mapped bindings and synthetic locator fallback cannot bypass call authorization"
+    )]
+    fn forged_mapped_binding_rejects_unsupported_ports() {
+        let anchor = SourceAnchor::new(
+            SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(1, 0, 1)).unwrap(),
+            0,
+        );
+        let declaration = |arity| {
+            DeclarationLocator::new(vec![
+                DeclarationSegment::named(
+                    DeclarationSegmentKind::Method,
+                    "selected",
+                    anchor,
+                    arity,
+                )
+                .unwrap(),
+            ])
+            .unwrap()
+        };
+        let language = SemanticLanguage::Standard(Language::CSharp);
+        let formal = SemanticLocator::new(
+            unmaterialized_external_mount(),
+            unmaterialized_external_path(),
+            language,
+            declaration(3),
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let model = ExternalSummaryModelId::new("test.selected").unwrap();
+        let content = ExternalSummaryContentHash::hash_bytes(b"model");
+        let origin = ExternalSummaryOrigin::new(model.clone(), content, 1, false).unwrap();
+        let internal =
+            ExternalSummaryTarget::internal_summary_locator(&formal, model.as_str()).unwrap();
+        let artifact = SemanticArtifactKey::new(
+            internal.mount(),
+            internal.path().clone(),
+            language,
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"source"),
+            },
+            AdapterSemanticsVersion::hash_bytes("test", b"adapter").unwrap(),
+            SemanticIrVersion::hash_bytes(b"ir"),
+            ConfigurationFingerprint::hash_bytes(b"config"),
+            DependencyFingerprint::hash_bytes(b"deps"),
+        );
+        let identity = ProcedureSummaryIdentity::new(
+            artifact,
+            internal.declaration().clone(),
+            SummarySchemaVersion::CURRENT,
+            SummarySemanticsVersion::hash_bytes(b"semantics"),
+            SummaryContextKey::hash_bytes(b"context"),
+            SummaryBehaviorKey::hash_bytes(b"behavior"),
+            SummaryOrigin::External(origin),
+        );
+        let compatibility = ExternalSummaryCompatibilityKey::new(
+            identity.schema(),
+            identity.semantics(),
+            identity.context(),
+            identity.behavior(),
+            identity.artifact().dependencies(),
+            UnmodeledCallBehavior::Paranoid,
+        );
+        let make = |output, effects| {
+            let transfer = SummaryTransfer::try_new(
+                SummaryPort::Parameter(0),
+                SummaryExit::try_new(SummaryExitKind::Normal, output).unwrap(),
+                SummaryEvidence::proven_complete(),
+            )
+            .unwrap();
+            SemanticProcedureSummary::try_new(
+                ProcedureSummaryKey::try_new(identity.clone(), &[], None).unwrap(),
+                vec![transfer],
+                effects,
+                vec![],
+                SummaryCompleteness::Complete,
+            )
+            .unwrap()
+        };
+        let actual = SemanticLocator::new(
+            formal.mount(),
+            formal.path().clone(),
+            language,
+            declaration(2),
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let binding = UnmaterializedExternalSummaryCallShapeBinding {
+            actual_locator: actual,
+            actual_to_formal: Some(vec![0, 2].into_boxed_slice()),
+            receiver_binds_first_formal: false,
+            formal_locator: formal,
+            model_id: model.as_str().into(),
+            content: content.digest(),
+            contract_version: 1,
+            covers_overrides: false,
+            possible_runtime_target: false,
+        };
+        let identity = ExternalSummaryCallIdentity::from_digest(StableDigest::sha256(b"test-call"));
+        let authorization = |binding| CallAuthorizedUnmaterializedSummaryBinding {
+            call: identity,
+            slot: ExternalSummaryCallSlot::Declared,
+            binding,
+        };
+        let direct = ExternalSemanticSummarySet::try_new(
+            vec![make(SummaryPort::NormalReturn, vec![])],
+            compatibility,
+        )
+        .unwrap();
+        assert!(is_unmaterialized_external_artifact_locator(&internal));
+        assert!(direct.summary_for(&internal).is_none());
+        assert!(direct.summary_and_actual_to_formal_for(&internal).is_none());
+        assert!(
+            direct
+                .summary_for_boundary(&DispatchBoundaryKind::External(Some(internal.clone())))
+                .is_none()
+        );
+        assert!(direct.fingerprint_for(&internal).is_none());
+        assert!(
+            direct
+                .summary_for_call_identity_target(
+                    identity,
+                    ExternalSummaryCallSlot::Declared,
+                    &internal
+                )
+                .is_none()
+        );
+        let authorized =
+            ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
+                vec![],
+                vec![make(SummaryPort::NormalReturn, vec![])],
+                vec![authorization(binding.clone())],
+                compatibility,
+            )
+            .unwrap();
+        assert!(
+            authorized
+                .summary_for_call_identity_target(
+                    identity,
+                    ExternalSummaryCallSlot::Declared,
+                    &binding.actual_locator
+                )
+                .is_some()
+        );
+        assert!(
+            authorized
+                .summary_for_call_identity_target(
+                    ExternalSummaryCallIdentity::from_digest(StableDigest::sha256(b"unapproved")),
+                    ExternalSummaryCallSlot::Declared,
+                    &binding.actual_locator
+                )
+                .is_none()
+        );
+        for output in [
+            SummaryPort::Capture(SummaryLocationKey::hash_bytes(b"capture")),
+            SummaryPort::Heap(SummaryLocationKey::hash_bytes(b"heap")),
+        ] {
+            assert!(matches!(
+                ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
+                    vec![],
+                    vec![make(output, vec![])],
+                    vec![authorization(binding.clone())],
+                    compatibility
+                ),
+                Err(ExternalSummarySetError::InvalidTargetAlias)
+            ));
+        }
+        let concurrency = SummaryEffect::new(
+            SummaryEffectKey::Concurrency(SummaryConcurrencyEffect::modeled(
+                SummaryEventKey::hash_bytes(b"concurrency"),
+                SummaryConcurrencyEffectKind::Unsupported {
+                    protocol: "test".into(),
+                },
+            )),
+            SummaryEvidence::proven_complete(),
+        );
+        assert!(matches!(
+            ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
+                vec![],
+                vec![make(SummaryPort::NormalReturn, vec![concurrency])],
+                vec![authorization(binding.clone())],
+                compatibility
+            ),
+            Err(ExternalSummarySetError::InvalidTargetAlias)
+        ));
+        assert!(
+            ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
+                vec![],
+                vec![make(SummaryPort::NormalReturn, vec![])],
+                vec![authorization(binding)],
+                compatibility
+            )
+            .is_ok()
+        );
     }
 }

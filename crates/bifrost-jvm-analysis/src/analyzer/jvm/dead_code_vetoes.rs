@@ -1,20 +1,20 @@
-//! Candidate-local never-dead vetoes for Java, Kotlin and Scala dead code.
+//! Candidate-local and selection-wide never-dead vetoes for JVM dead code.
 //!
-//! Wired through the shared report's `dead_code_coverage` hook, so a veto
-//! suppresses a finding on every routing path (legacy bulk, precise scan,
-//! and the future native bucket) and can never create one. The checks here
-//! are candidate-local only: annotations that are not known inert (on the
-//! candidate or on an owner-chain type), member-generating annotations,
-//! program entry points, overrides of workspace, external or unresolved
-//! supertype members, and Java serialization magic members. Reflection and
-//! functional-interface reach are selection-wide scans owned by the
-//! follow-up slice and are deliberately absent here.
+//! Selection scans memoize complete per-file evidence. Each report still checks
+//! admission, reads indexed bytes and folds evidence in selected path order.
 //!
 //! Every unreadable input fails closed: a candidate whose source, range,
 //! or owner declaration cannot be read is vetoed with a reason naming the
 //! missing input, never silently passed through.
 
+use brokk_bifrost_analysis::analyzer::semantic::{LengthDelimitedDigest, StableDigest};
+use brokk_bifrost_core::allocation_size::allocation_size;
+use brokk_bifrost_core::analyzer::model::LanguageDialect;
+use brokk_bifrost_core::retention_budget::{
+    AllocationCharge, BudgetRegion, RetainedBytes, RetentionBudget, SelfCharged, SharedAllocation,
+};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use brokk_bifrost_analysis::analyzer::declaration_range::DeclarationNameRangeContext;
 use brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage;
@@ -23,13 +23,16 @@ use brokk_bifrost_analysis::analyzer::{CodeUnit, IAnalyzer, ProjectFile};
 use brokk_bifrost_core::analyzer::common::language_for_file;
 use brokk_bifrost_core::analyzer::model::{CallableOverrideModifier, ImportInfo, Language};
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
-use brokk_bifrost_core::analyzer::tree_walk::{named_children, node_for_exact_range};
+use brokk_bifrost_core::analyzer::tree_walk::{
+    TreeWalkAction, named_children, node_for_exact_range, walk_tree_iterative,
+};
 use brokk_bifrost_jvm::annotation_effect::{
     AnnotationEffect, classify_annotation, implicit_annotation_fqn,
 };
 use brokk_bifrost_jvm::java::declarations::{
     callable_arity_for_parameters, extract_raw_supertypes, java_record_components,
 };
+use brokk_bifrost_jvm::java::graph::extractor::{admit_selected_source, java_usage_terminal};
 use brokk_bifrost_jvm::java::imports::{non_static_import_path, parse_import_info};
 use brokk_bifrost_jvm::kotlin::declarations::kotlin_has_modifier;
 use brokk_bifrost_jvm::kotlin::imports::kotlin_import_info_from_node;
@@ -51,6 +54,157 @@ const BENIGN_SUPERTYPE_ROOTS: &[&str] = &[
     "scala.AnyRef",
 ];
 
+type Sites = (
+    Vec<super::reflection::Trigger>,
+    Vec<super::sam::Trigger>,
+    Vec<(Option<Vec<String>>, String)>,
+);
+type Matches = Vec<(String, usize)>;
+
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct SiteKey(StableDigest, LanguageDialect, ProjectFile);
+
+impl RetainedBytes for SiteKey {
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>() + self.2.allocated_heap_bytes()
+    }
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq)]
+struct DemandKey(StableDigest, LanguageDialect, u8, StableDigest);
+
+impl RetainedBytes for DemandKey {
+    fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+    }
+}
+
+struct Evidence<V> {
+    value: V,
+    charge: AllocationCharge,
+}
+
+impl<V> SelfCharged for Evidence<V> {
+    fn allocation_charge(&self) -> &AllocationCharge {
+        &self.charge
+    }
+}
+
+type VetoRegion<K, V> = BudgetRegion<K, SharedAllocation<Evidence<V>>>;
+
+pub(super) struct DeadCodeVetoMemoHandles {
+    sites: VetoRegion<SiteKey, Sites>,
+    demand: VetoRegion<DemandKey, Matches>,
+}
+
+// Slots pin the same pair across generations. Only weak references survive the workspace.
+pub(super) fn memo_handles(budget: &RetentionBudget) -> Arc<DeadCodeVetoMemoHandles> {
+    static REGISTRY: OnceLock<Mutex<HashMap<u64, Weak<DeadCodeVetoMemoHandles>>>> = OnceLock::new();
+    let mut registry = REGISTRY
+        .get_or_init(Default::default)
+        .lock()
+        .expect("dead-code veto memo poisoned");
+    registry.retain(|_, handles| handles.strong_count() != 0);
+    if let Some(handles) = registry.get(&budget.owner_id()).and_then(Weak::upgrade) {
+        return handles;
+    }
+    const CAP: u64 = 64 * 1024 * 1024;
+    let handles = Arc::new(DeadCodeVetoMemoHandles {
+        sites: budget.region_with_byte_cap("jvm.dead_code_veto_sites", CAP),
+        demand: budget.region_with_byte_cap("jvm.dead_code_veto_demand", CAP),
+    });
+    registry.insert(budget.owner_id(), Arc::downgrade(&handles));
+    handles
+}
+
+fn workspace_budget(analyzer: &dyn IAnalyzer) -> Option<&RetentionBudget> {
+    use crate::analyzer::{java::JavaAnalyzer, kotlin::KotlinAnalyzer, scala::ScalaAnalyzer};
+    use brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer;
+
+    resolve_analyzer::<JavaAnalyzer>(analyzer)
+        .map(|a| a.inner().analyzer_store())
+        .or_else(|| {
+            resolve_analyzer::<KotlinAnalyzer>(analyzer)
+                .map(|a| a.tree_sitter_analyzer().analyzer_store())
+        })
+        .or_else(|| {
+            resolve_analyzer::<ScalaAnalyzer>(analyzer)
+                .map(|a| a.tree_sitter_analyzer().analyzer_store())
+        })
+        .map(|store| store.retention_budget())
+}
+
+fn demand_digest<'a>(
+    domain: &'static [u8],
+    names: impl Iterator<Item = &'a String>,
+) -> StableDigest {
+    let mut names: Vec<_> = names.collect();
+    names.sort_unstable();
+    let mut digest = LengthDelimitedDigest::new(domain);
+    for name in names {
+        digest.push(name.as_bytes());
+    }
+    digest.finish()
+}
+
+// A miss remains request-owned until all missing producers finish on a clean tree.
+struct Probe<'a, K, V: RetainedBytes> {
+    region: Option<&'a VetoRegion<K, V>>,
+    key: K,
+    hit: Option<Arc<Evidence<V>>>,
+    fresh: Option<V>,
+}
+
+impl<'a, K, V> Probe<'a, K, V>
+where
+    K: RetainedBytes + Eq + std::hash::Hash + Clone + Send + Sync + 'static,
+    V: RetainedBytes + Send + Sync + 'static,
+{
+    fn new(region: Option<&'a VetoRegion<K, V>>, key: K) -> Self {
+        let hit = region.and_then(|r| r.get(&key).map(|entry| Arc::clone(entry.arc())));
+        Self {
+            region,
+            key,
+            hit,
+            fresh: None,
+        }
+    }
+
+    fn missing(&self) -> bool {
+        self.hit.is_none()
+    }
+
+    fn finish(self) -> Arc<Evidence<V>> {
+        if let Some(hit) = self.hit {
+            return hit;
+        }
+        let value = self.fresh.expect("every missing producer ran");
+        let Some(region) = self.region else {
+            return Arc::new(Evidence {
+                value,
+                charge: AllocationCharge::default(),
+            });
+        };
+        let bytes = allocation_size(size_of::<Evidence<V>>() + 2 * size_of::<usize>())
+            + (value.retained_bytes() - size_of::<V>());
+        let value = Arc::new(Evidence {
+            value,
+            charge: region.acquire_shared_charge_for_key(&self.key, bytes),
+        });
+        if value.allocation_charge().is_charged() {
+            drop(region.insert_shared(self.key, SharedAllocation::new(Arc::clone(&value))));
+        }
+        value
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static CANCEL_ON_PARSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PEER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The `dead_code_coverage` hook body shared by the three JVM language
 /// supports. `analyzer` is the concrete Java/Kotlin/Scala analyzer the
 /// support resolved; candidates all belong to one language because the
@@ -58,6 +212,7 @@ const BENIGN_SUPERTYPE_ROOTS: &[&str] = &[
 pub(crate) fn coverage(
     analyzer: &dyn IAnalyzer,
     candidates: &[CodeUnit],
+    file_cap: usize,
 ) -> Result<DeadCodeCoverage> {
     let mut coverage = DeadCodeCoverage::default();
     if candidates.is_empty() {
@@ -122,12 +277,14 @@ pub(crate) fn coverage(
     let mut cache = FileCache::default();
     // Build the vocabulary from declarations before walking peers. This bounds
     // retained mention evidence by the requested candidates, not workspace size.
+    let mut candidate_languages = HashSet::new();
     let mut wanted = HashSet::new();
     for candidate in candidates {
         if scan_cancelled() {
             return Ok(cancelled_coverage(analyzer, candidates));
         }
         let language = language_for_file(candidate.source());
+        candidate_languages.insert(language);
         let facts = decl_facts_of(analyzer, &mut cache, language, candidate);
         for names in peer_candidate_names(analyzer, &mut cache, candidate, language, &facts) {
             if let Some(spellings) = names.spellings() {
@@ -138,6 +295,25 @@ pub(crate) fn coverage(
             }
         }
     }
+    // Import discovery cannot see a Java member read by fully qualified name,
+    // through a subtype or through a chained receiver (#22152). Every such
+    // read spells the member's terminal name, so the files that spell it
+    // bound the precise scan's callers. Sets stop one past the file cap; the
+    // report treats a set over the cap as inconclusive.
+    let mut reach_candidates = Vec::new();
+    let mut wanted_reach = HashMap::<String, brokk_bifrost_core::hash::HashSet<ProjectFile>>::new();
+    for candidate in candidates {
+        if language_for_file(candidate.source()) != Language::Java {
+            continue;
+        }
+        let facts = decl_facts_of(analyzer, &mut cache, Language::Java, candidate);
+        if java_private_state(analyzer, Language::Java, candidate, &facts) != Some(true) {
+            wanted_reach
+                .entry(candidate.terminal_name().to_owned())
+                .or_default();
+            reach_candidates.push(candidate);
+        }
+    }
     let mut mentions: [Vec<(Option<Vec<String>>, String)>; 3] = Default::default();
     let mut seen: [HashSet<String>; 3] = Default::default();
     let mut peer_present = [false; 3];
@@ -146,6 +322,10 @@ pub(crate) fn coverage(
     let mut structural = Vec::new();
     let mut scan_files: Vec<_> = indexed.iter().collect();
     scan_files.sort();
+    let budget = workspace_budget(analyzer);
+    let handles = budget.map(memo_handles);
+    let reach_id = demand_digest(b"jvm.java-usage-terminal:v1", wanted_reach.keys());
+    let peer_id = demand_digest(b"jvm.peer-mentions:v1", wanted.iter());
     for file in scan_files {
         if scan_cancelled() {
             return Ok(cancelled_coverage(analyzer, candidates));
@@ -160,22 +340,88 @@ pub(crate) fn coverage(
         let path = file.rel_path().to_string_lossy().into_owned();
         let peer_index = jvm_language_index(file_language).expect("JVM language");
         peer_present[peer_index] = true;
-        // Selection scanning needs only owned reach evidence. Drop each source
-        // and tree before loading the next; the candidate cache stays separate.
-        // Sharing this evidence across language hook calls is tracked by #20824.
-        let mut scan_cache = FileCache::default();
-        let facts = scan_cache.with_file(analyzer, file, |source, root| {
-            (!root.has_error()).then(|| {
-                collect_peer_mentions(
+        // Always replay selection and indexed reads, even for a complete cache hit.
+        let reach = file_language == Language::Java && !wanted_reach.is_empty();
+        let peer = !wanted.is_empty() && candidate_languages.iter().any(|&l| l != file_language);
+        let unavailable = || {
+            analyzer.record_query_incomplete(
+                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
+                    file.clone(),
+                ),
+            );
+            let reason = format!(
+                "dead-code veto: selected JVM source {path} is unreadable; \
+                 reflection and SAM reach unknown"
+            );
+            DeadCodeCoverage {
+                note: Some(reason.clone()),
+                vetoes: candidates
+                    .iter()
+                    .map(|candidate| (candidate.declaration_id(), reason.clone()))
+                    .collect(),
+                name_reach: Default::default(),
+            }
+        };
+        if reach && admit_selected_source(analyzer, file).is_err() {
+            return Ok(unavailable());
+        }
+        let Some(source) = analyzer.indexed_source(file) else {
+            return Ok(unavailable());
+        };
+        let digest = StableDigest::sha256(source.as_bytes());
+        let dialect = LanguageDialect::for_path(file_language, file.rel_path());
+        let mut sites = Probe::new(
+            handles.as_ref().map(|h| &h.sites),
+            SiteKey(digest, dialect, file.clone()),
+        );
+        let demand = handles.as_ref().map(|h| &h.demand);
+        let mut java = reach.then(|| Probe::new(demand, DemandKey(digest, dialect, 0, reach_id)));
+        let mut peers = peer.then(|| Probe::new(demand, DemandKey(digest, dialect, 1, peer_id)));
+        if sites.missing()
+            || java.as_ref().is_some_and(Probe::missing)
+            || peers.as_ref().is_some_and(Probe::missing)
+        {
+            if scan_cancelled() {
+                return Ok(cancelled_coverage(analyzer, candidates));
+            }
+            #[cfg(test)]
+            {
+                PARSES.update(|count| count + 1);
+                if CANCEL_ON_PARSE.replace(false) {
+                    brokk_bifrost_analysis::analyzer::i_analyzer::current_query_cancellation()
+                        .unwrap()
+                        .cancel();
+                }
+            }
+            let context = DeclarationNameRangeContext::new(file, source);
+            let Some(root) = context.root_node().filter(|root| !root.has_error()) else {
+                return Ok(unavailable());
+            };
+            let source = context.content();
+            if let Some(probe) = java.as_mut().filter(|p| p.missing()) {
+                let mut names = Vec::new();
+                let mut local = HashSet::new();
+                walk_tree_iterative(
                     root,
-                    source,
-                    &path,
-                    file_language,
-                    &wanted,
-                    &mut mentions[peer_index],
-                    &mut seen[peer_index],
+                    &mut names,
+                    |node, names| {
+                        if let Some(name) = java_usage_terminal(node, source)
+                            && wanted_reach.contains_key(name)
+                            && local.insert(name)
+                        {
+                            names.push((name.to_owned(), node.start_position().row + 1));
+                        }
+                        TreeWalkAction::Descend
+                    },
+                    |_| {},
                 );
-                (
+                probe.fresh = Some(names);
+            }
+            if let Some(probe) = peers.as_mut().filter(|p| p.missing()) {
+                probe.fresh = Some(collect_peer_mentions(root, source, file_language, &wanted));
+            }
+            if sites.missing() {
+                sites.fresh = Some((
                     super::reflection::scan(root, source, file_language, &path),
                     super::sam::scan(root, source, file_language, &path),
                     if file_language == Language::Scala {
@@ -183,29 +429,41 @@ pub(crate) fn coverage(
                     } else {
                         Vec::new()
                     },
-                )
-            })
-        });
-        let Some((reflection_sites, sam_sites, structural_sites)) = facts.flatten() else {
-            analyzer.record_query_incomplete(
-                brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(
-                    file.clone(),
-                ),
-            );
-            let reason = format!(
-                "dead-code veto: selected JVM source {path} is unreadable; reflection and SAM reach unknown"
-            );
-            coverage.note = Some(reason.clone());
-            for candidate in candidates {
-                coverage
-                    .vetoes
-                    .insert(candidate.declaration_id(), reason.clone());
+                ));
             }
-            return Ok(coverage);
-        };
-        reflection.extend(reflection_sites);
-        conversions.extend(sam_sites);
-        structural.extend(structural_sites);
+            if scan_cancelled() {
+                return Ok(cancelled_coverage(analyzer, candidates));
+            }
+        }
+        if let Some(java) = java {
+            for (name, _) in java.finish().value.iter() {
+                let files = wanted_reach.get_mut(name).expect("matched Java demand");
+                if files.len() <= file_cap {
+                    files.insert(file.clone());
+                }
+            }
+        }
+        if let Some(peers) = peers {
+            for (name, line) in peers.finish().value.iter() {
+                if seen[peer_index].insert(name.clone()) {
+                    mentions[peer_index].push((Some(vec![name.clone()]), format!("{path}:{line}")));
+                }
+            }
+        }
+        let sites = sites.finish();
+        reflection.extend(sites.value.0.iter().cloned());
+        conversions.extend(sites.value.1.iter().cloned());
+        structural.extend(sites.value.2.iter().cloned());
+    }
+    let shared: HashMap<_, _> = wanted_reach
+        .into_iter()
+        .map(|(name, files)| (name, std::sync::Arc::new(files)))
+        .collect();
+    for candidate in reach_candidates {
+        coverage.name_reach.insert(
+            candidate.declaration_id(),
+            shared[candidate.terminal_name()].clone(),
+        );
     }
     // A package import makes every selected declaration reachable. Report it
     // ahead of narrower sites, including sites whose line numbers sort earlier
@@ -365,6 +623,7 @@ fn cancelled_coverage(analyzer: &dyn IAnalyzer, candidates: &[CodeUnit]) -> Dead
         .record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled);
     let reason = "dead-code veto: JVM reflection and SAM scan cancelled".to_string();
     DeadCodeCoverage {
+        name_reach: Default::default(),
         note: Some(reason.clone()),
         vetoes: candidates
             .iter()
@@ -565,12 +824,13 @@ fn peer_candidate_names(
 fn collect_peer_mentions(
     root: tree_sitter::Node<'_>,
     source: &str,
-    path: &str,
     language: Language,
     wanted: &HashSet<String>,
-    mentions: &mut Vec<(Option<Vec<String>>, String)>,
-    seen: &mut HashSet<String>,
-) {
+) -> Matches {
+    #[cfg(test)]
+    PEER_SCANS.update(|count| count + 1);
+    let mut mentions = Vec::new();
+    let mut seen = HashSet::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if brokk_bifrost_core::analyzer::tree_walk::is_comment_kind(node.kind())
@@ -662,13 +922,11 @@ fn collect_peer_mentions(
                     .iter()
                     .any(|property| wanted.contains(property));
             if relevant && seen.insert(name.to_owned()) {
-                mentions.push((
-                    Some(vec![name.to_owned()]),
-                    format!("{path}:{}", node.start_position().row + 1),
-                ));
+                mentions.push((name.to_owned(), node.start_position().row + 1));
             }
         }
     }
+    mentions
 }
 
 /// Owned AST facts read from one declaration node. Keeping these owned lets
@@ -2031,6 +2289,7 @@ pub(super) fn convention_annotation(
 }
 
 const DECLARATION_KINDS: &[&str] = &[
+    "annotation_type_element_declaration",
     "method_declaration",
     "constructor_declaration",
     "compact_constructor_declaration",
@@ -2096,6 +2355,7 @@ fn extract_facts(language: Language, node: tree_sitter::Node<'_>, source: &str) 
     };
     facts.possibly_abstract = match (language, node.kind()) {
         (Language::Java, "method_declaration") => Some(node.child_by_field_name("body").is_none()),
+        (Language::Java, "annotation_type_element_declaration") => Some(true),
         (Language::Kotlin, "function_declaration") => Some(
             !named_children(node)
                 .iter()
@@ -2106,7 +2366,10 @@ fn extract_facts(language: Language, node: tree_sitter::Node<'_>, source: &str) 
         _ => None,
     };
     facts.sam_noninterface_owner = match language {
-        Language::Java => matches!(node.kind(), "class_declaration" | "enum_declaration"),
+        Language::Java => matches!(
+            node.kind(),
+            "class_declaration" | "enum_declaration" | "annotation_type_declaration"
+        ),
         Language::Kotlin => matches!(
             brokk_bifrost_jvm::kotlin::declarations::kotlin_class_like_kind(node),
             Some(
@@ -2665,7 +2928,287 @@ fn extract_imports(language: Language, root: tree_sitter::Node<'_>, source: &str
 
 #[cfg(test)]
 mod tests {
-    use super::{ParamInfo, main_param_count_ok};
+    use super::*;
+    use crate::inline_project::InlineTestProject;
+    use brokk_bifrost_analysis::CancellationToken;
+    use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, AnalyzerQueryScope};
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn candidate(analyzer: &dyn IAnalyzer, file: &ProjectFile, name: &str) -> CodeUnit {
+        analyzer
+            .declarations(file)
+            .into_iter()
+            .find(|unit| unit.terminal_name() == name)
+            .unwrap_or_else(|| panic!("missing {name} in {file:?}"))
+    }
+
+    fn scan(analyzer: &dyn IAnalyzer, candidates: &[CodeUnit], cap: usize) -> DeadCodeCoverage {
+        let _scope = AnalyzerQueryScope::with_new_outer_request_and_cancellation(
+            analyzer,
+            &CancellationToken::new(),
+        );
+        PARSES.set(0);
+        PEER_SCANS.set(0);
+        coverage(analyzer, candidates, cap).unwrap()
+    }
+
+    fn same(left: &DeadCodeCoverage, right: &DeadCodeCoverage) {
+        assert_eq!(left.note, right.note);
+        assert_eq!(left.vetoes, right.vetoes);
+        assert_eq!(left.name_reach, right.name_reach);
+    }
+
+    #[test]
+    #[hardwon("#21198: repeated selection parses and unused own-language peer walks")]
+    fn single_language_warm_scan_survives_new_requests_and_pinning() {
+        for (language, path, source) in [
+            (
+                Language::Java,
+                "Api.java",
+                "class Api { public void first() {} }",
+            ),
+            (
+                Language::Scala,
+                "Api.scala",
+                "class Api { def first = 1; def second = 2 }",
+            ),
+        ] {
+            let project = InlineTestProject::with_language(language)
+                .file(path, source)
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            let analyzer = workspace.analyzer();
+            let first = [candidate(analyzer, &project.file(path), "first")];
+            let cold = scan(analyzer, &first, 1);
+            assert_eq!((PARSES.get(), PEER_SCANS.get()), (1, 0));
+            same(&cold, &scan(analyzer, &first, 1));
+            assert_eq!((PARSES.get(), PEER_SCANS.get()), (0, 0));
+            let pinned = workspace
+                .pin_current_view(&CancellationToken::new())
+                .unwrap();
+            let view = pinned.analyzer().analyzer();
+            same(&cold, &scan(view, &first, 1));
+            assert_eq!((PARSES.get(), PEER_SCANS.get()), (0, 0));
+            if language == Language::Scala {
+                let second = [candidate(view, &project.file(path), "second")];
+                let changed = scan(view, &second, 1);
+                assert_eq!(changed.note, cold.note);
+                assert_eq!((PARSES.get(), PEER_SCANS.get()), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21198: local first mentions must survive an earlier peer's removal")]
+    fn warm_peer_witness_moves_after_deletion_and_edit() {
+        let project = InlineTestProject::new()
+            .file("Api.java", "class Api { public static void target() {} }")
+            .file("A.kt", "fun a() { Api.target() }")
+            .file("B.kt", "fun b() {\n Api.target()\n}")
+            .file("S.scala", "object S { def f = Api.target() }")
+            .build();
+        let base = project.workspace_analyzer(AnalyzerConfig::default());
+        let api = [candidate(
+            base.analyzer(),
+            &project.file("Api.java"),
+            "target",
+        )];
+        let id = api[0].declaration_id();
+        let cold = scan(base.analyzer(), &api, 1);
+        assert_eq!((PARSES.get(), PEER_SCANS.get()), (4, 3));
+        assert!(
+            cold.vetoes[&id].contains("Kotlin A.kt:1"),
+            "{:?}",
+            cold.vetoes
+        );
+        same(&cold, &scan(base.analyzer(), &api, 1));
+        assert_eq!((PARSES.get(), PEER_SCANS.get()), (0, 0));
+
+        let a = project.file("A.kt");
+        std::fs::remove_file(a.abs_path()).unwrap();
+        let deleted = base.update(&[a].into());
+        let next = scan(deleted.analyzer(), &api, 1);
+        assert_eq!((PARSES.get(), PEER_SCANS.get()), (0, 0));
+        assert!(
+            next.vetoes[&id].contains("Kotlin B.kt:2"),
+            "{:?}",
+            next.vetoes
+        );
+        let b = project.file("B.kt");
+        b.write("fun b() {}").unwrap();
+        let edited = deleted.update(&[b].into());
+        let last = scan(edited.analyzer(), &api, 1);
+        assert_eq!((PARSES.get(), PEER_SCANS.get()), (1, 1));
+        assert!(
+            last.vetoes[&id].contains("Scala S.scala:1"),
+            "{:?}",
+            last.vetoes
+        );
+        let scratch = project.workspace_analyzer(AnalyzerConfig::default());
+        same(&last, &scan(scratch.analyzer(), &api, 1));
+    }
+
+    #[test]
+    #[hardwon("#21198: identical bytes at different paths must fold independently of the cap")]
+    fn identical_java_sites_and_implicit_annotation_reach() {
+        let body = "@Ann(1) class Use { void f() { Api.class.getDeclaredMethod(\"target\"); } }";
+        let project = InlineTestProject::with_language(Language::Java)
+            .file(
+                "Api.java",
+                "class Api { public void target() {} public int value; }",
+            )
+            .file("a/A.java", body)
+            .file("b/B.java", body)
+            .build();
+        let base = project.workspace_analyzer(AnalyzerConfig::default());
+        let api =
+            ["target", "value"].map(|n| candidate(base.analyzer(), &project.file("Api.java"), n));
+        let target = api[0].declaration_id();
+        let value = api[1].declaration_id();
+        for cap in [0, 1, 2, 0] {
+            let result = scan(base.analyzer(), &api, cap);
+            assert_eq!(result.name_reach[&value].len(), cap + 1);
+            assert!(result.vetoes[&target].contains("a/A.java:1"));
+            if cap == 2 {
+                assert!(result.name_reach[&value].contains(&project.file("b/B.java")));
+            }
+        }
+        assert_eq!(PARSES.get(), 0);
+        let a = project.file("a/A.java");
+        std::fs::remove_file(a.abs_path()).unwrap();
+        let deleted = base.update(&[a].into());
+        let result = scan(deleted.analyzer(), &api, 2);
+        assert_eq!(PARSES.get(), 0);
+        assert!(result.vetoes[&target].contains("b/B.java:1"));
+    }
+
+    #[test]
+    #[hardwon("#21198: a warm Java witness must not bypass selected-byte admission")]
+    fn unreadable_and_changed_java_sources_refuse_warm_hits() {
+        let source = "class Api { public void first() {} }";
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Api.java", source)
+            .build();
+        let base = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("Api.java");
+        let api = [candidate(base.analyzer(), &file, "first")];
+        let cold = scan(base.analyzer(), &api, 1);
+        assert_eq!(cold.name_reach.len(), 1);
+        file.write("class Api {}").unwrap();
+        let changed = scan(base.analyzer(), &api, 1);
+        assert!(
+            changed
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("Api.java is unreadable")
+        );
+        assert!(changed.name_reach.is_empty());
+        std::fs::remove_file(file.abs_path()).unwrap();
+        let refused = scan(base.analyzer(), &api, 1);
+        assert_eq!(refused.vetoes.len(), 1);
+        assert!(refused.name_reach.is_empty());
+        file.write(source).unwrap();
+        same(&cold, &scan(base.analyzer(), &api, 1));
+        assert_eq!(PARSES.get(), 0);
+    }
+
+    #[test]
+    #[hardwon("#21198: incomplete parses and cancelled scans must not seed warm entries")]
+    fn broken_tree_and_cancelled_fill_are_retried() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Api.java", "class Api { public void first() {} }")
+            .file("Z.java", "class Z { void broken( }")
+            .build();
+        let base = project.workspace_analyzer(AnalyzerConfig::default());
+        let analyzer = base.analyzer();
+        let api = [candidate(analyzer, &project.file("Api.java"), "first")];
+        let token = CancellationToken::new();
+        {
+            let _scope =
+                AnalyzerQueryScope::with_new_outer_request_and_cancellation(analyzer, &token);
+            CANCEL_ON_PARSE.set(true);
+            let cancelled = coverage(analyzer, &api, 1).unwrap();
+            assert!(cancelled.note.unwrap().contains("cancelled"));
+        }
+        let broken = scan(analyzer, &api, 1);
+        assert_eq!(PARSES.get(), 2);
+        assert!(
+            broken
+                .note
+                .as_deref()
+                .unwrap()
+                .contains("Z.java is unreadable")
+        );
+        same(&broken, &scan(analyzer, &api, 1));
+        assert_eq!(PARSES.get(), 1);
+    }
+
+    #[test]
+    #[hardwon("#21198: charging veto evidence before its region cap evicted unrelated entries")]
+    fn veto_probe_respects_its_region_cap_before_owner_pressure() {
+        let budget = RetentionBudget::for_test_capacity(64 * 1024);
+        let other = budget.region::<u8, String>("other", None);
+        let veto: VetoRegion<u8, String> = budget.region_with_byte_cap("veto", 14 * 1024);
+        let fill = |key, len| {
+            let mut probe = Probe::new(Some(&veto), key);
+            assert!(probe.missing());
+            probe.fresh = Some("x".repeat(len));
+            probe.finish()
+        };
+
+        // Keep the unrelated entry oldest and large enough to fund either new payload.
+        drop(other.insert(0, "y".repeat(24 * 1024)));
+        drop(fill(1, 8 * 1024));
+        let _pressure = budget
+            .shared_backing(budget.capacity_bytes() - budget.accounted_bytes() - 1024)
+            .unwrap();
+        assert!(other.get(&0).is_some());
+        assert!(veto.get(&1).is_some());
+        let before = budget.accounted_bytes();
+
+        let oversized = fill(2, 16 * 1024);
+        assert!(!oversized.charge.is_charged());
+        assert_eq!(budget.accounted_bytes(), before);
+        assert!(veto.get(&2).is_none());
+        assert!(other.get(&0).is_some());
+        assert!(veto.get(&1).is_some());
+
+        // Two fitting payloads cannot coexist in this region. Reclaim its first one.
+        let replacement = fill(3, 8 * 1024);
+        assert!(replacement.charge.is_charged());
+        assert!(veto.get(&1).is_none());
+        assert!(veto.get(&3).is_some());
+        assert!(other.get(&0).is_some());
+    }
+
+    #[test]
+    #[hardwon("#21198: budget eviction must only cost recomputation")]
+    fn budget_eviction_keeps_the_same_answer() {
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Api.java", "class Api { public void first() {} }")
+            .build();
+        let base = project.workspace_analyzer(AnalyzerConfig {
+            retention_budget_bytes: Some(1024 * 1024),
+            ..Default::default()
+        });
+        let analyzer = base.analyzer();
+        let api = [candidate(analyzer, &project.file("Api.java"), "first")];
+        let cold = scan(analyzer, &api, 1);
+        same(&cold, &scan(analyzer, &api, 1));
+        assert_eq!(PARSES.get(), 0);
+        let budget = workspace_budget(analyzer).unwrap();
+        let before = budget.eviction_count();
+        drop(
+            brokk_bifrost_core::retention_budget::AllocationCharge::acquire_required(
+                budget,
+                budget.capacity_bytes() as usize,
+            ),
+        );
+        assert!(budget.eviction_count() > before);
+        same(&cold, &scan(analyzer, &api, 1));
+        assert_eq!(PARSES.get(), 1);
+    }
 
     #[test]
     fn main_param_count_ok_is_count_only() {

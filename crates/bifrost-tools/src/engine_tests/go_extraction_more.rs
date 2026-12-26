@@ -176,8 +176,7 @@ mod go_extraction_tests_more {
                 identity,
                 ResolutionTypeSlotId::new(0),
                 ResolutionTypeTransferKind::DeclaredType,
-                0,
-                0,
+                brokk_bifrost_core::analyzer::type_layers::LayerChange::NONE,
                 ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
             );
             facts.type_transfers[0] = declared_type;

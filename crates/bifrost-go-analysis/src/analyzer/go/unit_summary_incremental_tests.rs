@@ -2581,3 +2581,121 @@ fn non_cache_testmain_source_keeps_context_incomplete() {
         assert!(!context_complete, "{path:?}");
     }
 }
+
+/// A built one-package Go workspace whose resolution is not prepared yet.
+fn unprepared_forward_workspace() -> (
+    crate::inline_project::BuiltInlineTestProject,
+    brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+) {
+    let project = crate::inline_project::InlineTestProject::with_language(Language::Go)
+        .file("go.mod", "module example.test/root\n\ngo 1.22\n")
+        .file("root.go", "package root\nfunc Root() {}\n")
+        .build();
+    let workspace =
+        brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            project.project_dyn(),
+            AnalyzerConfig::default(),
+            &BTreeSet::from([Language::Go]),
+        )
+        .unwrap();
+    (project, workspace)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "#12820: test checks persisted summary versions"
+)]
+fn go_summary_version_count(go: &GoAnalyzer) -> usize {
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        go.inner.analyzer_store().as_ref(),
+    )
+    .read_conn()
+    .unwrap()
+    .query_row(
+        "SELECT count(*) FROM resolution_unit_summary_versions WHERE lang='go'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn forward_preparation_leaves_the_summaries_owed() {
+    use crate::analyzer::go::native_points::GoNativePointRequest;
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+    let (_project, workspace) = unprepared_forward_workspace();
+    let analyzer = workspace.analyzer();
+    let go = brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(analyzer).unwrap();
+    let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+    // The first call must publish the interiors, and the second finds nothing
+    // to do. Neither may stand in for the full preparation below.
+    for first in [true, false] {
+        let outcome = GoNativePointRequest::ensure_forward(go, &token, &token).unwrap();
+        let ResolutionEnsureOutcome::Ready(report) = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(report.published > 0, first, "{outcome:?}");
+        assert_eq!(go_summary_version_count(go), 0);
+    }
+    let outcome = analyzer
+        .ensure_resolution_for_languages_for_tool(&[Language::Go], &token, &token)
+        .unwrap();
+    assert!(
+        matches!(outcome, ResolutionEnsureOutcome::Ready(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        go_summary_version_count(go) > 0,
+        "full readiness must still build the summaries"
+    );
+}
+
+#[test]
+fn forward_preparation_reports_an_epoch_rotation() {
+    use crate::analyzer::go::native_points::GoNativePointRequest;
+    use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+    use std::sync::atomic::Ordering::Acquire;
+    let (_project, workspace) = unprepared_forward_workspace();
+    let analyzer = workspace.analyzer();
+    let go = brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(analyzer).unwrap();
+    let token = brokk_bifrost_core::cancellation::CancellationToken::new();
+    let ensure_full = || {
+        let outcome = analyzer
+            .ensure_resolution_for_languages_for_tool(&[Language::Go], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(outcome, ResolutionEnsureOutcome::Ready(_)),
+            "{outcome:?}"
+        );
+        assert!(!go.requires_full_summary_reconciliation.load(Acquire));
+        assert_eq!(go.summary_receipts.lock().unwrap().len(), 1);
+        assert!(go_summary_version_count(go) > 0);
+    };
+    ensure_full();
+
+    brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+        go.inner.analyzer_store().as_ref(),
+    )
+    .conn
+    .execute_fixture(|conn| {
+        for table in [
+            "resolution_producer_epochs",
+            "resolution_fragment_interiors",
+        ] {
+            conn.execute(
+                &format!("UPDATE {table} SET producer_epoch='old' WHERE lang='go'"),
+                [],
+            )
+            .unwrap();
+        }
+    });
+    let outcome = GoNativePointRequest::ensure_forward(go, &token, &token).unwrap();
+    assert!(
+        matches!(&outcome, ResolutionEnsureOutcome::Ready(report) if report.published > 0),
+        "{outcome:?}"
+    );
+    assert!(go.requires_full_summary_reconciliation.load(Acquire));
+    assert!(go.summary_receipts.lock().unwrap().is_empty());
+
+    ensure_full();
+}

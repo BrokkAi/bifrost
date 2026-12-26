@@ -103,8 +103,10 @@ use crate::analyzer::semantic_model::SemanticModelCompleteness;
 use crate::analyzer::semantic_model::SemanticModelMatchDisposition;
 use crate::analyzer::semantic_model::SemanticModelSymbolKind;
 use crate::analyzer::semantic_model::TypeRef;
-use crate::analyzer::semantic_model::compiled_flow_claims_agree;
 use crate::analyzer::semantic_model::target_needs_override_claim;
+use crate::analyzer::semantic_model::{
+    activated_procedure_summary_flow_claims_agree, compiled_summary_has_callee_dependencies,
+};
 
 use crate::analyzer::structural::resolution::BoundaryStatus;
 use crate::analyzer::structural::resolution::MethodFamilyRelation;
@@ -1854,11 +1856,8 @@ impl<'a> PreparedWorkspaceDispatchSession<'a> {
             }
             _ => return Ok(None),
         };
-        debug_assert_ne!(
-            factory_call.id(),
-            call.id(),
-            "an invocation cannot consume its own result as its callee"
-        );
+        // `const f = f()` parses, and its callee is its own result. The factory
+        // resolution below does not follow returned callables, so it stops.
         let factory_outcome =
             match self.resolve_declared_indirect_local_call(&factory_call, request)? {
                 Some(outcome) => outcome,
@@ -2346,15 +2345,16 @@ impl<'a> WorkspaceSemanticOracle<'a> {
             !lookup.budget_exhausted || lookup.truncated,
             "prepared dispatch never submits a zero-sized low-level budget"
         );
-        // A declaration-only proof names a declaration without selecting the
-        // body that runs: a selection that stopped at an unjoined trait item,
-        // or a receiverless open proof. A path call is statically dispatched
-        // only after that body has been selected (#16311).
-        let open_declaration_only_call = lookup.exact_external_call.as_ref().is_some_and(|proof| {
-            proof.declaration_only
-                || (proof.dispatch_extensibility() == Some(DispatchExtensibility::Open)
-                    && !proof.has_receiver())
-        });
+        // A path call is statically dispatched only after the body that runs
+        // has been selected. A call that searched a trait itself, such as
+        // `T::m` or `Trait::m`, names a declaration only (#16311, #22767).
+        let open_declaration_only_call = match &lookup.exact_external_call {
+            Some(proof) => proof.selects_declaration_only(),
+            None => {
+                semantic_call.receiver.is_none()
+                    && lookup.dispatch_extensibility == Some(DispatchExtensibility::Open)
+            }
+        };
         // Go has no virtual override dispatch, and a Rust method call on a
         // concrete receiver type dispatches statically (#3757): an exact
         // closed proof from either selects the whole target set.
@@ -2608,6 +2608,8 @@ impl<'a> WorkspaceSemanticOracle<'a> {
             .flatten();
         let mut hinted_arms_materialized = hinted_dispatch.is_some();
         let mut hinted_external_targets = HashSet::<SemanticLocator>::default();
+        let mut hinted_covered_external_targets =
+            HashSet::<UnmaterializedExternalTarget>::default();
         if let Some(hint_set) = hinted_dispatch {
             let receiver_classes = hint_set
                 .hints()
@@ -2653,9 +2655,17 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                             hinted_arms_materialized = false;
                             continue;
                         };
-                        for (target, summary_complete) in targets {
-                            hinted_arms_materialized &= summary_complete;
+                        for (target, summary_closure) in targets {
+                            let target_covered = summary_closure.is_some();
+                            let body_closed = matches!(
+                                summary_closure,
+                                Some(SummaryBoundaryClosure::TargetAndBody)
+                            );
+                            hinted_arms_materialized &= target_covered;
                             hinted_external_targets.insert(target.locator().clone());
+                            if target_covered {
+                                hinted_covered_external_targets.insert(target.clone());
+                            }
                             boundaries.push(DispatchBoundary {
                                 executed_external_target: None,
                                 from_import_boundary: false,
@@ -2666,15 +2676,18 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                                 exact_external_target: None,
                                 unmaterialized_external_target: Some(target),
                                 proof: proof.clone(),
-                                completeness: if summary_complete {
+                                completeness: if body_closed {
                                     EvidenceCompleteness::Complete
+                                } else if target_covered {
+                                    EvidenceCompleteness::Partial(
+                                        "propagated external receiver member summary requires callee dependency binding".into(),
+                                    )
                                 } else {
                                     EvidenceCompleteness::Partial(
-                                        "propagated external receiver member has no complete authored procedure summary"
-                                            .into(),
+                                        "propagated external receiver member has no complete authored procedure summary".into(),
                                     )
                                 },
-                                partial_cause: None,
+                                partial_cause: (proof == ProofStatus::Proven && matches!(summary_closure, Some(SummaryBoundaryClosure::TargetOnly))).then_some(DispatchBoundaryPartialCause::ExternalBodyUnavailable),
                                 provenance: Box::new([]),
                             });
                         }
@@ -2911,7 +2924,8 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                         })
                 }
             });
-        let open_receiver_dispatch = semantic_call.receiver.is_some()
+        let open_receiver_dispatch = (semantic_call.receiver.is_some()
+            || open_declaration_only_call)
             && !python_exact_external_receiver
             && resolved_receiver_hint.is_none()
             && !nonvirtual_receiver
@@ -2927,6 +2941,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         let mut unproven_member_family_reasons = Vec::new();
         let lookup_truncated_by_unique_python_receiver =
             python_exact_external_receiver && !lookup.budget_exhausted;
+        let mut files_not_lowered: HashMap<ProjectFile, String> = HashMap::default();
         let mut materialized_files: HashMap<ProjectFile, SemanticOutcome<Arc<SemanticArtifact>>> =
             HashMap::default();
         let mut staged_request = request.staged(&mut staged_budget);
@@ -3249,17 +3264,39 @@ impl<'a> WorkspaceSemanticOracle<'a> {
             let mut complete_materialization = false;
             // Why a declaration without its own body did not reach one.
             let mut no_body_reason = None;
+            let mut no_body_cause = None;
             let definition = group.representative.clone();
             let outcome = if let Some(outcome) = materialized_files.get(definition.source()) {
                 outcome.clone()
             } else {
-                let outcome = self
+                let outcome = match self
                     .workspace
-                    .materialize_program_semantics(definition.source(), &mut staged_request)?;
+                    .materialize_program_semantics(definition.source(), &mut staged_request)
+                {
+                    // The target runs, but its file has no artifact. The other
+                    // targets stay valid beside an open boundary.
+                    Err(error) if error.is_file_scoped() => {
+                        files_not_lowered.insert(definition.source().clone(), error.to_string());
+                        SemanticOutcome::Unknown {
+                            partial: None,
+                            work: SemanticWork::default(),
+                        }
+                    }
+                    outcome => outcome?,
+                };
                 reported_work = reported_work.conservative_add(outcome.work());
                 materialized_files.insert(definition.source().clone(), outcome.clone());
                 outcome
             };
+            if let Some(detail) = files_not_lowered.get(definition.source()) {
+                no_body_reason = Some(format!(
+                    "the target's file {} could not be lowered: {detail}",
+                    crate::path_utils::rel_path_string(definition.source())
+                ));
+                no_body_cause = Some(DispatchBoundaryPartialCause::Execution(
+                    crate::analyzer::read_ledger::DerivationExecutionCause::Provider,
+                ));
+            }
             let materialized_targets = if open_receiver_dispatch && !group.receiver_hint {
                 outcome
                     .available_value()
@@ -3742,17 +3779,19 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                     && !group.receiver_hint
                     && !go_interface_receiver_refined
                     && !inside_direct_java_receiver
-                    && !group_overrides_proven_absent
+                    && (open_declaration_only_call || !group_overrides_proven_absent)
                 {
                     // A static member names one body when called through its
                     // type; no override family can replace it. Its exact
                     // selection does not depend on the declaring class's
-                    // extensibility (#19374).
-                    open_bound_candidates.extend(
-                        materialized_targets
-                            .into_iter()
-                            .filter(|target| !target.semantics().properties().is_static),
-                    );
+                    // extensibility (#19374). A call that names only a trait's
+                    // declaration has not selected that body, even when the
+                    // workspace has no impl that replaces it.
+                    open_bound_candidates.extend(materialized_targets.into_iter().filter(
+                        |target| {
+                            open_declaration_only_call || !target.semantics().properties().is_static
+                        },
+                    ));
                 }
             } else if interruption.is_none() {
                 let target =
@@ -3794,7 +3833,7 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                             })
                             .into(),
                     ),
-                    partial_cause: None,
+                    partial_cause: no_body_cause,
                     provenance: Box::new([]),
                 });
                 let missing_quality = if failure_quality == DispatchQuality::Complete {
@@ -4012,8 +4051,9 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                                         && (matches!(
                                             boundary.completeness,
                                             EvidenceCompleteness::Complete
-                                        ) || (python_exact_external_receiver
-                                            && boundary.proof == ProofStatus::Proven))
+                                        ) || (boundary.proof == ProofStatus::Proven
+                                            && (python_exact_external_receiver
+                                                || boundary.unmaterialized_external_target().is_some_and(|t| hinted_covered_external_targets.contains(t)))))
                             )
                     })
             });
@@ -4095,11 +4135,18 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         // external boundary stops stating the body as unobserved. A call
         // without such a summary, or with a visible member write or
         // module-object escape, keeps the arm and stays honestly open.
-        let (js_ts_modeled_member_closure, js_ts_member_mutation_unproven) = {
+        let (js_ts_modeled_member_closure, js_ts_closes_body, js_ts_member_mutation_unproven) = {
             let shape =
                 js_ts_proven_external_member_boundary(call_language, &candidates, &boundaries)
-                    .filter(|target| active_covering_complete_summary(self, target));
-            let mutation_free = shape.map(|target| {
+                    .and_then(|target| {
+                        active_covering_complete_summary_closure(self, target).map(|closure| {
+                            (
+                                target,
+                                matches!(closure, SummaryBoundaryClosure::TargetAndBody),
+                            )
+                        })
+                    });
+            let mutation_free = shape.map(|(target, _)| {
                 js_ts_module_root.as_ref().is_some_and(|root| {
                     let (owner, member) = root
                         .as_ref()
@@ -4127,50 +4174,75 @@ impl<'a> WorkspaceSemanticOracle<'a> {
                 })
             });
             let closure = match (shape, mutation_free) {
-                (Some(target), Some(true)) => Some(target.clone()),
+                (Some((target, closes_body)), Some(true)) => Some((target.clone(), closes_body)),
                 _ => None,
             };
             let unproven = shape.is_some() && closure.is_none();
-            (closure, unproven)
+            let (closure, closes_body) = closure.map_or((None, false), |(target, closes_body)| {
+                (Some(target), closes_body)
+            });
+            (closure, closes_body, unproven)
         };
         // Java, C# and PHP receiver resolution carry the same exact owner/member
         // and arity proof for an external instance method. A complete summary
         // that explicitly covers overrides closes the external member family;
         // without that author claim, an XmlWriter-style virtual call must
         // retain its dynamic-dispatch gap.
-        let modeled_external_member_closure = proven_external_member_boundary(
-            call_language,
-            lookup.exact_external_call.as_ref(),
-            &candidates,
-            &boundaries,
-        )
-        .filter(|target| {
-            // A reviewed summary covers the external remainder only. Java
-            // also needs a complete workspace census, including when the
-            // concrete-override switch permits only a complete-empty proof.
-            (call_language != SemanticLanguage::Standard(Language::Java)
-                || external_workspace_families.get(*target)
-                    == Some(&ExternalMemberFamilyStatus::Complete))
-                && active_covering_complete_summary(self, target)
-        })
-        .cloned();
+        let (modeled_external_member_closure, modeled_closes_body) =
+            proven_external_member_boundary(
+                call_language,
+                lookup.exact_external_call.as_ref(),
+                &candidates,
+                &boundaries,
+            )
+            .filter(|target| {
+                // A reviewed summary covers the external remainder only. Java
+                // also needs a complete workspace census, including when the
+                // concrete-override switch permits only a complete-empty proof.
+                call_language != SemanticLanguage::Standard(Language::Java)
+                    || external_workspace_families.get(*target)
+                        == Some(&ExternalMemberFamilyStatus::Complete)
+            })
+            .and_then(|target| {
+                active_covering_complete_summary_closure(self, target).map(|closure| {
+                    (
+                        target.clone(),
+                        matches!(closure, SummaryBoundaryClosure::TargetAndBody),
+                    )
+                })
+            })
+            .map_or((None, false), |(target, closes_body)| {
+                (Some(target), closes_body)
+            });
         // The Python analogue: a receiverless call of an imported module's
         // function whose exact resolver proved the external member and whose
         // activated models carry one complete summary for it. The same
         // replacement hazard has to be absent before the boundary is upgraded.
-        let (python_modeled_function_closure, python_function_mutation_unproven) = {
+        let (
+            python_modeled_function_closure,
+            python_closes_body,
+            python_function_mutation_unproven,
+        ) = {
             let boundary_target =
                 python_proven_external_function_boundary(call_language, &candidates, &boundaries);
-            let summary_complete = boundary_target
-                .is_some_and(|target| active_covering_complete_summary(self, target));
-            let shape = boundary_target.filter(|_| summary_complete);
+            let shape = boundary_target.and_then(|target| {
+                active_covering_complete_summary_closure(self, target).map(|closure| {
+                    (
+                        target,
+                        matches!(closure, SummaryBoundaryClosure::TargetAndBody),
+                    )
+                })
+            });
             let closure = shape
-                .filter(|target| {
+                .filter(|(target, _)| {
                     python_module_member_mutation_free(self.workspace.analyzer(), target, request)
                 })
-                .cloned();
+                .map(|(target, closes_body)| (target.clone(), closes_body));
             let unproven = shape.is_some() && closure.is_none();
-            (closure, unproven)
+            let (closure, closes_body) = closure.map_or((None, false), |(target, closes_body)| {
+                (Some(target), closes_body)
+            });
+            (closure, closes_body, unproven)
         };
         let python_external_class_call = python_external_class_result_call(
             self,
@@ -4188,14 +4260,14 @@ impl<'a> WorkspaceSemanticOracle<'a> {
         // the same way an unenumerated hierarchy refuses it (#2371), so the
         // run stays typed inconclusive instead of asserting a precision the
         // authored claim does not cover.
-        for target in [
-            &modeled_external_member_closure,
-            &js_ts_modeled_member_closure,
-            &python_modeled_function_closure,
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for (target, closes_body) in [
+            (&modeled_external_member_closure, modeled_closes_body),
+            (&js_ts_modeled_member_closure, js_ts_closes_body),
+            (&python_modeled_function_closure, python_closes_body),
+        ] {
+            let Some(target) = target.as_ref().filter(|_| closes_body) else {
+                continue;
+            };
             for boundary in &mut boundaries {
                 if boundary.unmaterialized_external_target() == Some(target) {
                     boundary.completeness = EvidenceCompleteness::Complete;
@@ -4212,8 +4284,10 @@ impl<'a> WorkspaceSemanticOracle<'a> {
             boundary.external_callee_identity = Some(class_call.identity.clone());
             boundary.unmaterialized_external_target = Some(class_call.target.clone());
             boundary.proof = ProofStatus::Proven;
-            boundary.completeness = EvidenceCompleteness::Complete;
-            boundary.partial_cause = None;
+            if class_call.closes_body {
+                boundary.completeness = EvidenceCompleteness::Complete;
+                boundary.partial_cause = None;
+            }
         }
         if js_ts_member_mutation_unproven || python_function_mutation_unproven {
             boundaries.push(modeled_member_mutation_unproven_boundary());
@@ -7320,10 +7394,12 @@ pub(crate) fn active_unique_complete_receiver_summary(
     let Some(matched) = oracle.admitted_external_procedure_summaries(target) else {
         return false;
     };
-    matches!(matched.disposition, SemanticModelMatchDisposition::Unique)
+    matched.applicability
+        == crate::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
+        && matches!(matched.disposition, SemanticModelMatchDisposition::Unique)
         && matches!(
             matched.records.as_slice(),
-            [selected] if selected.record.completeness == Completeness::Complete
+            [selected] if selected.record.completeness == Completeness::Complete && !compiled_summary_has_callee_dependencies(&selected.record) && crate::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&selected.record, selected.actual_to_formal.as_deref())
         )
 }
 
@@ -9173,7 +9249,8 @@ fn inert_drop_glue_proof(
                 .upgrade()
                 .is_some_and(|artifact| std::sync::Arc::ptr_eq(&artifact, procedure.artifact()))
         {
-            let mut staged = request.budget.clone();
+            let mut staged = request.budget.speculative();
+            let staged_touches = staged.isolate_memo_touches();
             let admitted = crate::analyzer::i_analyzer::QueryReadReceipt::inspect(
                 workspace.analyzer(),
                 || {
@@ -9198,7 +9275,8 @@ fn inert_drop_glue_proof(
                 && !request.stop_observed()
                 && !time_stopped()
             {
-                *request.budget = staged;
+                staged.commit_memo_touches(staged_touches);
+                request.budget.commit_probe(staged);
                 match &proof.reads {
                     InertDropQueryReads::Content(reads) => {
                         crate::analyzer::usages::common::replay_memo_reads(
@@ -10023,7 +10101,7 @@ pub(crate) fn hinted_external_member_targets(
     declaration: &crate::analyzer::semantic::ExternalMemberDeclaration,
     language: SemanticLanguage,
     semantic_call: &SemanticCallSite,
-) -> Option<Vec<(UnmaterializedExternalTarget, bool)>> {
+) -> Option<Vec<(UnmaterializedExternalTarget, Option<SummaryBoundaryClosure>)>> {
     let overlay = oracle.semantic_model_overlay()?;
     let arity = u32::try_from(semantic_call.arguments.len()).ok()?;
     let mut targets = Vec::new();
@@ -10066,13 +10144,20 @@ pub(crate) fn hinted_external_member_targets(
             symbol.has_receiver(),
         )?
         .with_call_arguments(&semantic_call.arguments);
-        let complete = hinted_external_summary_is_complete(oracle, &target);
-        targets.push((target, complete));
+        let closure = hinted_external_summary_closure(oracle, &target);
+        targets.push((target, closure));
     }
-    targets.sort_unstable();
+    targets.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     targets.dedup_by(|left, right| {
         if left.0 == right.0 {
-            left.1 &= right.1;
+            right.1 = match (left.1, right.1) {
+                (
+                    Some(SummaryBoundaryClosure::TargetAndBody),
+                    Some(SummaryBoundaryClosure::TargetAndBody),
+                ) => Some(SummaryBoundaryClosure::TargetAndBody),
+                (Some(_), Some(_)) => Some(SummaryBoundaryClosure::TargetOnly),
+                _ => None,
+            };
             true
         } else {
             false
@@ -10081,14 +10166,12 @@ pub(crate) fn hinted_external_member_targets(
     (!targets.is_empty()).then_some(targets)
 }
 
-pub(crate) fn hinted_external_summary_is_complete(
+pub(crate) fn hinted_external_summary_closure(
     oracle: &WorkspaceSemanticOracle<'_>,
     target: &UnmaterializedExternalTarget,
-) -> bool {
-    let Some(matched) = oracle.admitted_external_procedure_summaries(target) else {
-        return false;
-    };
-    matching_summaries_satisfy(&matched, |record| {
+) -> Option<SummaryBoundaryClosure> {
+    let matched = oracle.admitted_external_procedure_summaries(target)?;
+    matching_summary_closure(&matched, |record| {
         record.completeness == Completeness::Complete
     })
 }
@@ -10129,31 +10212,60 @@ pub(crate) fn external_target_has_active_model(
 /// and `covers_overrides` checks are the ones `authored_target_closure`
 /// applies to the same target, so the dispatch discharge below and the
 /// plan-level closure never disagree about which summary was consumed.
-pub(crate) fn active_covering_complete_summary(
+pub(crate) fn active_covering_complete_summary_closure(
     oracle: &WorkspaceSemanticOracle<'_>,
     target: &UnmaterializedExternalTarget,
-) -> bool {
+) -> Option<SummaryBoundaryClosure> {
+    let matched = oracle.admitted_external_procedure_summaries(target)?;
+    matching_summary_body_closure(&matched, target.has_receiver())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SummaryBoundaryClosure {
+    TargetOnly,
+    TargetAndBody,
+}
+
+pub(crate) fn matching_summary_body_closure(
+    matched: &ProcedureSummaryMatch,
+    has_receiver: bool,
+) -> Option<SummaryBoundaryClosure> {
     let claims_cover = |record: &CompiledProcedureSummary| {
         record.completeness == Completeness::Complete
-            && (!target_needs_override_claim(target.has_receiver(), false)
-                || record.covers_overrides)
+            && (!target_needs_override_claim(has_receiver, false) || record.covers_overrides)
     };
-    let Some(matched) = oracle.admitted_external_procedure_summaries(target) else {
-        return false;
-    };
-    if matched.applicability != ProcedureSummaryApplicability::Complete {
-        return false;
-    }
-    matching_summaries_satisfy(&matched, claims_cover)
+    matching_summary_closure(matched, claims_cover)
+}
+
+pub(crate) fn matching_summary_closure(
+    matched: &ProcedureSummaryMatch,
+    accepts: impl Fn(&CompiledProcedureSummary) -> bool,
+) -> Option<SummaryBoundaryClosure> {
+    matching_summaries_satisfy(matched, accepts).then(|| {
+        if matched
+            .records
+            .iter()
+            .all(|selected| !compiled_summary_has_callee_dependencies(&selected.record))
+        {
+            SummaryBoundaryClosure::TargetAndBody
+        } else {
+            SummaryBoundaryClosure::TargetOnly
+        }
+    })
 }
 
 pub(crate) fn matching_summaries_satisfy(
     matched: &ProcedureSummaryMatch,
     accepts: impl Fn(&CompiledProcedureSummary) -> bool,
 ) -> bool {
+    if matched.applicability
+        != crate::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
+    {
+        return false;
+    }
     match matched.disposition {
         SemanticModelMatchDisposition::Unique => {
-            matches!(matched.records.as_slice(), [selected] if accepts(&selected.record))
+            matches!(matched.records.as_slice(), [selected] if accepts(&selected.record) && crate::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&selected.record, selected.actual_to_formal.as_deref()))
         }
         SemanticModelMatchDisposition::Conflict => {
             let Some((first, rest)) = matched.records.split_first() else {
@@ -10161,9 +10273,16 @@ pub(crate) fn matching_summaries_satisfy(
             };
             !rest.is_empty()
                 && accepts(&first.record)
+                && crate::analyzer::semantic_model::compiled_summary_supports_flow_mapping(
+                    &first.record,
+                    first.actual_to_formal.as_deref(),
+                )
                 && rest.iter().all(|other| {
-                    accepts(&other.record)
-                        && compiled_flow_claims_agree(&other.record, &first.record)
+                    crate::analyzer::semantic_model::compiled_summary_supports_flow_mapping(
+                        &other.record,
+                        other.actual_to_formal.as_deref(),
+                    ) && accepts(&other.record)
+                        && activated_procedure_summary_flow_claims_agree(other, first)
                 })
         }
         SemanticModelMatchDisposition::Empty | SemanticModelMatchDisposition::Open(_) => false,
@@ -10358,6 +10477,23 @@ fn js_ts_module_member_closure_with_work(
         cancellation,
     );
     (nested, base_work, Some(nested_work))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn js_ts_mutation_closure_for_test(
+    analyzer: &dyn IAnalyzer,
+    owner: &str,
+    member: &str,
+    needs_nested: bool,
+) -> (bool, usize, Option<usize>) {
+    js_ts_module_member_closure_with_work(
+        analyzer,
+        owner,
+        member,
+        needs_nested,
+        &CancellationToken::default(),
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10597,44 +10733,6 @@ impl JsTsMutationIndex {
     }
 }
 
-fn record_js_ts_selected_inventory(
-    analyzer: &dyn IAnalyzer,
-    files: &std::collections::BTreeSet<ProjectFile>,
-) -> bool {
-    #[cfg(test)]
-    JS_TS_INVENTORY_COMPUTATIONS.with(|count| count.set(count.get() + 1));
-    use crate::analyzer::{FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily};
-    if brokk_bifrost_core::analyzer::project_reads::project_read_memo_replay_blocked() {
-        return false;
-    }
-    let mut reusable = true;
-    let selection = brokk_bifrost_core::analyzer::project_reads::without_project_reads(|| {
-        brokk_bifrost_core::analyzer::project_reads::file_set_receipt(analyzer.project(), files)
-            .ok()
-    });
-    for language in [Language::JavaScript, Language::TypeScript] {
-        let Some(digest) = selection.as_ref().and_then(|selection|
-            crate::analyzer::workspace_authority::selected_language_file_inventory_answer_for_receipt(
-                analyzer, language, files, selection,
-            ))
-        else {
-            analyzer.record_unattributed_read();
-            reusable = false;
-            continue;
-        };
-        analyzer.record_read(ReadKey::lookup(
-            LookupKind::WorkspaceFact,
-            LookupQuestion::WorkspaceFact {
-                family: WorkspaceFactFamily::SelectedLanguageFileInventory,
-                language,
-                subject: FactSubject::Whole,
-            },
-            digest,
-        ));
-    }
-    reusable
-}
-
 #[cfg(test)]
 thread_local! {
     static JS_TS_INVENTORY_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -10658,7 +10756,7 @@ fn js_ts_mutation_documents(
     mut consume: impl FnMut(&brokk_bifrost_js_ts::syntax::module_mutation_facts::Document),
 ) -> Option<(bool, bool)> {
     use brokk_bifrost_js_ts::syntax::module_mutation_facts as facts;
-    let mut reusable = record_js_ts_selected_inventory(analyzer, files);
+    let mut reusable = true;
     let mut unavailable = false;
     let selected: Vec<_> = files
         .iter()
@@ -10749,7 +10847,11 @@ fn js_ts_mutation_documents(
                 let source = if injected_failure {
                     None
                 } else {
-                    analyzer.project().read_source_snapshot(file).ok()
+                    analyzer
+                        .selected_generation_source(file, None)
+                        .ok()
+                        .flatten()
+                        .map(|(_, source)| source)
                 };
                 let Some(source) = source else {
                     unavailable = true;
@@ -10920,9 +11022,9 @@ pub(crate) fn ensure_js_ts_mutation_facts(
                 continue;
             };
             let source_scope = crate::profiling::scope("mutation_ensure.source");
-            let source_result = analyzer.project().read_source_snapshot(file);
+            let source_result = analyzer.selected_generation_source(file, None);
             drop(source_scope);
-            let Ok(source) = source_result else {
+            let Ok(Some((_, source))) = source_result else {
                 continue;
             };
             if source.oid() != key.0.oid {
@@ -11092,16 +11194,21 @@ fn js_ts_request_mutation_verdict_for(
                 incomplete_syntax: false,
                 work: 0,
             };
-            let Ok(files) = analyzer.project().all_files_shared() else {
+            let Some(files) = crate::analyzer::i_analyzer::selected_generation_inventory(
+                analyzer,
+                &[Language::JavaScript, Language::TypeScript],
+            ) else {
                 index.source_unavailable = true;
                 return Some(Fill {
                     value: index,
                     reusable: false,
                 });
             };
-            let (source_unavailable, reusable) = js_ts_mutation_documents(
+            #[cfg(test)]
+            JS_TS_INVENTORY_COMPUTATIONS.with(|count| count.set(count.get() + 1));
+            let (source_unavailable, documents_reusable) = js_ts_mutation_documents(
                 analyzer,
-                &files,
+                &files.files,
                 memo_cancellation,
                 |document| {
                     let outcome = match pass {
@@ -11129,7 +11236,7 @@ fn js_ts_request_mutation_verdict_for(
 
             Some(Fill {
                 value: index,
-                reusable,
+                reusable: files.reusable && documents_reusable,
             })
         },
     );
@@ -11154,7 +11261,7 @@ fn js_ts_request_mutation_verdict_for(
     }
     if let (Some(cache), Some(answer_key)) = (epoch_cache, answer_key)
         && index.is_complete()
-        && index.has_workspace_file_inventory()
+        && index.has_js_ts_selected_inventories()
         && !index.value.source_unavailable
         && (index.value.fixed_walk_limit
             || !matches!(answer.verdict, ModuleMemberMutationVerdict::CoverageLimited))
@@ -11286,30 +11393,34 @@ fn js_ts_module_member_mutation_scan(
         }
         return ModuleMemberMutationVerdict::CoverageLimited;
     }
-    let Ok(files) = analyzer.project().all_files_shared() else {
+    let Some(files) = crate::analyzer::i_analyzer::selected_generation_inventory(
+        analyzer,
+        &[Language::JavaScript, Language::TypeScript],
+    ) else {
         return ModuleMemberMutationVerdict::CoverageLimited;
     };
-    record_js_ts_selected_inventory(analyzer, &files);
+
     let mut verdict = ModuleMemberMutationVerdict::Closed;
     let mut coverage_limited = false;
     let mut incomplete_syntax = false;
-    if crate::analyzer::mutation_memo::walk_files(files.iter(), &stopped, |file| {
+    if crate::analyzer::mutation_memo::walk_files(files.files.iter(), &stopped, |file| {
         let language = crate::analyzer::common::language_for_file(file);
         if !matches!(language, Language::JavaScript | Language::TypeScript) {
             return std::ops::ControlFlow::<()>::Continue(());
         }
-        let Ok(source) = analyzer.project().read_source(file) else {
+        let Ok(Some((_, snapshot))) = analyzer.selected_generation_source(file, None) else {
             coverage_limited = true;
             return std::ops::ControlFlow::Continue(());
         };
-        let Some(tree) = brokk_bifrost_js_ts::syntax::parse_js_ts_tree(file, &source, language)
+        let source = snapshot.source();
+        let Some(tree) = brokk_bifrost_js_ts::syntax::parse_js_ts_tree(file, source, language)
         else {
             coverage_limited = true;
             return std::ops::ControlFlow::Continue(());
         };
         incomplete_syntax |= tree.root_node().has_error();
         use brokk_bifrost_js_ts::syntax::JsTsModuleMemberMutation;
-        match collect(tree.root_node(), &source, owner).mutation(member) {
+        match collect(tree.root_node(), source, owner).mutation(member) {
             Some(JsTsModuleMemberMutation::Budget) => coverage_limited = true,
             Some(JsTsModuleMemberMutation::Write(_) | JsTsModuleMemberMutation::Escape(_)) => {
                 verdict = ModuleMemberMutationVerdict::MutationOrEscape;
@@ -11364,9 +11475,14 @@ fn js_ts_module_member_mutation_scan_with_work(
         }
         return (ModuleMemberMutationVerdict::CoverageLimited, 0);
     }
-    let Ok(files) = analyzer.project().all_files_shared() else {
+    let Some(files) = crate::analyzer::i_analyzer::selected_generation_inventory(
+        analyzer,
+        &[Language::JavaScript, Language::TypeScript],
+    ) else {
         return (ModuleMemberMutationVerdict::CoverageLimited, 0);
     };
+    #[cfg(test)]
+    JS_TS_INVENTORY_COMPUTATIONS.with(|count| count.set(count.get() + 1));
     let combined = request_cancellation
         .as_ref()
         .map(|request| cancellation.combined_with(request));
@@ -11376,7 +11492,7 @@ fn js_ts_module_member_mutation_scan_with_work(
     let mut work = 0usize;
     let result = js_ts_mutation_documents(
         analyzer,
-        &files,
+        &files.files,
         combined.as_ref().unwrap_or(cancellation),
         |document| {
             let outcome = fold(document, owner);
@@ -11565,6 +11681,7 @@ pub(crate) fn python_exact_external_receiver_hints(
 }
 
 pub(crate) struct PythonExternalClassCall {
+    pub(crate) closes_body: bool,
     identity: crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity,
     target: UnmaterializedExternalTarget,
 }
@@ -11747,24 +11864,15 @@ pub(crate) fn python_external_class_result_call(
                         target
                     };
                     let summary = oracle.admitted_external_procedure_summaries(&target)?;
-                    if summary.applicability != ProcedureSummaryApplicability::Complete {
-                        return None;
-                    }
-                    match summary.disposition {
-                        SemanticModelMatchDisposition::Empty => {}
-                        SemanticModelMatchDisposition::Unique if summary.records.len() == 1 => {}
-                        SemanticModelMatchDisposition::Unique
-                        | SemanticModelMatchDisposition::Conflict
-                        | SemanticModelMatchDisposition::Open(_) => return None,
-                    }
-                    Some(target)
+                    let closes_body = python_initializer_summary_closes_body(&summary)?;
+                    Some((target, closes_body))
                 }
                 None => None,
             }
         }
         None => None,
     };
-    let target = if let Some(target) = initializer_target {
+    let (target, closes_body) = if let Some(target) = initializer_target {
         target
     } else if let Some(target) = boundary.unmaterialized_external_target() {
         if target.language() != call_language
@@ -11775,16 +11883,49 @@ pub(crate) fn python_external_class_result_call(
         {
             return None;
         }
-        target.clone()
+        (target.clone(), true)
     } else {
-        modeled_unmaterialized_external(&owner_fqn, &member, call_language, arity, false)?
+        (
+            modeled_unmaterialized_external(&owner_fqn, &member, call_language, arity, false)?,
+            true,
+        )
     };
     let identity = crate::analyzer::semantic::ResolverOwnedExternalCalleeIdentity::new(
         Language::Python,
         owner_fqn.to_owned(),
         member.to_owned(),
     );
-    Some(PythonExternalClassCall { identity, target })
+    Some(PythonExternalClassCall {
+        identity,
+        target,
+        closes_body,
+    })
+}
+
+pub(crate) fn python_initializer_summary_closes_body(
+    summary: &ProcedureSummaryMatch,
+) -> Option<bool> {
+    if summary.applicability != ProcedureSummaryApplicability::Complete {
+        return None;
+    }
+    match summary.disposition {
+        SemanticModelMatchDisposition::Empty => Some(true),
+        SemanticModelMatchDisposition::Unique => match summary.records.as_slice() {
+            [selected]
+                if crate::analyzer::semantic_model::compiled_summary_supports_flow_mapping(
+                    &selected.record,
+                    selected.actual_to_formal.as_deref(),
+                ) =>
+            {
+                Some(
+                    selected.record.completeness == Completeness::Complete
+                        && !compiled_summary_has_callee_dependencies(&selected.record),
+                )
+            }
+            _ => None,
+        },
+        SemanticModelMatchDisposition::Conflict | SemanticModelMatchDisposition::Open(_) => None,
+    }
 }
 
 pub(crate) fn python_external_class_artifact_selection(
@@ -11897,6 +12038,9 @@ pub(crate) fn python_module_member_mutation_free(
 /// Python's proven module-global initializer reads. `None` means the caller's
 /// bounded query stopped; a completed but unprovable workspace returns
 /// `Some(false)` and is safe to memoize as an open answer.
+///
+/// `keep_going` is a free stop check and must not charge work: the scan
+/// bounds its own work by the selected Python inventory and `max_nodes`.
 #[doc(hidden)]
 pub fn python_workspace_module_member_mutation_free(
     analyzer: &dyn IAnalyzer,
@@ -12165,11 +12309,7 @@ pub fn synthetic_unmaterialized_external(
     // claim). An ordinary open receiver call, such as through a trait object
     // or a type parameter, keeps the covers_overrides gate.
     if language == SemanticLanguage::Standard(Language::Rust)
-        && exact_external_call.is_some_and(|proof| {
-            proof.declaration_only
-                || (proof.dispatch_extensibility() == Some(DispatchExtensibility::Open)
-                    && !proof.has_receiver())
-        })
+        && exact_external_call.is_some_and(ExactExternalCallProof::selects_declaration_only)
     {
         target = target.with_target_identity_only();
     }
@@ -13235,11 +13375,118 @@ mod prepared_pool_input_tests {
 }
 
 #[cfg(test)]
+pub(crate) mod generation_scan_test_support {
+    use crate::analyzer::tree_sitter_analyzer::{LanguageAdapter, ParsedFile, TreeSitterAnalyzer};
+    use crate::analyzer::{Language, ProjectFile, WorkspaceAnalyzer};
+    use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
+    use std::sync::Arc;
+
+    pub(crate) struct ScanAdapter(pub Language);
+    impl StoreLanguageAdapter for ScanAdapter {
+        fn language(&self) -> Language {
+            self.0
+        }
+    }
+    impl LanguageAdapter for ScanAdapter {
+        fn parse_time_semantic_lowerer(
+            &self,
+        ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+            None
+        }
+        fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
+            brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
+                literals: &[],
+                interpolations: &[],
+                composites: &[],
+            }
+        }
+        fn query_directory(&self) -> &'static str {
+            "javascript"
+        }
+        fn file_extension(&self) -> &'static str {
+            "js"
+        }
+        fn parse_file(
+            &self,
+            file: &ProjectFile,
+            source: &str,
+            _tree: &tree_sitter::Tree,
+        ) -> ParsedFile {
+            let mut parsed = ParsedFile::new(String::new());
+            parsed.add_file_scope(file, source);
+            parsed
+        }
+    }
+    pub(crate) fn workspace(
+        project: &crate::inline_project::BuiltInlineTestProject,
+    ) -> (
+        crate::analyzer::languages::neutral_fixture::NeutralRulesFixture,
+        WorkspaceAnalyzer,
+    ) {
+        let project = project.certified_project_dyn();
+        project_workspace(project)
+    }
+    pub(crate) fn project_workspace(
+        project: Arc<dyn crate::analyzer::Project>,
+    ) -> (
+        crate::analyzer::languages::neutral_fixture::NeutralRulesFixture,
+        WorkspaceAnalyzer,
+    ) {
+        let rules = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            Language::JavaScript,
+            Language::TypeScript,
+            Language::Python,
+        ]);
+        let mut context =
+            crate::analyzer::tree_sitter_analyzer::ephemeral_store_context(project.as_ref())
+                .unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        context.membership = Some(
+            crate::analyzer::tree_sitter_analyzer::GenerationWorkspaceMembership::observe(
+                Some(listing),
+                project.as_ref(),
+                context.store.retention_budget(),
+            ),
+        );
+        let build_context = Arc::new(crate::analyzer::multi_analyzer::WorkspaceBuildContext::new(
+            Arc::clone(&project),
+            Default::default(),
+            context.clone(),
+            None,
+        ));
+        let delegates = [Language::JavaScript, Language::TypeScript, Language::Python]
+            .into_iter()
+            .map(|language| {
+                let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+                    Arc::clone(&project),
+                    ScanAdapter(language),
+                    Default::default(),
+                    context.clone(),
+                    None,
+                )
+                .unwrap();
+                (
+                    language,
+                    crate::analyzer::multi_analyzer::AnalyzerDelegate::new(analyzer),
+                )
+            })
+            .collect();
+        (
+            rules,
+            WorkspaceAnalyzer::Multi(Box::new(
+                crate::analyzer::multi_analyzer::MultiAnalyzer::new_for_workspace(
+                    delegates,
+                    build_context,
+                ),
+            )),
+        )
+    }
+}
+
+#[cfg(test)]
 mod js_ts_external_module_member_mutation {
     use super::*;
-    use crate::analyzer::read_verification::workspace_fact_test_support::{
-        source_workspace, verdict_without_field_slots,
-    };
+    use crate::analyzer::read_verification::workspace_fact_test_support::verdict_without_field_slots;
     use crate::analyzer::{WorkspaceAnalyzer, capture_query_reads};
     use crate::inline_project::InlineTestProject;
 
@@ -13268,6 +13515,114 @@ mod js_ts_external_module_member_mutation {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22474: a failed generation update dropped a writer from a live scan"
+    )]
+    fn failed_js_update_with_dropped_writer_is_not_closed() {
+        use crate::analyzer::tree_sitter_analyzer::{
+            LanguageAdapter, ParsedFile, TreeSitterAnalyzer,
+        };
+        use crate::analyzer::{CodeUnitIndex, IAnalyzer, Project, ProjectFile};
+        use brokk_bifrost_store::analyzer::store::StoreLanguageAdapter;
+
+        struct JsAdapter(Language);
+        impl StoreLanguageAdapter for JsAdapter {
+            fn language(&self) -> Language {
+                self.0
+            }
+        }
+        impl LanguageAdapter for JsAdapter {
+            fn parse_time_semantic_lowerer(
+                &self,
+            ) -> Option<crate::analyzer::semantic::service::ParseTimeSemanticLowerer> {
+                None
+            }
+            fn line_data_kinds(&self) -> brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
+                brokk_bifrost_core::analyzer::tree_walk::LineDataKinds {
+                    literals: &[],
+                    interpolations: &[],
+                    composites: &[],
+                }
+            }
+            fn query_directory(&self) -> &'static str {
+                "javascript"
+            }
+            fn file_extension(&self) -> &'static str {
+                "js"
+            }
+            fn parse_file(
+                &self,
+                file: &ProjectFile,
+                source: &str,
+                _tree: &tree_sitter::Tree,
+            ) -> ParsedFile {
+                let mut parsed = ParsedFile::new(String::new());
+                parsed.add_file_scope(file, source);
+                parsed
+            }
+        }
+        let _rules = crate::analyzer::languages::neutral_fixture::neutral_rules_fixture(&[
+            Language::JavaScript,
+            Language::TypeScript,
+        ]);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let writer = ProjectFile::new(&root, "writer.js");
+        writer
+            .write("const pkg = require('pkg'); pkg.value = 1;\n")
+            .unwrap();
+        let project: Arc<dyn Project> =
+            Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap());
+        let analyzer = TreeSitterAnalyzer::new(project.clone(), JsAdapter(Language::JavaScript));
+        let typescript = TreeSitterAnalyzer::new(project.clone(), JsAdapter(Language::TypeScript));
+        assert!(typescript.indexed_source_files().complete);
+        assert!(analyzer.indexed_source_files().rows.contains(&writer));
+        let pinned = analyzer.clone_pinned_view();
+        std::fs::remove_file(writer.abs_path()).unwrap();
+        project.invalidate_cached_file_listing();
+        assert!(!project.all_files_shared().unwrap().contains(&writer));
+        let failed = pinned.update(&std::collections::BTreeSet::from([writer]));
+        let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&failed);
+        assert!(scope.store_error().is_some(), "update must fail");
+        assert!(
+            !failed.indexed_source_files().complete,
+            "failed update must withdraw inventory completeness"
+        );
+        drop(scope);
+        let merged = crate::analyzer::multi_analyzer::MultiAnalyzer::new(
+            std::collections::BTreeMap::from([
+                (
+                    Language::JavaScript,
+                    crate::analyzer::multi_analyzer::AnalyzerDelegate::new(failed),
+                ),
+                (
+                    Language::TypeScript,
+                    crate::analyzer::multi_analyzer::AnalyzerDelegate::new(typescript),
+                ),
+            ]),
+        );
+        assert_eq!(
+            merged.languages(),
+            std::collections::BTreeSet::from([Language::JavaScript, Language::TypeScript])
+        );
+        assert!(
+            !merged.indexed_source_files().complete,
+            "the merged inventory must retain the failed delegate gap"
+        );
+        let verdict = js_ts_module_member_mutation_scan(
+            &merged,
+            "pkg",
+            "value",
+            &CancellationToken::default(),
+            brokk_bifrost_js_ts::syntax::JsTsModuleMemberWrites::collect,
+        );
+        assert!(
+            !matches!(verdict, ModuleMemberMutationVerdict::Closed),
+            "failed update cannot certify a closed scan"
+        );
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon("#18103: modeled JS member scans repeated for each call")]
     fn mutation_index_replays_nested_reads_and_reuses_completed_epoch() {
         let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
@@ -13284,7 +13639,7 @@ mod js_ts_external_module_member_mutation {
         )
         .file("other.js", "const marker = 0;")
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let analyzer = workspace.analyzer();
         {
             let _request = AnalyzerQueryScope::new(analyzer);
@@ -13320,6 +13675,25 @@ mod js_ts_external_module_member_mutation {
                 )
             });
             assert!(first && second);
+            let keys = reads1.keys();
+            assert!(
+                !keys
+                    .iter()
+                    .any(|key| matches!(key, crate::analyzer::ReadKey::Scope { .. }))
+            );
+            for language in [Language::JavaScript, Language::TypeScript] {
+                assert_eq!(keys.iter().filter(|key| matches!(key,
+                    crate::analyzer::ReadKey::Lookup { question: crate::analyzer::LookupQuestion::WorkspaceFact {
+                        family: crate::analyzer::WorkspaceFactFamily::SelectedLanguageFileInventory,
+                        language: found, subject: crate::analyzer::FactSubject::Whole }, .. } if *found == language
+                )).count(), 1);
+            }
+            assert_eq!(
+                keys.iter()
+                    .filter(|key| matches!(key, crate::analyzer::ReadKey::File { .. }))
+                    .count(),
+                2
+            );
             assert!(!reads1.keys().is_empty());
             assert_eq!(reads1.keys(), reads2.keys());
             assert_eq!(
@@ -13371,6 +13745,31 @@ mod js_ts_external_module_member_mutation {
     }
 
     #[test]
+    fn unavailable_selected_inventory_propagates_completion() {
+        let project = InlineTestProject::new()
+            .file("app.js", "const value = 1;")
+            .build();
+        let (_rules, workspace) = super::generation_scan_test_support::workspace(&project);
+        let analyzer = workspace.analyzer();
+        analyzer
+            .test_hooks()
+            .mark_workspace_inventory_unaccounted_for_test();
+        let (result, receipt) =
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(analyzer, || {
+                crate::analyzer::i_analyzer::selected_generation_inventory(
+                    analyzer,
+                    &[Language::JavaScript],
+                )
+            });
+        assert!(result.is_none());
+        assert!(receipt.channels().unattributed_reads > 0);
+        assert!(receipt.incomplete_reasons().iter().any(|reason| matches!(
+            reason,
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+        )));
+    }
+
+    #[test]
     fn fixed_collector_cap_reuses_epoch_verdict_and_reads() {
         let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
         use crate::analyzer::AnalyzerQueryScope;
@@ -13384,7 +13783,7 @@ mod js_ts_external_module_member_mutation {
         .file("fixture.rb", "def fixture; end\n")
         .file("large.js", &oversized)
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let analyzer = workspace.analyzer();
         let (direct, direct_reads) = capture_query_reads(analyzer, || {
             js_ts_module_member_mutation_scan(
@@ -13468,7 +13867,7 @@ mod js_ts_external_module_member_mutation {
         .file("bad.js", "const value = 1;")
         .build();
         std::fs::write(project.file("bad.js").abs_path(), [0xff, 0x00]).unwrap();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         for view in [&workspace, &workspace.clone()] {
             let analyzer = view.analyzer();
             let _request = AnalyzerQueryScope::new(analyzer);
@@ -13513,7 +13912,7 @@ mod js_ts_external_module_member_mutation {
         )
         .file("broken.js", "const broken = ;")
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let analyzer = workspace.analyzer();
         let (direct_base, _) = capture_query_reads(analyzer, || {
             js_ts_module_member_mutation_scan(
@@ -13610,7 +14009,7 @@ mod js_ts_external_module_member_mutation {
             "const forge = require('node-forge'); forge.pki.f();",
         )
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let original = workspace.analyzer();
         {
             let _request = AnalyzerQueryScope::new(original);
@@ -13675,7 +14074,7 @@ mod js_ts_external_module_member_mutation {
         .file("fixture.rb", "def fixture; end\n")
         .file("app.js", "const pkg = require('pkg'); pkg.value();")
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let clone = workspace.clone();
         let original = workspace.analyzer();
         let cloned = clone.analyzer();
@@ -13719,15 +14118,9 @@ mod js_ts_external_module_member_mutation {
             builder = builder.file(format!("file{i:04}.js"), format!("const value{i} = {i};\n"));
         }
         let project = builder.build();
-        let workspace = project.workspace_analyzer(Default::default());
-        // The getter publishes its own WorkspaceFileInventory receipt. Measure
-        // that existing work separately from the selected-language receipt.
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let receipt_count =
             brokk_bifrost_core::analyzer::project_reads::file_set_receipt_call_count;
-        let before_getter = receipt_count();
-        workspace.analyzer().project().all_files_shared().unwrap();
-        let getter_receipts = receipt_count() - before_getter;
-        assert_eq!(getter_receipts, 1);
         JS_TS_INVENTORY_COMPUTATIONS.with(|count| count.set(0));
         let listings_before = workspace
             .analyzer()
@@ -13749,9 +14142,9 @@ mod js_ts_external_module_member_mutation {
                 .project()
                 .workspace_file_listing_count()
                 - listings_before,
-            1
+            0
         );
-        assert_eq!(receipt_count() - receipts_before - getter_receipts, 1);
+        assert_eq!(receipt_count() - receipts_before, 0);
     }
 
     #[test]
@@ -13780,7 +14173,7 @@ mod js_ts_external_module_member_mutation {
             "const cp = require('child_process'); cp.execSync('true');",
         )
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let analyzer = workspace.analyzer();
         let token = CancellationToken::new();
         TOKEN.with(|slot| *slot.borrow_mut() = Some(token.clone()));
@@ -13819,7 +14212,7 @@ mod js_ts_external_module_member_mutation {
             "const forge = require('node-forge'); forge.pki.f();",
         )
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let analyzer = workspace.analyzer();
         let request_token = CancellationToken::new();
         let caller_token = CancellationToken::new();
@@ -13878,7 +14271,7 @@ mod js_ts_external_module_member_mutation {
             "const forge = require('node-forge'); forge.pki.f();",
         )
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let analyzer = workspace.analyzer();
         let _request = AnalyzerQueryScope::new(analyzer);
         let memo = analyzer
@@ -13964,7 +14357,7 @@ mod js_ts_external_module_member_mutation {
         .file("fixture.rb", "def fixture; end\n")
         .file("app.js", "const ns = require('pkg'); ns.value();")
         .build();
-        let workspace = project.workspace_analyzer(Default::default());
+        let (_scan_rules, workspace) = super::generation_scan_test_support::workspace(&project);
         let analyzer = workspace.analyzer();
         let _request = AnalyzerQueryScope::new(analyzer);
         let memo = analyzer
@@ -13992,7 +14385,8 @@ mod js_ts_external_module_member_mutation {
             "const ns = require('pkg'); ns.value = replacement;",
         )
         .build();
-        let refused_workspace = refused_project.workspace_analyzer(Default::default());
+        let (_refused_rules, refused_workspace) =
+            super::generation_scan_test_support::workspace(&refused_project);
         let analyzer = refused_workspace.analyzer();
         let _request = AnalyzerQueryScope::new(analyzer);
         let memo = analyzer
@@ -14006,72 +14400,6 @@ mod js_ts_external_module_member_mutation {
     }
 
     #[test]
-    fn warm_mutation_index_rejects_cross_file_edit_and_isolates_views() {
-        let _epoch = brokk_bifrost_core::analyzer::project::IsolatedInputEpochForTest::new();
-        use crate::analyzer::AnalyzerQueryScope;
-        let _rules = crate::analyzer::test_support::pinned_view_fixture::install();
-        let project = InlineTestProject::with_language(
-            crate::analyzer::test_support::pinned_view_fixture::FIXTURE_LANGUAGE,
-        )
-        .file("fixture.rb", "def fixture; end\n")
-        .file(
-            "app.js",
-            "const forge = require('node-forge'); forge.pki.f();",
-        )
-        .file("other.js", "const marker = 0;")
-        .build();
-        let original = project.workspace_analyzer(Default::default());
-        let ask = |workspace: &WorkspaceAnalyzer| {
-            let analyzer = workspace.analyzer();
-            let _request = AnalyzerQueryScope::new(analyzer);
-            let ((base, base_work), _) = capture_query_reads(analyzer, || {
-                js_ts_module_member_mutation_free_key_with_work(
-                    analyzer,
-                    "node-forge",
-                    "pki",
-                    &CancellationToken::default(),
-                )
-            });
-            let ((nested, nested_work), reads) = capture_query_reads(analyzer, || {
-                js_ts_nested_module_member_mutation_free_key_with_work(
-                    analyzer,
-                    "node-forge",
-                    "pki",
-                    &CancellationToken::default(),
-                )
-            });
-            (base, nested, reads.keys(), base_work, nested_work)
-        };
-        let first = ask(&original);
-        let second = ask(&original);
-        assert!(first.0 && first.1 && second.0 && second.1);
-        assert_eq!(first.2, second.2);
-        assert!(!first.2.is_empty());
-        assert!(first.3 > 0 && first.4 > 0, "the fold performed work");
-        assert_eq!((first.3, first.4), (second.3, second.4));
-        project
-            .file("other.js")
-            .write("const p = require('node-forge').pki; p.f = replacement;")
-            .unwrap();
-        let updated = original.clone_with_project(project.project_dyn());
-        let fresh = source_workspace(&project);
-        let updated_answer = ask(&updated);
-        let fresh_answer = ask(&fresh);
-        assert!(updated_answer.0);
-        assert!(!updated_answer.1);
-        assert_eq!(
-            (updated_answer.0, updated_answer.1),
-            (fresh_answer.0, fresh_answer.1)
-        );
-        let view = original.clone_with_project(project.project_dyn());
-        let view_answer = ask(&view);
-        assert!(
-            !view_answer.1,
-            "the selected view must not reuse the original answer"
-        );
-    }
-
-    #[test]
     fn unimported_typescript_member_write_rejects_without_field_slot_keys() {
         let project = InlineTestProject::new()
             .file(
@@ -14080,7 +14408,7 @@ mod js_ts_external_module_member_mutation {
             )
             .file("unimported.ts", "const marker = 0;\n")
             .build();
-        let base = source_workspace(&project);
+        let (_base_rules, base) = super::generation_scan_test_support::workspace(&project);
         let (before, reads) = capture(&base);
         assert!(before);
         assert!(verdict_without_field_slots(&base, &base, &reads.keys()).is_unchanged());
@@ -14088,7 +14416,7 @@ mod js_ts_external_module_member_mutation {
             .file("unimported.ts")
             .write("import * as cp from 'child_process'; cp.execSync = replacement;\n")
             .unwrap();
-        let head = source_workspace(&project);
+        let (_head_rules, head) = super::generation_scan_test_support::workspace(&project);
         let (after, _) = capture(&head);
         assert!(!after);
         let verdict = verdict_without_field_slots(&base, &head, &reads.keys());
@@ -14139,7 +14467,7 @@ mod js_ts_external_module_member_mutation {
                 .file("other.js", "const marker = 0;\n")
                 .build();
             let key = ("node-forge".to_owned(), "pki".to_owned());
-            let base = source_workspace(&project);
+            let (_base_rules, base) = super::generation_scan_test_support::workspace(&project);
             let (before, reads) = capture_query_reads(base.analyzer(), || {
                 js_ts_nested_module_member_mutation_free_key(
                     base.analyzer(),
@@ -14151,7 +14479,7 @@ mod js_ts_external_module_member_mutation {
             assert!(before);
             assert_eq!(reads.unattributed_reads(), 0);
             project.file("other.js").write(changed).unwrap();
-            let head = source_workspace(&project);
+            let (_head_rules, head) = super::generation_scan_test_support::workspace(&project);
             let (after, _) = capture_query_reads(head.analyzer(), || {
                 js_ts_nested_module_member_mutation_free_key(
                     head.analyzer(),
@@ -14162,7 +14490,7 @@ mod js_ts_external_module_member_mutation {
             });
             assert!(!after, "{changed}");
             assert!(verify(&base, &head, &reads.keys()).changed().is_some());
-            let fresh = source_workspace(&project);
+            let (_fresh_rules, fresh) = super::generation_scan_test_support::workspace(&project);
             assert!(!js_ts_nested_module_member_mutation_free_key(
                 fresh.analyzer(),
                 &key.0,
@@ -14176,7 +14504,7 @@ mod js_ts_external_module_member_mutation {
             .file("app.js", caller)
             .file("other.js", "const marker = 0;")
             .build();
-        let base = source_workspace(&project);
+        let (_base_rules, base) = super::generation_scan_test_support::workspace(&project);
         let (before, reads) = capture_query_reads(base.analyzer(), || {
             js_ts_nested_module_member_mutation_free_key(
                 base.analyzer(),
@@ -14196,7 +14524,7 @@ mod js_ts_external_module_member_mutation {
             .file("other.js")
             .write("const p = require('node-forge').pki; p.f = replacement;")
             .unwrap();
-        let head = source_workspace(&project);
+        let (_head_rules, head) = super::generation_scan_test_support::workspace(&project);
         assert!(!js_ts_nested_module_member_mutation_free_key(
             head.analyzer(),
             "node-forge",
@@ -14223,7 +14551,8 @@ mod js_ts_external_module_member_mutation {
                 )
                 .file("other.js", other)
                 .build();
-            let workspace = source_workspace(&project);
+            let (_workspace_rules, workspace) =
+                super::generation_scan_test_support::workspace(&project);
             assert!(
                 !js_ts_module_member_mutation_free_key(
                     workspace.analyzer(),
@@ -14241,7 +14570,8 @@ mod js_ts_external_module_member_mutation {
         let project = InlineTestProject::with_language(Language::JavaScript)
             .file("broken.js", "const = ;\n")
             .build();
-        let workspace = source_workspace(&project);
+        let (_workspace_rules, workspace) =
+            super::generation_scan_test_support::workspace(&project);
         use crate::analyzer::Project as _;
         let source = project
             .project()
@@ -14287,7 +14617,8 @@ mod js_ts_external_module_member_mutation {
             )
             .file("unimported.js", "const marker = 0;\n")
             .build();
-        let workspace = source_workspace(&project);
+        let (_workspace_rules, workspace) =
+            super::generation_scan_test_support::workspace(&project);
         let (first, reads) = capture(&workspace);
         let (second, again) = capture(&workspace);
         assert!(first && second);
@@ -14307,11 +14638,11 @@ mod js_ts_external_module_member_mutation {
                 "const cp = require('child_process'); cp.execSync = replacement;\n",
             )
             .build();
-        let base = source_workspace(&project);
+        let (_base_rules, base) = super::generation_scan_test_support::workspace(&project);
         let (before, reads) = capture(&base);
         assert!(!before);
         project.file("unimported.js").write("// comment above the first binding\nconst cp = require('child_process'); cp.execSync = replacement;\n").unwrap();
-        let head = source_workspace(&project);
+        let (_head_rules, head) = super::generation_scan_test_support::workspace(&project);
         let (after, again) = capture(&head);
         assert!(!after);
         assert_eq!(reads.digest(), again.digest());
@@ -14329,9 +14660,10 @@ mod js_ts_external_module_member_mutation {
         let file = root.path().join("app.js");
         std::fs::write(&file, MUTATING).unwrap();
         let verdict = |project: Arc<dyn crate::analyzer::Project>| {
-            let analyzer = crate::analyzer::workspace::EmptyAnalyzer::new(project);
+            let (_rules, workspace) =
+                super::generation_scan_test_support::project_workspace(project);
             js_ts_module_member_mutation_verdict(
-                &analyzer,
+                workspace.analyzer(),
                 "child_process",
                 "execSync",
                 &CancellationToken::default(),

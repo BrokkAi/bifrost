@@ -3547,6 +3547,17 @@ mod symlink_containment_tests {
         opened: mpsc::Receiver<(EventKind, Vec<PathBuf>)>,
     }
 
+    /// Keep fixture trees off `/tmp`: a boot-time `systemd-tmpfiles --clean`
+    /// sweep recurses `/tmp` and opens every directory it visits. An inotify
+    /// observer cannot distinguish that from the code under test reading an
+    /// escaping symlink target. Linux `/dev/shm` is not a tmpfiles cleanup
+    /// root; fall back to the default temporary directory when unavailable.
+    fn fixture_tempdir() -> TempDir {
+        TempDir::new_in("/dev/shm")
+            .or_else(|_| TempDir::new())
+            .expect("fixture temp directory")
+    }
+
     fn access_observer(outside: &Path) -> AccessObserver {
         let (sender, opened) = mpsc::channel();
         let mut watcher = RecommendedWatcher::new(
@@ -3704,7 +3715,7 @@ mod symlink_containment_tests {
 
     fn escape_fixture() -> EscapeFixture {
         let ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let outside = temp.path().join("outside");
         fs::create_dir_all(outside.join("lib")).unwrap();
         fs::write(outside.join("lib/sentinel.py"), "secret = 'do not read'\n").unwrap();
@@ -4078,7 +4089,7 @@ mod symlink_containment_tests {
         }
 
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let root = temp.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -4128,7 +4139,7 @@ mod symlink_containment_tests {
     #[hardwon("#14789: a symlinked .git/info made the exclude watch follow it out of the gitdir")]
     fn git_info_symlink_is_bounded_to_the_git_authority_at_startup() {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let root = temp.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -4176,7 +4187,7 @@ mod symlink_containment_tests {
     )]
     fn rearm_after_info_symlink_swap_stays_bounded_to_the_git_authority() {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let root = temp.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -4235,7 +4246,7 @@ mod symlink_containment_tests {
     #[hardwon("#14789: a symlinked project root must be refused, not followed")]
     fn symlinked_project_root_is_refused() {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let root = temp.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -4254,7 +4265,7 @@ mod symlink_containment_tests {
     fn replacing_a_tracked_file_with_a_symlink_invalidates_the_listing_without_reads() {
         use crate::WorkspaceFileListingCache;
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let outside = temp.path().join("outside");
         fs::create_dir_all(outside.join("lib")).unwrap();
         fs::write(outside.join("lib/sentinel.py"), "secret = 'do not read'\n").unwrap();
@@ -4385,7 +4396,7 @@ mod symlink_containment_tests {
         }
 
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let outside = temp.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
         let sentinel = outside.join("secret-index");
@@ -4489,7 +4500,7 @@ mod symlink_containment_tests {
         }
 
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let repo = temp.path().join("repo");
         let sub = repo.join("packages/app");
         fs::create_dir_all(sub.join("src")).unwrap();
@@ -4540,7 +4551,7 @@ mod symlink_containment_tests {
     )]
     fn disappearing_or_symlinked_git_authority_preserves_incremental_delivery() {
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let root = temp.path().join("repo");
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -4674,7 +4685,7 @@ mod symlink_containment_tests {
         }
 
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let temp_root = temp.path().canonicalize().unwrap();
         let outside_git = temp_root.join("outside-git");
         fs::create_dir_all(&outside_git).unwrap();
@@ -4827,7 +4838,7 @@ mod symlink_containment_tests {
         }
 
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let temp_root = temp.path().canonicalize().unwrap();
         let outside_git = temp_root.join("outside-git");
         fs::create_dir_all(&outside_git).unwrap();
@@ -4940,7 +4951,7 @@ mod symlink_containment_tests {
         }
 
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let temp_root = temp.path().canonicalize().unwrap();
         let victim = temp_root.join("victim-repo");
         fs::create_dir_all(victim.join("src")).unwrap();
@@ -5073,7 +5084,7 @@ mod symlink_containment_tests {
         }
 
         let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         let temp_root = temp.path().canonicalize().unwrap();
         let outside = temp_root.join("outside");
         fs::create_dir_all(&outside).unwrap();
@@ -5141,7 +5152,7 @@ mod symlink_containment_tests {
 
     fn host_ancestor_fixture() -> HostAncestorFixture {
         let ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
-        let temp = TempDir::new().unwrap();
+        let temp = fixture_tempdir();
         for parent in ["real-parent-a", "real-parent-b"] {
             let repo = temp.path().join(parent).join("repo");
             fs::create_dir_all(repo.join("src")).unwrap();

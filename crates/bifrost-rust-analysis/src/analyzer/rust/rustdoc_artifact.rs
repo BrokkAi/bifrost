@@ -1838,33 +1838,21 @@ fn apply_cross_document_reexports(
 fn exact_alias_target(
     ty: &Type,
     parameters: &[String],
-    document: &RustdocCrate,
     type_ids: &HashMap<Id, String>,
     limits: &ArtifactProducerLimits,
-    diagnostics: &mut BoundedProducerDiagnostics,
     depth: usize,
 ) -> Option<TypeRef> {
     if depth >= limits.max_signature_depth {
         return None;
     }
-    let mut convert = |ty: &Type| {
-        exact_alias_target(
-            ty,
-            parameters,
-            document,
-            type_ids,
-            limits,
-            diagnostics,
-            depth + 1,
-        )
-    };
+    let convert = |ty: &Type| exact_alias_target(ty, parameters, type_ids, limits, depth + 1);
     Some(match ty {
         Type::Generic(name) if parameters.contains(name) => {
             TypeRef::TypeParameter { name: name.clone() }
         }
         Type::Primitive(name) => TypeRef::named(name),
         Type::Tuple(elements) => TypeRef::Tuple {
-            elements: elements.iter().map(&mut convert).collect::<Option<_>>()?,
+            elements: elements.iter().map(convert).collect::<Option<_>>()?,
         },
         Type::BorrowedRef {
             type_,
@@ -1895,19 +1883,11 @@ fn exact_alias_target(
                 }
                 _ => return None,
             };
-            let mut target = path_type_ref(path, document, type_ids, limits, diagnostics, depth);
-            match &mut target {
-                TypeRef::Declared {
-                    arguments: existing,
-                    ..
-                }
-                | TypeRef::Named {
-                    arguments: existing,
-                    ..
-                } => *existing = arguments,
-                _ => return None,
+            TypeRef::Declared {
+                id: type_ids.get(&path.id)?.clone(),
+                arguments,
+                nullable: false,
             }
-            target
         }
         _ => return None,
     })
@@ -2444,28 +2424,32 @@ fn contract_path_type_ref(
         );
         return TypeRef::Unknown;
     }
-    let mut result = path_type_ref(path, document, type_ids, limits, diagnostics, depth);
-    if let TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } = &mut result {
-        *arguments = if let Some(GenericArgs::AngleBracketed { args, .. }) = path.args.as_deref() {
-            args.iter()
-                .filter_map(|arg| match arg {
-                    GenericArg::Type(ty) => Some(contract_type_ref(
-                        ty,
-                        document,
-                        type_ids,
-                        limits,
-                        diagnostics,
-                        depth + 1,
-                    )),
-                    GenericArg::Const(_) => Some(TypeRef::Unknown),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+    let Some(id) = type_ids.get(&path.id) else {
+        return TypeRef::Unknown;
+    };
+    let arguments = match path.args.as_deref() {
+        Some(GenericArgs::AngleBracketed { args, .. }) => args
+            .iter()
+            .filter_map(|arg| match arg {
+                GenericArg::Type(ty) => Some(contract_type_ref(
+                    ty,
+                    document,
+                    type_ids,
+                    limits,
+                    diagnostics,
+                    depth + 1,
+                )),
+                GenericArg::Const(_) => Some(TypeRef::Unknown),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    TypeRef::Declared {
+        id: id.clone(),
+        arguments,
+        nullable: false,
     }
-    result
 }
 
 fn contract_type_ref(
@@ -2546,7 +2530,35 @@ fn contract_type_ref(
             contract_type_ref(ty, document, type_ids, limits, diagnostics, depth + 1)
         }),
         Type::Infer | Type::DynTrait(_) | Type::ImplTrait(_) => TypeRef::Unknown,
-        _ => rust_type_ref(ty, document, type_ids, limits, diagnostics, depth),
+        Type::Primitive(name) => TypeRef::named(name),
+        Type::Pat { type_, .. } => {
+            contract_type_ref(type_, document, type_ids, limits, diagnostics, depth + 1)
+        }
+        Type::FunctionPointer(pointer) => function_pointer_type_ref(pointer, |ty| {
+            contract_type_ref(ty, document, type_ids, limits, diagnostics, depth + 1)
+        }),
+    }
+}
+
+fn function_pointer_type_ref(
+    pointer: &rustdoc_types::FunctionPointer,
+    mut project: impl FnMut(&Type) -> TypeRef,
+) -> TypeRef {
+    TypeRef::Function {
+        parameters: pointer
+            .sig
+            .inputs
+            .iter()
+            .map(|(name, ty)| Parameter {
+                name: rust_parameter_name(name),
+                r#type: project(ty),
+                optional: false,
+                variadic: false,
+                role: None,
+                passing_mode: Default::default(),
+            })
+            .collect(),
+        result: pointer.sig.output.as_ref().map(|ty| Box::new(project(ty))),
     }
 }
 
@@ -2576,37 +2588,65 @@ fn qualified_projection(
     }
 }
 
-// Impl binders are local to an impl. Transport those selected by the self
-// constructor onto the owner's binders; independent impl binders stay unknown.
-fn bind_concrete_implementation(
-    fact: &mut ImplementedTraitFact,
-    self_type: &Type,
-    parameters: &[String],
-) {
-    let mut binders = RandomHashMap::new();
-    match self_type {
-        Type::ResolvedPath(path) => {
-            if let Some(GenericArgs::AngleBracketed { args, .. }) = path.args.as_deref() {
-                for (argument, parameter) in args
-                    .iter()
-                    .filter(|arg| !matches!(arg, GenericArg::Lifetime(_)))
-                    .zip(parameters)
-                {
-                    if let GenericArg::Type(Type::Generic(name)) = argument {
-                        binders.insert(name.clone(), parameter.clone());
-                    }
-                }
-            }
-        }
-        Type::Slice(element) | Type::Array { type_: element, .. } => {
-            if let Type::Generic(name) = element.as_ref()
-                && let Some(parameter) = parameters.first()
-            {
-                binders.insert(name.clone(), parameter.clone());
-            }
-        }
-        _ => {}
+/// The impl binders whose self type applies them directly to an owner
+/// parameter, as (impl binder, owner parameter). Impl binders are local to an
+/// impl, so equal spelling proves nothing: `impl<T> Foo<Option<T>>` binds no
+/// parameter of `Foo<T>`. A binder applied to two parameters names neither and
+/// is returned in the second list. An impl that rustdoc only displays under a
+/// primitive, as `From<[(K, V); N]> for HashMap<K, V>` under `array`, has
+/// another self type and binds nothing of that owner.
+fn impl_owner_binders<'a>(
+    implementation: &'a rustdoc_types::Impl,
+    owner_name: &str,
+    owner_parameters: &'a [String],
+    document: &RustdocCrate,
+) -> (Vec<(&'a str, &'a str)>, Vec<&'a str>) {
+    if resolved_type_name(&implementation.for_, document).as_deref() != Some(owner_name) {
+        return (Vec::new(), Vec::new());
     }
+    let applied: Vec<(&str, &str)> = match &implementation.for_ {
+        Type::ResolvedPath(path) => match path.args.as_deref() {
+            Some(GenericArgs::AngleBracketed { args, .. }) => args
+                .iter()
+                .filter(|arg| !matches!(arg, GenericArg::Lifetime(_)))
+                .zip(owner_parameters)
+                .filter_map(|(argument, parameter)| match argument {
+                    GenericArg::Type(Type::Generic(name)) => {
+                        Some((name.as_str(), parameter.as_str()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        Type::Slice(element) | Type::Array { type_: element, .. } => {
+            match (element.as_ref(), owner_parameters.first()) {
+                (Type::Generic(name), Some(parameter)) => vec![(name, parameter)],
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    let mut seen: RandomHashSet<&str> = RandomHashSet::default();
+    let mut repeated: Vec<&str> = applied
+        .iter()
+        .filter_map(|&(binder, _)| (!seen.insert(binder)).then_some(binder))
+        .collect();
+    repeated.sort_unstable();
+    repeated.dedup();
+    let binders = applied
+        .into_iter()
+        .filter(|(binder, _)| !repeated.contains(binder))
+        .collect();
+    (binders, repeated)
+}
+
+// Transport the impl binders onto the owner's; independent ones stay unknown.
+fn bind_concrete_implementation(fact: &mut ImplementedTraitFact, binders: &[(&str, &str)]) {
+    let mut binders: RandomHashMap<String, String> = binders
+        .iter()
+        .map(|&(binder, parameter)| (binder.to_owned(), parameter.to_owned()))
+        .collect();
     binders.insert("Self".to_owned(), "Self".to_owned());
     let mut pending = vec![&mut fact.trait_type];
     pending.extend(
@@ -3204,12 +3244,13 @@ fn self_pattern(
             )?),
         }),
         Type::ResolvedPath(path) => {
-            let mut owner = path_type_ref(path, document, type_ids, limits, diagnostics, depth);
-            if let TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } =
-                &mut owner
-            {
-                arguments.clear();
-            }
+            let owner = type_ids
+                .get(&path.id)
+                .map_or(TypeRef::Unknown, |id| TypeRef::Declared {
+                    id: id.clone(),
+                    arguments: Vec::new(),
+                    nullable: false,
+                });
             let arguments =
                 if let Some(GenericArgs::AngleBracketed { args, .. }) = path.args.as_deref() {
                     args.iter()
@@ -4172,10 +4213,8 @@ fn produce_document(
                 exact_alias_target(
                     &alias.type_,
                     &generic_names(&alias.generics),
-                    document,
                     &type_ids,
                     limits,
-                    &mut diagnostics,
                     0,
                 )
             } else {
@@ -4387,61 +4426,12 @@ fn produce_document(
             .get(&owner_name)
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let mut parameter_bindings = Vec::new();
-        let canonical_owner = if external_owner {
-            implementation.and_then(|implementation| match &implementation.for_ {
-                Type::ResolvedPath(path) => {
-                    if let Some(GenericArgs::AngleBracketed { args, .. }) = path.args.as_deref() {
-                        for (argument, parameter) in args
-                            .iter()
-                            .filter(|argument| !matches!(argument, GenericArg::Lifetime(_)))
-                            .zip(owner_parameters)
-                        {
-                            if let GenericArg::Type(Type::Generic(name)) = argument {
-                                parameter_bindings.push((name.clone(), parameter.clone()));
-                            }
-                        }
-                    }
-                    Some((path.id, owner_item_id.as_str()))
-                }
-                _ => None,
-            })
-        } else {
-            None
-        };
-        let mut seen_binders: RandomHashSet<&str> = RandomHashSet::default();
-        let repeated_binders = parameter_bindings
-            .iter()
-            .filter_map(|(binder, _)| {
-                (!seen_binders.insert(binder.as_str())).then_some(binder.as_str())
-            })
-            .collect::<RandomHashSet<_>>();
-        let mut repeated_binders = repeated_binders
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        repeated_binders.sort_unstable();
-        let ambiguous_impl_bindings = !repeated_binders.is_empty();
-        if ambiguous_impl_bindings {
-            diagnostics.warning(
-                "rust.rustdoc.impl_binder_ambiguous",
-                Some(format!("item.{}", item.id.0)),
-                format!("impl binders map to multiple owner parameters: {repeated_binders:?}"),
-            );
-        }
-        parameter_bindings.retain(|(binder, _)| repeated_binders.binary_search(binder).is_err());
-        if external_owner && let ItemEnum::Function(function) = &item.inner {
-            let method_parameters = generic_names(&function.generics);
-            let before = parameter_bindings.len();
-            parameter_bindings.retain(|(_, owner)| !method_parameters.contains(owner));
-            if parameter_bindings.len() != before {
-                diagnostics.warning(
-                    "rust.rustdoc.impl_binder_shadowed",
-                    Some(format!("item.{}", item.id.0)),
-                    "impl binder cannot be transported without capturing a method parameter",
-                );
+        let canonical_owner = match implementation.map(|implementation| &implementation.for_) {
+            Some(Type::ResolvedPath(path)) if external_owner => {
+                Some((path.id, owner_item_id.as_str()))
             }
-        }
+            _ => None,
+        };
         let owner_type_parameters = type_item_by_name
             .get(&owner_name)
             .and_then(|owner| type_position.get(owner))
@@ -4455,43 +4445,76 @@ fn produce_document(
             .get(&item.id)
             .and_then(|parent| document.index.get(parent))
             .is_some_and(|parent| matches!(parent.inner, ItemEnum::Trait(_)));
+        let (binders, repeated) = implementation
+            .map(|implementation| {
+                impl_owner_binders(implementation, &owner_name, owner_type_parameters, document)
+            })
+            .unwrap_or_default();
+        let mut scope = GenericScope::signature();
+        if let Some(implementation) = implementation {
+            let impl_parameters = generic_names(&implementation.generics);
+            // The owner's spelling must not capture a method generic. An inherent
+            // member also records its impl's own binders
+            // (`inherent_impl_self_arguments`), and call-argument inference reads
+            // the signature against them, so there it must not capture those.
+            let (captured, transported): (Vec<_>, Vec<_>) =
+                binders.iter().copied().partition(|(binder, parameter)| {
+                    callable_type_parameters
+                        .iter()
+                        .any(|name| name == parameter)
+                        || (implementation.trait_.is_none()
+                            && binder != parameter
+                            && impl_parameters.iter().any(|name| name == parameter))
+                });
+            for (binder, parameter) in transported {
+                scope.bind(
+                    binder,
+                    TypeRef::TypeParameter {
+                        name: parameter.to_owned(),
+                    },
+                );
+            }
+            // A refused binder is a typed Unknown in the signature. The callable
+            // itself is recorded, so a local owner's families stay complete; an
+            // owner joined from another document keeps the stricter veto.
+            if external_owner && !repeated.is_empty() {
+                diagnostics.warning(
+                    "rust.rustdoc.impl_binder_ambiguous",
+                    Some(format!("item.{}", item.id.0)),
+                    format!("impl binders map to multiple owner parameters: {repeated:?}"),
+                );
+            }
+            if external_owner && !captured.is_empty() {
+                diagnostics.warning(
+                    "rust.rustdoc.impl_binder_shadowed",
+                    Some(format!("item.{}", item.id.0)),
+                    "impl binder cannot be transported without capturing another parameter",
+                );
+            }
+        } else {
+            scope.declare(owner_type_parameters);
+        }
         // `Self` is the implemented type in an impl and stays the trait's own
         // `Self` parameter in a trait declaration.
-        let self_type = if in_trait {
-            Some(TypeRef::TypeParameter {
-                name: "Self".to_owned(),
-            })
-        } else {
-            implementation.map(|implementation| {
-                RustdocTypeProjection {
-                    document,
-                    type_ids: &type_ids,
-                    canonical_owner,
-                    parameter_bindings: &parameter_bindings,
-                    owner_type_parameters: if external_owner {
-                        &[]
-                    } else {
-                        owner_type_parameters
-                    },
-                    callable_type_parameters: &[],
-                    self_type: None,
-                    limits,
-                }
-                .project(&implementation.for_, &mut diagnostics, 0)
-            })
-        };
+        if in_trait {
+            scope.declare(&["Self".to_owned()]);
+        } else if let Some(implementation) = implementation {
+            let self_type = RustdocTypeProjection {
+                document,
+                type_ids: &type_ids,
+                canonical_owner,
+                scope: &scope,
+                limits,
+            }
+            .project(&implementation.for_, &mut diagnostics, 0);
+            scope.bind("Self", self_type);
+        }
+        scope.declare(&callable_type_parameters);
         let projection = RustdocTypeProjection {
             document,
             type_ids: &type_ids,
             canonical_owner,
-            parameter_bindings: &parameter_bindings,
-            owner_type_parameters: if external_owner {
-                &[]
-            } else {
-                owner_type_parameters
-            },
-            callable_type_parameters: &callable_type_parameters,
-            self_type: self_type.as_ref(),
+            scope: &scope,
             limits,
         };
         let mut signature = member_signature(item, &projection, &mut diagnostics);
@@ -4742,15 +4765,7 @@ fn produce_document(
                     ),
                     associated_types: Vec::new(),
                 };
-                bind_concrete_implementation(
-                    &mut fact,
-                    &implementation.for_,
-                    if ambiguous_impl_bindings {
-                        &[]
-                    } else {
-                        owner_type_parameters
-                    },
-                );
+                bind_concrete_implementation(&mut fact, &binders);
                 fact.trait_type
             }),
             self_form: if let ItemEnum::Function(function) = &item.inner {
@@ -5833,11 +5848,20 @@ fn type_shape<'a>(
         } => (TypeKind::TypeAlias, generics, bounds.as_slice()),
         _ => unreachable!("type_shape is called only for type items"),
     };
+    let mut scope = GenericScope::hierarchy();
+    scope.declare(&generic_names(generics));
+    let projection = RustdocTypeProjection {
+        document,
+        type_ids,
+        canonical_owner: None,
+        scope: &scope,
+        limits,
+    };
     let hierarchy = bounds
         .iter()
         .filter_map(|bound| match bound {
             GenericBound::TraitBound { trait_, .. } => {
-                let target = path_type_ref(trait_, document, type_ids, limits, diagnostics, 0);
+                let target = projection.path(trait_, diagnostics, 0);
                 nominal_hierarchy_fact(HierarchyKind::Extends, target, item.id, diagnostics)
             }
             _ => None,
@@ -6073,37 +6097,56 @@ fn member_signature(
     })
 }
 
-fn rust_type_ref(
-    ty: &Type,
-    document: &RustdocCrate,
-    type_ids: &HashMap<Id, String>,
-    limits: &ArtifactProducerLimits,
-    diagnostics: &mut BoundedProducerDiagnostics,
-    depth: usize,
-) -> TypeRef {
-    RustdocTypeProjection {
-        document,
-        type_ids,
-        canonical_owner: None,
-        parameter_bindings: &[],
-        owner_type_parameters: &[],
-        callable_type_parameters: &[],
-        self_type: None,
-        limits,
+/// What each generic name written at a projection site denotes.
+struct GenericScope {
+    denotes: RandomHashMap<String, TypeRef>,
+    /// Every name the site's declaration cannot express.
+    unnamed: TypeRef,
+}
+
+impl GenericScope {
+    /// In a signature or contract, a generic the owner cannot name is missing
+    /// information. It is typed Unknown, never a known any-type (#13396).
+    fn signature() -> Self {
+        Self {
+            denotes: RandomHashMap::default(),
+            unnamed: TypeRef::Unknown,
+        }
     }
-    .project(ty, diagnostics, depth)
+
+    /// A nominal edge holds whatever its arguments are, so a generic the owner
+    /// cannot name erases like a projected argument and keeps the edge (#13408).
+    fn hierarchy() -> Self {
+        Self {
+            denotes: RandomHashMap::default(),
+            unnamed: TypeRef::Wildcard {
+                variance: WildcardVariance::Any,
+                bound: None,
+            },
+        }
+    }
+
+    /// Bind `name`, shadowing any enclosing binder of the same spelling.
+    fn bind(&mut self, name: &str, denotes: TypeRef) {
+        self.denotes.insert(name.to_owned(), denotes);
+    }
+
+    fn declare(&mut self, names: &[String]) {
+        for name in names {
+            self.bind(name, TypeRef::TypeParameter { name: name.clone() });
+        }
+    }
+
+    fn resolve(&self, name: &str) -> TypeRef {
+        self.denotes.get(name).unwrap_or(&self.unnamed).clone()
+    }
 }
 
 struct RustdocTypeProjection<'a> {
     document: &'a RustdocCrate,
     type_ids: &'a HashMap<Id, String>,
     canonical_owner: Option<(Id, &'a str)>,
-    parameter_bindings: &'a [(String, String)],
-    owner_type_parameters: &'a [String],
-    /// The projected function's own generics. They shadow every other binder
-    /// and stay `TypeParameter` references to the signature's `type_parameters`.
-    callable_type_parameters: &'a [String],
-    self_type: Option<&'a TypeRef>,
+    scope: &'a GenericScope,
     limits: &'a ArtifactProducerLimits,
 }
 
@@ -6128,39 +6171,7 @@ impl RustdocTypeProjection<'_> {
         let next = depth + 1;
         match ty {
             Type::ResolvedPath(path) => self.path(path, diagnostics, next),
-            // rustdoc can emit generic binders from an enclosing trait or impl
-            // that are not present in the projected declaration's signature.
-            // Preserve the uncertainty without producing an invalid pack whose
-            // type parameter references cannot be resolved by the compiler.
-            Type::Generic(name) if self.callable_type_parameters.contains(name) => {
-                TypeRef::TypeParameter { name: name.clone() }
-            }
-            Type::Generic(name) if name == "Self" && self.self_type.is_some() => {
-                self.self_type.expect("impl or trait self type").clone()
-            }
-            Type::Generic(name)
-                if self
-                    .parameter_bindings
-                    .iter()
-                    .any(|(binder, _)| binder == name) =>
-            {
-                TypeRef::TypeParameter {
-                    name: self
-                        .parameter_bindings
-                        .iter()
-                        .find(|(binder, _)| binder == name)
-                        .expect("known impl binder")
-                        .1
-                        .clone(),
-                }
-            }
-            Type::Generic(name) if self.owner_type_parameters.contains(name) => {
-                TypeRef::TypeParameter { name: name.clone() }
-            }
-            Type::Generic(_) => TypeRef::Wildcard {
-                variance: WildcardVariance::Any,
-                bound: None,
-            },
+            Type::Generic(name) => self.scope.resolve(name),
             Type::Primitive(name) => TypeRef::named(name),
             Type::Tuple(elements) if elements.is_empty() => TypeRef::Wildcard {
                 variance: WildcardVariance::Any,
@@ -6179,26 +6190,9 @@ impl RustdocTypeProjection<'_> {
                 element: Box::new(self.project(type_, diagnostics, next)),
                 reference_kind: TypeRefReferenceKind::Lvalue,
             },
-            Type::FunctionPointer(pointer) => TypeRef::Function {
-                parameters: pointer
-                    .sig
-                    .inputs
-                    .iter()
-                    .map(|(name, ty)| Parameter {
-                        name: rust_parameter_name(name),
-                        r#type: self.project(ty, diagnostics, next),
-                        optional: false,
-                        variadic: false,
-                        role: None,
-                        passing_mode: Default::default(),
-                    })
-                    .collect(),
-                result: pointer
-                    .sig
-                    .output
-                    .as_ref()
-                    .map(|ty| Box::new(self.project(ty, diagnostics, next))),
-            },
+            Type::FunctionPointer(pointer) => {
+                function_pointer_type_ref(pointer, |ty| self.project(ty, diagnostics, next))
+            }
             Type::Pat { type_, .. } => self.project(type_, diagnostics, next),
             Type::QualifiedPath {
                 name,
@@ -6271,27 +6265,6 @@ impl RustdocTypeProjection<'_> {
             GenericArgs::ReturnTypeNotation => Vec::new(),
         }
     }
-}
-
-fn path_type_ref(
-    path: &RustdocPath,
-    document: &RustdocCrate,
-    type_ids: &HashMap<Id, String>,
-    limits: &ArtifactProducerLimits,
-    diagnostics: &mut BoundedProducerDiagnostics,
-    depth: usize,
-) -> TypeRef {
-    RustdocTypeProjection {
-        document,
-        type_ids,
-        canonical_owner: None,
-        parameter_bindings: &[],
-        owner_type_parameters: &[],
-        callable_type_parameters: &[],
-        self_type: None,
-        limits,
-    }
-    .path(path, diagnostics, depth)
 }
 
 fn normalized_path(path: &RustdocPath, document: &RustdocCrate) -> Option<String> {
@@ -6574,15 +6547,30 @@ fn project_impl_hierarchy(
     let Some(trait_) = &implementation.trait_ else {
         return;
     };
-    let target = path_type_ref(
-        trait_,
-        projection.document,
-        projection.type_ids,
-        limits,
-        diagnostics,
-        0,
-    );
     let position = projection.type_position[&owner_item];
+    let mut scope = GenericScope::hierarchy();
+    let (binders, _) = impl_owner_binders(
+        implementation,
+        &owner_name,
+        &types[position].type_parameters,
+        projection.document,
+    );
+    for (binder, parameter) in binders {
+        scope.bind(
+            binder,
+            TypeRef::TypeParameter {
+                name: parameter.to_owned(),
+            },
+        );
+    }
+    let target = RustdocTypeProjection {
+        document: projection.document,
+        type_ids: projection.type_ids,
+        canonical_owner: None,
+        scope: &scope,
+        limits,
+    }
+    .path(trait_, diagnostics, 0);
     let Some(hierarchy) =
         nominal_hierarchy_fact(HierarchyKind::Implements, target, item.id, diagnostics)
     else {
@@ -11237,13 +11225,13 @@ pub(super) mod tests {
                 && !member.callable_family_complete
                 && matches!(
                     member.signature.as_ref().unwrap().returns,
-                    Some(TypeRef::Wildcard { .. })
+                    Some(TypeRef::Unknown)
                 )
         ));
         fs::write(&alloc_path, original_alloc).unwrap();
         fs::write(&std_path, original_std).unwrap();
 
-        // An impl-only binder is not a parameter of a non-generic owner.
+        // #13396: an impl-only binder is unknown, not a known any-type.
         let original_std = fs::read(&std_path).unwrap();
         let mut extra: serde_json::Value = serde_json::from_slice(&original_std).unwrap();
         extra["index"]["7"]["inner"]["impl"]["generics"]["params"] = serde_json::json!([{"name":"Extra", "kind":{"type":{"bounds":[], "default":null, "is_synthetic":false}}}]);
@@ -11258,7 +11246,7 @@ pub(super) mod tests {
                     && member.name == "render"
                     && matches!(
                         member.signature.as_ref().unwrap().returns,
-                        Some(TypeRef::Wildcard { .. })
+                        Some(TypeRef::Unknown)
                     ))
         );
         fs::write(&std_path, original_std).unwrap();
@@ -11297,7 +11285,7 @@ pub(super) mod tests {
         assert!(!repeated_member.callable_family_complete);
         assert!(matches!(
             repeated_member.signature.as_ref().unwrap().returns,
-            Some(TypeRef::Wildcard { .. })
+            Some(TypeRef::Unknown)
         ));
         assert!(
             matches!(repeated_member.implemented_trait.as_ref().unwrap(), TypeRef::Named { arguments, .. } | TypeRef::Declared { arguments, .. } if arguments == &[TypeRef::Unknown])
@@ -11305,7 +11293,7 @@ pub(super) mod tests {
         fs::write(&alloc_path, saved_alloc).unwrap();
         fs::write(&std_path, saved_std).unwrap();
 
-        // A renamed binder keeps its existing local projection and identity,
+        // A renamed binder has one projection and identity in both documents,
         // even when the external presentation sorts before the defining crate.
         write_crate_document(root.path(), "zzz");
         let owner_path = root.path().join("zzz.json");
@@ -11330,10 +11318,10 @@ pub(super) mod tests {
             .iter()
             .find(|member| member.owner == owner_id("zzz.Widget") && member.name == "render")
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             existing_local.signature.as_ref().unwrap().returns,
-            Some(TypeRef::Wildcard { .. })
-        ));
+            Some(TypeRef::TypeParameter { name: "T".into() })
+        );
         let mut external = local.clone();
         external["index"]["0"]["name"] = serde_json::json!("aaa");
         external["paths"]["0"]["path"] = serde_json::json!(["aaa"]);
@@ -11368,7 +11356,7 @@ pub(super) mod tests {
             .iter()
             .find(|member| member.owner == owner_id("zzz.Widget") && member.name == "render")
             .unwrap();
-        assert_ne!(external_only.id, existing_local.id);
+        assert_eq!(external_only.id, existing_local.id);
         assert_eq!(
             external_only.signature.as_ref().unwrap().returns,
             Some(TypeRef::TypeParameter { name: "T".into() })
@@ -11985,13 +11973,15 @@ pub(super) mod tests {
             CatalogOptions, GeneratedProductionKey,
         };
         // Both the global-fence predecessor and the owner-wide predecessor
-        // must miss the new generated-production key (#12425, #12484, #12733).
+        // must miss the new generated-production key (#12425, #12484, #12733),
+        // and so must the unscoped generics predecessor (#13396).
         for old_version in [
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-8"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-9"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-10"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-12"),
             concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-15"),
+            concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-18"),
         ] {
             let document = known_owner_trait_gap_document();
             let input = lower_hex_string(&sha256_bytes(&serde_json::to_vec(&document).unwrap()));
@@ -12875,14 +12865,14 @@ pub(super) mod tests {
         let document = document(false);
         let limits = ArtifactProducerLimits::default();
         let mut diagnostics = BoundedProducerDiagnostics::new(&limits);
-        let projected = rust_type_ref(
-            &Type::ImplTrait(Vec::new()),
-            &document,
-            &HashMap::default(),
-            &limits,
-            &mut diagnostics,
-            0,
-        );
+        let projected = RustdocTypeProjection {
+            document: &document,
+            type_ids: &HashMap::default(),
+            canonical_owner: None,
+            scope: &GenericScope::signature(),
+            limits: &limits,
+        }
+        .project(&Type::ImplTrait(Vec::new()), &mut diagnostics, 0);
         assert!(matches!(
             projected,
             TypeRef::Wildcard {

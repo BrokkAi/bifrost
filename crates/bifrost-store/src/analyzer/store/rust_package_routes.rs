@@ -8,9 +8,12 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub(super) struct TargetMap {
     pub unavailable: Vec<PreparedCrate>,
+    pub(super) unavailable_configuration:
+        BTreeMap<PathBuf, super::super::workspace_inputs::UnavailableConfigurationCause>,
     pub claims: BTreeMap<CrateKey, BTreeSet<PathBuf>>,
     pub manifests: BTreeMap<PathBuf, (i64, Oid)>,
     pub boundaries: BTreeSet<PathBuf>,
+    pub(super) explicit_target_paths: BTreeMap<PathBuf, PackageLayoutInfo>,
     pub owners: BTreeMap<CrateKey, PathBuf>,
     pub claimed_paths: BTreeSet<PathBuf>,
     pub configurations: BTreeMap<CrateKey, [u8; 32]>,
@@ -19,6 +22,37 @@ pub(super) struct TargetMap {
 }
 
 impl TargetMap {
+    pub(super) fn with_unavailable_configuration_entries(
+        mut self,
+        entries: impl IntoIterator<Item = super::super::UnavailableConfigurationInput>,
+    ) -> Self {
+        for input in entries {
+            let path = PathBuf::from(input.rel_path);
+            if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+                self.boundaries.insert(path.clone());
+                self.unknown_owner_directories
+                    .insert(path.parent().unwrap_or_else(|| Path::new("")).to_path_buf());
+            }
+            self.unavailable_configuration.insert(path, input.cause);
+        }
+        self
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn with_unavailable_configuration(
+        self,
+        conn: &Connection,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<Self> {
+        if !super::super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang) {
+            return Ok(self);
+        }
+        let entries = super::super::workspace_inputs::read_selected_unavailable_configuration(
+            conn, snapshot,
+        )?;
+        Ok(self.with_unavailable_configuration_entries(entries))
+    }
+
     /// A missing eligible summary cannot prove that any path in its package
     /// is unclaimed. An unknown owner makes all detached ownership uncertain.
     pub fn note_unknown_owner(&mut self, unit: &CrateKey) {
@@ -326,6 +360,39 @@ impl TargetMap {
             }
         }
         tx.commit()?;
+        let mut by_package_unavailable = BTreeMap::<PathBuf, Vec<(String, &'static str)>>::new();
+        for (path, cause) in &self.unavailable_configuration {
+            let owners = if self.boundaries.contains(path) {
+                path.parent()
+                    .and_then(|dir| Self::package_owner(dir, &self.boundaries))
+                    .into_iter()
+                    .collect()
+            } else if is_cargo_configuration_path(path)
+                || matches!(
+                    path.file_name().and_then(|name| name.to_str()),
+                    Some("Cargo.lock" | "rust-toolchain" | "rust-toolchain.toml")
+                )
+            {
+                Self::package_owner(path, &self.boundaries)
+                    .into_iter()
+                    .collect()
+            } else {
+                unavailable_layout_owners(path, &self.boundaries, &self.explicit_target_paths)
+            };
+            for owner in owners
+                .into_iter()
+                .filter(|owner| self.manifests.contains_key(owner))
+            {
+                by_package_unavailable
+                    .entry(owner)
+                    .or_default()
+                    .push((stable_path(path), cause.as_str()));
+            }
+        }
+        for items in by_package_unavailable.values_mut() {
+            items.sort_unstable();
+            items.dedup();
+        }
         let mut packages = BTreeMap::new();
         for (manifest, (_, oid)) in &self.manifests {
             let sources = self.package_source_inputs(selected_sources, manifest)?;
@@ -336,6 +403,10 @@ impl TargetMap {
                     *oid,
                     by_package.remove(manifest).unwrap_or_default(),
                     &sources,
+                    by_package_unavailable
+                        .get(manifest)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]),
                     witnesses,
                 )?,
             );
@@ -487,6 +558,161 @@ impl TargetMap {
             .execute(selection)?;
         Ok(())
     }
+}
+
+/// Outside-workspace roots read no workspace files and are omitted. A spelled
+/// explicit root matches enclosing directory keys; default roots follow PR 7b-3.
+#[derive(Default)]
+pub(super) struct PackageLayoutInfo {
+    explicit_paths: Vec<PathBuf>,
+    policy: brokk_bifrost_rust::selected_context::RustPackageInferredLayoutPolicy,
+}
+
+impl PackageLayoutInfo {
+    fn allows_layout(&self, layout: &str) -> bool {
+        match layout {
+            "src/bin" => self.policy.auto_bins,
+            "examples" => self.policy.auto_examples,
+            "tests" => self.policy.auto_tests,
+            "benches" => self.policy.auto_benches,
+            _ => unreachable!("unknown Cargo target layout"),
+        }
+    }
+}
+
+pub(super) fn explicit_target_paths(
+    manifests: &BTreeMap<PathBuf, RustSelectedManifestMount>,
+) -> BTreeMap<PathBuf, PackageLayoutInfo> {
+    use brokk_bifrost_rust::selected_context::normalize_selected_path;
+
+    manifests
+        .iter()
+        .map(|(key, manifest)| {
+            let mut result = Vec::new();
+            let dir = manifest.relative_path.parent().unwrap_or(Path::new(""));
+            let mut add = |path: &str| {
+                if let Some(path) = normalize_selected_path(dir, Path::new(path)) {
+                    result.push(path);
+                }
+            };
+            for key in ["lib", "bin", "example", "test", "bench"] {
+                if let Some(value) = manifest.document().get(key) {
+                    let targets = value
+                        .as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or(std::slice::from_ref(value));
+                    for target in targets {
+                        if let Some(path) = target.get("path").and_then(toml::Value::as_str) {
+                            add(path);
+                        }
+                    }
+                }
+            }
+            if let Some(path) = manifest
+                .document()
+                .get("package")
+                .and_then(|package| package.get("build"))
+                .and_then(toml::Value::as_str)
+            {
+                add(path);
+            }
+            if let Some(package) = &manifest.facts.package {
+                for candidate in package
+                    .explicit_targets
+                    .iter()
+                    .flat_map(|target| target.candidate_paths.iter())
+                {
+                    if let Some(path) = normalize_selected_path(dir, candidate) {
+                        result.push(path);
+                    }
+                }
+            }
+            result.sort_unstable();
+            result.dedup();
+            let policy = brokk_bifrost_rust::selected_context::rust_package_inferred_layout_policy(
+                key, manifests,
+            );
+            if manifest.facts.package.is_none() {
+                result.clear();
+            }
+            (
+                key.clone(),
+                PackageLayoutInfo {
+                    explicit_paths: result,
+                    policy,
+                },
+            )
+        })
+        .collect()
+}
+
+fn matches_inferred_layout_shape(tail: &Path) -> bool {
+    use std::path::Component;
+
+    let components: Vec<_> = tail.components().collect();
+    match components.as_slice() {
+        [] | [Component::Normal(_)] => true,
+        [Component::Normal(_), Component::Normal(name)] => *name == "main.rs",
+        _ => false,
+    }
+}
+
+/// Manifest boundaries whose inferred layout or explicit targets may use this path.
+pub(super) fn unavailable_layout_owners(
+    path: &Path,
+    boundaries: &BTreeSet<PathBuf>,
+    explicit_targets: &BTreeMap<PathBuf, PackageLayoutInfo>,
+) -> Vec<PathBuf> {
+    use brokk_bifrost_core::analyzer::project::RUST_TARGET_LAYOUT_DIRECTORIES;
+    let mut owners = BTreeSet::new();
+    if let Some(owner) = path
+        .ancestors()
+        .map(|dir| dir.join("Cargo.toml"))
+        .find(|manifest| boundaries.contains(manifest))
+    {
+        let info = explicit_targets.get(&owner);
+        let virtual_workspace = info.is_some_and(|info| info.policy.is_proven_virtual_workspace);
+        if !virtual_workspace {
+            owners.insert(owner);
+        }
+    }
+    for dir in path.ancestors() {
+        let manifest = dir.join("Cargo.toml");
+        if !boundaries.contains(&manifest)
+            || explicit_targets
+                .get(&manifest)
+                .is_some_and(|info| info.policy.is_proven_virtual_workspace)
+        {
+            continue;
+        }
+        let Ok(relative) = path.strip_prefix(dir) else {
+            continue;
+        };
+        for layout in RUST_TARGET_LAYOUT_DIRECTORIES {
+            if explicit_targets
+                .get(&manifest)
+                .is_some_and(|info| !info.allows_layout(layout))
+            {
+                continue;
+            }
+            let Ok(tail) = relative.strip_prefix(layout) else {
+                continue;
+            };
+            if matches_inferred_layout_shape(tail) {
+                owners.insert(manifest.clone());
+            }
+        }
+    }
+    for (manifest, targets) in explicit_targets {
+        if targets
+            .explicit_paths
+            .iter()
+            .any(|candidate| candidate.starts_with(path))
+        {
+            owners.insert(manifest.clone());
+        }
+    }
+    owners.into_iter().collect()
 }
 
 fn hash_claim_path(digest: &mut Sha256, manifest: &Path, path: &[u8]) {
@@ -1236,4 +1462,574 @@ pub(super) fn sql_pins() -> Vec<(&'static str, &'static str, usize)> {
         ),
     ]);
     pins
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyzer::Language;
+    use crate::analyzer::store::language_support::{StoreLanguageSupport, neutral_fixture};
+    use brokk_bifrost_core::attribution::{StatementObserver, observe_statements};
+    use brokk_bifrost_test_macros::hardwon;
+    use std::sync::{Arc, Mutex};
+
+    struct OptIn;
+    impl StoreLanguageSupport for OptIn {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+    }
+    struct Seen(Mutex<Vec<String>>);
+    impl StatementObserver for Seen {
+        fn statement(&self, sql: &str) {
+            self.0.lock().unwrap().push(sql.to_owned());
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22308: unavailable package boundaries must block claims and change only owner identities"
+    )]
+    fn unavailable_configuration_routes_and_owner_digests() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::super::GenerationId(0),
+            revision: 1,
+        };
+        conn.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs \
+            (workspace_id,lang,generation,rel_path,cause,valid_from) \
+            VALUES(?1,'rust',0,'pkg/Cargo.toml','oversized',1)",
+            [snapshot.workspace_id.as_str()],
+        )
+        .unwrap();
+        let seen = Arc::new(Seen(Mutex::new(Vec::new())));
+        let guard = observe_statements(seen.clone());
+        let ignored = TargetMap::default()
+            .with_unavailable_configuration(&conn, &snapshot)
+            .unwrap();
+        drop(guard);
+        assert!(ignored.unavailable_configuration.is_empty());
+        assert!(
+            seen.0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|sql| !sql.contains("workspace_unavailable_configuration_inputs"))
+        );
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Rust, &OptIn);
+        let oid = Oid::from_str(&"b".repeat(40)).unwrap();
+        let mk_map = || TargetMap {
+            boundaries: [
+                PathBuf::from("Cargo.toml"),
+                PathBuf::from("other/Cargo.toml"),
+            ]
+            .into(),
+            manifests: [
+                (PathBuf::from("Cargo.toml"), (1, oid)),
+                (PathBuf::from("other/Cargo.toml"), (2, oid)),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut map = mk_map()
+            .with_unavailable_configuration(&conn, &snapshot)
+            .unwrap();
+        assert_eq!(
+            TargetMap::package_owner(Path::new("pkg/src/lib.rs"), &map.boundaries),
+            Some(PathBuf::from("pkg/Cargo.toml"))
+        );
+        assert!(map.suppresses_detached(Path::new("pkg/src/lib.rs")));
+        assert!(!map.suppresses_detached(Path::new("other/src/lib.rs")));
+        let sources = vec![
+            ("other/src/lib.rs".to_string(), oid.to_string()),
+            ("pkg/src/lib.rs".to_string(), oid.to_string()),
+        ];
+        assert_eq!(
+            TargetMap::package_sources(&sources, Path::new("Cargo.toml"), &map.boundaries).count(),
+            0
+        );
+        let spool = route_inputs::open_witness_spool().unwrap();
+        assert!(
+            map.prepare_inputs(&store, &conn, &snapshot, &sources, &spool)
+                .unwrap()
+                .1,
+            "unavailable configuration must not poison the walk certificate globally"
+        );
+        let digest = |map: &TargetMap| {
+            let spool = route_inputs::open_witness_spool().unwrap();
+            let (packages, _) = map
+                .finish_inputs([], &conn, &snapshot, &sources, BTreeMap::new(), &spool)
+                .unwrap();
+            (
+                packages[Path::new("Cargo.toml")].digest,
+                packages[Path::new("other/Cargo.toml")].digest,
+            )
+        };
+        let changed = digest(&map);
+        let baseline = digest(&mk_map());
+        assert_ne!(baseline.0, changed.0);
+        assert_eq!(baseline.1, changed.1);
+        map.unavailable_configuration.insert(
+            PathBuf::from("pkg/src/main.rs"),
+            super::super::super::workspace_inputs::UnavailableConfigurationCause::ReadUnavailable,
+        );
+        assert_eq!(changed, digest(&map));
+        map.unavailable_configuration.insert(
+            PathBuf::from("pkg/Cargo.toml"),
+            super::super::super::workspace_inputs::UnavailableConfigurationCause::ReadUnavailable,
+        );
+        assert_ne!(changed.0, digest(&map).0);
+        map.unavailable_configuration.clear();
+        map.boundaries.remove(Path::new("pkg/Cargo.toml"));
+        assert_eq!(baseline, digest(&map));
+        assert!(
+            map.prepare_inputs(&store, &conn, &snapshot, &sources, &spool)
+                .unwrap()
+                .1
+        );
+        map.unavailable_configuration.insert(
+            PathBuf::new(),
+            super::super::super::workspace_inputs::UnavailableConfigurationCause::Oversized,
+        );
+        assert_ne!(baseline.0, digest(&map).0);
+        assert_eq!(baseline.1, digest(&map).1);
+
+        let mut nested = mk_map();
+        nested.boundaries.insert(PathBuf::from("pkg/Cargo.toml"));
+        nested
+            .manifests
+            .insert(PathBuf::from("pkg/Cargo.toml"), (3, oid));
+        let package_digest = |map: &TargetMap| {
+            let spool = route_inputs::open_witness_spool().unwrap();
+            let (packages, _) = map
+                .finish_inputs([], &conn, &snapshot, &sources, BTreeMap::new(), &spool)
+                .unwrap();
+            (
+                packages[Path::new("Cargo.toml")].digest,
+                packages[Path::new("pkg/Cargo.toml")].digest,
+            )
+        };
+        let nested_baseline = package_digest(&nested);
+        nested.unavailable_configuration.insert(
+            PathBuf::from("pkg"),
+            super::super::super::workspace_inputs::UnavailableConfigurationCause::Oversized,
+        );
+        let nested_changed = package_digest(&nested);
+        assert_eq!(nested_baseline.0, nested_changed.0);
+        assert_ne!(nested_baseline.1, nested_changed.1);
+
+        use brokk_bifrost_rust::selected_context::{
+            RustTargetRootUnavailableReason, RustUnavailableTargetRoot,
+        };
+        let target = RustCrateTarget {
+            manifest_path: "Cargo.toml".into(),
+            root_path: "outside".into(),
+            root_unavailable: Some(RustUnavailableTargetRoot {
+                manifest_path: "Cargo.toml".into(),
+                target_kind: RustCallerTargetKind::Library,
+                declared_root: "outside".into(),
+                normalized_root: None,
+                reason: RustTargetRootUnavailableReason::OutsideWorkspace,
+            }),
+            kind: RustCallerTargetKind::Library,
+            target_name: "fixture".into(),
+            name: "fixture".into(),
+            edition: RustCargoEdition::Rust2021,
+            cfg_atoms: Default::default(),
+            features: Default::default(),
+            features_complete: true,
+            feature_projection: Vec::new(),
+            configuration_directory: PathBuf::new(),
+            compile: RustCompileContext::Unavailable,
+            dependencies: Vec::new(),
+            dropped_dev_dependencies: Vec::new(),
+            inventory_complete: true,
+            inventory_error: None,
+            extern_prelude_open: false,
+        };
+        let key = [7; 32];
+        nested.unavailable.push(PreparedCrate {
+            target,
+            key,
+            manifest_version: None,
+            inventory_error: None,
+            forced: false,
+            dependencies: Vec::new(),
+        });
+        nested.configurations.insert(key, [0; 32]);
+        let spool = route_inputs::open_witness_spool().unwrap();
+        assert!(
+            nested
+                .prepare_inputs(&store, &conn, &snapshot, &sources, &spool)
+                .unwrap()
+                .1,
+            "unavailable configuration must not poison an otherwise complete target walk"
+        );
+        nested.unavailable_configuration.clear();
+        assert!(
+            nested
+                .prepare_inputs(&store, &conn, &snapshot, &sources, &spool)
+                .unwrap()
+                .1
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22308: nested layout affects every owning package")]
+    fn unavailable_layout_owners_include_nested_inferred_targets() {
+        let boundaries = [
+            "Cargo.toml",
+            "pkg/Cargo.toml",
+            "pkg/examples/foo/Cargo.toml",
+            "examples/foo/Cargo.toml",
+            "other/Cargo.toml",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        for (path, expected) in [
+            (
+                "pkg/examples/foo/main.rs",
+                vec!["pkg/Cargo.toml", "pkg/examples/foo/Cargo.toml"],
+            ),
+            (
+                "pkg/examples/foo",
+                vec!["pkg/Cargo.toml", "pkg/examples/foo/Cargo.toml"],
+            ),
+            (
+                "pkg/examples/foo/src/bin/bar/main.rs",
+                vec!["pkg/examples/foo/Cargo.toml"],
+            ),
+            ("pkg/src/bin/tool/main.rs", vec!["pkg/Cargo.toml"]),
+            (
+                "examples/foo/main.rs",
+                vec!["Cargo.toml", "examples/foo/Cargo.toml"],
+            ),
+            ("pkg", vec!["pkg/Cargo.toml"]),
+        ] {
+            assert_eq!(
+                unavailable_layout_owners(Path::new(path), &boundaries, &BTreeMap::new()),
+                expected.into_iter().map(PathBuf::from).collect::<Vec<_>>(),
+                "{path}"
+            );
+        }
+        assert!(
+            unavailable_layout_owners(Path::new("orphan/a"), &BTreeSet::new(), &BTreeMap::new())
+                .is_empty()
+        );
+    }
+    #[test]
+    fn inferred_layout_owners_respect_virtual_and_disabled_packages() {
+        let mounts = [
+            ("Cargo.toml", "[workspace]\nmembers=['pkg']\n"),
+            (
+                "pkg/Cargo.toml",
+                "[package]\nname='p'\nautoexamples=false\n",
+            ),
+            (
+                "pkg/examples/nested/Cargo.toml",
+                "[package]\nname='n'\nedition='2021'\n",
+            ),
+            (
+                "explicit/Cargo.toml",
+                concat!(
+                    "[package]\nname='e'\nautoexamples=false\n",
+                    "[[example]]\nname='x'\npath='../pkg/examples/foo/main.rs'\n"
+                ),
+            ),
+            (
+                "malformed/Cargo.toml",
+                "[package]\nname='m'\nautoexamples='yes'\n",
+            ),
+            (
+                "pathless/Cargo.toml",
+                "[package]\nname='p'\nautobins=false\n[[bin]]\nname='tool'\n",
+            ),
+            (
+                "pathless/src/bin/tool/Cargo.toml",
+                "[package]\nname='tool'\n",
+            ),
+            (
+                "pathless/src/bin/other/Cargo.toml",
+                "[package]\nname='other'\n",
+            ),
+            (
+                "legacy/Cargo.toml",
+                "[package]\nname='legacy'\nedition='2015'\n[[bin]]\nname='legacy'\n",
+            ),
+            (
+                "legacy/examples/nested/Cargo.toml",
+                "[package]\nname='nested'\n",
+            ),
+        ];
+        let manifests: BTreeMap<_, _> = mounts
+            .into_iter()
+            .map(|(path, source)| {
+                (
+                    PathBuf::from(path),
+                    RustSelectedManifestMount::from_source(path, source).unwrap(),
+                )
+            })
+            .collect();
+        let mut boundaries: BTreeSet<_> = manifests.keys().cloned().collect();
+        boundaries.insert("unknown/Cargo.toml".into());
+        let info = explicit_target_paths(&manifests);
+        let owners = |path: &str| unavailable_layout_owners(Path::new(path), &boundaries, &info);
+        assert_eq!(owners("examples/orphan/main.rs"), Vec::<PathBuf>::new());
+        assert_eq!(
+            owners("pkg/examples/foo/main.rs"),
+            [
+                PathBuf::from("explicit/Cargo.toml"),
+                PathBuf::from("pkg/Cargo.toml")
+            ]
+        );
+        assert_eq!(
+            owners("pkg/examples/nested/main.rs"),
+            [PathBuf::from("pkg/examples/nested/Cargo.toml")]
+        );
+        assert_eq!(owners("pkg/src/lib.rs"), [PathBuf::from("pkg/Cargo.toml")]);
+        assert_eq!(
+            owners("pathless/src/bin/tool/main.rs"),
+            [
+                PathBuf::from("pathless/Cargo.toml"),
+                PathBuf::from("pathless/src/bin/tool/Cargo.toml")
+            ]
+        );
+        assert_eq!(
+            owners("pathless/src/bin/other/main.rs"),
+            [PathBuf::from("pathless/src/bin/other/Cargo.toml")]
+        );
+        assert_eq!(
+            owners("legacy/examples/nested/main.rs"),
+            [PathBuf::from("legacy/examples/nested/Cargo.toml")]
+        );
+        assert_eq!(
+            owners("unknown/examples/x/main.rs"),
+            [PathBuf::from("unknown/Cargo.toml")]
+        );
+        assert_eq!(
+            owners("malformed/examples/x/main.rs"),
+            [PathBuf::from("malformed/Cargo.toml")]
+        );
+    }
+
+    #[test]
+    #[hardwon("#22308: nested unavailable layout changes all affected route digests")]
+    fn unavailable_layout_multiple_owner_digests() {
+        use super::super::super::workspace_inputs::UnavailableConfigurationCause as Cause;
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::super::GenerationId(0),
+            revision: 1,
+        };
+        let oid = Oid::from_str(&"b".repeat(40)).unwrap();
+        let names = [
+            "Cargo.toml",
+            "pkg/Cargo.toml",
+            "pkg/examples/foo/Cargo.toml",
+            "examples/foo/Cargo.toml",
+            "other/Cargo.toml",
+        ];
+        let mut map = TargetMap {
+            boundaries: names.iter().map(PathBuf::from).collect(),
+            manifests: names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (PathBuf::from(name), (i as i64, oid)))
+                .collect(),
+            ..Default::default()
+        };
+        let digests = |map: &TargetMap| {
+            let spool = route_inputs::open_witness_spool().unwrap();
+            let (packages, _) = map
+                .finish_inputs([], &conn, &snapshot, &[], BTreeMap::new(), &spool)
+                .unwrap();
+            names
+                .iter()
+                .map(|name| packages[Path::new(name)].digest)
+                .collect::<Vec<_>>()
+        };
+        let baseline = digests(&map);
+        for (path, affected) in [
+            ("pkg/examples/foo/main.rs", vec![1, 2]),
+            ("pkg/examples/foo", vec![1, 2]),
+            ("pkg/examples/foo/src/bin/bar/main.rs", vec![2]),
+            ("pkg/src/bin/tool/main.rs", vec![1]),
+            ("examples/foo/main.rs", vec![0, 3]),
+        ] {
+            map.unavailable_configuration.clear();
+            map.unavailable_configuration
+                .insert(path.into(), Cause::Oversized);
+            let first = digests(&map);
+            map.unavailable_configuration
+                .insert(path.into(), Cause::ReadUnavailable);
+            let second = digests(&map);
+            for i in 0..names.len() {
+                assert_eq!(
+                    first[i] != baseline[i],
+                    affected.contains(&i),
+                    "{path} {}",
+                    names[i]
+                );
+                assert_eq!(
+                    first[i] != second[i],
+                    affected.contains(&i),
+                    "{path} {}",
+                    names[i]
+                );
+            }
+        }
+    }
+    #[test]
+    #[hardwon("#22308: explicit targets cross package boundaries")]
+    fn unavailable_layout_explicit_targets_change_route_digests() {
+        use super::super::super::workspace_inputs::UnavailableConfigurationCause as Cause;
+        let sources = [
+            (
+                "pkg/Cargo.toml",
+                concat!(
+                    "[package]\nname='pkg'\nversion='0.1.0'\n",
+                    "[[bin]]\nname='tool'\npath='nested/examples/tool/main.rs'\n"
+                ),
+            ),
+            (
+                "pkg/nested/Cargo.toml",
+                "[package]\nname='nested'\nversion='0.1.0'\n",
+            ),
+            (
+                "other/Cargo.toml",
+                "[package]\nname='other'\nversion='0.1.0'\n",
+            ),
+            (
+                "sibling/Cargo.toml",
+                concat!(
+                    "[package]\nname='sibling'\nversion='0.1.0'\n",
+                    "[[bin]]\nname='tool'\npath='../pkg/examples/foo/main.rs'\n"
+                ),
+            ),
+        ];
+        let manifests: BTreeMap<_, _> = sources
+            .iter()
+            .map(|(path, text)| {
+                (
+                    PathBuf::from(path),
+                    RustSelectedManifestMount::from_source(*path, text).unwrap(),
+                )
+            })
+            .collect();
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let snapshot = WorkspaceSnapshotId {
+            workspace_id: WorkspaceId("a".repeat(64)),
+            lang: "rust".into(),
+            generation: super::super::super::GenerationId(0),
+            revision: 1,
+        };
+        let mut map = TargetMap {
+            boundaries: manifests.keys().cloned().collect(),
+            manifests: manifests
+                .iter()
+                .enumerate()
+                .map(|(i, (path, m))| (path.clone(), (i as i64, m.content_oid)))
+                .collect(),
+            explicit_target_paths: explicit_target_paths(&manifests),
+            ..Default::default()
+        };
+        let digests = |map: &TargetMap| {
+            let spool = route_inputs::open_witness_spool().unwrap();
+            let (packages, _) = map
+                .finish_inputs([], &conn, &snapshot, &[], BTreeMap::new(), &spool)
+                .unwrap();
+            sources
+                .iter()
+                .map(|(name, _)| packages[Path::new(name)].digest)
+                .collect::<Vec<_>>()
+        };
+        let baseline = digests(&map);
+        for (path, affected) in [
+            ("pkg/nested/examples/tool/main.rs", vec![0, 1]),
+            ("pkg/nested/examples/tool", vec![0, 1]),
+            ("pkg/examples/foo/main.rs", vec![0, 3]),
+        ] {
+            map.unavailable_configuration.clear();
+            map.unavailable_configuration
+                .insert(path.into(), Cause::Oversized);
+            let actual = digests(&map);
+            for i in 0..sources.len() {
+                assert_eq!(
+                    actual[i] != baseline[i],
+                    affected.contains(&i),
+                    "{path} {}",
+                    sources[i].0
+                );
+            }
+        }
+        let bad = RustSelectedManifestMount::from_source(
+            "other/Cargo.toml",
+            concat!(
+                "[package]\nname='other'\nversion='0.1.0'\n",
+                "[[bin]]\nname='bad'\npath='../../outside/main.rs'\n"
+            ),
+        )
+        .unwrap();
+        let bad_targets = explicit_target_paths(&[(PathBuf::from("other/Cargo.toml"), bad)].into());
+        assert!(
+            bad_targets[Path::new("other/Cargo.toml")]
+                .explicit_paths
+                .is_empty()
+        );
+        map.explicit_target_paths = bad_targets;
+        map.unavailable_configuration.clear();
+        map.unavailable_configuration
+            .insert("pkg/examples/foo/main.rs".into(), Cause::Oversized);
+        let actual = digests(&map);
+        assert_ne!(actual[0], baseline[0]);
+        assert_eq!(actual[2], baseline[2]);
+
+        // Explicit paths must not widen non-layout configuration attribution.
+        map.explicit_target_paths = explicit_target_paths(&manifests);
+        map.explicit_target_paths
+            .entry("sibling/Cargo.toml".into())
+            .or_default()
+            .explicit_paths
+            .extend(["pkg/Cargo.lock".into(), "pkg/.cargo/config.toml".into()]);
+        for path in ["pkg/Cargo.lock", "pkg/.cargo/config.toml"] {
+            map.unavailable_configuration.clear();
+            map.unavailable_configuration
+                .insert(path.into(), Cause::Oversized);
+            let actual = digests(&map);
+            assert_ne!(actual[0], baseline[0]);
+            assert_eq!(actual[3], baseline[3]);
+        }
+        let virtual_manifest = RustSelectedManifestMount::from_source(
+            "virtual/Cargo.toml",
+            "[workspace]\n[[bin]]\nname='x'\npath='shared/x.rs'\n",
+        )
+        .unwrap();
+        assert!(
+            explicit_target_paths(&[("virtual/Cargo.toml".into(), virtual_manifest)].into())
+                [Path::new("virtual/Cargo.toml")]
+            .policy
+            .is_proven_virtual_workspace
+        );
+        let owners =
+            unavailable_layout_owners(Path::new(""), &map.boundaries, &map.explicit_target_paths);
+        assert!(owners.contains(&PathBuf::from("pkg/Cargo.toml")));
+        assert!(owners.contains(&PathBuf::from("sibling/Cargo.toml")));
+        let owners = unavailable_layout_owners(
+            Path::new("pkg"),
+            &map.boundaries,
+            &map.explicit_target_paths,
+        );
+        assert!(owners.contains(&PathBuf::from("pkg/Cargo.toml")));
+        assert!(owners.contains(&PathBuf::from("sibling/Cargo.toml")));
+        assert!(!owners.contains(&PathBuf::from("other/Cargo.toml")));
+    }
 }

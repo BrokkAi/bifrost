@@ -19,7 +19,7 @@ That produces a dependency like:
 
 ```toml
 [dependencies]
-brokk-bifrost = "0.17.3"
+brokk-bifrost = "0.17.4"
 ```
 
 For local development against a checkout, use a path dependency:

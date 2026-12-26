@@ -86,6 +86,7 @@ pub mod languages;
 pub mod lexical_definitions;
 #[doc(hidden)]
 pub mod multi_analyzer;
+pub mod name_coverage;
 pub use common::mutation_memo;
 // Shared bounded native point-resolution machinery used by production language routes.
 pub mod native_hierarchy;
@@ -189,24 +190,11 @@ pub fn test_assertion_source(
     }
     // A candidate whose source cannot be read yields no findings; record why,
     // so the report is not complete with nothing decided.
-    match analyzer.project().read_source(file) {
-        Ok(source) => Some(source),
-        Err(error)
-            if error.get_ref().is_some_and(|cause| {
-                cause.is::<brokk_bifrost_core::analyzer::project::BinarySourceRejection>()
-            }) =>
-        {
-            analyzer
-                .record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
-            None
-        }
-        Err(error) => {
-            analyzer.record_query_failure(store::StoreError::new(format!(
-                "reading test assertion source for {file:?}: {error}"
-            )));
-            None
-        }
+    let source = analyzer.indexed_source(file);
+    if source.is_none() {
+        analyzer.record_query_incomplete(QueryReadIncomplete::StructureUnavailable(file.clone()));
     }
+    source
 }
 
 #[doc(hidden)]
@@ -709,6 +697,19 @@ pub use workspace_authority::{
 mod project_read_facade;
 #[doc(hidden)]
 pub use project_read_facade::PinnedPathIndex;
+
+/// The configuration inputs every language generation of `analyzer` read,
+/// including the ones ignore rules keep out of the workspace listing.
+pub(crate) fn retained_configuration_inputs(
+    analyzer: &dyn IAnalyzer,
+) -> std::collections::BTreeSet<brokk_bifrost_core::analyzer::ProjectFile> {
+    analyzer
+        .workspace_fact_indexes()
+        .into_iter()
+        .filter_map(|index| index.retained_configuration_input_paths())
+        .flatten()
+        .collect()
+}
 
 /// Retry every reported path until the failed update has been reconciled.
 pub(crate) fn pending_update_paths(

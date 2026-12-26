@@ -16,3 +16,8 @@
 20912-go-omission-inputs
 22094-go-vendor-missing-package-receipt
 22094-go-execution-boundary-stderr-cgo
+22254-go-downloading-stderr
+22680-go-test-only-package-sources
+14588-go-staged-outside-replace-refusal
+# #22918: valid godebug, toolchain, tool and retract directives no longer fail Go domain selection.
+22918-go-build-file-directives

@@ -170,6 +170,11 @@ impl ObservationSnapshot {
             let mut ordered = files.iter().collect::<Vec<_>>();
             ordered.sort_unstable();
             for file in ordered {
+                debug_assert!(
+                    brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path()).is_some(),
+                    "Go identity probe updates require exact workspace paths: {}",
+                    file.rel_path().display()
+                );
                 let mut batch = brokk_bifrost_go::packages::GoModuleObservationBatch::default();
                 batch.capture_with_policy(
                     project,

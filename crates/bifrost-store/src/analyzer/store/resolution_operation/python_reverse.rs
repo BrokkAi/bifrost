@@ -592,35 +592,107 @@ impl PythonReverseHooks<'_, '_, '_> {
                     .collect(),
             );
         }
-        let mut rows = match self
+        use super::super::selected_read::queries::python::{
+            PythonClaimedNamedDefinitionKeysExhaustive, PythonDefinitionMountInteriorReady,
+            PythonMountIdentifierKey, PythonUnclaimedNamedDefinitionKeysExhaustive,
+        };
+        if cancellation.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        let _snapshot = self.operation.ready.inventory.source_fact_read_lease()?;
+        let read = self
             .operation
             .ready
-            .inventory
-            .selected_definition_semantics_for_mount(mount.ordinal(), cancellation)?
-        {
-            SelectedDefinitionSemanticReadOutcome::Ready(rows) => rows.into_vec(),
-            SelectedDefinitionSemanticReadOutcome::Unavailable => {
+            .recorded_read()
+            .with_cancellation(cancellation.clone());
+        let interior =
+            match read.selection::<PythonDefinitionMountInteriorReady>(&mount.ordinal().get()) {
+                Ok(value) => value,
+                Err(error) if error.is_cancelled() && cancellation.is_cancelled() => {
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(error),
+            };
+        let Some(_blob) = interior else {
+            self.operation.ready.refuse_selected_read_reuse();
+            return Err(StoreError::stale_resolution(
+                "selected Python definition interior unavailable",
+            ));
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        super::super::selected_definition::run_definition_availability_hook_for_test(_blob);
+        if cancellation.is_cancelled() {
+            return Ok(Vec::new());
+        }
+        let key = PythonMountIdentifierKey {
+            mount: mount.ordinal().get(),
+            identifier: target.identifier().to_owned(),
+        };
+        let claimed = match read.selection::<PythonClaimedNamedDefinitionKeysExhaustive>(&key) {
+            Ok(value) => value,
+            Err(error) if error.is_cancelled() && cancellation.is_cancelled() => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let unclaimed = match read.selection::<PythonUnclaimedNamedDefinitionKeysExhaustive>(&key) {
+            Ok(value) => value,
+            Err(error) if error.is_cancelled() && cancellation.is_cancelled() => {
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        let mut rows = Vec::new();
+        for (pairs, claimed) in [(claimed, true), (unclaimed, false)] {
+            if cancellation.is_cancelled() {
+                return Ok(Vec::new());
+            }
+            let pairs = pairs.into_iter().collect::<std::collections::HashSet<_>>();
+            let mut coords = pairs
+                .iter()
+                .map(|(_, semantic)| (mount.ordinal(), ResolutionLocalKey::new(*semantic)))
+                .collect::<Vec<_>>();
+            coords.sort_unstable();
+            coords.dedup();
+            if coords.is_empty() {
+                continue;
+            }
+            let hydrated = if claimed {
+                self.operation
+                    .ready
+                    .inventory
+                    .selected_definition_units(&coords, cancellation)
+            } else {
+                self.operation
+                    .ready
+                    .inventory
+                    .selected_declaration_unit_candidates(&coords, cancellation)
+            };
+            let hydrated = match hydrated {
+                Ok(hydrated) => hydrated,
+                Err(error)
+                    if (error.is_sqlite_interrupted() || error.is_cancelled())
+                        && cancellation.is_cancelled() =>
+                {
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(error),
+            };
+            let SelectedDefinitionUnitReadOutcome::Ready(hydrated) = hydrated else {
+                return Ok(Vec::new());
+            };
+            let mut remaining = pairs;
+            for (_, semantic, row) in hydrated.into_vec() {
+                if remaining.remove(&(row.unit_key, semantic.get())) {
+                    rows.push((semantic, row));
+                }
+            }
+            if !remaining.is_empty() {
                 self.operation.ready.refuse_selected_read_reuse();
                 return Err(StoreError::stale_resolution(
                     "selected Python definition interior unavailable",
                 ));
             }
-            SelectedDefinitionSemanticReadOutcome::Cancelled => return Ok(Vec::new()),
-        };
-        // The crosswalk is injective on CodeUnit. Unclaimed authored
-        // definitions still project through their source-declaration bridges.
-        let unclaimed = self.conn().prepare_cached("SELECT semantic.semantic_key FROM resolution_semantic_sites semantic WHERE semantic.blob_id=?1 AND semantic.semantic_role='definition' AND NOT EXISTS(SELECT 1 FROM resolution_definition_unit_crosswalks crosswalk WHERE crosswalk.blob_id=semantic.blob_id AND crosswalk.definition_semantic_key=semantic.semantic_key) ORDER BY semantic.semantic_key")?
-            .query_map([self.operation.ready.inventory.mount_record_by_ordinal(mount.ordinal())?.blob_id()],|row|Ok((mount.ordinal(),ResolutionLocalKey::new(row.get(0)?))))?.collect::<rusqlite::Result<Vec<_>>>()?;
-        match self
-            .operation
-            .ready
-            .inventory
-            .selected_declaration_units(&unclaimed, cancellation)?
-        {
-            SelectedDefinitionUnitReadOutcome::Ready(units) => {
-                rows.extend(units.into_vec().into_iter().map(|(_, key, row)| (key, row)))
-            }
-            SelectedDefinitionUnitReadOutcome::Cancelled => return Ok(Vec::new()),
         }
         let file = ProjectFile::new(
             self.operation.ready.project.root(),
@@ -656,9 +728,13 @@ impl PythonReverseHooks<'_, '_, '_> {
             .ok_or_else(
                 brokk_bifrost_store_api::declaration_candidates::anchor_unavailable_error,
             )?;
-            Ok(super::super::code_unit_from_hydrated_row(
-                row, &file, fq, count,
-            ))
+            let unit = super::super::code_unit_from_hydrated_row(row, &file, fq, count);
+            if unit.identifier() != target.identifier() {
+                return Err(StoreError::corrupt(
+                    "selected Python code unit identifier disagreed with indexed identifier",
+                ));
+            }
+            Ok(unit)
         })? {
             std::ops::ControlFlow::Continue(found) => found,
             std::ops::ControlFlow::Break(()) => return Ok(Vec::new()),
@@ -666,9 +742,17 @@ impl PythonReverseHooks<'_, '_, '_> {
         let lexical = self.operation.ready.lexical_source();
         let mut coordinates = Vec::new();
         for semantic in found {
-            let Some(SelectedSemanticProvenance::FragmentLocal(local)) =
-                lexical.semantic_provenance(semantic, cancellation)?
-            else {
+            let provenance = match lexical.semantic_provenance(semantic, cancellation) {
+                Ok(value) => value,
+                Err(error)
+                    if (error.is_sqlite_interrupted() || error.is_cancelled())
+                        && cancellation.is_cancelled() =>
+                {
+                    return Ok(Vec::new());
+                }
+                Err(error) => return Err(error),
+            };
+            let Some(SelectedSemanticProvenance::FragmentLocal(local)) = provenance else {
                 return Ok(Vec::new());
             };
             let (blob, site) = self
@@ -695,6 +779,289 @@ impl PythonReverseHooks<'_, '_, '_> {
             keys.extend(NAMESPACES.into_iter().map(|namespace| ReverseCandidateKey {input_ordinal:0,context:context.clone(),lookup:ResolutionLookupSemanticRecipe::new(Language::Python,namespace,name).semantic(&self.operation.ready.shared_names()),lexical:true,root:true,qualified:true}));
         }
         Ok(keys)
+    }
+
+    /// Names under which a class body binds the target itself. An assigned alias
+    /// is a different declaration, and its right-hand read is a site of its own.
+    fn class_member_names(&self) -> Result<Vec<String>> {
+        self.conn()
+            .prepare_cached(
+                "SELECT DISTINCT evidence.name
+             FROM temp.python_reverse_evidence evidence
+             JOIN resolution_member_scope_properties scope
+               ON scope.blob_id=evidence.blob AND scope.scope_kind='type_body'
+             JOIN resolution_node_catalog node
+               ON node.blob_id=scope.blob_id AND node.local_key=scope.scope_head_node_key
+              AND node.source_scope=evidence.scope
+             WHERE evidence.kind IN ('seed','from') ORDER BY 1",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    fn reflective_reads(&self, request: &PythonReverseRequest<'_>) -> Result<Vec<ReflectiveRead>> {
+        let bare_read = super::super::resolution_prepare::resolution_rows::site_kind_code(
+            brokk_bifrost_core::analyzer::resolution_facts::ResolutionSiteKind::ValueReference,
+        );
+        let mut reads = Vec::new();
+        // A parenthesized receiver has no reference of its own. Its value slot
+        // names the reference inside the parentheses.
+        // A name whose only writers are Parameter events (kind 0) holds a value
+        // from the caller. This pass makes no claim about such receivers.
+        let mut statement = self.conn().prepare_cached(
+            "SELECT mounts.persisted_relative_path, op.name_site, op.mount, semantic.semantic_key,
+                    op.blob, semantic.source_site,
+                    EXISTS (
+                 SELECT 1 FROM resolution_sites site
+                 JOIN resolution_binding_observations obs ON obs.blob_id=site.blob_id
+                   AND obs.reference=site.site
+                 JOIN resolution_reference_lookup_identities lookup ON lookup.blob_id=site.blob_id
+                   AND lookup.semantic_key=semantic.semantic_key
+                 JOIN resolution_identities name ON name.id=lookup.identity_id
+                 JOIN resolution_binding_slots local ON local.blob_id=site.blob_id
+                   AND local.scope=obs.execution_scope AND local.name=name.spelling
+                   AND local.whole_scope
+                 WHERE site.blob_id=op.blob AND site.site=semantic.source_site
+                   AND site.site_kind=?1
+                   AND EXISTS (SELECT 1 FROM resolution_binding_events
+                               WHERE blob_id=op.blob AND slot=local.slot)
+                   AND NOT EXISTS (SELECT 1 FROM resolution_binding_events
+                                   WHERE blob_id=op.blob AND slot=local.slot AND kind<>0))
+             FROM temp.python_reverse_operations op
+             JOIN temp.selected_resolution_mounts mounts ON mounts.mount_ordinal=op.mount
+             LEFT JOIN python_member_type_slots value
+               ON value.blob_id=op.blob AND value.slot=op.receiver_slot
+             JOIN resolution_semantic_sites semantic
+               ON semantic.blob_id=op.blob
+              AND semantic.source_site=coalesce(op.receiver_reference,value.site)
+              AND semantic.semantic_role='reference'
+             WHERE op.name_kind=2 AND op.effect=0
+             ORDER BY op.mount, op.operation",
+        )?;
+        let mut rows = statement.query([bare_read])?;
+        while let Some(row) = rows.next()? {
+            if self.cancellation.is_cancelled() {
+                break;
+            }
+            let path = row.get::<_, String>(0)?;
+            if request.scope.is_some_and(|scope| {
+                !scope.allows(&ProjectFile::new(
+                    self.operation.ready.project.root(),
+                    &path,
+                ))
+            }) {
+                continue;
+            }
+            reads.push(ReflectiveRead {
+                locator: SelectedSemanticLocator::new(
+                    "python",
+                    path,
+                    ResolutionSiteId::new(row.get(1)?),
+                    LoweredSemanticRole::Reference,
+                ),
+                reference: SemanticId::local(row.get(2)?, row.get(3)?),
+                blob: row.get(4)?,
+                site: row.get(5)?,
+                parameter: row.get(6)?,
+                classes: Vec::new(),
+                exhaustive: false,
+            });
+        }
+        Ok(reads)
+    }
+
+    /// Add the receivers whose class selects the target under an unknown name:
+    /// the forward C3 lookup of one of the target's names on that class selects
+    /// one of its declarations. Return what keeps the target incomplete.
+    ///
+    /// This covers a receiver for which forward resolution names a class. For any
+    /// other receiver it neither adds a site nor proves an absence.
+    fn inherited_receivers(
+        &self,
+        request: &PythonReverseRequest<'_>,
+        python_version: Option<brokk_bifrost_python::intrinsics::PythonVersion>,
+        targets: &[SemanticId],
+        names: &[String],
+        cache: &mut Option<Reflection>,
+        receivers: &mut HashMap<SelectedSemanticLocator, PythonReverseReceiver>,
+    ) -> Result<Vec<String>> {
+        let mut obligations = Vec::new();
+        if names.is_empty() {
+            return Ok(obligations);
+        }
+        let first = cache.is_none();
+        let reflection = match cache {
+            Some(cache) => cache,
+            None => cache.insert(Reflection {
+                reads: self.reflective_reads(request)?,
+                stopped: false,
+                lookups: HashMap::default(),
+            }),
+        };
+        if reflection.stopped {
+            obligations.push("python_reflective_receiver_session_stopped".into());
+            return Ok(obligations);
+        }
+        let cancel = self.cancellation;
+        if reflection.reads.is_empty() && !cancel.is_cancelled() {
+            return Ok(obligations);
+        }
+        let owned = ResolutionSession::bounded(
+            reverse_session_budget(reflection.reads.len(), ReceiverAnalysisBudget::default()),
+            Some(cancel),
+        );
+        let session = request.session.unwrap_or(&owned);
+        let selected = self.operation;
+        let context = selected.empty_contexts(&ResolutionCompletion::Complete)?;
+        let finished = if let SelectedResolutionContextValidationOutcome::Ready(context) = selected
+            .prepare_context_in_session(
+                context,
+                cancel,
+                &SelectedResolutionContextMetrics,
+                session,
+            )?
+            && let ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = selected
+                .ready
+                .collect_blueprint_in_session(context, cancel, session)?
+            && matches!(
+                selected
+                    .ready
+                    .register_context_in_session(&blueprint, cancel, session)?,
+                ContextRegistrationOutcome::Ready
+            ) {
+            selected.with_python_forward_operation(
+                self.view.summary,
+                python_version,
+                &blueprint,
+                session,
+                cancel,
+                |operation, provider, _, _, _, external_imports, _, _| {
+                    if first {
+                        for read in &mut reflection.reads {
+                            if !session.scope_step() || cancel.is_cancelled() {
+                                return Ok(false);
+                            }
+                            // Keep the original per-read session allowance.
+                            if read.parameter {
+                                continue;
+                            }
+                            external_imports.borrow_mut().requested_reference =
+                                Some(read.reference);
+                            let FactDemandResolution::Ready(answer) =
+                                operation.resolve_reference_by_demand(read.reference, provider)?
+                            else {
+                                return Ok(false);
+                            };
+                            let mut cells = false;
+                            for &target in answer.binding().targets() {
+                                if super::python_members::is_class(&selected.ready, target)? {
+                                    read.classes.push(target);
+                                } else {
+                                    cells = true;
+                                }
+                            }
+                            // An assigned name binds to its own cell. Its value
+                            // still names the class that the read inspects.
+                            let mut values_complete = true;
+                            for frontier in answer
+                                .projections()
+                                .iter()
+                                .filter(|projection| projection.reference() == read.reference)
+                                .flat_map(|projection| {
+                                    answer.projected_frontiers().iter().filter(|frontier| {
+                                        frontier.slot() == projection.output_slot()
+                                    })
+                                })
+                            {
+                                values_complete &=
+                                    frontier.completion() == &ResolutionCompletion::Complete;
+                                for value in frontier.possible_values() {
+                                    if let ResolutionSlotValue::TypeObject(ty, _) = value
+                                        && super::python_members::is_class(
+                                            &selected.ready,
+                                            ty.identity(),
+                                        )?
+                                    {
+                                        read.classes.push(ty.identity());
+                                    }
+                                }
+                            }
+                            read.classes.sort_unstable();
+                            read.classes.dedup();
+                            read.exhaustive = answer.binding().completion()
+                                == &ResolutionCompletion::Complete
+                                && (!cells || values_complete);
+                        }
+                        reflection.reads.retain(|read| !read.classes.is_empty());
+                    }
+                    for read in &reflection.reads {
+                        // The known classes do not exclude an unknown alternative.
+                        let mut open = !read.exhaustive;
+                        let mut selects = false;
+                        for &class in &read.classes {
+                            let mut hit = false;
+                            for name in names {
+                                if !session.scope_step() || cancel.is_cancelled() {
+                                    return Ok(false);
+                                }
+                                let lookups = reflection.lookups.entry(name.clone()).or_default();
+                                if let std::collections::hash_map::Entry::Vacant(entry) =
+                                    lookups.entry(class)
+                                {
+                                    // The answer is shared by every read, so it
+                                    // must not depend on one read's context.
+                                    external_imports.borrow_mut().requested_reference = Some(class);
+                                    entry.insert(super::python_members::class_attribute_lookup(
+                                        &selected.ready,
+                                        operation,
+                                        provider,
+                                        class,
+                                        &[class],
+                                        name,
+                                        cancel,
+                                    )?);
+                                }
+                                let lookup = &lookups[&class];
+                                hit |= lookup.targets.iter().any(|target| targets.contains(target));
+                                open |= !lookup.complete;
+                            }
+                            if hit {
+                                selects = true;
+                                receivers
+                                    .entry(read.locator.clone())
+                                    .or_insert_with(|| PythonReverseReceiver {
+                                        reference: read.reference,
+                                        owners: Vec::new(),
+                                    })
+                                    .owners
+                                    .push(class);
+                            }
+                        }
+                        // A selected read becomes a site, which reports its own state.
+                        if open && !selects {
+                            let (start, end) =
+                                python_site_range(self.conn(), read.blob, read.site)?;
+                            obligations.push(format!(
+                                "python_reflective_receiver_hierarchy_open:{}:{start}..{end}",
+                                read.locator.relative_path()
+                            ));
+                        }
+                    }
+                    Ok(true)
+                },
+            )?
+        } else {
+            false
+        };
+        if !finished
+            || cancel.is_cancelled()
+            || !matches!(session.finish(()), BoundedResolution::Complete { .. })
+        {
+            reflection.stopped = true;
+            obligations.push("python_reflective_receiver_session_stopped".into());
+        }
+        Ok(obligations)
     }
 
     /// Reuse namespace reverse exposures to reach receiver references. In particular,
@@ -824,6 +1191,24 @@ impl PythonReverseHooks<'_, '_, '_> {
         }
         Ok(receivers)
     }
+}
+
+struct ReflectiveRead {
+    locator: SelectedSemanticLocator,
+    reference: SemanticId,
+    blob: i64,
+    site: u32,
+    parameter: bool,
+    classes: Vec<SemanticId>,
+    // The classes are every value the receiver can have.
+    exhaustive: bool,
+}
+
+struct Reflection {
+    reads: Vec<ReflectiveRead>,
+    // A stop leaves the reads unresolved for every later target.
+    stopped: bool,
+    lookups: HashMap<String, HashMap<SemanticId, super::python_members::ClassAttributeLookup>>,
 }
 
 struct PythonReverseReceiver {
@@ -1010,7 +1395,9 @@ impl ReverseNominationHooks for PythonReverseHooks<'_, '_, '_> {
             return Ok(step);
         }
         // Only from-imports rename a member; module imports bind its container.
-        for row in self.conn().prepare_cached("SELECT imports.importer_container,imports.bound_name,imports.form,site.dense_id,selected.blob_id,coalesce(binding_slot.scope,root.root_scope),policy.policy,EXISTS(SELECT 1 FROM python_unit_summary_export_names names WHERE names.summary_id=imports.summary_id AND names.container_path=imports.target_container AND names.surface='wildcard' AND names.name=?3) FROM python_unit_summary_imports imports INDEXED BY python_unit_summary_imports_reverse JOIN temp.selected_unit_member_mounts selected ON selected.summary_id=imports.summary_id AND selected.member_ordinal=imports.member_ordinal CROSS JOIN temp.surface_dense site ON site.blob_id=selected.blob_id AND site.id_space=1 AND site.surface_ordinal=imports.import_surface_ordinal JOIN python_unit_summary_providers importer ON importer.summary_id=imports.summary_id AND importer.container_path=imports.importer_container AND importer.state<>'shadowed' JOIN resolution_root_imports root ON root.blob_id=selected.blob_id AND root.import_site=site.dense_id LEFT JOIN python_binding_imports source_import ON source_import.blob_id=selected.blob_id AND source_import.import_site=site.dense_id LEFT JOIN resolution_binding_events binding_event ON binding_event.blob_id=selected.blob_id AND binding_event.event=source_import.binding_event LEFT JOIN resolution_binding_slots binding_slot ON binding_slot.blob_id=selected.blob_id AND binding_slot.slot=binding_event.slot LEFT JOIN python_unit_summary_surfaces policy ON policy.summary_id=imports.summary_id AND policy.container_path=imports.target_container AND policy.surface='wildcard' WHERE imports.summary_id=?1 AND imports.target_container=?2 AND ((imports.form='from' AND imports.requested_name=?3) OR imports.form='star' OR (?4 AND imports.form='module')) ORDER BY imports.member_ordinal,site.dense_id,imports.importer_container")?.query_map(params![self.view.summary,exposure.module,exposure.name,target_surface],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,u32>(5)?,row.get::<_,Option<String>>(6)?,row.get::<_,bool>(7)?)))? {
+        // Seek imports by summary and target before expanding the selected
+        // mounts view. Starting with mounts forces a skip-scan per member.
+        for row in self.conn().prepare_cached("SELECT imports.importer_container,imports.bound_name,imports.form,site.dense_id,selected.blob_id,coalesce(binding_slot.scope,root.root_scope),policy.policy,EXISTS(SELECT 1 FROM python_unit_summary_export_names names WHERE names.summary_id=imports.summary_id AND names.container_path=imports.target_container AND names.surface='wildcard' AND names.name=?3) FROM python_unit_summary_imports imports INDEXED BY python_unit_summary_imports_reverse CROSS JOIN temp.selected_unit_member_mounts selected ON selected.summary_id=imports.summary_id AND selected.member_ordinal=imports.member_ordinal CROSS JOIN temp.surface_dense site ON site.blob_id=selected.blob_id AND site.id_space=1 AND site.surface_ordinal=imports.import_surface_ordinal JOIN python_unit_summary_providers importer ON importer.summary_id=imports.summary_id AND importer.container_path=imports.importer_container AND importer.state<>'shadowed' JOIN resolution_root_imports root ON root.blob_id=selected.blob_id AND root.import_site=site.dense_id LEFT JOIN python_binding_imports source_import ON source_import.blob_id=selected.blob_id AND source_import.import_site=site.dense_id LEFT JOIN resolution_binding_events binding_event ON binding_event.blob_id=selected.blob_id AND binding_event.event=source_import.binding_event LEFT JOIN resolution_binding_slots binding_slot ON binding_slot.blob_id=selected.blob_id AND binding_slot.slot=binding_event.slot LEFT JOIN python_unit_summary_surfaces policy ON policy.summary_id=imports.summary_id AND policy.container_path=imports.target_container AND policy.surface='wildcard' WHERE imports.summary_id=?1 AND imports.target_container=?2 AND ((imports.form='from' AND imports.requested_name=?3) OR imports.form='star' OR (?4 AND imports.form='module')) ORDER BY imports.member_ordinal,site.dense_id,imports.importer_container")?.query_map(params![self.view.summary,exposure.module,exposure.name,target_surface],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,i64>(3)?,row.get::<_,i64>(4)?,row.get::<_,u32>(5)?,row.get::<_,Option<String>>(6)?,row.get::<_,bool>(7)?)))? {
             let(module,bound,form,site,blob,scope,policy,listed)=row?;
             // A named export from a surface names a member, not its module.
             if module_surface && form == "from" { continue; }
@@ -1513,6 +1900,407 @@ impl SelectedResolutionOperation<'_, '_> {
         )
     }
 
+    pub(super) fn python_reverse_exclude_open_sites(
+        &self,
+        _environment: &PythonSelectedEnvironment,
+        targets: &[CodeUnit],
+        open_sites: &[(std::path::PathBuf, usize, usize, Box<str>)],
+        cancel: &CancellationToken,
+    ) -> Result<Option<std::collections::HashSet<CodeUnit>>> {
+        use super::super::selected_read::queries::python::{
+            PythonClaimedNamedDefinitionKeys, PythonClassBodyFieldProperty,
+            PythonDefinitionDeclarationRange, PythonDefinitionKey, PythonFieldPropertyKey,
+            PythonMountAnchorKey, PythonMountIdentifierKey, PythonMountInteriorReady,
+            PythonMountOwnModuleAnchor, PythonOpenMemberSiteRoutes, PythonOpenSiteKey,
+            PythonUnclaimedNamedDefinitionKeys, PythonUnitExactIdentityKey,
+            PythonUnitExactIdentityMatch, PythonUnitFqSegmentHash, PythonUnitKey,
+            PythonUnitScalarHeader, PythonUnitSegmentsKey,
+        };
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            ALL_RESOLUTION_SITE_KINDS, ResolutionSiteKind,
+        };
+        fn ordinary(s: &str) -> bool {
+            !s.is_empty() && s.is_ascii() && !s.starts_with("__") && {
+                let b = s.as_bytes();
+                (b[0].is_ascii_alphabetic() || b[0] == b'_')
+                    && b[1..]
+                        .iter()
+                        .all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+            }
+        }
+        let mut disjoint = std::collections::HashSet::new();
+        if targets.is_empty() || open_sites.is_empty() {
+            return Ok(Some(disjoint));
+        }
+        let cancel = cancel.child_stopping_at_soft_deadline();
+        let cancel = &cancel;
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        let member_code = ALL_RESOLUTION_SITE_KINDS
+            .iter()
+            .position(|k| *k == ResolutionSiteKind::MemberReference)
+            .expect("member site kind") as i64;
+        if open_sites.len() > 256 {
+            return Ok(Some(Default::default()));
+        }
+        let mut site_mounts = std::collections::BTreeMap::new();
+        for (path, start, end, raw) in open_sites {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let Some(mount) = self
+                .mount_table()
+                .mount_for_path("python", &selected_path_key(path))?
+            else {
+                return Ok(Some(Default::default()));
+            };
+            site_mounts
+                .entry(mount.ordinal().get())
+                .or_insert_with(|| (mount, Vec::new()))
+                .1
+                .push((*start, *end, raw));
+        }
+        let mut checked_sites = Vec::new();
+        let mut spellings = std::collections::HashSet::new();
+        for (ordinal, (mount, sites)) in site_mounts {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            let _ = mount;
+            for (start, end, raw) in sites {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                if end.saturating_sub(start) > 256 || raw.len() > 256 {
+                    return Ok(Some(Default::default()));
+                }
+                let raw = raw.as_ref();
+                if !ordinary(raw) {
+                    return Ok(Some(Default::default()));
+                }
+                let (Ok(start_i), Ok(end_i)) = (i64::try_from(start), i64::try_from(end)) else {
+                    return Ok(Some(Default::default()));
+                };
+                let routes = self
+                    .ready
+                    .recorded_read()
+                    .selection::<PythonOpenMemberSiteRoutes>(&PythonOpenSiteKey {
+                        mount: ordinal,
+                        start: start_i,
+                        end: end_i,
+                        member_code,
+                        expected_spelling: raw.to_owned(),
+                    })?;
+                if !routes {
+                    return Ok(Some(Default::default()));
+                }
+                spellings.insert(raw.to_owned());
+                checked_sites.push((ordinal, start, end));
+            }
+        }
+        let mut targets_by_mount = std::collections::BTreeMap::new();
+        for target in targets {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if target.source().declaration_language() != Language::Python
+                || !target.is_field()
+                || !ordinary(target.identifier())
+                || spellings.contains(target.identifier())
+            {
+                continue;
+            }
+            let Some(mount) = self
+                .mount_table()
+                .mount_for_path("python", &selected_path_key(target.source().rel_path()))?
+            else {
+                continue;
+            };
+            targets_by_mount
+                .entry(mount.ordinal().get())
+                .or_insert_with(|| (mount, Vec::new()))
+                .1
+                .push(target);
+        }
+        for (ordinal, (mount, mount_targets)) in targets_by_mount {
+            use std::hash::{Hash, Hasher};
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            if !self
+                .ready
+                .recorded_read()
+                .selection::<PythonMountInteriorReady>(&ordinal)?
+            {
+                continue;
+            }
+            let file = ProjectFile::new(self.ready.project.root(), mount.persisted_relative_path());
+            let (published, components) = self
+                .ready
+                .recorded_read()
+                .selection::<PythonMountOwnModuleAnchor>(&PythonMountAnchorKey {
+                    mount: ordinal,
+                    file: file.clone(),
+                })?;
+            let prefix = if published {
+                let Some(components) = components else {
+                    continue;
+                };
+                components
+            } else {
+                let Some(anchor) = self
+                    .ready
+                    .definition_module_anchor(mount.ordinal(), &file)?
+                else {
+                    continue;
+                };
+                anchor
+                    .resolved_segments()
+                    .map(|(text, _)| text.to_owned())
+                    .collect()
+            };
+            let mut groups: std::collections::BTreeMap<&str, Vec<&CodeUnit>> =
+                std::collections::BTreeMap::new();
+            for target in mount_targets {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                if target.source() != &file
+                    || target.rust_placement_crate().is_some()
+                    || target.signature().is_some_and(|s| s.len() > 65536)
+                {
+                    continue;
+                }
+                let bytes = target
+                    .fq()
+                    .resolved_segments()
+                    .fold(0usize, |n, (text, _)| n.saturating_add(text.len()));
+                if bytes > 65536 {
+                    continue;
+                }
+                groups.entry(target.identifier()).or_default().push(target);
+            }
+            for (identifier, group) in groups {
+                if cancel.is_cancelled() {
+                    return Ok(None);
+                }
+                let mut buckets = HashMap::default();
+                let mut headers = std::collections::HashSet::new();
+                let mut states: HashMap<&CodeUnit, (bool, bool)> = group
+                    .iter()
+                    .map(|&target| (target, (false, false)))
+                    .collect();
+                for &target in &group {
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let prefix_matches = prefix.len() <= target.package_segment_count()
+                        && target.fq().resolved_segments().zip(&prefix).all(
+                            |((text, kind), name)| {
+                                kind == brokk_bifrost_core::analyzer::fq_name::SegmentKind::Package
+                                    && text == name
+                            },
+                        );
+                    for (anchored, offset) in [
+                        Some((false, 0usize)),
+                        prefix_matches.then_some((true, prefix.len())),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        let mut count = 0usize;
+                        let mut bytes = 0usize;
+                        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                        for (text, kind) in target.fq().resolved_segments().skip(offset) {
+                            let kind = crate::analyzer::store::segment_kind_sql(kind).as_bytes();
+                            (count as i64).hash(&mut hasher);
+                            kind.hash(&mut hasher);
+                            text.as_bytes().hash(&mut hasher);
+                            bytes = bytes.saturating_add(kind.len()).saturating_add(text.len());
+                            count += 1;
+                        }
+                        let header = (
+                            crate::analyzer::store::code_unit_kind_to_i64(target.kind()),
+                            i64::from(target.is_synthetic()),
+                            if anchored { 1 } else { 0 },
+                            anchored.then_some(0),
+                            Some((target.package_segment_count() - offset) as i64),
+                            count as i64,
+                            bytes as i64,
+                            target.signature().map(|s| s.len() as i64),
+                        );
+                        headers.insert(header);
+                        buckets
+                            .entry((header, hasher.finish()))
+                            .or_insert_with(Vec::new)
+                            .push((target, offset));
+                    }
+                }
+                let key = PythonMountIdentifierKey {
+                    mount: ordinal,
+                    identifier: identifier.to_owned(),
+                };
+                let mut total = 0usize;
+                let mut overflow = false;
+                for claimed in [true, false] {
+                    if cancel.is_cancelled() {
+                        return Ok(None);
+                    }
+                    let mut keys = if claimed {
+                        self.ready
+                            .recorded_read()
+                            .selection::<PythonClaimedNamedDefinitionKeys>(&key)?
+                    } else {
+                        self.ready
+                            .recorded_read()
+                            .selection::<PythonUnclaimedNamedDefinitionKeys>(&key)?
+                    };
+                    let Some(mut keys) = keys.take() else {
+                        overflow = true;
+                        break;
+                    };
+                    total = total.saturating_add(keys.len());
+                    if total > 4096 {
+                        overflow = true;
+                        break;
+                    }
+                    keys.sort_unstable();
+                    keys.dedup();
+                    for entries in keys.chunk_by(|a, b| a.0 == b.0) {
+                        if cancel.is_cancelled() {
+                            return Ok(None);
+                        }
+                        let unit = entries[0].0;
+                        let Some(header) = self
+                            .ready
+                            .recorded_read()
+                            .selection::<PythonUnitScalarHeader>(&PythonUnitKey {
+                                mount: ordinal,
+                                unit,
+                            })?
+                        else {
+                            continue;
+                        };
+                        if !headers.contains(&header) {
+                            continue;
+                        }
+                        let (Ok(count), Ok(bytes)) =
+                            (usize::try_from(header.5), usize::try_from(header.6))
+                        else {
+                            continue;
+                        };
+                        let Some(hash) = self
+                            .ready
+                            .recorded_read()
+                            .selection::<PythonUnitFqSegmentHash>(&PythonUnitSegmentsKey {
+                                mount: ordinal,
+                                unit,
+                                count,
+                                bytes,
+                            })?
+                        else {
+                            continue;
+                        };
+                        let Some(candidates) = buckets.get(&(header, hash)) else {
+                            continue;
+                        };
+                        for &(target, offset) in candidates {
+                            if cancel.is_cancelled() {
+                                return Ok(None);
+                            }
+                            if !self
+                                .ready
+                                .recorded_read()
+                                .selection::<PythonUnitExactIdentityMatch>(
+                                    &PythonUnitExactIdentityKey {
+                                        mount: ordinal,
+                                        unit,
+                                        target: target.clone(),
+                                        prefix_len: offset,
+                                    },
+                                )?
+                            {
+                                continue;
+                            }
+                            let state = states.get_mut(target).expect("target state");
+                            if state.1 {
+                                continue;
+                            }
+                            state.0 = true;
+                            for &(_, semantic_key) in entries {
+                                if cancel.is_cancelled() {
+                                    return Ok(None);
+                                }
+                                let Ok(local_key) = u32::try_from(semantic_key) else {
+                                    state.1 = true;
+                                    break;
+                                };
+                                let semantic = SemanticId::local(ordinal, local_key);
+                                let Some(SelectedSemanticProvenance::FragmentLocal(local)) = self
+                                    .ready
+                                    .lexical_source()
+                                    .semantic_provenance(semantic, cancel)?
+                                else {
+                                    if cancel.is_cancelled() {
+                                        return Ok(None);
+                                    }
+                                    state.1 = true;
+                                    break;
+                                };
+                                if local.mount().ordinal() != mount.ordinal() {
+                                    state.1 = true;
+                                    break;
+                                }
+                                let property = self
+                                    .ready
+                                    .recorded_read()
+                                    .selection::<PythonClassBodyFieldProperty>(
+                                    &PythonFieldPropertyKey {
+                                        mount: ordinal,
+                                        definition_semantic_key: semantic_key,
+                                        target: target.clone(),
+                                    },
+                                )?;
+                                let range = self
+                                    .ready
+                                    .recorded_read()
+                                    .selection::<PythonDefinitionDeclarationRange>(
+                                    &PythonDefinitionKey {
+                                        mount: ordinal,
+                                        definition_semantic_key: semantic_key,
+                                    },
+                                )?;
+                                if !property
+                                    || range.is_none_or(|(start, end)| {
+                                        checked_sites.iter().any(|(p, s, e)| {
+                                            *p == ordinal && *s < end && start < *e
+                                        })
+                                    })
+                                {
+                                    state.1 = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if overflow || total == 0 {
+                    continue;
+                }
+                for (target, (seen, invalid)) in states {
+                    if seen && !invalid {
+                        disjoint.insert(target.clone());
+                    }
+                }
+            }
+        }
+        if cancel.is_cancelled() {
+            return Ok(None);
+        }
+        Ok(Some(disjoint))
+    }
+
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn python_reverse_operation(
         &self,
@@ -1635,6 +2423,7 @@ impl SelectedResolutionOperation<'_, '_> {
             unavailable: Vec::new(),
             unprocessed: Vec::new(),
         };
+        let mut reflection = None;
         for (target_index, target) in targets.iter().enumerate() {
             view.validate_current_use(self, cancel)?;
             let stopped = request.stop_reason(retained.get());
@@ -1721,7 +2510,16 @@ impl SelectedResolutionOperation<'_, '_> {
             }
             // Capture the target's namespace relation before the construction
             // family adds its own class/subclass exposures to the evidence.
-            let receivers = hooks.receiver_candidates()?;
+            let names = hooks.class_member_names()?;
+            let mut receivers = hooks.receiver_candidates()?;
+            let reflection_obligations = hooks.inherited_receivers(
+                &request,
+                python_version,
+                &semantics,
+                &names,
+                &mut reflection,
+                &mut receivers,
+            )?;
             locators.extend(receivers.keys().cloned());
             let constructions = self.python_construction_family(
                 &view,
@@ -1771,7 +2569,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 semantics,
                 field_slot,
                 sites: Vec::new(),
-                complete: constructions.obligations.is_empty(),
+                complete: constructions.obligations.is_empty() && reflection_obligations.is_empty(),
                 obligations: view
                     .obligations
                     .iter()
@@ -1789,6 +2587,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 receipt: output,
                 proof: reverse::ReverseProofBatch::new(semantic, Vec::new()),
             };
+            answer.obligations.extend(reflection_obligations);
             answer
                 .obligations
                 .extend(constructions.obligations.iter().cloned());
@@ -2127,6 +2926,9 @@ struct PythonReverseAnswer {
     label_open: bool,
     obligations: Vec<String>,
     receiver_relation: Option<reverse::ReverseTargetRelation>,
+    // The literal name of a `getattr` call selects the target, but the callee
+    // is not proven to be the builtin.
+    getattr_callee_open: bool,
 }
 
 // The shared lifecycle owns ordering; these hooks supply the selected Python
@@ -2275,6 +3077,91 @@ impl PythonReverseLifecycle<'_, '_, '_> {
         } else {
             Ok(LabelOwnerMatch::Excluded)
         }
+    }
+
+    /// Whether this site is the literal name in a `getattr` call whose callee
+    /// is not proven to be `builtins.getattr`. Extraction nominates such calls
+    /// by spelling. A different callee is no proof of absence: a user-defined
+    /// `getattr` often forwards to the builtin.
+    fn getattr_callee_open<P: crate::analyzer::resolution::DemandRootProvider + ?Sized>(
+        &self,
+        operation: &mut crate::analyzer::resolution::FactResolutionOperation<'_>,
+        provider: &mut P,
+        locator: &SelectedSemanticLocator,
+        external_imports: &std::cell::RefCell<super::python_demand::PythonExternalImports>,
+        mutations: &super::PythonMutationQuery<'_, '_>,
+    ) -> Result<std::ops::ControlFlow<ResolutionCompletion, bool>> {
+        use super::super::selected_read::queries::python::{
+            PythonGetattrCallee, PythonGetattrNameKey,
+        };
+        use std::ops::ControlFlow;
+        let Some(site) = locator.source_site() else {
+            return Ok(ControlFlow::Continue(false));
+        };
+        let ready = &self.operation.ready;
+        let mount = self
+            .operation
+            .mount_table()
+            .mount_for_path("python", locator.relative_path())?
+            .expect("selected Python getattr caller");
+        let callee =
+            ready
+                .recorded_read()
+                .selection::<PythonGetattrCallee>(&PythonGetattrNameKey {
+                    mount: mount.ordinal().get(),
+                    name_site: site.get(),
+                })?;
+        let Some(row) = callee else {
+            return Ok(ControlFlow::Continue(false));
+        };
+        let (Some(callee), Some(spelling)) = (row.callee, row.spelling) else {
+            return Ok(ControlFlow::Continue(true));
+        };
+        // An imported callee binds to no target, because `builtins` has no
+        // selected source. The demand retains the import that names it: for
+        // `builtins.getattr`, that is the import of the qualifier.
+        let (reference, member) = match row.qualifiers.as_slice() {
+            [] => (callee, None),
+            [qualifier] => (*qualifier, Some(spelling.as_str())),
+            _ => return Ok(ControlFlow::Continue(true)),
+        };
+        let reference = SemanticId::local(mount.ordinal().get(), reference);
+        external_imports.borrow_mut().requested_reference = Some(reference);
+        let answer = match operation.resolve_reference_by_demand(reference, provider)? {
+            FactDemandResolution::Ready(answer) => answer,
+            FactDemandResolution::Cancelled(completion) => {
+                return Ok(ControlFlow::Break(completion));
+            }
+        };
+        if member.is_none()
+            && answer.binding().completion() == &ResolutionCompletion::Complete
+            && answer.binding().targets()
+                == super::python_members::builtin(ready, "getattr").as_slice()
+        {
+            return Ok(ControlFlow::Continue(false));
+        }
+        let external = super::python_demand::selected_external_imports(external_imports, reference);
+        let names_builtin = answer.binding().targets().is_empty()
+            && matches!(external.as_slice(), [import]
+            if import.boundary_is_unique
+                && import.identity_is_unique
+                && import.boundary.relative_level == 0
+                && import
+                    .boundary
+                    .route
+                    .iter()
+                    .chain(&import.remaining_member_path)
+                    .map(String::as_str)
+                    .chain(member)
+                    .eq(["builtins", "getattr"])
+                && !import.selection.is_empty()
+                && import.selection.iter().all(|state| {
+                    state.completion == ResolutionCompletion::Complete
+                }));
+        // The import proves the module, not that its member is still original.
+        Ok(ControlFlow::Continue(
+            !names_builtin || mutations.builtin_written("getattr")?,
+        ))
     }
 
     fn field_identity(
@@ -2949,7 +3836,25 @@ impl reverse::ReverseScopedLifecycle for PythonReverseLifecycle<'_, '_, '_> {
                                         receiver_relation = Some(reverse::ReverseTargetRelation::Undecided);
                                         obligations.push("python_named_argument_open".into());
                                     } else if field_identity.is_some() || external_receiver_excluded { obligations.clear(); }
-                                    reverse::ReverseBatch::Ready(vec![PythonReverseAnswer {answer,field_identity,label_open,obligations,receiver_relation}])
+                                    // An unknown name is never certain, so only a literal
+                                    // name that selects the target needs the callee.
+                                    let getattr_callee_open = if receiver.is_none()
+                                        && answer.binding().targets().iter().any(|target| self.targets.contains(target))
+                                    {
+                                        match self.getattr_callee_open(operation, provider, locator, external_imports, mutations)? {
+                                            std::ops::ControlFlow::Continue(open) => open,
+                                            std::ops::ControlFlow::Break(completion) => return Ok(reverse::ReverseBatch::Cancelled {
+                                                stage: reverse::ReverseCancellationStage::Projection,
+                                                completion,
+                                            }),
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    if getattr_callee_open {
+                                        obligations.push("python_getattr_callee_open".into());
+                                    }
+                                    reverse::ReverseBatch::Ready(vec![PythonReverseAnswer {answer,field_identity,label_open,obligations,receiver_relation,getattr_callee_open}])
                                 }
                                 FactDemandResolution::Cancelled(completion) => {
                                     reverse::ReverseBatch::Cancelled {
@@ -3270,6 +4175,7 @@ impl PythonReverseFiles<'_, '_, '_> {
                                     Some(reverse::ReverseTargetRelation::Excluded)
                                 ) || (!unknown_name
                                     && !answer.answer.label_open
+                                    && !answer.answer.getattr_callee_open
                                     && (answer.answer.field_identity.is_some()
                                         || (answer.answer.answer.binding().completion()
                                             == &ResolutionCompletion::Complete
@@ -3279,12 +4185,26 @@ impl PythonReverseFiles<'_, '_, '_> {
                             })
                     })
                 });
-            let open_completion = if site
-                .reports
-                .iter()
-                .any(|(_, answers)| answers.iter().any(|answer| answer.answer.label_open))
-            {
-                let mut hash = CanonicalHasher::new(b"python-reverse-named-argument-open:v1");
+            let any_answer = |open: fn(&PythonReverseAnswer) -> bool| {
+                site.reports
+                    .iter()
+                    .any(|(_, answers)| answers.iter().any(|answer| open(&answer.answer)))
+            };
+            let open_label = if any_answer(|answer| answer.label_open) {
+                Some((
+                    b"python-reverse-named-argument-open:v1".as_slice(),
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonNamedArgumentOpen,
+                ))
+            } else if any_answer(|answer| answer.getattr_callee_open) {
+                Some((
+                    b"python-reverse-getattr-callee-open:v1".as_slice(),
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonGetattrCalleeOpen,
+                ))
+            } else {
+                None
+            };
+            let open_completion = if let Some((domain, label)) = open_label {
+                let mut hash = CanonicalHasher::new(domain);
                 hash.field("path", locator.relative_path().as_bytes());
                 hash.field(
                     "site",
@@ -3298,11 +4218,7 @@ impl PythonReverseFiles<'_, '_, '_> {
                     .operation
                     .ready
                     .context_identities
-                    .named_unaudited_semantic(
-                        hash.finish(),
-                        brokk_bifrost_store_api::resolution::FrozenLabel::PythonNamedArgumentOpen,
-                        locator.relative_path(),
-                    );
+                    .named_unaudited_semantic(hash.finish(), label, locator.relative_path());
                 ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
                     open_reason,
                 )])
@@ -3328,6 +4244,12 @@ impl PythonReverseFiles<'_, '_, '_> {
                         })
                     {
                         ResolutionCompletion::Complete
+                    } else if answer.getattr_callee_open {
+                        answer
+                            .answer
+                            .binding()
+                            .completion()
+                            .combine(&open_completion)
                     } else {
                         answer.answer.binding().completion().clone()
                     };
@@ -3652,5 +4574,746 @@ impl reverse::ReverseFileHooks<Vec<SelectedSemanticLocator>> for PythonReverseFi
             self.retain_site(site);
         }
         Ok(control)
+    }
+}
+
+#[cfg(test)]
+mod indexed_coordinates_tests {
+    use super::super::super::selected_read::queries::python::{
+        PYTHON_CLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL,
+        PYTHON_CLAIMED_NAMED_DEFINITION_KEYS_SQL,
+        PYTHON_UNCLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL,
+    };
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use rusqlite::{Connection, params};
+
+    #[test]
+    #[hardwon("#22164: indexed definition hydration is independent of unrelated units")]
+    fn indexed_selected_definition_hydration_scale() {
+        use crate::analyzer::store::{
+            AnalyzerStore,
+            resolution_selection::{SelectedResolutionLanguage, tests},
+            selected_definition::{
+                SelectedDefinitionUnitReadOutcome, take_selected_definition_unit_sql_work,
+            },
+            selected_read::queries::python::{
+                PythonClaimedNamedDefinitionKeys, PythonClaimedNamedDefinitionKeysExhaustive,
+                PythonMountIdentifierKey,
+            },
+        };
+
+        for count in [10_i64, 1_000, 5_000] {
+            let (store, workspace, snapshots) = tests::qualifier_completion_gap_fixture_with_source(
+                AnalyzerStore::open_ephemeral().unwrap(),
+                Language::Python,
+                true,
+            );
+            store.conn.execute_fixture(move |conn| {
+                let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='python'", [], |row| row.get(0)).unwrap();
+                if count == 10 {
+                    conn.execute("UPDATE blob_meta SET is_complete=0 WHERE blob_id=?1", [blob]).unwrap();
+                    conn.execute("UPDATE blob_meta SET declaration_visibility_version=1 WHERE blob_id=?1", [blob]).unwrap();
+                    conn.execute("INSERT INTO source_declaration_visibility_manifests(blob_id,facts_version,visibility_count,native_bridge_count,metadata_bridge_count) VALUES(?1,1,0,2,0)", [blob]).unwrap();
+                    conn.execute("UPDATE blob_meta SET is_complete=1 WHERE blob_id=?1", [blob]).unwrap();
+                }
+                conn.execute("INSERT INTO code_units(blob_id,lang,unit_key,kind,short_name,identifier,content_qualifier,synthetic,is_type_alias,in_declarations,in_definition_lookup,exact_fqn_tail,fq_package_tail_segments,fq_segment_count,fq_segment_bytes) VALUES(?1,'python',1,0,'needle','needle','',0,0,1,1,'needle',0,1,12)", [blob]).unwrap();
+                conn.execute("INSERT INTO code_unit_fq_segments(blob_id,lang,unit_key,seg_ordinal,seg_kind,segment) VALUES(?1,'python',1,0,'member','needle')", [blob]).unwrap();
+                conn.execute("INSERT INTO resolution_definition_unit_crosswalks(blob_id,definition_semantic_key,unit_key,identity_digest) VALUES(?1,1,1,zeroblob(32))", [blob]).unwrap();
+                conn.execute("INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest) VALUES(?1,1,zeroblob(32))", [blob]).unwrap();
+                conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace) VALUES(?1,1,1,0)", [blob]).unwrap();
+                conn.execute("INSERT INTO resolution_semantic_sites(blob_id,source_site,namespace,semantic_role,semantic_key) VALUES(?1,1,'value','definition',1)", [blob]).unwrap();
+                if count == 10 {
+                    conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) SELECT workspace_id,lang,generation,'second.python',blob_oid,projection_digest,valid_from FROM workspace_file_versions WHERE rel_path='fixture.python'", []).unwrap();
+                }
+                conn.execute("INSERT INTO workspace_file_anchor_rows(file_version_id,anchor_kind,anchor_pop,package_name) SELECT file_version_id,'own_module',0,CASE rel_path WHEN 'second.python' THEN 'second' ELSE 'fixture' END FROM workspace_file_versions", []).unwrap();
+                conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,publication_state,output_digest) VALUES(1,'python','python_environment',zeroblob(32),zeroblob(32),'test',zeroblob(32),1,'complete',zeroblob(32))", []).unwrap();
+                conn.execute("INSERT INTO python_unit_summary_roots(summary_id,root_slot,root_path,authority,ordered,observation,target_digest) VALUES(1,0,'.','supplied_analysis',0,'runtime',zeroblob(32))", []).unwrap();
+                conn.execute("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?2) INSERT INTO code_units(blob_id,lang,unit_key,kind,short_name,identifier,content_qualifier,synthetic,is_type_alias,in_declarations,in_definition_lookup,exact_fqn_tail,fq_package_tail_segments,fq_segment_count,fq_segment_bytes) SELECT ?1,'python',n+1,1,printf('unrelated_%d',n),printf('unrelated_%d',n),'',0,0,1,1,printf('unrelated_%d',n),0,1,6+length(printf('unrelated_%d',n)) FROM ids", params![blob,count]).unwrap();
+                conn.execute("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?2) INSERT INTO code_unit_fq_segments SELECT ?1,'python',n+1,0,'member',printf('unrelated_%d',n) FROM ids", params![blob,count]).unwrap();
+                conn.execute("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<?2) INSERT INTO resolution_definition_unit_crosswalks SELECT ?1,n+100000,n+1,unhex(printf('%064x',n+100000)) FROM ids", params![blob,count]).unwrap();
+            });
+            let root = tempfile::tempdir().unwrap();
+            let project = crate::analyzer::project::TestProject::new(root.path(), Language::Python);
+            let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+            let cancellation = CancellationToken::new();
+            struct Refusals(std::sync::atomic::AtomicUsize);
+            impl brokk_bifrost_core::analyzer::memo_attribution::ReadReuseRefusal for Refusals {
+                fn refuse_read_reuse(&self) {
+                    self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let refusals = Refusals(std::sync::atomic::AtomicUsize::new(0));
+            let super::super::SelectedResolutionOperationOpenOutcome::Ready(selected) = store
+                .open_selected_resolution_operation(
+                    super::super::SelectedResolutionOperationInput::new(
+                        &project,
+                        &workspace,
+                        &snapshots,
+                        &languages,
+                        &[],
+                    )
+                    .with_read_reuse(&refusals)
+                    .with_python_summaries_ready(),
+                    &cancellation,
+                )
+                .unwrap()
+            else {
+                panic!("fixture selects a Python operation")
+            };
+            let mount = selected
+                .mount_table()
+                .mount_for_path(
+                    "python",
+                    &selected_path_key(std::path::Path::new("fixture.python")),
+                )
+                .unwrap()
+                .unwrap();
+            // This store-only fixture has no registered Python language adapter.
+            selected
+                .ready
+                .definition_module_anchors
+                .borrow_mut()
+                .insert(
+                    mount.ordinal(),
+                    Some(crate::analyzer::fq_name::FqName::from_package_components(
+                        &["fixture".to_owned()],
+                    )),
+                );
+            let read = |identifier: &str| {
+                selected
+                    .ready
+                    .recorded_read()
+                    .selection::<PythonClaimedNamedDefinitionKeysExhaustive>(
+                        &PythonMountIdentifierKey {
+                            mount: mount.ordinal().get(),
+                            identifier: identifier.to_owned(),
+                        },
+                    )
+                    .unwrap()
+            };
+            let hit = read("needle");
+            assert_eq!(hit, [(1, 1)]);
+            let coordinates = [(mount.ordinal(), ResolutionLocalKey::new(1))];
+            let SelectedDefinitionUnitReadOutcome::Ready(rows) = selected
+                .ready
+                .inventory
+                .selected_definition_units(&coordinates, &cancellation)
+                .unwrap()
+            else {
+                panic!("fixture hydration was cancelled")
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].2.unit_key, 1);
+            let miss = read("missing");
+            assert!(miss.is_empty());
+            let environment = PythonSelectedEnvironment {
+                summary: 1,
+                python_version: None,
+                coverage: PythonSummaryCoverage::new(Vec::new(), Vec::new()),
+            };
+            let mut view = PythonReverseView::select(&selected, &environment, &cancellation)
+                .unwrap()
+                .expect("fixture publishes a reverse view");
+            let mut fq = crate::analyzer::fq_name::FqName::new();
+            fq.push(
+                crate::analyzer::fq_name::segment_interner()
+                    .intern("needle", crate::analyzer::fq_name::SegmentKind::Member),
+            );
+            let target = CodeUnit::from_fq(
+                ProjectFile::new(root.path(), "fixture.python"),
+                crate::analyzer::CodeUnitType::Class,
+                fq,
+                0,
+                None,
+                false,
+            );
+            let hooks = PythonReverseHooks {
+                operation: &selected,
+                view: &view,
+                cancellation: &cancellation,
+                coordinate: None,
+                target: &target,
+            };
+            *selected
+                .ready
+                .inventory
+                .selected_unit_read_memo
+                .borrow_mut() = Default::default();
+            take_selected_definition_unit_sql_work();
+            let actual = hooks.coordinates(&target, &cancellation).unwrap();
+            let hit_work = take_selected_definition_unit_sql_work();
+            assert_eq!(hit_work.0, 1);
+            assert_eq!(actual.len(), 1);
+            assert_eq!(actual[0].2, 1);
+            let SelectedDefinitionSemanticReadOutcome::Ready(oracle_rows) = selected
+                .ready
+                .inventory
+                .selected_definition_semantics_for_mount(mount.ordinal(), &cancellation)
+                .unwrap()
+            else {
+                panic!("fixture has a selected definition interior")
+            };
+            assert_eq!(oracle_rows.len(), usize::try_from(count).unwrap() + 1);
+            let file = ProjectFile::new(root.path(), "fixture.python");
+            let std::ops::ControlFlow::Continue(oracle) =
+                match_selected_definitions(&mount, &target, &oracle_rows, &cancellation, |row| {
+                    let (fq, count) = super::super::super::hydrate_unit_fq_with_anchor(
+                        row.fq.as_ref(),
+                        &row.content_qualifier,
+                        &file,
+                        |_, _, _| None,
+                    )?
+                    .expect("fixture uses an unanchored identity");
+                    Ok(super::super::super::code_unit_from_hydrated_row(
+                        row, &file, fq, count,
+                    ))
+                })
+                .unwrap()
+            else {
+                panic!("oracle was cancelled")
+            };
+            assert_eq!(
+                actual
+                    .iter()
+                    .map(|coordinate| coordinate.0)
+                    .collect::<Vec<_>>(),
+                oracle
+            );
+            if count == 10 {
+                let cancelled = CancellationToken::new();
+                cancelled.cancel();
+                assert!(hooks.coordinates(&target, &cancelled).unwrap().is_empty());
+                let cancelled_during_admission = CancellationToken::new();
+                let cancel_on_admission = cancelled_during_admission.clone();
+                crate::analyzer::store::selected_definition::after_definition_availability_for_test(
+                    move || cancel_on_admission.cancel(),
+                );
+                assert!(
+                    hooks
+                        .coordinates(&target, &cancelled_during_admission)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+            let mut missing_fq = crate::analyzer::fq_name::FqName::new();
+            missing_fq.push(
+                crate::analyzer::fq_name::segment_interner()
+                    .intern("missing", crate::analyzer::fq_name::SegmentKind::Member),
+            );
+            let missing = CodeUnit::from_fq(
+                ProjectFile::new(root.path(), "fixture.python"),
+                crate::analyzer::CodeUnitType::Class,
+                missing_fq,
+                0,
+                None,
+                false,
+            );
+            take_selected_definition_unit_sql_work();
+            assert!(
+                hooks
+                    .coordinates(&missing, &cancellation)
+                    .unwrap()
+                    .is_empty()
+            );
+            let miss_work = take_selected_definition_unit_sql_work();
+            assert_eq!(miss_work, (0, 0));
+            if count == 10 {
+                let other_mount = selected
+                    .mount_table()
+                    .mount_for_path(
+                        "python",
+                        &selected_path_key(std::path::Path::new("second.python")),
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_ne!(mount.ordinal(), other_mount.ordinal());
+                selected
+                    .ready
+                    .definition_module_anchors
+                    .borrow_mut()
+                    .insert(
+                        other_mount.ordinal(),
+                        Some(crate::analyzer::fq_name::FqName::from_package_components(
+                            &["second".to_owned()],
+                        )),
+                    );
+                let mut other_fq = crate::analyzer::fq_name::FqName::new();
+                other_fq.push(
+                    crate::analyzer::fq_name::segment_interner()
+                        .intern("needle", crate::analyzer::fq_name::SegmentKind::Member),
+                );
+                let other_target = CodeUnit::from_fq(
+                    ProjectFile::new(root.path(), "second.python"),
+                    crate::analyzer::CodeUnitType::Class,
+                    other_fq,
+                    0,
+                    None,
+                    false,
+                );
+                let other = hooks.coordinates(&other_target, &cancellation).unwrap();
+                assert_eq!(other.len(), 1);
+                assert_eq!((other[0].1, other[0].2), (actual[0].1, actual[0].2));
+                assert_ne!(other[0].0, actual[0].0);
+                // Same-spelled units still need full structural and signature equality.
+                store.conn.execute_fixture(|conn| {
+                    let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='python'", [], |row| row.get(0)).unwrap();
+                    conn.execute("INSERT INTO code_units(blob_id,lang,unit_key,kind,short_name,identifier,content_qualifier,signature,synthetic,is_type_alias,in_declarations,in_definition_lookup,exact_fqn_tail,fq_package_tail_segments,fq_segment_count,fq_segment_bytes) VALUES(?1,'python',50,1,'needle','needle','','(x)',0,0,1,1,'Outer.needle',0,2,21)", [blob]).unwrap();
+                    conn.execute("INSERT INTO code_unit_fq_segments VALUES(?1,'python',50,0,'type','Outer'),(?1,'python',50,1,'member','needle')", [blob]).unwrap();
+                    for (site, name, synthetic, declared) in [(51_i64, "__secret", false, true), (52, "__magic__", false, true), (53, "\u{3c0}", false, true), (54, "generated", true, true), (55, "not_declared", false, false)] {
+                        conn.execute("INSERT INTO code_units(blob_id,lang,unit_key,kind,short_name,identifier,content_qualifier,synthetic,is_type_alias,in_declarations,in_definition_lookup,exact_fqn_tail,fq_package_tail_segments,fq_segment_count,fq_segment_bytes) VALUES(?1,'python',?2,2,?3,?3,'',?5,0,?6,1,?3,0,1,?4)", params![blob,site,name,i64::try_from(6+name.len()).unwrap(),synthetic,declared]).unwrap();
+                        conn.execute("INSERT INTO code_unit_fq_segments VALUES(?1,'python',?2,0,'member',?3)", params![blob,site,name]).unwrap();
+                    }
+                    for site in [50_i64,51,52,53,54,55] {
+                        conn.execute("INSERT INTO resolution_definition_unit_crosswalks VALUES(?1,?2,?2,?3)", params![blob,site,[u8::try_from(site).unwrap();32].as_slice()]).unwrap();
+                        conn.execute("INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest) VALUES(?1,?2,?3)", params![blob,site,[u8::try_from(site).unwrap();32].as_slice()]).unwrap();
+                        conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace) VALUES(?1,?2,1,0)", params![blob,site]).unwrap();
+                        conn.execute("INSERT INTO resolution_semantic_sites VALUES(?1,?2,'value','definition',?2)", params![blob,site]).unwrap();
+                    }
+                });
+                let interner = crate::analyzer::fq_name::segment_interner();
+                let mut nested = crate::analyzer::fq_name::FqName::new();
+                nested.push(interner.intern("Outer", crate::analyzer::fq_name::SegmentKind::Type));
+                nested
+                    .push(interner.intern("needle", crate::analyzer::fq_name::SegmentKind::Member));
+                let nested_target = CodeUnit::from_fq(
+                    file.clone(),
+                    crate::analyzer::CodeUnitType::Function,
+                    nested.clone(),
+                    0,
+                    Some("(x)".to_owned()),
+                    false,
+                );
+                assert_eq!(
+                    hooks.coordinates(&nested_target, &cancellation).unwrap()[0].2,
+                    50
+                );
+                let wrong_signature = CodeUnit::from_fq(
+                    file.clone(),
+                    crate::analyzer::CodeUnitType::Function,
+                    nested,
+                    0,
+                    None,
+                    false,
+                );
+                assert!(
+                    hooks
+                        .coordinates(&wrong_signature, &cancellation)
+                        .unwrap()
+                        .is_empty()
+                );
+                for (site, name, synthetic) in [
+                    (51_i64, "__secret", false),
+                    (52, "__magic__", false),
+                    (53, "\u{3c0}", false),
+                    (54, "generated", true),
+                ] {
+                    let mut fq = crate::analyzer::fq_name::FqName::new();
+                    fq.push(interner.intern(name, crate::analyzer::fq_name::SegmentKind::Member));
+                    let unit = CodeUnit::from_fq(
+                        file.clone(),
+                        crate::analyzer::CodeUnitType::Field,
+                        fq,
+                        0,
+                        None,
+                        synthetic,
+                    );
+                    assert_eq!(hooks.coordinates(&unit, &cancellation).unwrap()[0].2, site);
+                }
+                let mut nondeclaration_fq = crate::analyzer::fq_name::FqName::new();
+                nondeclaration_fq.push(interner.intern(
+                    "not_declared",
+                    crate::analyzer::fq_name::SegmentKind::Member,
+                ));
+                let nondeclaration = CodeUnit::from_fq(
+                    file.clone(),
+                    crate::analyzer::CodeUnitType::Field,
+                    nondeclaration_fq,
+                    0,
+                    None,
+                    false,
+                );
+                assert!(
+                    hooks
+                        .coordinates(&nondeclaration, &cancellation)
+                        .unwrap()
+                        .is_empty()
+                );
+                store.conn.execute_fixture(|conn| {
+                    conn.execute_batch("DELETE FROM resolution_definition_unit_crosswalks WHERE unit_key BETWEEN 50 AND 55; DELETE FROM code_unit_fq_segments WHERE unit_key BETWEEN 50 AND 55; DELETE FROM code_units WHERE unit_key BETWEEN 50 AND 55; DELETE FROM resolution_semantic_sites WHERE source_site BETWEEN 50 AND 55; DELETE FROM resolution_sites WHERE site BETWEEN 50 AND 55; DELETE FROM resolution_semantic_catalog WHERE local_key BETWEEN 50 AND 55;").unwrap();
+                    let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='python'", [], |row| row.get(0)).unwrap();
+                    conn.execute("INSERT INTO source_declarations(blob_id,declaration_id,occurrence_id,start_byte,end_byte,start_line,end_line,provenance) VALUES(?1,60,60,0,1,1,1,0)", [blob]).unwrap();
+                    conn.execute("INSERT INTO source_native_declaration_bridges(blob_id,source_site,declaration_id) VALUES(?1,60,60)", [blob]).unwrap();
+                    conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace) VALUES(?1,60,1,0)", [blob]).unwrap();
+                    conn.execute("INSERT INTO resolution_semantic_sites VALUES(?1,60,'value','definition',60)", [blob]).unwrap();
+                });
+                let module =
+                    brokk_bifrost_python::declarations::module_code_unit(&project, &file).unwrap();
+                assert_eq!(hooks.coordinates(&module, &cancellation).unwrap()[0].2, 60);
+                store.conn.execute_fixture(|conn| {
+                    conn.execute_batch("DELETE FROM source_native_declaration_bridges WHERE source_site=60; DELETE FROM source_declarations WHERE declaration_id=60; DELETE FROM resolution_semantic_sites WHERE source_site=60; DELETE FROM resolution_sites WHERE site=60;").unwrap();
+                });
+                selected
+                    .ready
+                    .definition_module_anchors
+                    .borrow_mut()
+                    .insert(mount.ordinal(), None);
+                assert!(
+                    hooks
+                        .coordinates(&missing, &cancellation)
+                        .unwrap_err()
+                        .is_corrupt()
+                );
+                view.gaps = std::rc::Rc::new(super::super::python_demand::SelectedPythonGaps {
+                    manifest_unknown: super::super::python_demand::ManifestUnknownIndex::new([
+                        "fixture.python".to_owned(),
+                    ]),
+                    ..Default::default()
+                });
+                let unknown_hooks = PythonReverseHooks {
+                    operation: &selected,
+                    view: &view,
+                    cancellation: &cancellation,
+                    coordinate: None,
+                    target: &target,
+                };
+                assert!(
+                    unknown_hooks
+                        .coordinates(&missing, &cancellation)
+                        .unwrap()
+                        .is_empty()
+                );
+                selected
+                    .ready
+                    .definition_module_anchors
+                    .borrow_mut()
+                    .insert(
+                        mount.ordinal(),
+                        Some(crate::analyzer::fq_name::FqName::from_package_components(
+                            &["fixture".to_owned()],
+                        )),
+                    );
+                store.conn.execute_fixture(|conn| {
+                    let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='python'", [], |row| row.get(0)).unwrap();
+                    for site in [2_i64, 3] {
+                        conn.execute("INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest) VALUES(?1,?2,?3)", params![blob,site,[u8::try_from(site).unwrap();32].as_slice()]).unwrap();
+                        conn.execute("INSERT INTO resolution_sites(blob_id,site,role,namespace) VALUES(?1,?2,1,0)", params![blob,site]).unwrap();
+                        conn.execute("INSERT INTO resolution_semantic_sites(blob_id,source_site,namespace,semantic_role,semantic_key) VALUES(?1,?2,'value','definition',?2)", params![blob,site]).unwrap();
+                        conn.execute("INSERT INTO source_declarations(blob_id,declaration_id,occurrence_id,start_byte,end_byte,start_line,end_line,provenance) VALUES(?1,?2,?2,0,1,1,1,0)", params![blob,site]).unwrap();
+                        conn.execute("INSERT INTO source_native_declaration_bridges(blob_id,source_site,declaration_id) VALUES(?1,?2,?2)", params![blob,site]).unwrap();
+                        conn.execute("INSERT INTO source_declaration_units(blob_id,declaration_id,unit_key) VALUES(?1,?2,1)", params![blob,site]).unwrap();
+                    }
+                    conn.execute("INSERT INTO source_declaration_units(blob_id,declaration_id,unit_key) VALUES(?1,3,2)", [blob]).unwrap();
+                });
+                let all_writers = unknown_hooks.coordinates(&target, &cancellation).unwrap();
+                assert_eq!(
+                    all_writers.iter().map(|row| row.2).collect::<Vec<_>>(),
+                    [1, 2, 3]
+                );
+                store.conn.execute_fixture(|conn| {
+                    conn.execute_batch("DELETE FROM source_declaration_units WHERE declaration_id IN (2,3); DELETE FROM source_native_declaration_bridges WHERE source_site IN (2,3); DELETE FROM source_declarations WHERE declaration_id IN (2,3); DELETE FROM resolution_semantic_sites WHERE source_site IN (2,3); DELETE FROM resolution_sites WHERE site IN (2,3); DELETE FROM resolution_semantic_catalog WHERE local_key IN (2,3);").unwrap();
+                });
+                store.conn.execute_fixture(|conn| {
+                    conn.execute("UPDATE code_units SET exact_fqn_tail='rogue',fq_segment_bytes=11 WHERE unit_key=1", []).unwrap();
+                    conn.execute("UPDATE code_unit_fq_segments SET segment='rogue' WHERE unit_key=1", []).unwrap();
+                });
+                *selected
+                    .ready
+                    .inventory
+                    .selected_unit_read_memo
+                    .borrow_mut() = Default::default();
+                assert!(
+                    unknown_hooks
+                        .coordinates(&target, &cancellation)
+                        .unwrap_err()
+                        .is_corrupt()
+                );
+                store.conn.execute_fixture(|conn| {
+                    conn.execute("UPDATE code_units SET exact_fqn_tail='needle',fq_segment_bytes=12 WHERE unit_key=1", []).unwrap();
+                    conn.execute("UPDATE code_unit_fq_segments SET segment='needle' WHERE unit_key=1", []).unwrap();
+                });
+                *selected
+                    .ready
+                    .inventory
+                    .selected_unit_read_memo
+                    .borrow_mut() = Default::default();
+                let before = refusals.0.load(std::sync::atomic::Ordering::Relaxed);
+                let db_path: String = store.conn.execute_fixture(|conn| {
+                    conn.query_row(
+                        "SELECT file FROM pragma_database_list WHERE name='main'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+                });
+                crate::analyzer::store::selected_definition::after_definition_availability_for_test(
+                    move || {
+                        let writer = rusqlite::Connection::open(db_path).unwrap();
+                        writer
+                            .busy_timeout(std::time::Duration::from_secs(5))
+                            .unwrap();
+                        assert_eq!(writer.execute("UPDATE resolution_producer_epochs SET producer_epoch='retired' WHERE lang='python'", []).unwrap(), 1);
+                    },
+                );
+                assert_eq!(
+                    unknown_hooks
+                        .coordinates(&target, &cancellation)
+                        .unwrap()
+                        .len(),
+                    1
+                );
+                assert!(
+                    unknown_hooks
+                        .coordinates(&missing, &cancellation)
+                        .unwrap_err()
+                        .is_stale_resolution()
+                );
+                assert!(refusals.0.load(std::sync::atomic::Ordering::Relaxed) > before);
+            }
+            if count == 5_000 {
+                store.conn.execute_fixture(|conn| {
+                    let blob: i64 = conn.query_row("SELECT id FROM blobs WHERE lang='python'", [], |row| row.get(0)).unwrap();
+                    conn.execute_batch(&format!("WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4097) INSERT INTO code_units(blob_id,lang,unit_key,kind,short_name,identifier,content_qualifier,synthetic,is_type_alias,in_declarations,in_definition_lookup,exact_fqn_tail,fq_package_tail_segments,fq_segment_count,fq_segment_bytes) SELECT {blob},'python',n+6000,0,'needle','needle','',0,0,1,1,'needle',0,1,12 FROM ids;
+                    WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4097) INSERT INTO code_unit_fq_segments SELECT {blob},'python',n+6000,0,'member','needle' FROM ids;
+                    WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4097) INSERT INTO resolution_definition_unit_crosswalks SELECT {blob},n+6000,n+6000,unhex(printf('%064x',n)) FROM ids;
+                    WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4097) INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest) SELECT {blob},n+6000,unhex(printf('%064x',n)) FROM ids;
+                    WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4097) INSERT INTO resolution_sites(blob_id,site,role,namespace) SELECT {blob},n+6000,1,0 FROM ids;
+                    WITH RECURSIVE ids(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM ids WHERE n<4097) INSERT INTO resolution_semantic_sites SELECT {blob},n+6000,'value','definition',n+6000 FROM ids;")).unwrap();
+                });
+                let key = PythonMountIdentifierKey {
+                    mount: mount.ordinal().get(),
+                    identifier: "needle".to_owned(),
+                };
+                assert!(
+                    selected
+                        .ready
+                        .recorded_read()
+                        .selection::<PythonClaimedNamedDefinitionKeys>(&key)
+                        .unwrap()
+                        .is_none()
+                );
+                let overflow_hooks = PythonReverseHooks {
+                    operation: &selected,
+                    view: &view,
+                    cancellation: &cancellation,
+                    coordinate: None,
+                    target: &target,
+                };
+                let all = overflow_hooks.coordinates(&target, &cancellation).unwrap();
+                assert_eq!(all.len(), 4098);
+                assert!(all.iter().any(|row| row.2 == 10097));
+                *selected
+                    .ready
+                    .inventory
+                    .selected_unit_read_memo
+                    .borrow_mut() = Default::default();
+                take_selected_definition_unit_sql_work();
+                let cancelled = CancellationToken::cancel_after_checks_for_test(1024);
+                let result = overflow_hooks.coordinates(&target, &cancelled).unwrap();
+                let work = take_selected_definition_unit_sql_work();
+                assert!(cancelled.cancel_after_checks_tripped_for_test());
+                assert!(result.is_empty());
+                assert!(work.0 > 0, "the cancellation must reach hydration");
+                assert!(
+                    !selected
+                        .ready
+                        .inventory
+                        .selected_read_cancellation()
+                        .is_cancelled()
+                );
+                let retry = overflow_hooks
+                    .coordinates(&target, &CancellationToken::new())
+                    .unwrap();
+                assert_eq!(retry.len(), 4098);
+                let local = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+                let local_on_admission = local.clone();
+                crate::analyzer::store::selected_definition::after_definition_availability_for_test(
+                    move || local_on_admission.set_cancel_after_checks_for_test(8),
+                );
+                assert!(
+                    overflow_hooks
+                        .coordinates(&target, &local)
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(local.is_cancelled());
+                assert!(
+                    !selected
+                        .ready
+                        .inventory
+                        .selected_read_cancellation()
+                        .is_cancelled()
+                );
+                assert_eq!(
+                    overflow_hooks
+                        .coordinates(&target, &CancellationToken::new())
+                        .unwrap()
+                        .len(),
+                    4098
+                );
+                let shared = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+                let super::super::SelectedResolutionOperationOpenOutcome::Ready(fresh) = store
+                    .open_selected_resolution_operation(
+                        super::super::SelectedResolutionOperationInput::new(
+                            &project,
+                            &workspace,
+                            &snapshots,
+                            &languages,
+                            &[],
+                        )
+                        .with_read_reuse(&refusals)
+                        .with_python_summaries_ready(),
+                        &shared,
+                    )
+                    .unwrap()
+                else {
+                    panic!("fixture selects a fresh operation")
+                };
+                let fresh_view = PythonReverseView::select(&fresh, &environment, &shared)
+                    .unwrap()
+                    .expect("fixture publishes a fresh reverse view");
+                let fresh_hooks = PythonReverseHooks {
+                    operation: &fresh,
+                    view: &fresh_view,
+                    cancellation: &shared,
+                    coordinate: None,
+                    target: &target,
+                };
+                shared.set_cancel_after_checks_for_test(5);
+                let cancelled_read = fresh_hooks.coordinates(&target, &shared);
+                assert!(
+                    matches!(cancelled_read, Ok(ref rows) if rows.is_empty()),
+                    "same-token cancellation returned {cancelled_read:?}"
+                );
+            }
+            eprintln!(
+                "unrelated={count} old_hydrated={} hydrated_hit={} hydrated_miss={} hit_executions={} hit_vm_steps={} miss_executions={} miss_vm_steps={}",
+                oracle_rows.len(),
+                rows.len(),
+                miss.len(),
+                hit_work.0,
+                hit_work.1,
+                miss_work.0,
+                miss_work.1,
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22164: exhaustive named nominations must not inherit the proof's row limit")]
+    fn indexed_nomination_scale_and_capped_proof() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TEMP TABLE selected_resolution_mounts(mount_ordinal INTEGER PRIMARY KEY,blob_id INTEGER NOT NULL); INSERT INTO selected_resolution_mounts VALUES(1,1); CREATE TABLE code_units(blob_id INTEGER,unit_key INTEGER,lang TEXT,identifier TEXT,in_declarations INTEGER); CREATE INDEX idx_code_units_lang_identifier ON code_units(lang,identifier,blob_id); CREATE TABLE resolution_definition_unit_crosswalks(blob_id INTEGER,unit_key INTEGER,definition_semantic_key INTEGER); CREATE INDEX crosswalk_unit ON resolution_definition_unit_crosswalks(blob_id,unit_key); CREATE INDEX crosswalk_semantic ON resolution_definition_unit_crosswalks(blob_id,definition_semantic_key); CREATE TABLE source_declaration_units(blob_id INTEGER,unit_key INTEGER,declaration_id INTEGER); CREATE INDEX declaration_units ON source_declaration_units(blob_id,unit_key); CREATE TABLE source_native_declaration_bridges(blob_id INTEGER,declaration_id INTEGER,source_site INTEGER); CREATE INDEX declaration_bridges ON source_native_declaration_bridges(blob_id,declaration_id); CREATE TABLE resolution_semantic_sites(blob_id INTEGER,source_site INTEGER,semantic_role TEXT,semantic_key INTEGER); CREATE INDEX semantic_sites ON resolution_semantic_sites(blob_id,source_site);").unwrap();
+        conn.execute("INSERT INTO code_units VALUES(1,1,'python','needle',1)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_definition_unit_crosswalks VALUES(1,1,11)",
+            [],
+        )
+        .unwrap();
+        let read = |sql: &str, name: &str| -> Vec<(i64, i64)> {
+            conn.prepare(sql)
+                .unwrap()
+                .query_map(params![1, name], |row| Ok((row.get(0)?, row.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        let mut previous = 0;
+        for count in [10, 1000, 5000] {
+            for unit in previous + 2..=count + 1 {
+                conn.execute(
+                    "INSERT INTO code_units VALUES(1,?1,'python',?2,1)",
+                    params![unit, format!("unrelated_{unit}")],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO resolution_definition_unit_crosswalks VALUES(1,?1,?1)",
+                    [unit],
+                )
+                .unwrap();
+            }
+            previous = count;
+            assert_eq!(
+                read(
+                    PYTHON_CLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL,
+                    "needle"
+                ),
+                [(1, 11)]
+            );
+            assert!(
+                read(
+                    PYTHON_UNCLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL,
+                    "needle"
+                )
+                .is_empty()
+            );
+            assert!(
+                read(
+                    PYTHON_CLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL,
+                    "missing"
+                )
+                .is_empty()
+            );
+            eprintln!("unrelated={count} hit_pairs=1 miss_pairs=0");
+        }
+        conn.execute(
+            "INSERT INTO code_units VALUES(1,11000,'python','sibling',1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_declaration_units VALUES(1,1,2),(1,11000,2)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO source_native_declaration_bridges VALUES(1,2,3)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO resolution_semantic_sites VALUES(1,3,'definition',100000)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            read(
+                PYTHON_UNCLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL,
+                "needle"
+            ),
+            [(1, 100000)]
+        );
+        assert_eq!(
+            read(
+                PYTHON_UNCLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL,
+                "sibling"
+            ),
+            [(11000, 100000)]
+        );
+        for unit in 6000..10098 {
+            conn.execute(
+                "INSERT INTO code_units VALUES(1,?1,'python','duplicate',1)",
+                [unit],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO resolution_definition_unit_crosswalks VALUES(1,?1,?1)",
+                [unit],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            read(PYTHON_CLAIMED_NAMED_DEFINITION_KEYS_SQL, "duplicate").len(),
+            4097
+        );
+        assert_eq!(
+            read(
+                PYTHON_CLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL,
+                "duplicate"
+            )
+            .len(),
+            4098
+        );
     }
 }

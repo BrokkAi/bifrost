@@ -31,9 +31,14 @@ enum GoTypeKind {
 struct GoTypeInfo {
     unit: CodeUnit,
     kind: GoTypeKind,
+    /// The methods of an interface, or the method set of `*T` for a concrete
+    /// type `T`. That set contains every method of `T`, so a type satisfies an
+    /// interface here when a value or a pointer to it does. Embedded methods
+    /// join it in [`GoHierarchyBuilder::promote_embedded_methods`].
     method_set: MethodSet,
-    pointer_method_set: MethodSet,
-    own_method_names: HashSet<String>,
+    /// The names of a struct's own fields, qualified like method names. A field
+    /// hides a deeper method of the same name.
+    field_names: HashSet<String>,
     /// Every method this type declares itself, in declaration order: the key
     /// that decides satisfaction and the plain identifier that joins the key
     /// back to the declaration's own `CodeUnit`.
@@ -93,7 +98,6 @@ pub enum GoMemberFamily {
 #[derive(Clone, Debug)]
 struct EmbeddedType {
     fqn: String,
-    pointer: bool,
 }
 
 enum NominalTypeResolution {
@@ -593,8 +597,7 @@ impl<'a> GoHierarchyBuilder<'a> {
             let unit_fqn = unit.fq_name();
             self.types.entry(unit_fqn).or_insert_with(|| GoTypeInfo {
                 method_set: MethodSet::new(unit.clone()),
-                pointer_method_set: MethodSet::new(unit.clone()),
-                own_method_names: HashSet::default(),
+                field_names: HashSet::default(),
                 declared_methods: Vec::new(),
                 method_units: HashMap::default(),
                 unit,
@@ -617,10 +620,16 @@ impl<'a> GoHierarchyBuilder<'a> {
         let files = self.files.iter().collect::<Vec<_>>();
         for file in files {
             for field in &file.facts.facts.fields {
+                let owners = self.type_owner_fqns(file, field.owner);
+                for owner in &owners {
+                    if let Some(info) = self.types.get_mut(owner) {
+                        info.field_names
+                            .insert(package_scoped_name(&file.package_name, &field.name));
+                    }
+                }
                 if !field.embedded {
                     continue;
                 }
-                let owners = self.type_owner_fqns(file, field.owner);
                 let Some(type_id) = field.ty else {
                     self.all_files_parsed = false;
                     continue;
@@ -641,16 +650,12 @@ impl<'a> GoHierarchyBuilder<'a> {
                     }
                 };
                 let target = resolve_alias_fqn(&self.aliases, &target);
-                let pointer = field
-                    .ty
-                    .is_some_and(|id| self.receiver_is_pointer(file, id));
                 for owner in owners {
                     if self.types.contains_key(&target)
                         && let Some(info) = self.types.get_mut(&owner)
                     {
                         info.embedded.push(EmbeddedType {
                             fqn: target.clone(),
-                            pointer,
                         });
                     }
                 }
@@ -661,6 +666,15 @@ impl<'a> GoHierarchyBuilder<'a> {
                     .resolve_type_id(file, embedding.ty)
                     .map(|target| resolve_alias_fqn(&self.aliases, &target));
                 for owner in owners {
+                    // A struct's embedded types were collected from its fields
+                    // above. Only an interface has embeddings of its own.
+                    if self
+                        .types
+                        .get(&owner)
+                        .is_some_and(|info| info.kind == GoTypeKind::Concrete)
+                    {
+                        continue;
+                    }
                     if let Some(target) = target.as_ref().and_then(|target| {
                         self.types
                             .get(target)
@@ -668,10 +682,7 @@ impl<'a> GoHierarchyBuilder<'a> {
                             .map(|_| target.clone())
                     }) {
                         if let Some(info) = self.types.get_mut(&owner) {
-                            info.embedded.push(EmbeddedType {
-                                fqn: target,
-                                pointer: false,
-                            });
+                            info.embedded.push(EmbeddedType { fqn: target });
                         }
                     } else if !self.is_empty_interface(file, embedding.ty)
                         && let Some(info) = self.types.get_mut(&owner)
@@ -748,14 +759,8 @@ impl<'a> GoHierarchyBuilder<'a> {
                     self.all_files_parsed = false;
                     continue;
                 };
-                let pointer_receiver = self.receiver_is_pointer(file, receiver);
                 if let Some(info) = self.types.get_mut(&receiver_fqn) {
-                    if pointer_receiver {
-                        info.pointer_method_set.insert(method.key.clone());
-                    } else {
-                        info.own_method_names.insert(method.key.name.clone());
-                        info.method_set.insert(method.key.clone());
-                    }
+                    info.method_set.insert(method.key.clone());
                     info.declared_methods.push(method);
                 }
             }
@@ -878,14 +883,19 @@ impl<'a> GoHierarchyBuilder<'a> {
             let Some(original) = snapshot.get(&fqn) else {
                 continue;
             };
-            let promoted = match original.kind {
-                GoTypeKind::Interface => interface_promoted_methods(&snapshot, &original.embedded),
-                GoTypeKind::Concrete => struct_promoted_methods(&snapshot, original),
-            };
             let Some(info) = self.types.get_mut(&fqn) else {
                 continue;
             };
-            info.method_set.extend(&promoted);
+            match original.kind {
+                GoTypeKind::Interface => info
+                    .method_set
+                    .extend(&interface_promoted_methods(&snapshot, &original.embedded)),
+                GoTypeKind::Concrete => {
+                    for promoted in struct_promoted_methods(&snapshot, original) {
+                        info.method_set.insert(promoted.key);
+                    }
+                }
+            }
             #[cfg(any(test, feature = "test-support"))]
             for embedded in &original.embedded {
                 if let Some(embedded_unit) =
@@ -1048,13 +1058,6 @@ impl<'a> GoHierarchyBuilder<'a> {
                 _ => return false,
             }
         }
-    }
-
-    fn receiver_is_pointer(&self, file: &GoFactFile, id: GoSourceTypeId) -> bool {
-        matches!(
-            &file.facts.facts.types[id.index()].shape,
-            GoSourceTypeShape::Pointer(_)
-        )
     }
 
     fn type_token(&self, file: &GoFactFile, id: GoSourceTypeId) -> Option<String> {
@@ -1230,11 +1233,7 @@ impl<'a> GoHierarchyBuilder<'a> {
         if identifier.is_empty() {
             return None;
         }
-        let name = if go_identifier_is_exported(&identifier) {
-            identifier.clone()
-        } else {
-            format!("{}.{}", file.package_name, identifier)
-        };
+        let name = package_scoped_name(&file.package_name, &identifier);
         let mut tokens = Vec::new();
         if let Some(parameters) = &callable.parameters {
             let types = parameters
@@ -1302,74 +1301,127 @@ fn interface_promoted_methods(
     promoted
 }
 
-fn struct_promoted_methods(types: &HashMap<String, GoTypeInfo>, info: &GoTypeInfo) -> MethodSet {
-    let mut candidates: HashMap<String, Vec<(usize, MethodKey)>> = HashMap::default();
-    let mut stack: Vec<_> = info
-        .embedded
-        .iter()
-        .map(|embedded| {
-            (
-                embedded.fqn.clone(),
-                embedded.pointer,
-                1usize,
-                Vec::<String>::new(),
-            )
-        })
-        .collect();
-    while let Some((fqn, pointer_path, depth, path)) = stack.pop() {
-        if path.iter().any(|seen| seen == &fqn) {
-            continue;
-        }
-        let mut next_path = path;
-        next_path.push(fqn.clone());
-        let Some(embedded_info) = types.get(&fqn) else {
-            continue;
-        };
-        for method in &embedded_info.method_set.methods {
-            candidates
-                .entry(method.name.clone())
-                .or_default()
-                .push((depth, method.clone()));
-        }
-        if pointer_path {
-            for method in &embedded_info.pointer_method_set.methods {
-                candidates
-                    .entry(method.name.clone())
-                    .or_default()
-                    .push((depth, method.clone()));
+/// The name Go compares when it looks a field or method up: an unexported
+/// identifier belongs to the package that declares it.
+fn package_scoped_name(package: &str, identifier: &str) -> String {
+    if go_identifier_is_exported(identifier) {
+        identifier.to_string()
+    } else {
+        format!("{package}.{identifier}")
+    }
+}
+
+/// A method a struct gets from a type it embeds.
+struct PromotedMethod<'a> {
+    key: MethodKey,
+    /// The embedded type that answers the method: the struct that declares it,
+    /// or the embedded interface whose method set contains it.
+    provider: &'a GoTypeInfo,
+}
+
+/// How one nesting level of a struct reaches an embedded type.
+struct EmbeddingRoute {
+    ambiguous: bool,
+}
+
+/// Every method that `info` promotes from the types it embeds.
+///
+/// Go looks a selector up by name alone. The shallowest level that has the
+/// name decides it, whether that level holds a field or a method, and whatever
+/// the method's signature or receiver form is. Two holders at that level make
+/// the name ambiguous, and then nothing is promoted. So this walk settles each
+/// name once, level by level, and callers derive the method set of `*S` and the
+/// dispatch targets from the same answer.
+///
+/// Known limitation (#22969): a name that the index cannot see neither ties with
+/// a visible name nor hides one. That covers embedded types outside the
+/// workspace, such as `io.Closer`, and the fields and methods that a type such
+/// as `type Local io.Closer` takes from the type it is declared from. A struct
+/// that embeds both `io.Closer` and a visible type with `Close` is reported as
+/// having `Close`, although Go calls it ambiguous.
+fn struct_promoted_methods<'a>(
+    types: &'a HashMap<String, GoTypeInfo>,
+    info: &'a GoTypeInfo,
+) -> Vec<PromotedMethod<'a>> {
+    let mut settled_names = info.field_names.clone();
+    settled_names.extend(
+        info.declared_methods
+            .iter()
+            .map(|method| method.key.name.clone()),
+    );
+    let mut promoted = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::default();
+    let mut level: HashMap<&str, EmbeddingRoute> = HashMap::default();
+    enqueue_embedded(&mut level, info, false);
+    while !level.is_empty() {
+        // `None` marks a name that this level holds but does not promote.
+        let mut found: HashMap<String, Option<PromotedMethod>> = HashMap::default();
+        let mut next_level = HashMap::default();
+        for (fqn, route) in level {
+            // A type already met at a shallower level settled all its names
+            // there, which also ends the walk on an embedding cycle.
+            if !seen.insert(fqn) {
+                continue;
+            }
+            let Some(provider) = types.get(fqn) else {
+                continue;
+            };
+            let keys: HashSet<MethodKey> = match provider.kind {
+                GoTypeKind::Interface => {
+                    let mut methods = interface_promoted_methods(types, &provider.embedded);
+                    methods.extend(&provider.method_set);
+                    methods.methods
+                }
+                GoTypeKind::Concrete => {
+                    enqueue_embedded(&mut next_level, provider, route.ambiguous);
+                    provider
+                        .declared_methods
+                        .iter()
+                        .map(|method| method.key.clone())
+                        .collect()
+                }
+            };
+            for key in keys {
+                found
+                    .entry(key.name.clone())
+                    .and_modify(|holder| *holder = None)
+                    .or_insert_with(|| {
+                        (!route.ambiguous).then_some(PromotedMethod { key, provider })
+                    });
+            }
+            for name in &provider.field_names {
+                found.insert(name.clone(), None);
             }
         }
-        for nested in &embedded_info.embedded {
-            stack.push((
-                nested.fqn.clone(),
-                pointer_path || nested.pointer,
-                depth + 1,
-                next_path.clone(),
-            ));
+        for (name, holder) in found {
+            if settled_names.insert(name) {
+                promoted.extend(holder);
+            }
         }
-    }
-
-    let mut promoted = MethodSet {
-        methods: HashSet::default(),
-    };
-    for (name, methods) in candidates {
-        if info.own_method_names.contains(&name) {
-            continue;
-        }
-        let Some(min_depth) = methods.iter().map(|(depth, _method)| *depth).min() else {
-            continue;
-        };
-        let at_min: Vec<_> = methods
-            .into_iter()
-            .filter_map(|(depth, method)| (depth == min_depth).then_some(method))
-            .collect();
-        if at_min.len() == 1 {
-            promoted.insert(at_min[0].clone());
-        }
+        level = next_level;
     }
     promoted
 }
 
+/// Add the types `info` embeds to a nesting level. A type that one level
+/// reaches twice is ambiguous there, and so is everything it embeds.
+fn enqueue_embedded<'a>(
+    level: &mut HashMap<&'a str, EmbeddingRoute>,
+    info: &'a GoTypeInfo,
+    ambiguous: bool,
+) {
+    for embedded in &info.embedded {
+        level
+            .entry(&embedded.fqn)
+            .and_modify(|route| route.ambiguous = true)
+            .or_insert(EmbeddingRoute { ambiguous });
+    }
+}
+
+/// Drop each ancestor that another ancestor already leads to.
+///
+/// Two interfaces with the same method set are ancestors of each other. Neither
+/// one drops the other, or a type that satisfies both would lose both.
 fn prune_transitive_ancestors(direct_ancestors: &mut HashMap<String, Vec<CodeUnit>>) {
     let snapshot = direct_ancestors.clone();
     for (from, ancestors) in direct_ancestors {
@@ -1380,6 +1432,9 @@ fn prune_transitive_ancestors(direct_ancestors: &mut HashMap<String, Vec<CodeUni
                         && snapshot
                             .get(&middle.fq_name())
                             .is_some_and(|middle_ancestors| middle_ancestors.contains(ancestor))
+                        && !snapshot
+                            .get(&ancestor.fq_name())
+                            .is_some_and(|its_ancestors| its_ancestors.contains(middle))
                 })
             })
         });
@@ -1411,50 +1466,48 @@ fn method_set_satisfies(candidate: &MethodSet, required: &MethodSet) -> bool {
 
 /// Every method key each type answers, and the declaration that answers it.
 ///
-/// This is the *dispatch* surface, which is deliberately wider than the value
-/// method set the type relation above is built from. A Go method with a
-/// pointer receiver is not in `T`'s method set, so `T` does not satisfy the
-/// interface -- but `*T` does, and the code that runs when the interface
-/// method is called is still that pointer-receiver declaration. Class-
-/// hierarchy analysis asks which members could run, so it must see them; the
-/// subtype relation asks whether `T` itself is assignable, so it must not.
+/// This is the *dispatch* surface. Its keys follow the same rule as
+/// [`GoTypeInfo::method_set`]: a method with a pointer receiver counts, because
+/// `*T` has it and that declaration runs when the interface method is called.
 ///
-/// A key the type does not declare is resolved through the embedding graph
-/// breadth-first, and only when exactly one embedded type answers it at the
-/// nearest depth -- the same shallowest-and-unique rule Go promotion uses, and
-/// the same one [`struct_promoted_methods`] applies to the key set. A name the
-/// type redeclares with a different signature shadows the embedded method
-/// rather than promoting it.
+/// A key a struct does not declare is answered by the embedded method that
+/// [`struct_promoted_methods`] selects.
+///
+/// `None` marks a key that a struct answers through an embedded interface. The
+/// struct has the method, but the interface's declaration has no body to run.
 fn dispatch_member_units(
     types: &HashMap<String, GoTypeInfo>,
-) -> HashMap<String, HashMap<MethodKey, GoMemberFamilyEdge>> {
+) -> HashMap<String, HashMap<MethodKey, Option<GoMemberFamilyEdge>>> {
     types
         .iter()
         .map(|(fqn, info)| {
-            let mut units: HashMap<MethodKey, GoMemberFamilyEdge> = info
-                .method_units
-                .iter()
-                .map(|(key, member)| {
-                    (
-                        key.clone(),
-                        GoMemberFamilyEdge {
-                            member: member.clone(),
-                            owner: info.unit.clone(),
-                        },
-                    )
-                })
-                .collect();
-            for key in info
-                .method_set
-                .methods
-                .iter()
-                .chain(info.pointer_method_set.methods.iter())
-            {
-                if units.contains_key(key) {
-                    continue;
+            let mut units = HashMap::default();
+            match info.kind {
+                GoTypeKind::Interface => {
+                    for key in &info.method_set.methods {
+                        if let Some(member) = interface_member(types, info, key) {
+                            units.insert(key.clone(), Some(member));
+                        }
+                    }
                 }
-                if let Some(promoted) = promoted_member(types, info, key) {
-                    units.insert(key.clone(), promoted);
+                GoTypeKind::Concrete => {
+                    for (key, member) in &info.method_units {
+                        units.insert(key.clone(), Some(family_edge(info, member)));
+                    }
+                    for promoted in struct_promoted_methods(types, info) {
+                        let PromotedMethod { key, provider, .. } = promoted;
+                        match provider.kind {
+                            GoTypeKind::Interface => {
+                                units.insert(key, None);
+                            }
+                            GoTypeKind::Concrete => {
+                                if let Some(member) = provider.method_units.get(&key) {
+                                    let edge = family_edge(provider, member);
+                                    units.insert(key, Some(edge));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             (fqn.clone(), units)
@@ -1462,53 +1515,40 @@ fn dispatch_member_units(
         .collect()
 }
 
-/// The single embedded declaration that answers `key` on `info`, at the
-/// nearest embedding depth. `None` when the type shadows the name, when no
-/// embedded type answers, or when two answer at the same depth -- the
-/// ambiguity Go itself rejects.
-fn promoted_member(
+fn family_edge(owner: &GoTypeInfo, member: &CodeUnit) -> GoMemberFamilyEdge {
+    GoMemberFamilyEdge {
+        member: member.clone(),
+        owner: owner.unit.clone(),
+    }
+}
+
+/// The declaration that answers `key` on an interface: its own, or the one at
+/// the nearest level of the interfaces it embeds. An interface reached through
+/// several embeddings is one declaration. `None` when two different interfaces
+/// declare the method at the same level, because neither is *the* declaration.
+fn interface_member(
     types: &HashMap<String, GoTypeInfo>,
-    info: &GoTypeInfo,
+    interface: &GoTypeInfo,
     key: &MethodKey,
 ) -> Option<GoMemberFamilyEdge> {
-    if info.own_method_names.contains(&key.name) {
-        return None;
-    }
-    let mut frontier: Vec<(String, Vec<String>)> = info
-        .embedded
-        .iter()
-        .map(|embedded| (embedded.fqn.clone(), Vec::new()))
-        .collect();
-    while !frontier.is_empty() {
-        let mut found: Vec<GoMemberFamilyEdge> = Vec::new();
-        let mut next = Vec::new();
-        for (fqn, path) in frontier {
-            if path.contains(&fqn) {
-                continue;
-            }
-            let Some(embedded_info) = types.get(&fqn) else {
-                continue;
-            };
-            if let Some(member) = embedded_info.method_units.get(key) {
-                found.push(GoMemberFamilyEdge {
-                    member: member.clone(),
-                    owner: embedded_info.unit.clone(),
-                });
-                continue;
-            }
-            let mut next_path = path;
-            next_path.push(fqn);
-            for nested in &embedded_info.embedded {
-                next.push((nested.fqn.clone(), next_path.clone()));
+    let mut seen: HashSet<&str> = HashSet::default();
+    let mut level = vec![interface];
+    while !level.is_empty() {
+        let mut found = level
+            .iter()
+            .filter_map(|info| Some(family_edge(info, info.method_units.get(key)?)));
+        if let Some(member) = found.next() {
+            return found.next().is_none().then_some(member);
+        }
+        let mut next_level = Vec::new();
+        for embedded in level.iter().flat_map(|info| &info.embedded) {
+            if seen.insert(&embedded.fqn)
+                && let Some(info) = types.get(&embedded.fqn)
+            {
+                next_level.push(info);
             }
         }
-        if found.len() == 1 {
-            return found.pop();
-        }
-        if !found.is_empty() {
-            return None;
-        }
-        frontier = next;
+        level = next_level;
     }
     None
 }
@@ -1521,13 +1561,15 @@ fn promoted_member(
 /// condition [`method_set_satisfies`] states for types, evaluated over the
 /// dispatch surface. Each edge then joins the declaration that requires the
 /// key to the declaration that answers it: two declarations whose method keys
-/// -- name plus resolved parameter and result type tokens -- are equal.
+/// -- name plus resolved parameter and result type tokens -- are equal. A key
+/// answered through an embedded interface counts toward covering, but gets no
+/// edge.
 fn record_member_family(
     member_implements: &mut HashMap<String, Vec<GoMemberFamilyEdge>>,
     member_implemented_by: &mut HashMap<String, Vec<GoMemberFamilyEdge>>,
     required: &MethodSet,
-    interface_dispatch: &HashMap<MethodKey, GoMemberFamilyEdge>,
-    concrete_dispatch: &HashMap<MethodKey, GoMemberFamilyEdge>,
+    interface_dispatch: &HashMap<MethodKey, Option<GoMemberFamilyEdge>>,
+    concrete_dispatch: &HashMap<MethodKey, Option<GoMemberFamilyEdge>>,
 ) {
     if !required
         .methods
@@ -1537,7 +1579,7 @@ fn record_member_family(
         return;
     }
     for key in &required.methods {
-        let (Some(declared), Some(implementor)) =
+        let (Some(Some(declared)), Some(Some(implementor))) =
             (interface_dispatch.get(key), concrete_dispatch.get(key))
         else {
             continue;

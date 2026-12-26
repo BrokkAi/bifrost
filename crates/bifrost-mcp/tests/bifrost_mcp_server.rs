@@ -767,6 +767,14 @@ fn bifrost_searchtools_server_speaks_mcp_stdio() {
                     "audience": ["user", "assistant"],
                     "priority": 0.8
                 }
+            },
+            {
+                "uri": "bifrost://query-code/steps",
+                "name": "query-code-steps",
+                "title": "query_code step reference",
+                "description": "Every query_code step, one per line, as `name (input -> output): meaning`.",
+                "mimeType": "text/plain",
+                "annotations": { "audience": ["assistant"] }
             }
         ]),
         "{list_resources}"
@@ -798,6 +806,26 @@ fn bifrost_searchtools_server_speaks_mcp_stdio() {
     assert!(guidance.contains("search_symbols"), "{guidance}");
     assert!(guidance.contains("get_symbol_sources"), "{guidance}");
     assert!(guidance.contains("scan_usages_by_location"), "{guidance}");
+
+    let step_reference = round_trip(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1_4,
+            "method": "resources/read",
+            "params": { "uri": "bifrost://query-code/steps" }
+        }),
+    );
+    assert_eq!(
+        step_reference["result"]["contents"],
+        json!([{
+            "uri": "bifrost://query-code/steps",
+            "mimeType": "text/plain",
+            "text": brokk_bifrost_rql::query::schema::query_step_reference()
+        }])
+    );
 
     let missing_resource = round_trip(
         &mut stdin,
@@ -3628,27 +3656,7 @@ fn query_code_advertised_input_schema_accepts_its_registered_filters() {
         environment_filter_labels,
     };
 
-    let project = InlineTestProject::with_language(Language::Python)
-        .file("sample.py", "def f():\n    pass\n")
-        .build();
-    let mut child = spawn_server(project.root(), "searchtools", &[]);
-    let mut stdin = child.stdin.take().expect("stdin");
-    let stdout = child.stdout.take().expect("stdout");
-    let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
-    let mut reader = BufReader::new(stdout);
-    initialize_session(&mut stdin, &mut reader, &mut stderr);
-    let response = round_trip(
-        &mut stdin,
-        &mut reader,
-        &mut stderr,
-        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
-    );
-    let tool = response["result"]["tools"]
-        .as_array()
-        .expect("tools")
-        .iter()
-        .find(|tool| tool["name"] == "query_code")
-        .expect("query_code tool");
+    let tool = advertised_query_code_tool();
     let validator =
         jsonschema::draft202012::new(&tool["inputSchema"]).expect("published input schema");
     let valid = [
@@ -3732,8 +3740,196 @@ fn query_code_advertised_input_schema_accepts_its_registered_filters() {
             .collect::<std::collections::BTreeSet<_>>(),
         expected
     );
+}
+
+/// The `query_code` tool as a real server advertises it in `tools/list`.
+fn advertised_query_code_tool() -> Value {
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("sample.py", "def f():\n    pass\n")
+        .build();
+    let mut child = spawn_server(project.root(), "searchtools", &[]);
+    let mut stdin = child.stdin.take().expect("stdin");
+    let stdout = child.stdout.take().expect("stdout");
+    let mut stderr = DrainedStderr::spawn(child.stderr.take().expect("stderr"));
+    let mut reader = BufReader::new(stdout);
+    initialize_session(&mut stdin, &mut reader, &mut stderr);
+    let response = round_trip(
+        &mut stdin,
+        &mut reader,
+        &mut stderr,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    );
+    let tool = response["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|tool| tool["name"] == "query_code")
+        .expect("query_code tool")
+        .clone();
     drop(stdin);
     assert!(child.wait().expect("wait bifrost").success());
+    tool
+}
+
+/// The wire `query_code` schema shares definitions that the native schema
+/// repeats. Both must accept exactly the same queries, at the root and in a
+/// nested branch.
+#[test]
+fn query_code_advertised_input_schema_is_compact_and_equivalent_to_the_native_schema() {
+    use brokk_bifrost_rql::query::schema::ALL_QUERY_STEP_OPS;
+
+    let mut tool = advertised_query_code_tool();
+    // The wire schema omits the step reference, so both descriptions must name
+    // the resource that serves it.
+    for description in [
+        &tool["description"],
+        &tool["inputSchema"]["properties"]["steps"]["description"],
+    ] {
+        let description = description.as_str().expect("description");
+        assert!(
+            description.contains("bifrost://query-code/steps"),
+            "{description}"
+        );
+    }
+    let wire = tool["inputSchema"].take();
+    let native = brokk_bifrost_mcp::mcp_registry::resolve_server_spec("searchtools")
+        .expect("searchtools spec")
+        .tool_descriptors
+        .into_iter()
+        .find(|tool| tool["name"] == "query_code")
+        .expect("native query_code tool")["inputSchema"]
+        .take();
+
+    let wire_bytes = wire.to_string().len();
+    println!(
+        "query_code inputSchema bytes: native {}, wire {wire_bytes}",
+        native.to_string().len()
+    );
+    assert!(
+        wire_bytes < 60_000,
+        "query_code wire inputSchema is {wire_bytes} bytes; every client loads it into its prompt"
+    );
+
+    let wire_validator = jsonschema::draft202012::new(&wire).expect("wire input schema");
+    let native_validator = jsonschema::draft202012::new(&native).expect("native input schema");
+    let verdict = |query: &Value| {
+        let accepted = native_validator.is_valid(query);
+        assert_eq!(
+            wire_validator.is_valid(query),
+            accepted,
+            "wire and native schemas disagree (native accepts: {accepted}): {query}"
+        );
+        accepted
+    };
+
+    let call = json!({"match": {"kind": "call"}});
+    for (query, expected) in [
+        (call.clone(), true),
+        (json!({"query_file": "query.rql"}), true),
+        (json!({"union": [call, call]}), true),
+        (json!({"intersect": [call, call]}), true),
+        (
+            json!({"except": [{"union": [call, call]}, call], "steps": [{"op": "enclosing_decl"}]}),
+            true,
+        ),
+        (json!({}), false),
+        (json!([]), false),
+        (json!({"union": [call]}), false),
+        (json!({"union": [call, {}]}), false),
+        (json!({"union": [call, []]}), false),
+        (json!({"union": [call, {"match": {}, "typo": 1}]}), false),
+        (json!({"union": [call, {"match": {}, "limit": 1}]}), false),
+        (json!({"union": [call, {"query_file": "query.rql"}]}), false),
+        (
+            json!({"union": [call, {"match": {}, "steps": [{"op": "no_such_step"}]}]}),
+            false,
+        ),
+        (
+            json!({"union": [call, {"except": [call, {"match": {}, "typo": 1}]}]}),
+            false,
+        ),
+        (
+            json!({"match": {}, "steps": [{"op": "no_such_step"}]}),
+            false,
+        ),
+        (json!({"match": {}, "query_file": "query.rql"}), false),
+        (json!({"limit": 1, "query_file": "query.rql"}), false),
+    ] {
+        assert_eq!(verdict(&query), expected, "{query}");
+    }
+
+    let samples = json!({
+        "match": {"kind": "call"},
+        "inside": {"kind": "function"},
+        "inside_decl": {"kind": "function"},
+        "inside_iteration": {"kind": "loop"},
+        "not_inside": {"kind": "function"},
+        "where": ["sample.py"],
+        "languages": ["python"],
+        "union": [call, call],
+        "intersect": [call, call],
+        "except": [call, call],
+        "occurrences": {},
+        "scopes": {},
+        "bindings": {},
+        "paths": {"min_segments": 1},
+        "dependency_evidence": {},
+        "generation_sites": {},
+        "exports": {},
+        "configuration_facts": {},
+        "call_reachability": {"sources": call, "sinks": call},
+        "correlate": {
+            "relation": {"configuration_key": {"documents": ["settings.properties"]}},
+            "code": call,
+            "configuration": {"configuration_facts": {}}
+        },
+        "require_both": {"code": call, "configuration": {"configuration_facts": {}}},
+        "join": {"kind": "inner", "on": ["left", "right"], "left": call, "right": call},
+        "steps": [{"op": "enclosing_decl"}],
+        "limit": 1,
+        "result_detail": "full",
+        "execution_mode": "explain",
+        "schema_version": "1",
+        "query_file": "query.rql"
+    });
+    let samples = samples.as_object().expect("samples");
+    let advertised = native["properties"].as_object().expect("properties");
+    assert_eq!(
+        samples.keys().collect::<std::collections::BTreeSet<_>>(),
+        advertised.keys().collect::<std::collections::BTreeSet<_>>(),
+        "every query_code property needs a sample"
+    );
+
+    // Every pair of fields covers the source exclusions; a value of the wrong
+    // type covers each property's own schema. Each query is also a branch.
+    let mut queries = Vec::new();
+    for (left, left_value) in samples {
+        queries.push(json!({left: 0.5}));
+        queries.push(json!({"match": {}, left: 0.5}));
+        for (right, right_value) in samples {
+            queries.push(json!({left: left_value, right: right_value}));
+        }
+    }
+    for op in ALL_QUERY_STEP_OPS {
+        for step in [
+            json!({"op": op.label()}),
+            json!({"op": op.label(), "typo": true}),
+        ] {
+            queries.push(json!({"match": {}, "steps": [step]}));
+        }
+    }
+    let (mut accepted, mut accepted_nested) = (0, 0);
+    for query in &queries {
+        accepted += usize::from(verdict(query));
+        accepted_nested += usize::from(verdict(&json!({"union": [call, query]})));
+    }
+    for (surface, count) in [("root", accepted), ("nested", accepted_nested)] {
+        assert!(
+            0 < count && count < queries.len(),
+            "{surface} queries must include accepted and rejected ones: {count} of {}",
+            queries.len()
+        );
+    }
 }
 
 fn call_tool(

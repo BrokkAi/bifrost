@@ -481,6 +481,11 @@ pub struct UsageEdges<K = String> {
     /// Per-callee count of structurally matching call/member sites whose receiver
     /// could not be resolved to a proven edge.
     pub unproven_inbound: BTreeMap<K, usize>,
+    /// Sites that may use a callee outside the graph, including field types,
+    /// initializers and bare qualifiers with proven or ambiguous targets. Only
+    /// dead-code analysis reads these counts as inconclusive evidence. The native
+    /// graph's `proven_non_graph_inbound_by_file` is the corresponding concept.
+    pub non_graph_inbound: BTreeMap<K, usize>,
     /// Unresolved sites grouped by optional enclosing caller and terminal name.
     /// No indexed enclosing declaration is represented by a `None` caller.
     /// Evidence belongs to this query, just like drawn edge sites.
@@ -527,6 +532,7 @@ impl<K: Ord> Default for UsageEdges<K> {
             edges: BTreeMap::new(),
             truncated: BTreeMap::new(),
             unproven_inbound: BTreeMap::new(),
+            non_graph_inbound: BTreeMap::new(),
             unproven_sites: BTreeMap::new(),
             unproven_sites_complete: true,
             unresolved_relative_imports: BTreeMap::new(),
@@ -822,6 +828,41 @@ pub fn terminal_index<'a, K: NodeKey>(
     index
 }
 
+/// Function keys grouped by their structured owner and normalized member.
+pub type OwnerMemberIndex<K> = HashMap<String, HashMap<String, Vec<K>>>;
+
+/// Build one owner/member inventory without interpreting rendered owner names.
+pub fn owner_member_index<'a, K: NodeKey>(
+    knowledge: &dyn LanguageKnowledge,
+    units: impl IntoIterator<Item = &'a CodeUnit>,
+) -> OwnerMemberIndex<K> {
+    let mut index = OwnerMemberIndex::<K>::default();
+    for unit in units {
+        if !unit.is_function() {
+            continue;
+        }
+        let Some(owner) = unit.owner_identifier() else {
+            continue;
+        };
+        let key = K::from_unit(unit);
+        let member = knowledge
+            .normalize_terminal_name(key.terminal(knowledge.language()), CodeUnitType::Function);
+        index
+            .entry(owner.to_owned())
+            .or_default()
+            .entry(member.into_owned())
+            .or_default()
+            .push(key);
+    }
+    for members in index.values_mut() {
+        for keys in members.values_mut() {
+            keys.sort_unstable();
+            keys.dedup();
+        }
+    }
+    index
+}
+
 /// A name-only site recorded under an open callee domain, where the scan has
 /// no catalog to say whether `normalized` names a workspace declaration.
 ///
@@ -845,6 +886,8 @@ pub struct PendingNameSite<K> {
     pub enclosing: Option<CodeUnit>,
     /// Deferred call-site arity evidence, if the scan needs a per-key filter.
     pub arity_filter: Option<PendingArityFilter>,
+    /// Restrict deferred candidates to members of this simple owner name.
+    pub owner_terminal_filter: Option<String>,
 }
 
 /// Evidence needed to evaluate a deferred minimum-arity call filter.
@@ -880,6 +923,8 @@ pub struct PerFileEdges<K = String> {
     pub callsites: BTreeMap<K, HashSet<usize>>,
     /// `callee -> distinct unresolved structural member offsets`.
     pub unproven_inbound: BTreeMap<K, HashSet<usize>>,
+    /// Non-graph sites that may use each callee; only dead-code analysis reads them.
+    pub non_graph_inbound: BTreeMap<K, HashSet<usize>>,
     /// `(optional enclosing caller, terminal name) -> unresolved structured ranges`.
     pub unproven_sites: BTreeMap<(Option<K>, String), BTreeMap<Range, UnprovenSiteEvidence>>,
     /// Name-only sites of an open callee domain; see [`PendingNameSite`].
@@ -898,6 +943,7 @@ impl<K: Ord> Default for PerFileEdges<K> {
             edge_lines: BTreeMap::new(),
             callsites: BTreeMap::new(),
             unproven_inbound: BTreeMap::new(),
+            non_graph_inbound: BTreeMap::new(),
             unproven_sites: BTreeMap::new(),
             pending_name_sites: Vec::new(),
             same_name_definitions: HashMap::default(),
@@ -952,18 +998,9 @@ impl<K: NodeKey> PerFileEdges<K> {
         start: usize,
         end: usize,
     ) {
-        if !input.accepts_callee(&callee) {
+        if !self.record_callee_site(input, Some(&caller), &callee, start) {
             return;
         }
-        // A recursive call's enclosing definition is the callee itself; the
-        // per-symbol path excludes it from the call-site count.
-        if caller == callee {
-            return;
-        }
-        self.callsites
-            .entry(callee.clone())
-            .or_default()
-            .insert(start);
 
         // Edge-only exclusions (the cap count above ignores these): a reference
         // overlapping the callee's own declaration *in this file*, and a caller
@@ -982,6 +1019,25 @@ impl<K: NodeKey> PerFileEdges<K> {
         if !evidence.spans.contains(&(start, end)) {
             evidence.spans.push((start, end));
         }
+    }
+
+    /// Count a proven site for the cap, including one with no enclosing unit.
+    /// Returns false when the callee is excluded or the reference is recursive.
+    pub fn record_callee_site(
+        &mut self,
+        input: &FileEdgeScanInput<'_, K>,
+        caller: Option<&K>,
+        callee: &K,
+        start: usize,
+    ) -> bool {
+        if !input.accepts_callee(callee) || caller == Some(callee) {
+            return false;
+        }
+        self.callsites
+            .entry(callee.clone())
+            .or_default()
+            .insert(start);
+        true
     }
 
     pub fn record_exact_kind(
@@ -1127,6 +1183,7 @@ impl<K: NodeKey> PerFileEdges<K> {
                 .and_then(|entry| input.declarations.enclosing_units.get(entry))
                 .cloned(),
             arity_filter: None,
+            owner_terminal_filter: None,
         });
         self.pending_name_sites.last_mut()
     }
@@ -1142,7 +1199,7 @@ impl<K: NodeKey> PerFileEdges<K> {
         start: usize,
         end: usize,
         filter: PendingArityFilter,
-        mut keep: impl FnMut(&K) -> bool,
+        keep: impl FnMut(&K) -> bool,
     ) {
         let kind = CodeUnitType::Function;
         if input.callee_domain_is_open() {
@@ -1151,6 +1208,40 @@ impl<K: NodeKey> PerFileEdges<K> {
             }
             return;
         }
+        self.record_unproven_name_closed(input, name, start, end, keep);
+    }
+
+    /// Restrict an unresolved member to a structurally written owner name.
+    pub fn record_unproven_name_owner_filtered(
+        &mut self,
+        input: &FileEdgeScanInput<'_, K>,
+        name: &str,
+        start: usize,
+        end: usize,
+        owner: &str,
+        candidates: &[K],
+    ) {
+        let kind = CodeUnitType::Function;
+        if input.callee_domain_is_open() {
+            if let Some(site) = self.record_pending_name_site(input, name, kind, start, end) {
+                site.owner_terminal_filter = Some(owner.to_owned());
+            }
+            return;
+        }
+        for callee in candidates {
+            self.record_unproven_target(input, callee.clone(), name, kind, start, end);
+        }
+    }
+
+    fn record_unproven_name_closed(
+        &mut self,
+        input: &FileEdgeScanInput<'_, K>,
+        name: &str,
+        start: usize,
+        end: usize,
+        mut keep: impl FnMut(&K) -> bool,
+    ) {
+        let kind = CodeUnitType::Function;
         let normalized = input.knowledge.normalize_terminal_name(name, kind);
         let Some(candidates) = input
             .nodes_by_terminal
@@ -1212,6 +1303,32 @@ impl<K: NodeKey> PerFileEdges<K> {
     ) {
         let name = callee.terminal(input.language).to_owned();
         self.record_unproven_target(input, callee, &name, CodeUnitType::Function, start, end);
+    }
+
+    /// Preserve possible liveness without adding graph edges or unresolved sites.
+    pub fn record_non_graph_inbound(
+        &mut self,
+        input: &FileEdgeScanInput<'_, K>,
+        callee: K,
+        start: usize,
+        end: usize,
+    ) {
+        if input.callee_domain_is_open() || !input.accepts_callee(&callee) {
+            return;
+        }
+        if input
+            .enclosing(start, end)
+            .is_some_and(|caller| caller == &callee)
+        {
+            return;
+        }
+        if input.overlaps_definition(&callee, start, end) {
+            return;
+        }
+        self.non_graph_inbound
+            .entry(callee)
+            .or_default()
+            .insert(start);
     }
 
     fn record_unproven_target(

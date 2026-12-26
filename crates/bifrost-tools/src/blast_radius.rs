@@ -261,6 +261,14 @@ struct TargetEvidence {
     graph: Option<Arc<brokk_bifrost_core::retention_budget::Accounted<WorkspaceUsageRankingGraph>>>,
 }
 
+type FencedTarget<'a> = Result<
+    (
+        &'a dyn IAnalyzer,
+        crate::diff_analysis::WorktreeSourceFence<'a>,
+    ),
+    crate::diff_analysis::WorktreeDiffError,
+>;
+
 enum TargetFileDependencyAnalyzer<'a> {
     Live(&'a dyn IAnalyzer),
     // Boxed: the revision analyzer and its image are hundreds of bytes,
@@ -335,8 +343,8 @@ fn build_target_file_dependency_analyzer<'a>(
 
 /// Compute file-dependency blast-radius evidence for a diff.
 ///
-/// `live_target_analyzer` is required only when the resolved target is the
-/// worktree. An immutable target is analyzed from its own revision image,
+/// Use [`blast_radius_worktree`] for worktree targets. An immutable target is
+/// analyzed from its own revision image,
 /// whose facts come from the repository's shared content-addressed analyzer
 /// cache: a fact is keyed by Git blob id, language storage key and the
 /// language's current generation, so a blob the cache already holds is read
@@ -348,12 +356,59 @@ fn build_target_file_dependency_analyzer<'a>(
 /// store, which changes the parse bill and nothing about the answer.
 pub fn blast_radius_at_root(
     root: &Path,
-    live_target_analyzer: Option<&dyn IAnalyzer>,
     params: BlastRadiusParams,
     options: &DiffAnalysisOptions,
     cancellation: &CancellationToken,
     retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
 ) -> Result<BlastRadiusResult, String> {
+    blast_radius_impl(root, params, options, cancellation, retention_budget, None)
+        .map_err(|error| error.to_string())
+}
+
+/// Analyze a worktree diff against a reused workspace analyzer.
+pub fn blast_radius_worktree(
+    root: &Path,
+    analyzer: &dyn IAnalyzer,
+    params: BlastRadiusParams,
+    options: &DiffAnalysisOptions,
+    cancellation: &CancellationToken,
+    retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+) -> Result<BlastRadiusResult, crate::diff_analysis::WorktreeDiffError> {
+    params.validate()?;
+    let fence = match crate::diff_analysis::WorktreeSourceFence::capture(
+        root,
+        &DiffEndpointParams {
+            base: params.base.clone(),
+            target: params.target.clone(),
+        },
+        options,
+        analyzer,
+        cancellation,
+    ) {
+        Ok(fence) => Ok((analyzer, fence)),
+        Err(crate::diff_analysis::WorktreeDiffError::Cancelled) => {
+            Err(crate::diff_analysis::WorktreeDiffError::Cancelled)
+        }
+        Err(error) => return Err(error),
+    };
+    blast_radius_impl(
+        root,
+        params,
+        options,
+        cancellation,
+        retention_budget,
+        Some(fence),
+    )
+}
+
+fn blast_radius_impl(
+    root: &Path,
+    params: BlastRadiusParams,
+    options: &DiffAnalysisOptions,
+    cancellation: &CancellationToken,
+    retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
+    live: Option<FencedTarget<'_>>,
+) -> Result<BlastRadiusResult, crate::diff_analysis::WorktreeDiffError> {
     params.validate()?;
     let prepared = PreparedDiff::at_root(
         root,
@@ -366,12 +421,56 @@ pub fn blast_radius_at_root(
         retention_budget,
     )?;
 
+    let mut fence_cancelled = false;
+    let live = match live {
+        Some(Ok(live)) => Some(live),
+        Some(Err(crate::diff_analysis::WorktreeDiffError::Cancelled)) => {
+            fence_cancelled = true;
+            None
+        }
+        Some(Err(error)) => return Err(error),
+        None => None,
+    };
+    let symbol_changes = if let Some((analyzer, fence)) = &live {
+        let changes = analyze_prepared_symbol_changes(&prepared, true)?;
+        match fence.finish(
+            &prepared.file_changes,
+            &prepared.worktree_directory_paths,
+            *analyzer,
+            cancellation,
+        ) {
+            Ok(()) => {}
+            Err(crate::diff_analysis::WorktreeDiffError::Cancelled) => fence_cancelled = true,
+            Err(error) => return Err(error),
+        }
+        Some(changes)
+    } else if fence_cancelled {
+        Some(analyze_prepared_symbol_changes(&prepared, true)?)
+    } else {
+        None
+    };
     let target_paths = target_diff_paths(&prepared);
     // A deleted or renamed-away seed still needs its ecosystem in the target
     // image: base recovery maps surviving downstream tests back into that
     // target graph. Selecting from both sides retains that mapping without
     // parsing any unrelated ecosystem.
-    let target_context = build_target_file_dependency_analyzer(&prepared, live_target_analyzer)?;
+    let target_context = {
+        let _phase = cancellation.enter_phase("building the target file dependency graph");
+        if fence_cancelled {
+            TargetFileDependencyAnalyzer::Live(
+                symbol_changes
+                    .as_ref()
+                    .expect("cancelled fence has bounded symbols")
+                    .endpoint_analyzers()
+                    .1,
+            )
+        } else {
+            build_target_file_dependency_analyzer(
+                &prepared,
+                live.as_ref().map(|(analyzer, _)| *analyzer),
+            )?
+        }
+    };
     let target_analyzer = target_context.analyzer();
     crate::result_incomplete::ensure_resolution_allowing_cancellation(
         target_context.analyzer(),
@@ -415,7 +514,9 @@ pub fn blast_radius_at_root(
     }
 
     let mut reasons = BTreeSet::new();
-    if target_evidence.graph_cancelled {
+    // After a cancelled fence the graph covers only the patch, never the
+    // workspace, so it is cancelled even if its stages finished.
+    if target_evidence.graph_cancelled || fence_cancelled {
         reasons.insert(BlastRadiusIncompleteReason::TargetGraphCancelled);
     }
     if target_evidence.graph_incomplete {
@@ -427,7 +528,10 @@ pub fn blast_radius_at_root(
 
     let mut base_recovery = BaseRecoveryState::NotNeeded;
     let mut unavailable_removed_tests = BTreeSet::new();
-    if !base_paths.is_empty() {
+    if !base_paths.is_empty() && fence_cancelled {
+        base_recovery = BaseRecoveryState::Cancelled;
+        reasons.insert(BlastRadiusIncompleteReason::BaseGraphCancelled);
+    } else if !base_paths.is_empty() {
         base_recovery = BaseRecoveryState::Complete;
         let base_languages = graph_languages_for_paths(&base_paths);
         let base_image = prepared.materialize_file_dependencies(prepared.base, &base_languages)?;
@@ -440,7 +544,8 @@ pub fn blast_radius_at_root(
             &base_languages,
             prepared.retention_budget(),
             &prepared.cancellation,
-        )?;
+        )
+        .map_err(|error| error.to_string())?;
         let base_analyzer = base_workspace.analyzer();
         crate::result_incomplete::ensure_resolution_allowing_cancellation(
             base_workspace.analyzer(),
@@ -507,10 +612,16 @@ pub fn blast_radius_at_root(
         }
     }
 
-    let symbol_changes = analyze_prepared_symbol_changes(&prepared, true)?;
-    let symbol_changes_incomplete = !symbol_changes.incomplete().is_empty();
-    let symbol_changes = symbol_changes.into_symbol_changes();
-    let changed_callables = changed_callables(&symbol_changes);
+    let additional_changes;
+    let changes = match &symbol_changes {
+        Some(changes) => changes,
+        None => {
+            additional_changes = analyze_prepared_symbol_changes(&prepared, true)?;
+            &additional_changes
+        }
+    };
+    let symbol_changes_incomplete = !changes.incomplete().is_empty();
+    let changed_callables = changed_callables(changes.symbol_changes());
     let analyzer_paths = target_analyzer
         .analyzed_files()
         .into_iter()
@@ -1320,15 +1431,16 @@ mod tests {
                 wait_cancellation.cancel();
             }
         });
-        let error = blast_radius_at_root(
+        let error = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &cancellation,
             &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
         )
-        .expect_err("a request that cannot take the build lock must report the lock");
+        .expect_err("a request that cannot take the build lock must report the lock")
+        .to_string();
         drop(held);
 
         assert!(
@@ -1379,7 +1491,6 @@ mod tests {
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 max_scopes: 1_000,
@@ -1464,7 +1575,6 @@ mod tests {
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 max_scopes: 1_000,
@@ -1531,7 +1641,6 @@ mod tests {
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 max_scopes: 1_000,
@@ -1596,7 +1705,6 @@ mod tests {
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 max_scopes: 1_000,
@@ -1671,7 +1779,6 @@ ruleTester.run("prefer-template", rule, { valid: [], invalid: [] });
         // revision-image build that historical blast-radius calls take.
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 max_scopes: 1_000,
@@ -1750,7 +1857,6 @@ assert.strictEqual(runtime(), 2);
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 max_scopes: 1_000,
@@ -1827,7 +1933,6 @@ assert.strictEqual(runtime(), 2);
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 max_scopes: 1_000,
@@ -1902,7 +2007,6 @@ assert.strictEqual(runtime(), 2);
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 ..BlastRadiusParams::default()
@@ -1987,7 +2091,6 @@ assert.strictEqual(runtime(), 2);
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 ..BlastRadiusParams::default()
@@ -2222,9 +2325,9 @@ assert.strictEqual(runtime(), 2);
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("workspace analyzer");
 
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &CancellationToken::default(),
@@ -2262,7 +2365,6 @@ assert.strictEqual(runtime(), 2);
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 ..BlastRadiusParams::default()
@@ -2315,7 +2417,6 @@ assert.strictEqual(runtime(), 2);
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 ..BlastRadiusParams::default()
@@ -2361,9 +2462,9 @@ mod tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("workspace analyzer");
 
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &CancellationToken::default(),
@@ -2410,7 +2511,6 @@ mod tests {
 
         let result = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 ..BlastRadiusParams::default()
@@ -2481,9 +2581,9 @@ mod inline_tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("workspace analyzer");
 
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &CancellationToken::default(),
@@ -2520,9 +2620,9 @@ mod inline_tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("workspace analyzer");
 
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &CancellationToken::default(),
@@ -2543,6 +2643,256 @@ mod inline_tests {
         assert!(rendered.contains("No test files were reached"));
         assert!(rendered.contains("may require build, data, or workflow validation"));
         assert!(!rendered.contains("No affected test"));
+    }
+
+    #[test]
+    fn restricted_empty_workspace_ignores_excluded_worktree_language() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("a.py"), "def f(): return 1\n").unwrap();
+        let repo = Repository::init(root).unwrap();
+        commit_all(&repo, "base");
+        let workspace = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            Arc::new(FilesystemProject::new(root).unwrap()),
+            AnalyzerConfig::default(),
+            &std::collections::BTreeSet::from([brokk_bifrost_analysis::analyzer::Language::Rust]),
+        )
+        .unwrap();
+        assert!(matches!(workspace, WorkspaceAnalyzer::Empty(_)));
+        fs::write(root.join("a.py"), "def f(): return 2\n").unwrap();
+        let token = CancellationToken::default();
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        blast_radius_worktree(
+            root,
+            workspace.analyzer(),
+            BlastRadiusParams::default(),
+            &DiffAnalysisOptions::default(),
+            &token,
+            &budget,
+        )
+        .unwrap();
+        missing_tests::missing_tests_worktree(
+            root,
+            workspace.analyzer(),
+            missing_tests::MissingTestsParams::default(),
+            &DiffAnalysisOptions::default(),
+            &token,
+            &budget,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cancelled_source_fence_returns_patch_only_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/lib.rs"), "pub fn value() -> u8 { 1 }\n").unwrap();
+        fs::write(root.join("src/unrelated.rs"), "#[test] fn unrelated() {}\n").unwrap();
+        let repo = Repository::init(root).unwrap();
+        commit_all(&repo, "base");
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/lib.rs"),
+            "pub fn value() -> u8 { 2 }\n#[test] fn inline_test() { assert_eq!(value(), 2); }\n",
+        )
+        .unwrap();
+        let indexed_file = ProjectFile::new(root, "src/lib.rs");
+        let indexed = workspace
+            .analyzer()
+            .indexed_blob_oid(&indexed_file)
+            .unwrap();
+        let current = git2::Oid::hash_object(
+            git2::ObjectType::Blob,
+            &fs::read(root.join("src/lib.rs")).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(indexed, current, "the live analyzer must be stale");
+        let finish_token = CancellationToken::default();
+        let fence = crate::diff_analysis::WorktreeSourceFence::capture(
+            root,
+            &DiffEndpointParams {
+                base: None,
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &finish_token,
+        )
+        .unwrap();
+        finish_token.cancel();
+        let changed = crate::diff_analysis::FileChange {
+            old_path: None,
+            path: Some("src/lib.rs".into()),
+            status: "modified".into(),
+            insertions: 1,
+            deletions: 1,
+            is_binary: false,
+            is_test: false,
+            is_parseable: true,
+        };
+        assert!(matches!(
+            fence.finish(&[changed], &[], workspace.analyzer(), &finish_token),
+            Err(crate::diff_analysis::WorktreeDiffError::Cancelled)
+        ));
+        let token = CancellationToken::default();
+        token.cancel();
+        assert!(matches!(
+            crate::diff_analysis::WorktreeSourceFence::capture(
+                root,
+                &DiffEndpointParams {
+                    base: None,
+                    target: None
+                },
+                &DiffAnalysisOptions::default(),
+                workspace.analyzer(),
+                &token
+            ),
+            Err(crate::diff_analysis::WorktreeDiffError::Cancelled)
+        ));
+        // Revision publication uses the shared cache even though the workspace
+        // above is ephemeral. Wait for its build-phase writer before each
+        // cancelled request so this test reaches the fence cancellation path:
+        // a cancelled wait for that lock is an error, not a cancelled result
+        // (#22576).
+        let cache_path = brokk_bifrost_store::analyzer::store::analyzer_db_path(root);
+        fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        let wait_for_publication = || {
+            drop(
+                brokk_bifrost_core::cache_gc::AnalyzerCacheBuildLock::acquire(
+                    &cache_path,
+                    "waiting for test publication",
+                )
+                .unwrap(),
+            );
+        };
+        let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
+        // Complete the revision build and resolution publication synchronously
+        // before exercising cancellation against the same committed base.
+        let current_workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        blast_radius_worktree(
+            root,
+            current_workspace.analyzer(),
+            BlastRadiusParams::default(),
+            &DiffAnalysisOptions::default(),
+            &CancellationToken::default(),
+            &budget,
+        )
+        .unwrap();
+        drop(current_workspace);
+        wait_for_publication();
+        let blast = blast_radius_worktree(
+            root,
+            workspace.analyzer(),
+            BlastRadiusParams::default(),
+            &DiffAnalysisOptions::default(),
+            &token,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(
+            blast.analysis.graph_completion,
+            FileGraphCompletion::Incomplete
+        );
+        assert!(
+            blast
+                .analysis
+                .incomplete_reasons
+                .contains(&BlastRadiusIncompleteReason::TargetGraphCancelled)
+        );
+        assert_eq!(blast.analysis.reached_test_file_count, 1, "{blast:#?}");
+        assert_eq!(blast.test_scopes[0].path, "src/lib.rs");
+        assert_eq!(blast.test_scopes[0].minimum_dependency_distance, 0);
+        assert!(
+            !blast
+                .test_scopes
+                .iter()
+                .any(|scope| scope.path.contains("unrelated"))
+        );
+        wait_for_publication();
+        let missing = missing_tests::missing_tests_worktree(
+            root,
+            workspace.analyzer(),
+            missing_tests::MissingTestsParams::default(),
+            &DiffAnalysisOptions::default(),
+            &token,
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(
+            missing.analysis.file_graph_completion,
+            FileGraphCompletion::Incomplete
+        );
+        assert!(
+            missing
+                .analysis
+                .incomplete_reasons
+                .contains(&missing_tests::MissingTestsIncompleteReason::TargetGraphCancelled)
+        );
+        assert_eq!(
+            missing.analysis.exact_usage_completion,
+            FileGraphCompletion::Incomplete
+        );
+        assert!(missing.missing_functions.is_empty(), "{missing:#?}");
+        assert_eq!(missing.analysis.reached_function_count, 0);
+
+        // This phase starts in PreparedDiff, after capture and before finish.
+        let cancel_during_finish = || {
+            let token = CancellationToken::default();
+            let request = token.clone();
+            token.with_phase_sink(move |phase| {
+                if phase.starts_with("opening the repository at") {
+                    request.cancel();
+                }
+            })
+        };
+        let finish_token = cancel_during_finish();
+        wait_for_publication();
+        let blast = blast_radius_worktree(
+            root,
+            workspace.analyzer(),
+            BlastRadiusParams::default(),
+            &DiffAnalysisOptions::default(),
+            &finish_token,
+            &budget,
+        )
+        .unwrap();
+        assert!(finish_token.is_cancelled());
+        assert!(
+            blast
+                .analysis
+                .incomplete_reasons
+                .contains(&BlastRadiusIncompleteReason::TargetGraphCancelled)
+        );
+        assert_eq!(blast.test_scopes[0].path, "src/lib.rs");
+        assert_eq!(blast.test_scopes[0].minimum_dependency_distance, 0);
+        let finish_token = cancel_during_finish();
+        wait_for_publication();
+        let missing = missing_tests::missing_tests_worktree(
+            root,
+            workspace.analyzer(),
+            missing_tests::MissingTestsParams::default(),
+            &DiffAnalysisOptions::default(),
+            &finish_token,
+            &budget,
+        )
+        .unwrap();
+        assert!(finish_token.is_cancelled());
+        assert!(
+            missing
+                .analysis
+                .incomplete_reasons
+                .contains(&missing_tests::MissingTestsIncompleteReason::TargetGraphCancelled)
+        );
+        assert!(missing.missing_functions.is_empty());
     }
 
     #[test]
@@ -2582,11 +2932,16 @@ mod inline_tests {
         };
         assert_eq!(count(), 0);
         let cancellation = CancellationToken::default();
-        cancellation.cancel();
+        let graph_cancellation = cancellation.clone();
+        let cancellation = cancellation.with_phase_sink(move |phase| {
+            if phase == "building the target file dependency graph" {
+                graph_cancellation.cancel();
+            }
+        });
         let budget = brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests();
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &cancellation,
@@ -2600,9 +2955,16 @@ mod inline_tests {
                 .contains(&BlastRadiusIncompleteReason::TargetGraphCancelled)
         );
         assert_eq!(count(), 0, "blast published resolution");
-        let result = missing_tests::missing_tests_at_root(
+        let cancellation = CancellationToken::default();
+        let graph_cancellation = cancellation.clone();
+        let cancellation = cancellation.with_phase_sink(move |phase| {
+            if phase == "building the target file dependency graph" {
+                graph_cancellation.cancel();
+            }
+        });
+        let result = missing_tests::missing_tests_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             missing_tests::MissingTestsParams::default(),
             &DiffAnalysisOptions::default(),
             &cancellation,
@@ -2637,11 +2999,16 @@ mod inline_tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("workspace analyzer");
         let cancellation = CancellationToken::default();
-        cancellation.cancel();
+        let graph_cancellation = cancellation.clone();
+        let cancellation = cancellation.with_phase_sink(move |phase| {
+            if phase == "building the target file dependency graph" {
+                graph_cancellation.cancel();
+            }
+        });
 
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &cancellation,
@@ -2692,9 +3059,9 @@ mod inline_tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("workspace analyzer");
 
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &CancellationToken::default(),
@@ -2734,7 +3101,6 @@ mod inline_tests {
 
         let by_commit = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 ..BlastRadiusParams::default()
@@ -2746,7 +3112,6 @@ mod inline_tests {
         .expect("commit blast radius");
         let by_tree = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 base: Some(base.to_string()),
                 target: Some(target_tree.to_string()),
@@ -2814,9 +3179,9 @@ mod inline_tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("workspace analyzer");
 
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &CancellationToken::default(),
@@ -2856,9 +3221,9 @@ mod inline_tests {
             WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
                 .expect("workspace analyzer");
 
-        let result = blast_radius_at_root(
+        let result = blast_radius_worktree(
             root,
-            Some(workspace.analyzer()),
+            workspace.analyzer(),
             BlastRadiusParams::default(),
             &DiffAnalysisOptions::default(),
             &CancellationToken::default(),
@@ -3060,7 +3425,6 @@ mod inline_tests {
     fn immutable_blast_radius(root: &Path, target: git2::Oid) -> BlastRadiusResult {
         blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 ..BlastRadiusParams::default()
@@ -3341,7 +3705,6 @@ mod inline_tests {
 
         let error = blast_radius_at_root(
             root,
-            None,
             BlastRadiusParams {
                 target: Some(target.to_string()),
                 ..BlastRadiusParams::default()

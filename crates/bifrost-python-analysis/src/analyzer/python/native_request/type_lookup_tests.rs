@@ -419,10 +419,12 @@ fn direct_del_opens_initialized_instance_field() {
         ("pass", false),
         ("del self.x", true),
         ("del (self).x", true),
-        ("self.x += 1", false),
-        ("self.x, _ = pair", false),
-        ("for self.x in xs: pass", false),
-        ("with cm as self.x: pass", false),
+        ("self.x = Value()", false),
+        // #22737: a write without a known value is one more alternative.
+        ("self.x += 1", true),
+        ("self.x, _ = pair", true),
+        ("for self.x in xs: pass", true),
+        ("with cm as self.x: pass", true),
     ] {
         let source = format!(
             "class Value:\n    pass\nclass Owner:\n    x: Value\n    def __init__(self):\n        self.x = Value()\n    def modify(self, pair, xs, cm):\n        {statement}\n    def read(self):\n        return self.x\n"
@@ -435,23 +437,16 @@ fn direct_del_opens_initialized_instance_field() {
             1,
             INTERACTIVE_TYPE_LOOKUP_BUDGET,
         );
-        if opened {
-            assert_eq!(
-                outcome.status,
-                TypeLookupStatus::Incomplete,
-                "{statement}: {outcome:#?}"
-            );
+        let expected = if opened {
+            TypeLookupStatus::Incomplete
         } else {
-            assert_eq!(
-                outcome.status,
-                TypeLookupStatus::Resolved,
-                "{statement}: {outcome:#?}"
-            );
-            assert!(
-                outcome.types.iter().any(|ty| ty.fqn.ends_with(".Value")),
-                "{statement}: {outcome:#?}"
-            );
-        }
+            TypeLookupStatus::Resolved
+        };
+        assert_eq!(outcome.status, expected, "{statement}: {outcome:#?}");
+        assert!(
+            outcome.types.iter().any(|ty| ty.fqn.ends_with(".Value")),
+            "{statement}: {outcome:#?}"
+        );
     }
 }
 

@@ -2234,6 +2234,11 @@ pub mod pinned_plans {
             vec![digest(1)],
         ));
         queries.push(pin(
+            "rust_graph_unit_macro_hosts",
+            super::super::selected_read::queries::rust::RUST_GRAPH_UNIT_MACRO_HOSTS_SQL,
+            vec![digest(1)],
+        ));
+        queries.push(pin(
             "go_base_profile_digest",
             super::super::go_package_context::BASE_PROFILE_DIGEST_SQL,
             vec![
@@ -2594,12 +2599,12 @@ pub mod pinned_plans {
         queries.push(pin(
             "go_interval_resolution_operation_go_named_selected_external_imports",
             super::super::resolution_operation::go_named::SELECTED_EXTERNAL_IMPORTS.as_str(),
-            vec![integer(1), integer(1)],
+            vec![integer(1), integer(1), Value::Null],
         ));
         queries.push(pin(
             "go_interval_resolution_operation_go_named_selected_unresolved_imports",
             super::super::resolution_operation::go_named::SELECTED_UNRESOLVED_IMPORTS.as_str(),
-            vec![integer(1), integer(1)],
+            vec![integer(1), integer(1), Value::Null],
         ));
         queries.push(pin(
             "go_interval_resolution_operation_go_named_selected_import_context_files",
@@ -3178,6 +3183,56 @@ pub mod pinned_plans {
             super::super::resolution_operation::native_units::NATIVE_ARGUMENT_REASON_GAP_REASONS_SQL,
             vec![text("[[1,1],[1,2]]")],
         ));
+        queries.push(pin("go_reverse_world_summary_coverage", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_WORLD_SUMMARY_COVERAGE_SQL, vec![text("[[\"01\",\"01\"]]"),text("workspace"),integer(1),integer(1),text("go-epoch"),digest(1),digest(1),digest(1),integer(1),digest(1),text("go-epoch"),integer(1)]));
+        queries.push(pin("go_reverse_unplaced_overlays", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_UNPLACED_OVERLAYS_SQL, vec![]));
+        for (name, include_tests) in [
+            ("go_reverse_context_coverage_production", 0),
+            ("go_reverse_context_coverage_tests", 1),
+        ] {
+            queries.push(pin(name, super::super::selected_read::queries::go_world_reverse::GO_REVERSE_CONTEXT_COVERAGE_SQL, vec![integer(1), integer(include_tests)]));
+        }
+        queries.push(pin("go_reverse_sibling_memberships", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_SIBLING_MEMBERSHIPS_SQL, vec![integer(1),integer(65537)]));
+        queries.push(pin(
+            "go_reverse_unattested_test_members",
+            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_UNATTESTED_TEST_MEMBERS_SQL,
+            vec![integer(1), integer(65537)],
+        ));
+        queries.push(pin(
+            "go_reverse_method_packages",
+            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_METHOD_PACKAGES_SQL,
+            vec![integer(1), text("Run"), integer(1)],
+        ));
+        queries.push(pin(
+            "go_reverse_world_interfaces",
+            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_WORLD_INTERFACES_SQL,
+            vec![integer(1), text("Run")],
+        ));
+        queries.push(pin(
+            "go_reverse_target_packages",
+            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_TARGET_PACKAGES_SQL,
+            vec![integer(1), integer(1), integer(32)],
+        ));
+        queries.push(pin("go_reverse_own_test_packages", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_OWN_TEST_PACKAGES_SQL, vec![integer(1), text("p"), integer(32)]));
+        queries.push(pin("go_reverse_package_importers", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_PACKAGE_IMPORTERS_SQL, vec![integer(1), integer(1), integer(32)]));
+        queries.push(pin("go_reverse_packages_have_unattested_tests", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_PACKAGES_HAVE_UNATTESTED_TESTS_SQL, vec![integer(1), text("[1]"), text("[\"test\",\"xtest\"]")]));
+        queries.push(pin("go_reverse_packages_have_unattested_tests_private", super::super::selected_read::queries::go_world_reverse::GO_REVERSE_PACKAGES_HAVE_UNATTESTED_TESTS_SQL, vec![integer(1), text("[1]"), text("[\"test\"]")]));
+        queries.push(pin("go_reverse_admitted_candidate_sites", super::super::resolution_operation::go_reverse_rows::GO_REVERSE_ADMITTED_CANDIDATE_SITES_SQL.as_str(), vec![integer(1), integer(1), integer(1), integer(1), integer(1), text("[1]")]));
+        queries.push(pin("go_reverse_every_package_candidate_sites", super::super::resolution_operation::go_reverse_rows::GO_REVERSE_EVERY_PACKAGE_CANDIDATE_SITES_SQL.as_str(), vec![integer(1), integer(1), integer(1), integer(1), integer(1)]));
+        queries.push(pin(
+            "go_reverse_files_to_check",
+            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_FILES_TO_CHECK_SQL,
+            vec![text("[1]")],
+        ));
+        queries.push(pin(
+            "go_reverse_incomplete_workspace_package",
+            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_INCOMPLETE_WORKSPACE_PACKAGE_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "go_reverse_world_anchors",
+            super::super::selected_read::queries::go_world_reverse::GO_REVERSE_WORLD_ANCHORS_SQL,
+            vec![integer(1)],
+        ));
         queries.push(pin(
             "go_reverse_inventory_complete",
             super::super::resolution_operation::go_reverse_rows::go_reverse_inventory_complete_sql(
@@ -3700,6 +3755,86 @@ pub mod pinned_plans {
                 }
             }
         }
+        use super::super::resolution_operation::native_units;
+        // Replay the inline readers verbatim, including Rust line continuations.
+        // Parse once since each named lookup builds the complete registry.
+        static INLINE: std::sync::LazyLock<Vec<PinnedQuery>> = std::sync::LazyLock::new(|| {
+            use syn::visit::Visit;
+            struct Digests(Vec<PinnedQuery>);
+            impl Visit<'_> for Digests {
+                fn visit_lit_str(&mut self, literal: &syn::LitStr) {
+                    let sql = literal.value();
+                    if !sql.contains("resolution_semantic_catalog")
+                        || !sql.contains("identity_digest=?")
+                    {
+                        return;
+                    }
+                    let digest = Value::Blob(vec![0; 32]);
+                    let pair = vec![integer(1), digest.clone()];
+                    let (name, params) = if sql.contains("call_identity.identity_digest=?2") {
+                        ("typed_callee", pair)
+                    } else if sql.starts_with("SELECT local_key FROM resolution_semantic_catalog") {
+                        ("python_demand_token", pair)
+                    } else if sql.starts_with("SELECT semantic.semantic_key,") {
+                        (
+                            "python_member_reference",
+                            vec![integer(1), integer(1), digest],
+                        )
+                    } else if sql.starts_with("SELECT obligation.callee_reference") {
+                        ("rust_closure_callee", pair)
+                    } else if sql.starts_with("SELECT EXISTS(") {
+                        ("python_member_exists", pair)
+                    } else if sql.starts_with("SELECT json_array_length(") {
+                        ("python_member_counts", vec![integer(1), digest, integer(1)])
+                    } else if sql.starts_with("SELECT argument.kind,") {
+                        (
+                            "python_member_arguments",
+                            vec![integer(1), digest, integer(1)],
+                        )
+                    } else {
+                        panic!("unclassified resolution_semantic_catalog digest SQL: {sql}");
+                    };
+                    self.0.push(pin(name, sql, params));
+                }
+            }
+            let mut digests = Digests(Vec::new());
+            for source in [
+                include_str!("resolution_typed.rs"),
+                include_str!("resolution_operation/python_demand.rs"),
+                include_str!("resolution_operation/rust_closure_literals.rs"),
+                include_str!("python_member_rows.rs"),
+            ] {
+                digests.visit_file(&syn::parse_file(source).unwrap());
+            }
+            let mut found: Vec<&str> = digests.0.iter().map(|q| q.name.as_str()).collect();
+            found.sort_unstable();
+            assert_eq!(
+                found,
+                [
+                    "python_demand_token",
+                    "python_member_arguments",
+                    "python_member_counts",
+                    "python_member_exists",
+                    "python_member_reference",
+                    "rust_closure_callee",
+                    "typed_callee",
+                ]
+            );
+            digests.0
+        });
+        for query in INLINE.iter() {
+            queries.push(pin(&query.name, &query.sql, query.params.clone()));
+        }
+        queries.push(pin(
+            "selected_public_diagnostic_site_key",
+            native_units::SELECTED_PUBLIC_DIAGNOSTIC_SITE_KEY_SQL,
+            vec![integer(1), integer(7)],
+        ));
+        queries.push(pin(
+            "semantic_by_digest",
+            super::super::resolution_prepare::authority_rows::SEMANTIC_FOR_IDENTITY_SQL,
+            vec![integer(1), Value::Blob(vec![0; 32])],
+        ));
         queries.push(pin(
             "stage_path_identity_by_runtime",
             super::super::resolution_lexical::STAGED_PATH_IDENTITY_SQL,
@@ -4204,6 +4339,11 @@ pub mod pinned_plans {
                 ],
             ),
             pin(
+                "rust_reverse_macro_frontier_named_definitions",
+                reverse::MACRO_FRONTIER_NAMED_DEFINITIONS_SQL,
+                vec![text("file")],
+            ),
+            pin(
                 "rust_reverse_macro_frontier_bindings",
                 reverse::MACRO_FRONTIER_BINDINGS_SQL,
                 vec![integer(1), integer(1), integer(7), integer(0)],
@@ -4664,9 +4804,50 @@ pub mod pinned_plans {
             vec![integer(1), text("Base")],
         ));
         queries.push(pin(
-            "go_inverse_alias_nominees",
-            crate::analyzer::store::resolution_operation::go_hierarchy::GO_INVERSE_ALIAS_NOMINEES_SQL.as_str(),
-            vec![integer(1), text("Base")],
+            "go_anonymous_struct_type_id",
+            crate::analyzer::store::selected_read::queries::go::GO_ANONYMOUS_STRUCT_TYPE_ID_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "go_alias_target_shape",
+            crate::analyzer::store::selected_read::queries::go::GO_ALIAS_TARGET_SHAPE_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "go_underlying_reference_keys",
+            crate::analyzer::store::selected_read::queries::go::GO_UNDERLYING_REFERENCE_KEYS_SQL,
+            vec![integer(1), integer(1), integer(-1), integer(64)],
+        ));
+        queries.push(pin(
+            "go_underlying_owners_for_reference",
+            crate::analyzer::store::selected_read::queries::go::GO_UNDERLYING_OWNERS_FOR_REFERENCE_SQL,
+            vec![integer(1), integer(1), integer(-1), integer(-1), integer(64)],
+        ));
+        queries.push(pin(
+            "go_parenthesized_parent_types",
+            crate::analyzer::store::selected_read::queries::go::GO_PARENTHESIZED_PARENT_TYPES_SQL,
+            vec![
+                integer(1),
+                integer(1),
+                integer(-1),
+                integer(-1),
+                integer(64),
+            ],
+        ));
+        queries.push(pin(
+            "go_type_declaration_owners_for_type_id",
+            crate::analyzer::store::selected_read::queries::go::GO_TYPE_DECLARATION_OWNERS_FOR_TYPE_ID_SQL,
+            vec![integer(1), integer(1), integer(-1), integer(64)],
+        ));
+        queries.push(pin(
+            "go_has_alias_owner_for_type_id",
+            crate::analyzer::store::selected_read::queries::go::GO_HAS_ALIAS_OWNER_FOR_TYPE_ID_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "go_blob_aliases_page",
+            crate::analyzer::store::selected_read::queries::go::GO_BLOB_ALIASES_PAGE_SQL,
+            vec![integer(1), integer(-1), integer(64)],
         ));
         queries.push(pin(
             "go_method_lookup_count",
@@ -4855,6 +5036,25 @@ pub mod pinned_plans {
             super::super::recovered_regions_blobs_sql(membership_keys),
             membership_params(),
         ));
+        for (label, sql, params) in [
+            (
+                "malformed_blobs_with_words",
+                super::super::recovered_words::malformed_blobs_with_words_sql(),
+                vec![text("[\"apply\"]"), text("[\"scala\"]")],
+            ),
+            (
+                "malformed_blobs",
+                super::super::recovered_words::malformed_blobs_sql(),
+                vec![text("[\"scala\"]")],
+            ),
+            (
+                "malformed_vocabulary",
+                super::super::recovered_words::malformed_vocabulary_sql(),
+                vec![text("[\"scala\"]")],
+            ),
+        ] {
+            queries.push(pin(label, sql, params));
+        }
 
         let chunk = ["a".to_string(), "b".to_string()];
         queries.push(pin(
@@ -4901,6 +5101,60 @@ pub mod pinned_plans {
             ),
         ] {
             queries.push(pin(label, sql, vec![text("[1]")]));
+        }
+        queries.push(pin(
+            "go_world_test_roots",
+            super::super::selected_read::queries::go::GO_WORLD_TEST_ROOTS_SQL,
+            vec![integer(1), text("p")],
+        ));
+        queries.push(pin(
+            "go_world_package_details",
+            super::super::selected_read::queries::go::GO_WORLD_PACKAGE_DETAILS_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "go_world_production_version",
+            super::super::selected_read::queries::go::GO_WORLD_PRODUCTION_VERSION_SQL,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "go_world_production_mount",
+            super::super::selected_read::queries::go::GO_WORLD_PRODUCTION_MOUNT_SQL,
+            vec![integer(0), integer(1)],
+        ));
+        queries.push(pin(
+            "go_world_unplaced",
+            super::super::selected_read::queries::go::GO_WORLD_UNPLACED_SQL,
+            vec![],
+        ));
+        queries.push(pin(
+            "go_transient_placement",
+            super::super::resolution_operation::go_context::TRANSIENT_PLACEMENT,
+            vec![integer(1)],
+        ));
+        queries.push(pin(
+            "go_world_package_point",
+            super::super::selected_read::queries::go::GO_WORLD_PACKAGE_POINT_SQL,
+            vec![integer(1), integer(1)],
+        ));
+        queries.push(pin(
+            "go_world_anchor_point",
+            super::super::selected_read::queries::go::GO_WORLD_ANCHOR_POINT_SQL,
+            vec![integer(1), text("example.test/p")],
+        ));
+        for (label, sql, values) in [
+            (
+                "go_world_members",
+                super::super::selected_read::queries::go::GO_WORLD_MEMBERS_SQL,
+                vec![integer(1), integer(1)],
+            ),
+            (
+                "go_world_imports",
+                super::super::selected_read::queries::go::GO_WORLD_IMPORTS_SQL,
+                vec![integer(1), integer(1)],
+            ),
+        ] {
+            queries.push(pin(label, sql, values));
         }
         queries.push(pin(
             "go_file_import_rows",
@@ -5087,6 +5341,36 @@ pub mod pinned_plans {
                 text("rust"),
                 integer(1),
                 text("src/f1.rs"),
+                integer(1),
+            ],
+        ));
+        queries.push(pin(
+            "selected_unavailable_configuration",
+            super::super::workspace_inputs::SELECTED_UNAVAILABLE_CONFIGURATION_SQL,
+            vec![
+                text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                text("python"),
+                integer(1),
+                integer(1),
+            ],
+        ));
+        queries.push(pin(
+            "selected_unavailable_configuration_for_path",
+            super::super::workspace_inputs::SELECTED_UNAVAILABLE_CONFIGURATION_FOR_PATH_SQL,
+            vec![
+                text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                text("python"),
+                integer(1),
+                text("pkg1/pyproject.toml"),
+                integer(1),
+            ],
+        ));
+        queries.push(pin(
+            "open_unavailable_configuration",
+            super::super::workspace_inputs::OPEN_UNAVAILABLE_CONFIGURATION_SQL,
+            vec![
+                text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                text("python"),
                 integer(1),
             ],
         ));
@@ -7026,6 +7310,27 @@ pub mod pinned_plans {
                 vec![integer(1), integer(1), integer(1)],
             ),
         ]);
+        queries.extend([
+            pin("python_open_member_site_routes", super::super::selected_read::queries::python::PYTHON_OPEN_MEMBER_SITE_ROUTES_SQL, vec![integer(1), integer(1), integer(2)]),
+            pin("python_getattr_callee", super::super::selected_read::queries::python::PYTHON_GETATTR_CALLEE_SQL, vec![integer(1), integer(1)]),
+            pin("python_class_body_field_property", super::super::selected_read::queries::python::PYTHON_CLASS_BODY_FIELD_PROPERTY_SQL, vec![integer(1), integer(1)]),
+            pin("python_definition_declaration_range", super::super::selected_read::queries::python::PYTHON_DEFINITION_DECLARATION_RANGE_SQL, vec![integer(1), integer(1)]),
+            pin("python_definition_mount_interior_ready", super::super::selected_read::queries::python::PYTHON_DEFINITION_MOUNT_INTERIOR_READY_SQL, vec![integer(1)]),
+            pin("python_claimed_named_definition_keys", super::super::selected_read::queries::python::PYTHON_CLAIMED_NAMED_DEFINITION_KEYS_SQL, vec![integer(1), text("field")]),
+            pin("python_unclaimed_named_definition_keys", super::super::selected_read::queries::python::PYTHON_UNCLAIMED_NAMED_DEFINITION_KEYS_SQL, vec![integer(1), text("field")]),
+            pin("python_claimed_named_definition_keys_exhaustive", super::super::selected_read::queries::python::PYTHON_CLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL, vec![integer(1), text("field")]),
+            pin("python_unclaimed_named_definition_keys_exhaustive", super::super::selected_read::queries::python::PYTHON_UNCLAIMED_NAMED_DEFINITION_KEYS_EXHAUSTIVE_SQL, vec![integer(1), text("field")]),
+            pin("python_mount_interior_ready", super::super::selected_read::queries::python::PYTHON_MOUNT_INTERIOR_READY_SQL, vec![integer(1)]),
+            pin("python_mount_own_module_anchor", super::super::selected_read::queries::python::PYTHON_MOUNT_OWN_MODULE_ANCHOR_SQL, vec![integer(1)]),
+            pin("python_unit_scalar_header", super::super::selected_read::queries::python::PYTHON_UNIT_SCALAR_HEADER_SQL, vec![integer(1), integer(1)]),
+            pin("python_unit_fq_segments", super::super::selected_read::queries::python::PYTHON_UNIT_FQ_SEGMENTS_SQL, vec![integer(1), integer(1)]),
+            pin("python_unit_exact_identity", super::super::selected_read::queries::python::PYTHON_UNIT_EXACT_IDENTITY_SQL, vec![integer(1), integer(1)]),
+        ]);
+        queries.push(pin(
+            "selected_configuration_input_paths",
+            super::super::api_impls::SELECTED_CONFIGURATION_INPUT_PATHS_SQL,
+            vec![text("workspace"), text("rust"), integer(1), integer(1)],
+        ));
         queries.push(pin(
             "python_admitted_spellings",
             super::super::selected_read::queries::python::PYTHON_ADMITTED_SPELLINGS_SQL,
@@ -7200,6 +7505,68 @@ pub mod tests {
                         && line.contains("idx_workspace_import_sources_incomplete")
                         && line.contains("source_path")),
                     "{state}: {forward_plan:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn rust_graph_unit_macro_hosts_plan_seeks_every_stored_table() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        prepare_pin_context(&conn);
+        let query = pinned("rust_graph_unit_macro_hosts");
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            let plan = explain_pin(&conn, &query);
+            // Only the statement's own materialized sets may be read whole.
+            for step in plan.iter().filter(|step| step.starts_with("SCAN ")) {
+                assert!(
+                    matches!(
+                        step.split(' ').nth(1),
+                        Some("unit" | "own" | "dependency" | "generated" | "names" | "hosts")
+                    ),
+                    "{state}: {step}: {plan:#?}"
+                );
+            }
+            // Only the crate's own files are looked up, each by its path, so the
+            // cost does not follow the number of files in the workspace.
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH mount USING")
+                        && step.contains("(storage_language=? AND persisted_relative_path=?)")),
+                "{state}: {plan:#?}"
+            );
+            // Generated items are read through the selected crates. The index on
+            // names would also visit the summaries of other crates and revisions.
+            let items = plan
+                .iter()
+                .filter(|step| step.starts_with("SEARCH item "))
+                .collect::<Vec<_>>();
+            assert!(
+                items.len() == 3 && items.iter().all(|step| step.contains("(summary_id=?")),
+                "{state}: {plan:#?}"
+            );
+            // Without a generated item in a dependency, no spelling is read.
+            for alias in ["reference", "segment"] {
+                let read = plan
+                    .iter()
+                    .position(|step| step.starts_with(&format!("SEARCH {alias} USING")))
+                    .unwrap_or_else(|| panic!("{state}: {alias}: {plan:#?}"));
+                assert!(plan[read].contains("blob_id=?"), "{state}: {plan:#?}");
+                assert!(
+                    plan[read - 2].starts_with("SCAN generated")
+                        && plan[read - 1].starts_with("SCAN own"),
+                    "{state}: {alias}: {plan:#?}"
+                );
+            }
+            for alias in ["input", "expansion", "token"] {
+                assert!(
+                    plan.iter()
+                        .any(|step| step.starts_with(&format!("SEARCH {alias} USING"))
+                            && step.contains("blob_id=?")),
+                    "{state}: {alias}: {plan:#?}"
                 );
             }
         }
@@ -8020,6 +8387,539 @@ pub mod tests {
   AND placement.module_declaration IS authority.module_declaration
  WHERE mount.storage_language='rust' AND property.nearest_declaration_boundary=0
  ORDER BY 1, 2, 3, 4, 5";
+    }
+
+    #[cfg(test)]
+    fn seed_go_reverse_plan_decoys(conn: &rusqlite::Connection) {
+        conn.execute_batch(r#"
+          WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<256)
+          INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,storage_language,semantic_language,persisted_relative_path)
+          SELECT i,i,'go','go','decoy/'||i||'.go' FROM n;
+          INSERT INTO temp.selected_resolution_scope_mounts SELECT mount_ordinal FROM temp.selected_resolution_mounts;
+        "#).expect("seed Go reverse plan decoys");
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn go_reverse_world_anchors_use_context_index() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            seed_go_reverse_plan_decoys(&conn);
+            state.install(&conn);
+            let plan = explain_pin(&conn, &pinned("go_reverse_world_anchors"));
+            assert!(
+                plan.iter()
+                    .any(|line| line.contains("go_package_instances_for_test")),
+                "{state}: {plan:?}"
+            );
+            assert!(
+                plan.iter().all(|line| !line.contains("AUTOMATIC")
+                    && !line.contains("TEMP B-TREE")
+                    && !line.starts_with("SCAN go_package_instances")),
+                "{state}: {plan:?}"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn go_world_reverse_plans_are_bounded_and_indexed() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            seed_go_reverse_plan_decoys(&conn);
+            state.install(&conn);
+            for name in [
+                "go_reverse_world_interfaces",
+                "go_reverse_target_packages",
+                "go_reverse_own_test_packages",
+                "go_reverse_package_importers",
+                "go_reverse_packages_have_unattested_tests",
+                "go_reverse_packages_have_unattested_tests_private",
+                "go_reverse_admitted_candidate_sites",
+                "go_reverse_every_package_candidate_sites",
+                "go_reverse_files_to_check",
+                "go_reverse_incomplete_workspace_package",
+                "go_reverse_method_packages",
+                "go_reverse_context_coverage_production",
+                "go_reverse_context_coverage_tests",
+                "go_reverse_sibling_memberships",
+                "go_reverse_unplaced_overlays",
+                "go_reverse_unattested_test_members",
+                "go_reverse_world_summary_coverage",
+                "go_reverse_inventory_complete",
+                "go_interval_resolution_operation_go_method_family_go_interval_go_method_family_1_sql",
+                "go_interval_resolution_operation_go_reverse_rows_go_reverse_candidate_sites_sql",
+                "go_interval_resolution_operation_go_reverse_rows_go_interval_go_reverse_candidate_sites_0_sql",
+                "go_rename_target_units",
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                assert!(
+                    plan.iter().all(|line| !line.contains("AUTOMATIC")
+                        && !line.starts_with("SCAN versions")
+                        && !line.starts_with("SCAN workspace_file_versions")
+                        && !line.starts_with("SCAN path_members")
+                        && !(line.starts_with("SCAN role") && !line.contains("VIRTUAL TABLE"))
+                        && !line.starts_with("SCAN go_package_files")),
+                    "{state} {name}: {plan:?}"
+                );
+                let contains = |needle: &str| plan.iter().any(|line| line.contains(needle));
+                if ["go_reverse_target_packages", "go_reverse_world_interfaces", "go_reverse_method_packages", "go_interval_resolution_operation_go_reverse_rows_go_interval_go_reverse_candidate_sites_0_sql"].contains(&name) {
+                    let versions = plan.iter().position(|line| line.contains("SEARCH versions USING INTEGER PRIMARY KEY")).expect("version point seek");
+                    let source = plan.iter().position(|line| line.contains("idx_go_package_files_file_role")).expect("source file index");
+                    assert!(versions < source, "{state} {name}: {plan:?}");
+                }
+                if name == "go_reverse_target_packages" {
+                    assert!(
+                        contains("SEARCH probe USING PRIMARY KEY")
+                            && contains("SEARCH package USING INTEGER PRIMARY KEY")
+                            && !contains("SEARCH packages USING COVERING INDEX"),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name.starts_with("go_reverse_context_coverage_") {
+                    assert!(
+                        contains("idx_go_package_files_file_role")
+                            && contains("go_package_instances")
+                            && !contains("TEMP B-TREE"),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name == "go_reverse_sibling_memberships" {
+                    assert!(
+                        contains("sqlite_autoindex_go_context_selections_1")
+                            && contains("go_context_publications_open")
+                            && contains("go_context_publications_selection_interval")
+                            && contains("valid_from<?")
+                            && contains("SEARCH other_c USING INTEGER PRIMARY KEY")
+                            && contains("go_package_instances_for_test")
+                            && contains("SEARCH other_f USING PRIMARY KEY")
+                            && !contains("TEMP B-TREE"),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name == "go_reverse_own_test_packages" {
+                    assert!(
+                        contains("go_package_instances_for_test")
+                            && contains(
+                                "SEARCH f USING PRIMARY KEY (package_id=? AND source_role=?)"
+                            ),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name == "go_reverse_package_importers" {
+                    assert!(
+                        contains(
+                            "SEARCH imports USING INDEX idx_go_package_imports_target (target_package_id=?)"
+                        ),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name.starts_with("go_reverse_packages_have_unattested_tests")
+                    || name == "go_reverse_unattested_test_members"
+                {
+                    assert!(
+                        (contains("SEARCH f USING PRIMARY KEY (package_id=? AND source_role=?)")
+                            || contains(
+                                "SEARCH f EXISTS USING PRIMARY KEY (package_id=? AND source_role=?)"
+                            ))
+                            && !contains("workspace_file_versions"),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name == "go_reverse_unattested_test_members" {
+                    assert!(
+                        contains("go_package_instances_for_test (context_id=? AND for_test=?)"),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name.starts_with("go_reverse_packages_have_unattested_tests")
+                    || name == "go_reverse_unattested_test_members"
+                {
+                    assert!(
+                        !pinned(name).sql.contains("workspace_file_versions"),
+                        "{state} {name}"
+                    );
+                }
+                if name == "go_reverse_world_summary_coverage" {
+                    assert!(
+                        contains("SEARCH versions USING PRIMARY KEY") && contains("valid_from<?"),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name == "go_reverse_world_interfaces"
+                    || name == "go_reverse_method_packages"
+                    || name == "go_reverse_target_packages"
+                    || name == "go_reverse_own_test_packages"
+                    || name == "go_reverse_package_importers"
+                    || name == "go_reverse_packages_have_unattested_tests"
+                    || name == "go_reverse_packages_have_unattested_tests_private"
+                    || name == "go_reverse_admitted_candidate_sites"
+                    || name == "go_reverse_every_package_candidate_sites"
+                    || name == "go_reverse_files_to_check"
+                    || name == "go_reverse_unattested_test_members"
+                    || name == "go_reverse_world_summary_coverage"
+                {
+                    assert!(
+                        plan.iter().all(|line| !line.contains("TEMP B-TREE")),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21396: sibling membership scans scale additively and ignore retired ownership")]
+    fn go_reverse_context_coverage_vm_steps_stay_bounded() {
+        use rusqlite::{Connection, StatementStatus};
+        fn seed_base(conn: &Connection) {
+            prepare_pin_context(conn);
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            let w = "a".repeat(64);
+            conn.execute(
+                "INSERT INTO temp.selected_workspace_revisions VALUES(?1,'go',1,500)",
+                [&w],
+            )
+            .unwrap();
+            selection(conn, 1);
+            conn.execute("INSERT INTO go_context_publications VALUES(1,1,?1,'go',1,1,NULL,?2,?2,1,jsonb('[]'))", rusqlite::params![w,[1_u8;32]]).unwrap();
+        }
+        fn selection(conn: &Connection, id: i64) {
+            conn.execute("INSERT INTO go_context_selections(selection_id,workspace_id,lang,generation,base_profile_digest,domain_dir,gowork_path,profile_digest,derivation_identity) VALUES(?1,?2,'go',1,?3,?4,'',?3,?3)", rusqlite::params![id,"a".repeat(64),[1_u8;32],format!("domain/{id}")]).unwrap();
+        }
+        fn publication(
+            conn: &Connection,
+            context: i64,
+            selection: i64,
+            from: i64,
+            until: Option<i64>,
+        ) {
+            conn.execute("INSERT INTO go_context_publications VALUES(?1,?2,?3,'go',1,?4,?5,?6,?6,1,jsonb('[]'))", rusqlite::params![context,selection,"a".repeat(64),from,until,[1_u8;32]]).unwrap();
+        }
+        fn package(conn: &Connection, id: i64, context: i64, path: &str) {
+            conn.execute("INSERT INTO go_package_instances(package_id,context_id,tool_import_path,package_name,for_test,provider_directory,provider_digest,complete,gaps,unit_key) VALUES(?1,?2,?3,'p','',?3,?4,1,jsonb('[]'),?4)", rusqlite::params![id,context,format!("p/{id}"),[1_u8;32]]).unwrap();
+            conn.execute(
+                "INSERT INTO go_package_files VALUES(?1,'go',?2)",
+                rusqlite::params![id, path],
+            )
+            .unwrap();
+        }
+        fn mount(conn: &Connection, id: i64, path: &str) {
+            conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(?1,?2,'go',1,?3,?4,?5,1)", rusqlite::params![id,"a".repeat(64),path,"b".repeat(40),"c".repeat(64)]).unwrap();
+            conn.execute("INSERT INTO temp.selected_resolution_mounts(mount_ordinal,file_version_id,semantic_language) VALUES(?1,?1,'go')", [id]).unwrap();
+            conn.execute(
+                "INSERT INTO temp.selected_resolution_scope_mounts VALUES(?1)",
+                [id],
+            )
+            .unwrap();
+        }
+        type SiblingRows = Vec<(Option<i64>, Option<String>)>;
+        fn measure(conn: &Connection, name: &str, args: &[i64]) -> (i32, SiblingRows) {
+            let pin = pinned(name);
+            let mut statement = conn.prepare(&pin.sql).unwrap();
+            statement.reset_status(StatementStatus::VmStep);
+            let mut query = statement.query(rusqlite::params_from_iter(args)).unwrap();
+            let mut result = Vec::new();
+            while let Some(row) = query.next().unwrap() {
+                if name == "go_reverse_sibling_memberships" {
+                    result.push((row.get(1).unwrap(), row.get(3).unwrap()));
+                } else {
+                    result.push((Some(row.get(1).unwrap()), row.get(2).unwrap()));
+                }
+            }
+            drop(query);
+            (statement.reset_status(StatementStatus::VmStep), result)
+        }
+        for state in PlannerStatisticsState::BOTH {
+            let mut domains = Vec::new();
+            for n in [10_i64, 200] {
+                let store = AnalyzerStore::open_ephemeral().unwrap();
+                let conn = store.conn.lock().unwrap();
+                seed_base(&conn);
+                for i in 1..=n {
+                    selection(&conn, i + 1);
+                    publication(&conn, i + 1, i + 1, 1, None);
+                    let owned = format!("d{i}/owned.go");
+                    package(&conn, i, i + 1, &owned);
+                    mount(&conn, 2 * i - 1, &owned);
+                    mount(&conn, 2 * i, &format!("d{i}/unmatched.go"));
+                }
+                state.install(&conn);
+                let (first, coverage) =
+                    measure(&conn, "go_reverse_context_coverage_production", &[1, 0]);
+                assert_eq!(coverage.len(), (2 * n) as usize);
+                assert!(coverage.iter().all(|(state, _)| *state == Some(-1)));
+                let (second, siblings) =
+                    measure(&conn, "go_reverse_sibling_memberships", &[1, 65537]);
+                assert_eq!(
+                    siblings.iter().filter(|(_, path)| path.is_some()).count(),
+                    n as usize
+                );
+                domains.push(first + second);
+            }
+            assert!(domains[1] <= domains[0] * 30, "{state}: {domains:?}");
+            eprintln!("{state} 10 vs 200 active domains total VM steps: {domains:?}");
+            let mut source_less_steps = Vec::new();
+            for n in [200_i64, 2000] {
+                let store = AnalyzerStore::open_ephemeral().unwrap();
+                let conn = store.conn.lock().unwrap();
+                seed_base(&conn);
+                selection(&conn, 2);
+                selection(&conn, 3);
+                publication(&conn, 2, 2, 1, None);
+                publication(&conn, 3, 3, 1, None);
+                for id in 1..=n {
+                    conn.execute("INSERT INTO go_package_instances(package_id,context_id,tool_import_path,package_name,for_test,provider_directory,provider_digest,complete,gaps,unit_key,provider_kind) VALUES(?1,2,?2,'p','',?2,?3,1,jsonb('[]'),?3,?4)", rusqlite::params![id,format!("dep/{id}"),[1_u8;32], if id % 2 == 0 { "module" } else { "standard" }]).unwrap();
+                }
+                package(&conn, n + 1, 3, "c/main.go");
+                state.install(&conn);
+                let (steps, rows) = measure(&conn, "go_reverse_sibling_memberships", &[1, 51]);
+                assert_eq!(rows.len(), 51, "{state}");
+                assert!(
+                    !rows
+                        .iter()
+                        .any(|(_, path)| path.as_deref() == Some("c/main.go"))
+                );
+                source_less_steps.push(steps);
+                let (_, rows) = measure(&conn, "go_reverse_sibling_memberships", &[1, 65537]);
+                assert!(
+                    rows.iter()
+                        .any(|(_, path)| path.as_deref() == Some("c/main.go"))
+                );
+            }
+            assert!(
+                source_less_steps[1] <= source_less_steps[0] + 150,
+                "{state}: {source_less_steps:?}"
+            );
+            eprintln!("{state} 200 vs 2000 source-less package VM steps: {source_less_steps:?}");
+            for live in [false, true] {
+                let mut history = Vec::new();
+                for n in [10_i64, 200] {
+                    let store = AnalyzerStore::open_ephemeral().unwrap();
+                    let conn = store.conn.lock().unwrap();
+                    seed_base(&conn);
+                    selection(&conn, 2);
+                    for i in 1..=n {
+                        publication(
+                            &conn,
+                            i + 1,
+                            2,
+                            i,
+                            if live && i == n { None } else { Some(i + 1) },
+                        );
+                        package(&conn, i, i + 1, "b/main.go");
+                    }
+                    mount(&conn, 1, "b/main.go");
+                    state.install(&conn);
+                    let (first, coverage) =
+                        measure(&conn, "go_reverse_context_coverage_production", &[1, 0]);
+                    assert_eq!(coverage[0].0, Some(-1));
+                    let (second, siblings) =
+                        measure(&conn, "go_reverse_sibling_memberships", &[1, 65537]);
+                    assert_eq!(
+                        siblings
+                            .iter()
+                            .any(|(_, path)| path.as_deref() == Some("b/main.go")),
+                        live
+                    );
+                    history.push(first + second);
+                }
+                assert!(
+                    history[1] <= history[0] + 150,
+                    "{state} live={live}: {history:?}"
+                );
+                eprintln!(
+                    "{state} 10 vs 200 retired publications live={live} VM steps: {history:?}"
+                );
+            }
+            for live in [false, true] {
+                let store = AnalyzerStore::open_ephemeral().unwrap();
+                let conn = store.conn.lock().unwrap();
+                seed_base(&conn);
+                selection(&conn, 2);
+                publication(&conn, 2, 2, 500, Some(500));
+                package(&conn, 2, 2, "b/main.go");
+                if live {
+                    publication(&conn, 3, 2, 500, None);
+                    package(&conn, 3, 3, "b/main.go");
+                }
+                state.install(&conn);
+                let (_, rows) = measure(&conn, "go_reverse_sibling_memberships", &[1, 65537]);
+                assert!(!rows.iter().any(|(context, _)| *context == Some(2)));
+                assert_eq!(
+                    rows.iter().any(|(context, path)| *context == Some(3)
+                        && path.as_deref() == Some("b/main.go")),
+                    live
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21396: bounded Go frontier readers must not scale with unrelated package files")]
+    fn go_world_reverse_frontier_vm_steps_stay_bounded() {
+        for state in PlannerStatisticsState::BOTH {
+            let mut measurements = Vec::new();
+            for count in [10_i64, 200] {
+                let store = AnalyzerStore::open_ephemeral().unwrap();
+                let conn = store.conn.lock().unwrap();
+                store
+                    .select_writer_workspace_snapshots(&conn, &HashMap::default())
+                    .unwrap();
+                prepare_pin_context(&conn);
+                conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+                let workspace = "a".repeat(64);
+                conn.execute("INSERT INTO go_context_publications VALUES(1,1,?1,'go',1,1,NULL,?2,?2,1,jsonb('[]'))", rusqlite::params![workspace,[1_u8;32]]).unwrap();
+                conn.execute(
+                    "INSERT INTO temp.selected_workspace_revisions VALUES(?1,'go',1,1)",
+                    [&workspace],
+                )
+                .unwrap();
+                conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from) VALUES(1,?1,'go',1,'target/main.go',?2,?3,1)", rusqlite::params![workspace,"b".repeat(40),"c".repeat(64)]).unwrap();
+                for i in 1..=count {
+                    for context in [1_i64, 2] {
+                        let id = if i == 1 && context == 1 {
+                            1
+                        } else {
+                            i * 2 + context
+                        };
+                        let path = format!("pkg/{context}/{i}");
+                        conn.execute("INSERT INTO go_package_instances(package_id,context_id,tool_import_path,package_name,for_test,provider_directory,provider_digest,complete,gaps,unit_key) VALUES(?1,?2,?3,'p','',?3,?4,1,jsonb('[]'),?4)",rusqlite::params![id,context,path,[1_u8;32]]).unwrap();
+                        for file in 0..16 {
+                            conn.execute(
+                                "INSERT INTO go_package_files VALUES(?1,'go',?2)",
+                                rusqlite::params![id, format!("{path}/{file}.go")],
+                            )
+                            .unwrap();
+                        }
+                        if id == 1 || context == 2 {
+                            conn.execute(
+                                "INSERT INTO go_package_files VALUES(?1,'go','target/main.go')",
+                                [id],
+                            )
+                            .unwrap();
+                        }
+                    }
+                }
+                conn.execute(
+                    "INSERT INTO go_package_files VALUES(1,'xtest','target/stale_test.go')",
+                    [],
+                )
+                .unwrap();
+                // The older interval remains usable, while newer intervals are closed.
+                // A newest-only lookup must not fall back to that old positive.
+                conn.execute(
+                    "INSERT INTO blobs(id,blob_oid,lang) VALUES(1,?1,'go')",
+                    ["b".repeat(40)],
+                )
+                .unwrap();
+                conn.execute("INSERT INTO temp.selected_resolution_mounts(mount_ordinal,blob_id,storage_language,persisted_relative_path) VALUES(1,1,'go','target/main.go')", []).unwrap();
+                conn.execute(
+                    "INSERT INTO temp.selected_resolution_scope_mounts VALUES(1)",
+                    [],
+                )
+                .unwrap();
+                conn.execute("INSERT INTO resolution_unit_summaries(summary_id,lang,unit_kind,unit_key,summary_digest,producer_epoch,derivation_identity,complete,output_digest,publication_state) VALUES(1,'go','go_package',zeroblob(32),?1,'go-epoch',?2,1,?3,'complete')", rusqlite::params![[2_u8;32],[1_u8;32],[3_u8;32]]).unwrap();
+                conn.execute(
+                    "INSERT INTO resolution_unit_summary_reads VALUES(1,0,'epoch',?1,?1)",
+                    [[1_u8; 32]],
+                )
+                .unwrap();
+                {
+                    let _owner = crate::analyzer::store::sealed_families::Scope::new(
+                        &conn,
+                        crate::analyzer::store::sealed_families::Owner::UnitSummary,
+                    );
+                    conn.execute("INSERT INTO resolution_unit_summary_members(summary_id,member_ordinal,rel_path,source_role,member_no_facts_oid) VALUES(1,0,'target/main.go','go',?1)", ["b".repeat(40)]).unwrap();
+                }
+                for revision in 1..=count {
+                    conn.execute("INSERT INTO workspace_file_versions(file_version_id,workspace_id,lang,generation,rel_path,blob_oid,projection_digest,valid_from,valid_until) VALUES(?1,?2,'go',1,'target/stale_test.go',?3,?4,?5,?6)", rusqlite::params![10000+revision, workspace, "b".repeat(40), "c".repeat(64), revision+1, revision+2]).unwrap();
+                    conn.execute("INSERT INTO resolution_unit_summary_versions(workspace_id,lang,generation,unit_key,profile_digest,valid_from,valid_until,summary_id) VALUES(?1,'go',1,zeroblob(32),?2,?3,?4,1)", rusqlite::params![workspace, [1_u8;32], revision, if revision == 1 { 1000 } else { revision+1 }]).unwrap();
+                }
+                state.install(&conn);
+                let queries = [
+                    (
+                        "go_reverse_target_packages",
+                        vec![
+                            rusqlite::types::Value::Integer(1),
+                            rusqlite::types::Value::Integer(1),
+                            rusqlite::types::Value::Integer(4),
+                        ],
+                    ),
+                    (
+                        "go_reverse_packages_have_unattested_tests",
+                        vec![
+                            rusqlite::types::Value::Integer(1),
+                            rusqlite::types::Value::Text("[1]".into()),
+                            rusqlite::types::Value::Text("[\"test\",\"xtest\"]".into()),
+                        ],
+                    ),
+                    (
+                        "go_reverse_packages_have_unattested_tests_private",
+                        vec![
+                            rusqlite::types::Value::Integer(1),
+                            rusqlite::types::Value::Text("[1]".into()),
+                            rusqlite::types::Value::Text("[\"test\"]".into()),
+                        ],
+                    ),
+                    {
+                        let mut params = pinned("go_reverse_world_summary_coverage").params;
+                        params[0] = rusqlite::types::Value::Text(format!(
+                            "[[\"{}\",\"{}\"]]",
+                            "00".repeat(32),
+                            "01".repeat(32)
+                        ));
+                        params[1] = rusqlite::types::Value::Text(workspace.clone());
+                        params[3] = rusqlite::types::Value::Integer(500);
+                        ("go_reverse_world_summary_coverage", params)
+                    },
+                ];
+                let mut steps = Vec::new();
+                for (name, params) in queries {
+                    let pin = pinned(name);
+                    let mut statement = conn.prepare(&pin.sql).unwrap();
+                    if name == "go_reverse_world_summary_coverage" {
+                        let mut old = params.clone();
+                        old[3] = rusqlite::types::Value::Integer(1);
+                        assert!(
+                            statement
+                                .query_row(rusqlite::params_from_iter(old.iter()), |r| r
+                                    .get::<_, bool>(0))
+                                .unwrap(),
+                            "older summary positive control"
+                        );
+                    }
+                    statement.reset_status(rusqlite::StatementStatus::VmStep);
+                    let mut rows = statement
+                        .query(rusqlite::params_from_iter(params.iter()))
+                        .unwrap();
+                    let row = rows.next().unwrap().unwrap();
+                    if name == "go_reverse_packages_have_unattested_tests" {
+                        assert!(row.get::<_, bool>(0).unwrap());
+                    }
+                    if name == "go_reverse_packages_have_unattested_tests_private"
+                        || name == "go_reverse_world_summary_coverage"
+                    {
+                        assert!(!row.get::<_, bool>(0).unwrap());
+                    }
+                    while rows.next().unwrap().is_some() {}
+                    drop(rows);
+                    steps.push(statement.reset_status(rusqlite::StatementStatus::VmStep));
+                }
+                measurements.push(steps);
+            }
+            eprintln!("{state} Go frontier VM steps 10 vs 200: {measurements:?}");
+            for index in 0..4 {
+                assert!(
+                    measurements[1][index] <= measurements[0][index] + 150,
+                    "{state}: {measurements:?}"
+                );
+            }
+        }
     }
 
     #[cfg(test)]
@@ -9808,6 +10708,275 @@ pub mod tests {
 
     #[cfg(test)]
     #[test]
+    #[hardwon("#22647: allocation scanned each blob for every requested digest")]
+    fn point_seek_catalog_digests() {
+        use super::pinned_plans::prepare_pin_context;
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+
+        let seed = |conn: &rusqlite::Connection| {
+            prepare_pin_context(conn);
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO selected_resolution_mounts(mount_ordinal,blob_id) VALUES(1,1);
+                 INSERT INTO resolution_semantic_catalog(blob_id,local_key,identity_digest)
+                 VALUES(1,7,zeroblob(32)),(2,8,zeroblob(32));
+                 INSERT INTO resolution_semantic_catalog(blob_id,local_key,shared_identity)
+                 VALUES(1,9,123);
+                 INSERT INTO selected_resolution_stage_semantic_coordinates
+                   (host_ordinal,producer_id,dense_key,runtime_key,shared_id,identity_digest)
+                 VALUES(1,1,0,11,NULL,zeroblob(32)),(1,1,1,NULL,123,zeroblob(32));",
+            )
+            .unwrap();
+        };
+        let check = |conn: &rusqlite::Connection, label: &str| {
+            let previous_qpsg = conn.db_config(SQLITE_DBCONFIG_ENABLE_QPSG).unwrap();
+            for qpsg in [false, true] {
+                conn.set_db_config(SQLITE_DBCONFIG_ENABLE_QPSG, qpsg)
+                    .unwrap();
+                for (name, target) in [
+                    ("stage_allocation_semantics_0_1", "ordinary"),
+                    ("stage_allocation_semantics_0_64", "ordinary"),
+                    ("stage_allocation_semantics_0_256", "ordinary"),
+                    ("stage_allocation_semantics_1_1", "ordinary"),
+                    ("stage_allocation_semantics_1_64", "ordinary"),
+                    ("stage_allocation_semantics_1_256", "ordinary"),
+                    ("semantic_by_digest", "resolution_semantic_catalog"),
+                    ("semantic_identities_by_digest", "c"),
+                    ("typed_callee", "call_identity"),
+                    ("python_demand_token", "resolution_semantic_catalog"),
+                    ("python_member_reference", "call"),
+                    ("rust_closure_callee", "call"),
+                    ("python_member_exists", "call"),
+                    ("python_member_counts", "call"),
+                    ("python_member_arguments", "call"),
+                ] {
+                    let plan = explain_pin(conn, &pinned(name));
+                    let search = format!("SEARCH {target} USING ");
+                    let pk = format!("SEARCH {target} USING PRIMARY KEY");
+                    let scan = format!("SCAN {target}");
+                    assert!(
+                        plan.iter().any(|row| {
+                            row.contains(&search)
+                                && row.contains("(blob_id=? AND identity_digest=?)")
+                                && !row.contains("AUTOMATIC")
+                        }),
+                        "{label} qpsg={qpsg} {name}: {plan:?}"
+                    );
+                    assert!(
+                        plan.iter().all(|row| {
+                            !row.contains(&pk)
+                                && !row.contains(&scan)
+                                && !row.contains("SCAN resolution_")
+                                && !row.contains("AUTOMATIC")
+                        }),
+                        "{label} qpsg={qpsg} {name}: {plan:?}"
+                    );
+                }
+            }
+            conn.set_db_config(SQLITE_DBCONFIG_ENABLE_QPSG, previous_qpsg)
+                .unwrap();
+
+            let zero = "00".repeat(32);
+            let miss = "01".repeat(32);
+            let batch = format!(r#"[[1,"{zero}",0],[1,"{zero}",1],[1,"{miss}",0],[1,null,0]]"#);
+            let mut stmt = conn
+                .prepare(&pinned("stage_allocation_semantics_0_1").sql)
+                .unwrap();
+            let mut rows = stmt
+                .query_map([&batch], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        [
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ],
+                    ))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows.sort_unstable();
+            let local = [Some((1_i64 << 32) + 7), Some(11), Some(11), None, None];
+            let shared = [None, None, None, Some(123), Some(123)];
+            assert_eq!(
+                rows,
+                [(0, local), (1, shared), (2, [None; 5]), (3, [None; 5])],
+                "{label} stage_allocation_semantics_0_1"
+            );
+        };
+
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            seed(&conn);
+            state.install(&conn);
+            check(&conn, &state.to_string());
+        }
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        seed(&conn);
+        PlannerStatisticsState::Representative.install(&conn);
+        let digest_index = {
+            let mut list = conn
+                .prepare(
+                    "SELECT name FROM pragma_index_list('resolution_semantic_catalog')
+                     WHERE \"unique\" = 1",
+                )
+                .unwrap();
+            let names = list
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            names
+                .into_iter()
+                .find(|idx| {
+                    let mut info = conn
+                        .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+                        .unwrap();
+                    let cols = info
+                        .query_map([idx], |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    cols == ["blob_id", "identity_digest"]
+                })
+                .expect("resolution_semantic_catalog (blob_id, identity_digest) unique index")
+        };
+        // representative_sqlite_stat1.tsv predates resolution_* tables, so install() leaves
+        // only the 3-row fixture's sqlite_stat4 samples. Drop those fixture samples so the
+        // nullable-digest skew observed on the #22647 searchtools_service store ('633359 1001
+        // 1001') paired with a small per-blob PK estimate governs the planner.
+        conn.execute(
+            "DELETE FROM sqlite_stat4 WHERE tbl='resolution_semantic_catalog'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM sqlite_stat1 WHERE tbl='resolution_semantic_catalog'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sqlite_stat1(tbl,idx,stat)
+             VALUES('resolution_semantic_catalog','resolution_semantic_catalog','633359 5 1')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sqlite_stat1(tbl,idx,stat)
+             VALUES('resolution_semantic_catalog',?1,'633359 1001 1001')",
+            [&digest_index],
+        )
+        .unwrap();
+        conn.execute_batch("ANALYZE sqlite_schema").unwrap();
+        check(&conn, "with skewed semantic-catalog statistics (#22647)");
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#22647: diagnostic evidence scanned all semantic sites per key")]
+    fn point_seek_diagnostic_site() {
+        use rusqlite::OptionalExtension;
+        use rusqlite::config::DbConfig::SQLITE_DBCONFIG_ENABLE_QPSG;
+
+        let query = pinned("selected_public_diagnostic_site_key");
+        let seed = |conn: &rusqlite::Connection| {
+            conn.execute_batch(
+                "PRAGMA foreign_keys=OFF;
+                 INSERT INTO resolution_semantic_sites VALUES
+                 (1,9,'x','reference',7),(1,8,'x','definition',7),
+                 (1,6,'x','reference',8),(1,7,'x','definition',8),(2,1,'x','reference',7);
+                 WITH RECURSIVE sites(k) AS (VALUES(20) UNION ALL SELECT k+1 FROM sites WHERE k<512)
+                 INSERT INTO resolution_semantic_sites SELECT 1,k,'x','reference',k FROM sites;
+                 INSERT INTO resolution_gap_reasons VALUES (1,7,3,0),(1,9,4,0);
+                 INSERT INTO resolution_definition_property_gaps VALUES
+                 (1,0,0,0,0,7,1),(1,0,1,0,0,9,2),(1,0,2,0,0,10,5),(1,0,3,0,0,10,3);",
+            )
+            .unwrap();
+        };
+        let check = |conn: &rusqlite::Connection, label: &str| {
+            let ddl: String = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE name='resolution_semantic_sites'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(
+                ddl.contains("CHECK(semantic_role IN ('reference', 'definition'))"),
+                "{label}: {ddl}"
+            );
+            let previous_qpsg = conn.db_config(SQLITE_DBCONFIG_ENABLE_QPSG).unwrap();
+            for qpsg in [false, true] {
+                conn.set_db_config(SQLITE_DBCONFIG_ENABLE_QPSG, qpsg)
+                    .unwrap();
+                let plan = explain_pin(conn, &query);
+                assert!(
+                    plan.iter().any(|row| {
+                        row.contains("SEARCH resolution_semantic_sites USING ")
+                            && row.contains("(blob_id=? AND semantic_role=? AND semantic_key=?)")
+                            && !row.contains("AUTOMATIC")
+                    }),
+                    "{label} qpsg={qpsg}: {plan:?}"
+                );
+                assert!(
+                    plan.iter().all(|row| {
+                        !row.contains("SEARCH resolution_semantic_sites USING PRIMARY KEY")
+                            && !row.contains("SCAN resolution_semantic_sites")
+                            && !row.contains("AUTOMATIC")
+                    }),
+                    "{label} qpsg={qpsg}: {plan:?}"
+                );
+            }
+            conn.set_db_config(SQLITE_DBCONFIG_ENABLE_QPSG, previous_qpsg)
+                .unwrap();
+            for (key, expected) in [
+                (7, Some((8, 0))),
+                (8, Some((6, 0))),
+                (9, Some((4, 1))),
+                (10, Some((3, 2))),
+                (11, None),
+            ] {
+                let site = conn
+                    .query_row(&query.sql, [1, key], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                    })
+                    .optional()
+                    .unwrap();
+                assert_eq!(site, expected, "{label} key {key}");
+            }
+        };
+
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+            seed(&conn);
+            state.install(&conn);
+            check(&conn, &state.to_string());
+        }
+
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let conn = store.conn.lock().unwrap();
+        let _fixture = crate::analyzer::store::sealed_families::Fixture::new(&conn);
+        seed(&conn);
+        PlannerStatisticsState::Representative.install(&conn);
+        // representative_sqlite_stat1.tsv predates resolution_semantic_sites; sample the
+        // populated 500-site blob so the planner sees non-empty site statistics.
+        conn.execute_batch("ANALYZE resolution_semantic_sites")
+            .unwrap();
+        check(&conn, "with analyzed semantic-site statistics (#22647)");
+    }
+
+    #[cfg(test)]
+    #[test]
     fn semantic_reference_range_query_uses_covering_index_in_both_statistics_states() {
         use super::pinned_plans::{pinned, plan_rows, prepare_pin_context};
         use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
@@ -10386,6 +11555,119 @@ pub mod tests {
                     plan.iter().all(|row| !row.contains("AUTOMATIC")),
                     "{state} {name} must use declared indexes: {plan:?}"
                 );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn python_open_member_field_proofs_seek_indexes_in_both_statistics_states() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            for (name, required) in [
+                (
+                    "python_open_member_site_routes",
+                    "resolution_sites_reference_range",
+                ),
+                (
+                    "python_getattr_callee",
+                    "python_member_operations_name_site (blob_id=? AND name_site=?)",
+                ),
+                (
+                    "python_class_body_field_property",
+                    "resolution_member_owner_properties",
+                ),
+                (
+                    "python_claimed_named_definition_keys",
+                    "idx_code_units_lang_identifier",
+                ),
+                (
+                    "python_unclaimed_named_definition_keys",
+                    "idx_code_units_lang_identifier",
+                ),
+                (
+                    "python_claimed_named_definition_keys_exhaustive",
+                    "idx_code_units_lang_identifier (lang=? AND identifier=? AND blob_id=?)",
+                ),
+                (
+                    "python_unclaimed_named_definition_keys_exhaustive",
+                    "idx_code_units_lang_identifier (lang=? AND identifier=? AND blob_id=?)",
+                ),
+                (
+                    "python_definition_mount_interior_ready",
+                    "mount USING PRIMARY KEY",
+                ),
+                ("python_mount_interior_ready", "mount USING PRIMARY KEY"),
+                ("python_mount_own_module_anchor", "anchor USING PRIMARY KEY"),
+                ("python_unit_scalar_header", "unit USING PRIMARY KEY"),
+                ("python_unit_fq_segments", "segments USING PRIMARY KEY"),
+                ("python_unit_exact_identity", "segments USING PRIMARY KEY"),
+                (
+                    "python_definition_declaration_range",
+                    "bridge USING PRIMARY KEY",
+                ),
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                eprintln!("{state} {name}: {plan:?}");
+                assert!(
+                    plan.iter()
+                        .any(|row| row.contains(required) && row.contains("SEARCH")),
+                    "{state} {name}: {plan:?}"
+                );
+                if name.contains("claimed_named_definition_keys") {
+                    let mut indexes = vec![
+                        "idx_code_units_lang_identifier (lang=? AND identifier=? AND blob_id=?)",
+                    ];
+                    if name.contains("unclaimed") {
+                        indexes.extend([
+                            "source_declaration_units_unit",
+                            "source_native_declaration_bridges_declaration",
+                            "semantic USING PRIMARY KEY",
+                            "crosswalk USING PRIMARY KEY",
+                        ]);
+                    } else {
+                        assert!(plan.iter().any(|line| line.contains("SEARCH direct USING ") && line.contains("sqlite_autoindex_resolution_definition_unit_crosswalks_2 (blob_id=? AND unit_key=?)")), "{state} {name}: {plan:?}");
+                    }
+                    for index in indexes {
+                        assert!(
+                            plan.iter()
+                                .any(|line| line.contains("SEARCH") && line.contains(index)),
+                            "{state} {name}: {plan:?}"
+                        );
+                    }
+                }
+                if name == "python_definition_mount_interior_ready" {
+                    for required in ["interior USING PRIMARY KEY", "producer USING PRIMARY KEY"] {
+                        assert!(
+                            plan.iter()
+                                .any(|line| line.contains("SEARCH") && line.contains(required)),
+                            "{state} {name}: {plan:?}"
+                        );
+                    }
+                }
+                if name == "python_getattr_callee" {
+                    assert!(
+                        plan.iter()
+                            .any(|row| row.contains("SEARCH callee USING PRIMARY KEY")),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                if name == "python_open_member_site_routes" {
+                    assert!(
+                        plan.iter().any(|row| row.contains("SEARCH")
+                            && row.contains("python_member_operations_callee")),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
+                for forbidden in ["SCAN ", "AUTOMATIC", "CO-ROUTINE", "TEMP B-TREE"] {
+                    assert!(
+                        plan.iter().all(|row| !row.contains(forbidden)),
+                        "{state} {name}: {plan:?}"
+                    );
+                }
             }
         }
     }
@@ -13567,6 +14849,104 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
         }
     }
 
+    #[test]
+    fn go_underlying_queries_seek_selected_blob_and_type_keys() {
+        for state in PlannerStatisticsState::BOTH {
+            let store = AnalyzerStore::open_ephemeral().expect("open store");
+            let conn = store.conn.lock().expect("store mutex");
+            prepare_pin_context(&conn);
+            state.install(&conn);
+            for (name, required_index) in [
+                ("go_anonymous_struct_type_id", ""),
+                ("go_alias_target_shape", ""),
+                (
+                    "go_underlying_reference_keys",
+                    "resolution_reference_lookup_identities_identity",
+                ),
+                (
+                    "go_underlying_owners_for_reference",
+                    "resolution_underlying_types_slot",
+                ),
+                (
+                    "go_parenthesized_parent_types",
+                    "source_go_type_children_fk_child_id",
+                ),
+                (
+                    "go_type_declaration_owners_for_type_id",
+                    "source_go_type_declarations_fk_type_id",
+                ),
+                (
+                    "go_has_alias_owner_for_type_id",
+                    "source_go_aliases_fk_target_type_id",
+                ),
+                (
+                    "go_blob_aliases_page",
+                    "PRIMARY KEY (blob_id=? AND declaration_id>?)",
+                ),
+            ] {
+                let plan = explain_pin(&conn, &pinned(name));
+                eprintln!("{state:?} {name}: {plan:?}");
+                assert!(
+                    !plan.iter().any(|step| step.contains("AUTOMATIC")),
+                    "{state:?} {name}: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|step| {
+                        step.contains("USE TEMP B-TREE FOR ORDER BY")
+                            || step.contains("USE TEMP B-TREE FOR DISTINCT")
+                    }),
+                    "{state:?} {name}: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|step| step.contains("SEARCH") && step.contains("blob_id=?")),
+                    "{state:?} {name}: {plan:?}"
+                );
+                if !required_index.is_empty() {
+                    assert!(
+                        plan.iter().any(|step| {
+                            step.contains("SEARCH") && step.contains(required_index)
+                        }),
+                        "{state:?} {name}: expected {required_index}: {plan:?}"
+                    );
+                }
+                let required_seek = match name {
+                    "go_parenthesized_parent_types" => Some((
+                        "source_go_type_children_fk_child_id",
+                        "child_id=? AND blob_id=? AND (type_id,ordinal)>(?,?)",
+                    )),
+                    "go_type_declaration_owners_for_type_id" => Some((
+                        "source_go_type_declarations_fk_type_id",
+                        "type_id=? AND blob_id=? AND declaration_id>?",
+                    )),
+                    "go_has_alias_owner_for_type_id" => Some((
+                        "source_go_aliases_fk_target_type_id",
+                        "target_type_id=? AND blob_id=?",
+                    )),
+                    _ => None,
+                };
+                if let Some((index, predicate)) = required_seek {
+                    assert!(
+                        plan.iter().any(|step| {
+                            step.contains("SEARCH")
+                                && step.contains(index)
+                                && step.contains(predicate)
+                        }),
+                        "{state:?} {name}: expected {index} with {predicate} on one SEARCH step: {plan:?}"
+                    );
+                }
+                if name == "go_underlying_owners_for_reference" {
+                    assert!(
+                        !plan.iter().any(|step| step.contains("SCAN underlying")
+                            || step.contains("json_each")
+                            || step.contains("json_tree")),
+                        "{state:?} {plan:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(test)]
     #[test]
     #[hardwon("#16491: hierarchy alias readers scanned all file members per alias head")]
@@ -13930,7 +15310,6 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
                         | "unit_summary_graph_join"
                         | "rust_unit_summary_export_point"
                         | "rust_unit_summary_import_graph_binding_surfaces"
-                        | "rust_point_item_macro_decisions"
                         | "rust_point_summary_importing_files"
                         | "rust_point_store_trait_impl_rows"
                         | "rust_point_store_trait_impl_spellings"
@@ -15174,12 +16553,83 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
         .unwrap();
         conn.execute("INSERT INTO temp.selected_resolution_mounts(mount_ordinal,file_version_id,semantic_language) VALUES(0,1,'go')",[]).unwrap();
         conn.execute(
+            "INSERT INTO temp.selected_resolution_scope_mounts(mount_ordinal) VALUES(0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
             "INSERT INTO go_package_files VALUES(1,'ignored','pkg/1/main.go')",
             [],
         )
         .unwrap();
         for state in PlannerStatisticsState::BOTH {
             state.install(&conn);
+            let query = pinned("go_world_production_mount");
+            let plan = explain_pin(&conn, &query);
+            let version = plan
+                .iter()
+                .position(|line| line.contains("SEARCH versions USING INTEGER PRIMARY KEY"))
+                .unwrap_or_else(|| panic!("{state}: missing version seek: {plan:?}"));
+            let membership = plan
+                .iter()
+                .position(|line| line.contains("idx_go_package_files_file_role"))
+                .unwrap_or_else(|| panic!("{state}: missing membership seek: {plan:?}"));
+            assert!(
+                version < membership,
+                "{state}: version must lead membership: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|line| line.contains("AUTOMATIC")
+                    || line.contains("TEMP B-TREE")
+                    || line.contains("MATERIALIZE")
+                    || line.starts_with("SCAN versions")
+                    || line.starts_with("SCAN source")
+                    || line.starts_with("SCAN package")
+                    || (line.starts_with("SCAN selected_go_transient_placements")
+                        || line.starts_with("SCAN transient")
+                        || line.starts_with("SCAN mounted")
+                        || line.starts_with("SCAN mask"))),
+                "{state}: unexpected scan or temporary structure: {plan:?}"
+            );
+            let count = conn
+                .prepare(&query.sql)
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(query.params.iter()), |_| Ok(()))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .len();
+            assert_eq!(
+                count, 2,
+                "{state}: both real membership roles must be returned"
+            );
+            let version_query = pinned("go_world_production_version");
+            let version_plan = explain_pin(&conn, &version_query);
+            assert!(
+                !version_plan.iter().any(|line| line.contains("AUTOMATIC")
+                    || line.contains("TEMP B-TREE")
+                    || line.contains("MATERIALIZE")
+                    || (line.starts_with("SCAN selected_go_transient_placements")
+                        || line.starts_with("SCAN transient")
+                        || line.starts_with("SCAN mounted")
+                        || line.starts_with("SCAN mask"))),
+                "{state}: unexpected version-probe structure: {version_plan:?}"
+            );
+            let version_rows = conn
+                .prepare(&version_query.sql)
+                .unwrap()
+                .query_map(
+                    rusqlite::params_from_iter(version_query.params.iter()),
+                    |_| Ok(()),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                version_rows.len(),
+                1,
+                "{state}: selected version must resolve its mount"
+            );
             for name in [
                 "go_domain_deferred_member_participation",
                 "go_interval_resolution_operation_go_named_caller_source_role",
@@ -15232,6 +16682,43 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
                     rows.len(),
                     expected,
                     "{state} {name}: fixture probe must execute"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21396: dot-import targets must seek the selected package instance"
+    )]
+    fn go_dot_import_targets_seek_selected_package() {
+        let store = AnalyzerStore::open_ephemeral().expect("open store");
+        let conn = store.conn.lock().expect("store mutex");
+        store
+            .select_writer_workspace_snapshots(&conn, &HashMap::default())
+            .expect("selected revisions");
+        prepare_pin_context(&conn);
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&conn);
+            for name in [
+                "go_dot_import_target_mounts",
+                "go_interval_resolution_operation_go_context_dot_import_target_mounts",
+            ] {
+                let query = pinned_queries()
+                    .into_iter()
+                    .find(|query| query.name == name)
+                    .expect("registered query");
+                let plan = explain_pin(&conn, &query);
+                assert!(
+                    plan.iter()
+                        .any(|step| step.starts_with("SEARCH imports USING")),
+                    "{state} {name}: {plan:?}"
+                );
+                assert!(
+                    !plan.iter().any(|step| step.starts_with("SCAN imports")
+                        || step.starts_with("SCAN provider")
+                        || step.contains("AUTOMATIC")),
+                    "{state} {name}: {plan:?}"
                 );
             }
         }
@@ -15620,7 +17107,7 @@ VALUES (zeroblob(32),1,'crate','type','Census','declaration','private',1,1,'stru
         let conn = store.conn.lock().expect("store mutex");
         for ordinal in 0..128 {
             conn.execute(
-                "INSERT INTO policy_units(policy_semantic_hash,family,partition_kind,seed_rel_path,seed_blob_oid,configuration_fingerprint,active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,product,read_set_digest,published_at) VALUES(?1,'match','seed',?2,?3,?4,?5,?6,'complete','exhaustive','rows',jsonb('{}'),zeroblob(32),1)",
+                "INSERT INTO policy_units(policy_semantic_hash,family,partition_kind,seed_rel_path,seed_blob_oid,configuration_fingerprint,active_model_set_hash,engine_epoch,completion,budget_mode,product_kind,product,read_set_digest,published_at,product_read_bytes) VALUES(?1,'match','seed',?2,?3,?4,?5,?6,'complete','exhaustive','rows',jsonb('{}'),zeroblob(32),1,64)",
                 rusqlite::params!["a".repeat(64),format!("f{ordinal}.java"),"1".repeat(40),"b".repeat(64),"c".repeat(64),"d".repeat(64)],
             ).unwrap();
         }
@@ -17022,6 +18509,176 @@ mod rust_crate_row_plans {
             }
         });
     }
+
+    #[cfg(test)]
+    #[test]
+    fn unavailable_configuration_reads_seek_the_snapshot_prefix_amid_unrelated_rows() {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute(|conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            for workspace in ["a".repeat(64), "b".repeat(64)] {
+                for lang in ["rust", "python"] {
+                    for ordinal in 1..=16 {
+                        conn.execute(
+                            "INSERT INTO workspace_unavailable_configuration_inputs(workspace_id,lang,generation,rel_path,cause,valid_from)
+                             VALUES(?1,?2,1,?3,'refused',1)",
+                            rusqlite::params![workspace, lang, format!("pkg{ordinal}/pyproject.toml")],
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            for state in PlannerStatisticsState::BOTH {
+                state.install(conn);
+                for name in ["selected_unavailable_configuration", "open_unavailable_configuration"] {
+                    let query = pinned(name);
+                    let plan = explain_pin(conn, &query);
+                    let mut statement = conn.prepare(&query.sql).unwrap();
+                    let rows = statement
+                        .query_map(rusqlite::params_from_iter(&query.params), |row| row.get::<_, String>(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    assert_eq!(rows.len(), 16, "{state} {name}: only the pinned snapshot's rows qualify: {rows:?}");
+                    assert!(
+                        plan.iter().any(|step| step.starts_with("SEARCH")
+                            && step.contains("workspace_unavailable_configuration_inputs")
+                            && step.contains("workspace_id=? AND lang=? AND generation=?")),
+                        "{state} {name} must seek the snapshot prefix: {plan:#?}"
+                    );
+                    assert!(
+                        plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("AUTOMATIC")),
+                        "{state} {name} must not scan or build automatic indexes: {plan:#?}"
+                    );
+                }
+                // One path's probe is a point seek on the primary key, not a
+                // walk of the snapshot's rows.
+                let query = pinned("selected_unavailable_configuration_for_path");
+                let plan = explain_pin(conn, &query);
+                let mut statement = conn.prepare(&query.sql).unwrap();
+                let rows = statement
+                    .query_map(rusqlite::params_from_iter(&query.params), |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .unwrap();
+                assert_eq!(rows, ["refused"], "{state}: only the requested path qualifies");
+                assert!(
+                    plan.iter().any(|step| step.starts_with("SEARCH")
+                        && step.contains("workspace_unavailable_configuration_inputs")
+                        && step.contains("workspace_id=? AND lang=? AND generation=? AND rel_path=?")),
+                    "{state} the path probe must seek the exact path: {plan:#?}"
+                );
+                assert!(
+                    plan.iter().all(|step| !step.starts_with("SCAN") && !step.contains("AUTOMATIC")),
+                    "{state} the path probe must not scan or build automatic indexes: {plan:#?}"
+                );
+                assert!(
+                    plan.iter().all(|step| !step.contains("CO-ROUTINE") && !step.contains("TEMP B-TREE")),
+                    "{state} the path probe must not materialize or sort: {plan:#?}"
+                );
+            }
+        });
+    }
+
+    #[cfg(test)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: the unavailable-input path probe walked every expired interval of its path"
+    )]
+    fn unavailable_configuration_path_probe_is_bounded_by_one_predecessor_row() {
+        use crate::analyzer::store::workspace_inputs::{
+            read_selected_unavailable_configuration,
+            read_selected_unavailable_configuration_for_path,
+        };
+        use crate::analyzer::store::{GenerationId, WorkspaceId, WorkspaceSnapshotId};
+
+        let workspace = "a".repeat(64);
+        let snapshot = {
+            let workspace = workspace.clone();
+            move |revision: i64| WorkspaceSnapshotId {
+                workspace_id: WorkspaceId(workspace.clone()),
+                lang: "python".to_owned(),
+                generation: GenerationId(1),
+                revision,
+            }
+        };
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        store.conn.execute(move |conn| {
+            conn.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+            let insert = |path: &str, cause: &str, from: i64, until: Option<i64>| {
+                conn.execute(
+                    "INSERT INTO workspace_unavailable_configuration_inputs(workspace_id,lang,generation,rel_path,cause,valid_from,valid_until)
+                     VALUES(?1,'python',1,?2,?3,?4,?5)",
+                    rusqlite::params![workspace, path, cause, from, until],
+                )
+                .unwrap();
+            };
+            for index in 0..2 {
+                insert("short/pyproject.toml", "refused", 1 + 2 * index, Some(2 + 2 * index));
+            }
+            for index in 0..500 {
+                insert("long/pyproject.toml", "refused", 1 + 2 * index, Some(2 + 2 * index));
+            }
+            insert("reopened/pyproject.toml", "refused", 1, Some(2));
+            insert("reopened/pyproject.toml", "non_regular", 5, None);
+            insert("changed/pyproject.toml", "refused", 1, Some(3));
+            insert("changed/pyproject.toml", "non_regular", 3, None);
+            let paths = [
+                "short/pyproject.toml",
+                "long/pyproject.toml",
+                "reopened/pyproject.toml",
+                "changed/pyproject.toml",
+                "absent/pyproject.toml",
+            ];
+            let mut steps = Vec::new();
+            for state in PlannerStatisticsState::BOTH {
+                state.install(conn);
+                // Before the first interval, at a start, inside, at the
+                // exclusive end, in a gap, past the last, and in the reopened tail.
+                for revision in [0, 1, 2, 3, 4, 5, 6, 999, 1000, 1001, 2000] {
+                    let full = read_selected_unavailable_configuration(conn, &snapshot(revision)).unwrap();
+                    for path in paths {
+                        let point =
+                            read_selected_unavailable_configuration_for_path(conn, &snapshot(revision), path).unwrap();
+                        let expected = full.iter().find(|row| row.rel_path == path).map(|row| row.cause);
+                        assert_eq!(point, expected, "{state} {path} at revision {revision}");
+                    }
+                }
+                let query = pinned("selected_unavailable_configuration_for_path");
+                let plan = explain_pin(conn, &query);
+                assert!(
+                    plan.iter().all(|step| !step.starts_with("SCAN")
+                        && !step.contains("AUTOMATIC")
+                        && !step.contains("CO-ROUTINE")
+                        && !step.contains("TEMP B-TREE")),
+                    "{state} the path probe is a bare seek: {plan:#?}"
+                );
+                let mut measured = Vec::new();
+                for path in ["short/pyproject.toml", "long/pyproject.toml"] {
+                    let mut statement = conn.prepare(&query.sql).unwrap();
+                    let cause = statement
+                        .query_row(
+                            rusqlite::params![workspace, "python", 1, path, 2000],
+                            |row| row.get::<_, Option<String>>(0),
+                        )
+                        .unwrap();
+                    assert_eq!(cause, None, "{state} {path}: every interval has closed");
+                    measured.push(statement.get_status(rusqlite::StatementStatus::VmStep));
+                }
+                assert!(
+                    measured[1] <= measured[0] + 10,
+                    "{state}: a 500-interval history must cost what a 2-interval one does: {measured:?}"
+                );
+                steps.push((state.to_string(), measured));
+            }
+            eprintln!("VMSTEPS short/long by state: {steps:?}");
+            insert("bad/pyproject.toml", "bogus", 1, None);
+            assert!(
+                read_selected_unavailable_configuration_for_path(conn, &snapshot(1), "bad/pyproject.toml").is_err(),
+                "an undecodable active cause is corruption"
+            );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -17300,6 +18957,31 @@ pub mod rust_tests_test_support {
     #[doc(hidden)]
     pub fn statistics_env_lock() -> &'static std::sync::Mutex<()> {
         brokk_bifrost_core::cache_gc::planner_statistics_test_lock()
+    }
+}
+
+#[cfg(test)]
+mod configuration_path_pin_tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: configuration alias inventory must use an indexed snapshot walk"
+    )]
+    fn selected_configuration_input_paths_use_snapshot_index() {
+        use super::pinned_plans::{pinned, plan_rows};
+        use brokk_bifrost_core::cache_gc::PlannerStatisticsState;
+        for state in PlannerStatisticsState::BOTH {
+            let store = super::AnalyzerStore::open_ephemeral().unwrap();
+            let conn = store.conn.lock().unwrap();
+            state.install(&conn);
+            let plan = plan_rows(&conn, &pinned("selected_configuration_input_paths")).unwrap();
+            assert!(plan.iter().any(|row| row.contains("SEARCH workspace_file_versions USING INDEX idx_workspace_file_versions_snapshot_kind")), "{state:?}: {plan:?}");
+            for forbidden in ["SCAN", "AUTOMATIC", "CO-ROUTINE", "TEMP B-TREE"] {
+                assert!(
+                    !plan.iter().any(|row| row.contains(forbidden)),
+                    "{state:?}: {plan:?}"
+                );
+            }
+        }
     }
 }
 

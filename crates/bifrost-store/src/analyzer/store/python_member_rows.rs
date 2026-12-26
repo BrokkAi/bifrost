@@ -224,6 +224,7 @@ pub(crate) fn member_role_code(role: PythonNativeMemberRole) -> i64 {
             PythonNativeMemberRole::DescriptorCandidate,
             PythonNativeMemberRole::OrdinaryValue,
             PythonNativeMemberRole::Unknown,
+            PythonNativeMemberRole::AnnotationOnly,
         ],
         &role,
     )
@@ -454,18 +455,7 @@ pub fn publish(
                 blob,
                 row.owner.get(),
                 row.member.get(),
-                code(
-                    &[
-                        PythonNativeMemberRole::OrdinaryFunction,
-                        PythonNativeMemberRole::ClassMethodCandidate,
-                        PythonNativeMemberRole::StaticMethodCandidate,
-                        PythonNativeMemberRole::PropertyCandidate,
-                        PythonNativeMemberRole::DescriptorCandidate,
-                        PythonNativeMemberRole::OrdinaryValue,
-                        PythonNativeMemberRole::Unknown,
-                    ],
-                    &row.kind,
-                ),
+                member_role_code(row.kind),
                 row.callable.map(|id| id.get()),
                 row.receiver_parameter.map(|id| id.get()),
             )
@@ -716,11 +706,21 @@ pub(crate) struct PythonImportReference<'a> {
     pub(crate) ordinary_class_namespace: Option<SemanticId>,
 }
 
+/// One imported module/member spelling, proven except for later writes: it is an
+/// identity only while no write replaces the importer's or provider's cell.
+#[derive(Debug)]
+pub(crate) struct PythonImportCandidate {
+    pub(crate) module: String,
+    pub(crate) member: String,
+    pub(crate) importer: String,
+    pub(crate) bound: String,
+    pub(crate) provider: String,
+}
+
 /// Prove an exact imported module/member spelling in the selected environment.
 /// Callers supply matching binding rows and keep the mutation memo query-local.
 /// This admits identity only; each consumer owns its intrinsic/semantic table.
 #[allow(clippy::too_many_arguments)]
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(crate) fn admitted_python_import_member(
     selection: &SelectedResolutionMountInventory<'_>,
     environment: i64,
@@ -731,6 +731,48 @@ pub(crate) fn admitted_python_import_member(
     cancellation: &CancellationToken,
     mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
 ) -> Result<Option<(String, String)>> {
+    let candidate = python_import_candidate(
+        selection,
+        environment,
+        rows,
+        profile,
+        reference,
+        session,
+        cancellation,
+    )?;
+    unwritten_identity(candidate, mutations)
+}
+
+/// The identity a candidate proves once the query's writes are known.
+fn unwritten_identity(
+    candidate: Option<PythonImportCandidate>,
+    mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
+) -> Result<Option<(String, String)>> {
+    let Some(candidate) = candidate else {
+        return Ok(None);
+    };
+    Ok(mutations
+        .preserves_import(
+            &candidate.importer,
+            &candidate.bound,
+            &candidate.provider,
+            &candidate.module,
+            &candidate.member,
+        )?
+        .then_some((candidate.module, candidate.member)))
+}
+
+/// Every part of [`admitted_python_import_member`]'s proof that reads no writes.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn python_import_candidate(
+    selection: &SelectedResolutionMountInventory<'_>,
+    environment: i64,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    profile: super::resolution_operation::python_lexical::PythonBindingProfile,
+    reference: PythonImportReference<'_>,
+    session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
+    cancellation: &CancellationToken,
+) -> Result<Option<PythonImportCandidate>> {
     use super::resolution_operation::python_lexical::{self, PythonBindingProofs};
     use crate::analyzer::resolution::temporal_binding::SessionBudget;
     let PythonImportReference {
@@ -759,24 +801,16 @@ pub(crate) fn admitted_python_import_member(
     let [selected] = state.selection.selected.as_slice() else {
         return Ok(None);
     };
-    let Some(event) = rows
-        .events
-        .iter()
-        .find(|event| event.event == selected.occurrence)
-    else {
+    let Some(event) = rows.event(selected.occurrence) else {
         return Ok(None);
     };
-    let Some(slot) = rows.slots.iter().find(|slot| slot.slot == event.slot) else {
+    let Some(slot) = rows.slot(event.slot) else {
         return Ok(None);
     };
     if !state.selected_import_identity_is_unique(rows, slot.scope, event.event) {
         return Ok(None);
     }
-    let Some(import) = rows
-        .imports
-        .iter()
-        .find(|import| import.binding_event == Some(event.event))
-    else {
+    let Some(import) = rows.event_imports(event.event).next() else {
         return Ok(None);
     };
     if !python_lexical::unconditional_import(rows, import.import_site.get()) {
@@ -823,10 +857,13 @@ pub(crate) fn admitted_python_import_member(
     if !namespace_closed {
         return Ok(None);
     }
-    if !mutations.preserves_import(importer, spelling, provider, member)? {
-        return Ok(None);
-    }
-    Ok(Some((module.clone(), member.to_owned())))
+    Ok(Some(PythonImportCandidate {
+        module: module.clone(),
+        member: member.to_owned(),
+        importer: importer.clone(),
+        bound: spelling.to_owned(),
+        provider: provider.clone(),
+    }))
 }
 
 /// Resolve only retained decorator syntax and the native temporal import binder.
@@ -861,7 +898,6 @@ pub(crate) fn expression_import_identity(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
 pub(crate) fn expression_import_identity_in_session(
     selection: &SelectedResolutionMountInventory<'_>,
     environment: i64,
@@ -874,6 +910,33 @@ pub(crate) fn expression_import_identity_in_session(
     mutations: &super::resolution_operation::PythonMutationQuery<'_, '_>,
     session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
 ) -> Result<(Option<(String, String)>, String)> {
+    let (candidate, spelling) = expression_import_candidate(
+        selection,
+        environment,
+        blob,
+        path,
+        expression_site,
+        rows,
+        cancellation,
+        ordinary_class_namespace,
+        session,
+    )?;
+    Ok((unwritten_identity(candidate, mutations)?, spelling))
+}
+
+#[allow(clippy::too_many_arguments)]
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+fn expression_import_candidate(
+    selection: &SelectedResolutionMountInventory<'_>,
+    environment: i64,
+    blob: i64,
+    path: &str,
+    expression_site: u32,
+    rows: &super::python_binding_rows::PythonBindingRows,
+    cancellation: &CancellationToken,
+    ordinary_class_namespace: Option<SemanticId>,
+    session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
+) -> Result<(Option<PythonImportCandidate>, String)> {
     use crate::analyzer::store::resolution_operation::python_lexical::PythonBindingProfile;
     let conn = selection.connection();
     let profile: String = conn
@@ -900,12 +963,13 @@ pub(crate) fn expression_import_identity_in_session(
                (semantic.source_site=?2 OR semantic.semantic_key IN (
                  SELECT obligation.callee_reference FROM resolution_semantic_catalog call
                  JOIN resolution_call_obligations obligation ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
-                 WHERE call.blob_id=?1 AND call.identity_digest=?3))
+                 WHERE call.blob_id=?1
+                   AND likelihood(call.identity_digest=?3,0.000001)))
              ORDER BY semantic.semantic_key",
         )?.query_map(params![blob, expression_site, call.as_slice()], |row|
             Ok((row.get::<_,u32>(0)?,row.get::<_,u32>(1)?,row.get::<_,String>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-    let mut identity = None;
+    let mut candidate = None;
     let mut spelling = String::from("<unknown>");
     if let [(reference, reference_site, terminal)] = reference.as_slice() {
         // The AST qualifier is a receiver transfer from its prefix expression.
@@ -932,7 +996,7 @@ pub(crate) fn expression_import_identity_in_session(
             _ => terminal.clone(),
         };
         if let Some((site, name, member)) = root {
-            identity = admitted_python_import_member(
+            candidate = python_import_candidate(
                 selection,
                 environment,
                 rows,
@@ -947,11 +1011,10 @@ pub(crate) fn expression_import_identity_in_session(
                 },
                 session,
                 cancellation,
-                mutations,
             )?;
         }
     }
-    Ok((identity, spelling))
+    Ok((candidate, spelling))
 }
 
 /// Whether a decorator expression site is a call (`@dec(...)`) rather than a
@@ -972,7 +1035,8 @@ pub(crate) fn decorator_expression_is_call(
                SELECT 1 FROM resolution_semantic_catalog call
                JOIN resolution_call_obligations obligation
                  ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
-               WHERE call.blob_id=?1 AND call.identity_digest=?2)",
+               WHERE call.blob_id=?1
+                 AND likelihood(call.identity_digest=?2,0.000001))",
         )?
         .query_row(params![blob, call.as_slice()], |row| row.get(0))?;
     Ok(exists)
@@ -997,7 +1061,8 @@ fn decorator_call_keywords_admitted(
           (SELECT count(*) FROM resolution_call_arguments WHERE blob_id=?1 AND call_site=?3)
          FROM resolution_semantic_catalog call JOIN resolution_call_obligations obligation
            ON obligation.blob_id=call.blob_id AND obligation.call=call.local_key
-         WHERE call.blob_id=?1 AND call.identity_digest=?2",
+         WHERE call.blob_id=?1
+           AND likelihood(call.identity_digest=?2,0.000001)",
         )?
         .query_row(params![blob, digest.as_slice(), expression], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -1019,7 +1084,8 @@ fn decorator_call_keywords_admitted(
          LEFT JOIN resolution_call_arguments label ON label.blob_id=call.blob_id
            AND label.call_site=?3 AND label.list_ordinal=item.value->>'$[0]'
            AND label.ordinal=item.value->>'$[1]'
-         WHERE call.blob_id=?1 AND call.identity_digest=?2",
+         WHERE call.blob_id=?1
+           AND likelihood(call.identity_digest=?2,0.000001)",
     )?;
     let rows = stmt.query_map(params![blob, digest.as_slice(), expression], |row| {
         Ok((
@@ -1043,8 +1109,106 @@ fn decorator_call_keywords_admitted(
     Ok(true)
 }
 
+/// The decorator expressions of one class, outermost first.
+#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+pub(crate) fn class_decorator_expressions(
+    selection: &SelectedResolutionMountInventory<'_>,
+    blob: i64,
+    class_site: u32,
+) -> Result<Vec<u32>> {
+    Ok(selection
+        .connection()
+        .prepare_cached(
+            "SELECT expression_site FROM python_member_decorators
+         WHERE blob_id=?1 AND declaration=?2 ORDER BY ordinal",
+        )?
+        .query_map(params![blob, class_site], |row| row.get::<_, u32>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// What one class decorator expression proves without reading any write.
+pub(crate) struct ClassDecoratorProof {
+    spelling: String,
+    /// The imported object that the expression names.
+    pub(crate) import: Option<PythonImportCandidate>,
+    /// Whether that object, applied in this form, keeps the declared class.
+    pub(crate) keeps_class: bool,
+}
+
+/// Proves each decorator expression of one class. `None` means that the class's
+/// binding rows are unavailable or that the read was cancelled or stopped.
 #[allow(clippy::too_many_arguments)]
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+pub(crate) fn class_decorator_proofs(
+    selection: &SelectedResolutionMountInventory<'_>,
+    budget: &super::cache_budget::StoreCacheBudget,
+    environment: i64,
+    blob: i64,
+    blob_oid: git2::Oid,
+    path: &str,
+    decorators: &[u32],
+    session: &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession,
+    cancellation: &CancellationToken,
+) -> Result<Option<Vec<ClassDecoratorProof>>> {
+    // Every decorated class of a file reads the same whole-file rows, so load
+    // them through the store's content-keyed budget. An uncached read per
+    // class made a file's decorated classes quadratic in its size (#14615).
+    // Rows the budget declines are read again by the next class: request
+    // memory stays under the owner budget, and pressure means recomputation.
+    let Some(rows) = super::python_binding_rows::PythonBindingRows::load(
+        selection.connection(),
+        budget,
+        blob,
+        Some(blob_oid),
+        cancellation,
+    )?
+    else {
+        // Cancelled, or the rows are no longer available: either way the
+        // class's inputs are unavailable, as a cancelled uncached read was.
+        return Ok(None);
+    };
+    let mut proofs = Vec::with_capacity(decorators.len());
+    for &expression_site in decorators {
+        if cancellation.is_cancelled() || !session.scope_step() {
+            return Ok(None);
+        }
+        let (import, spelling) = expression_import_candidate(
+            selection,
+            environment,
+            blob,
+            path,
+            expression_site,
+            &rows,
+            cancellation,
+            None,
+            session,
+        )?;
+        let is_call = decorator_expression_is_call(selection, blob, expression_site)?;
+        let entry = import.as_ref().and_then(|import| {
+            brokk_bifrost_python::intrinsics::MEMBER_PRESERVING_CLASS_DECORATORS
+                .iter()
+                .find(|entry| entry.module == import.module && entry.member == import.member)
+        });
+        let keeps_class = match entry {
+            Some(entry) if is_call && entry.call => match entry.call_keywords {
+                Some(keywords) => {
+                    decorator_call_keywords_admitted(selection, blob, expression_site, keywords)?
+                }
+                None => true,
+            },
+            Some(entry) if !is_call => entry.bare,
+            _ => false,
+        };
+        proofs.push(ClassDecoratorProof {
+            spelling,
+            import,
+            keeps_class,
+        });
+    }
+    Ok((!cancellation.is_cancelled()).then_some(proofs))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn class_decorator_completion(
     selection: &SelectedResolutionMountInventory<'_>,
     identities: &crate::analyzer::resolution::SelectedContextIdentities,
@@ -1058,71 +1222,36 @@ fn class_decorator_completion(
 ) -> Result<Option<ResolutionCompletion>> {
     use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
 
-    let conn = selection.connection();
-    let decorators = conn
-        .prepare_cached(
-            "SELECT expression_site FROM python_member_decorators
-         WHERE blob_id=?1 AND declaration=?2 ORDER BY ordinal",
-        )?
-        .query_map(params![blob, class_site], |row| row.get::<_, u32>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let decorators = class_decorator_expressions(selection, blob, class_site)?;
     if decorators.is_empty() {
         return Ok(Some(ResolutionCompletion::Complete));
     }
-    // Every decorated class of a file reads the same whole-file rows, so load
-    // them through the store's content-keyed budget. An uncached read per
-    // class made a file's decorated classes quadratic in its size (#14615).
-    // Rows the budget declines are read again by the next class: request
-    // memory stays under the owner budget, and pressure means recomputation.
-    let Some(rows) = super::python_binding_rows::PythonBindingRows::load(
-        conn,
+    let Some(proofs) = class_decorator_proofs(
+        selection,
         mutations.cache_budget(),
+        environment,
         blob,
-        Some(blob_oid),
+        blob_oid,
+        path,
+        &decorators,
+        &brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession::unbounded(),
         cancellation,
     )?
     else {
-        // Cancelled, or the rows are no longer available: either way the
-        // class's inputs are unavailable, as a cancelled uncached read was.
         return Ok(None);
     };
     let mut completion = ResolutionCompletion::Complete;
-    for expression_site in decorators {
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let (identity, spelling) = expression_import_identity(
-            selection,
-            environment,
-            blob,
-            path,
-            expression_site,
-            &rows,
-            cancellation,
-            None,
-            mutations,
-        )?;
-        let is_call = decorator_expression_is_call(selection, blob, expression_site)?;
-        let entry = identity.as_ref().and_then(|(module, member)| {
-            brokk_bifrost_python::intrinsics::MEMBER_PRESERVING_CLASS_DECORATORS
-                .iter()
-                .find(|entry| entry.module == module && entry.member == member)
-        });
-        let admitted = match entry {
-            Some(entry) if is_call && entry.call => match entry.call_keywords {
-                Some(keywords) => {
-                    decorator_call_keywords_admitted(selection, blob, expression_site, keywords)?
-                }
-                None => true,
-            },
-            Some(entry) if !is_call => entry.bare,
-            _ => false,
-        };
-        if !admitted {
+    for proof in proofs {
+        let unwritten = unwritten_identity(proof.import, mutations)?.is_some();
+        if !(unwritten && proof.keeps_class) {
             // #7979: workspace decorators preserve candidates without a member-preservation proof.
             let kind =
                 brokk_bifrost_store_api::resolution::FrozenLabel::PythonClassDecoratorUnproven;
-            let label = format!("{}:{path}#class={class_site}:{spelling}", kind.label());
+            let label = format!(
+                "{}:{path}#class={class_site}:{}",
+                kind.label(),
+                proof.spelling
+            );
             let mut hash = CanonicalHasher::new(b"python-class-decorator-unproven:v1");
             hash.field("subject", label.as_bytes());
             let reason = identities.named_unaudited_semantic(hash.finish(), kind, &label);
@@ -1202,8 +1331,8 @@ pub fn implicit_inputs(
     } else {
         ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(owner)])
     };
-    let completion = if decorated {
-        let decorator_completion = class_decorator_completion(
+    let decorators = if decorated {
+        match class_decorator_completion(
             selection,
             identities,
             environment,
@@ -1213,13 +1342,18 @@ pub fn implicit_inputs(
             mount.persisted_relative_path(),
             cancellation,
             mutations,
-        )?;
-        let Some(decorator_completion) = decorator_completion else {
-            return Ok(None);
-        };
-        completion.combine(&decorator_completion)
+        )? {
+            Some(decorators) => decorators,
+            None if cancellation.is_cancelled() => return Ok(None),
+            // The class is known to be decorated, but its binding rows are
+            // no longer available, so no decorator is proven.
+            None => {
+                let reason = ResolutionIncompleteReason::UnsupportedSemantic(owner);
+                ResolutionCompletion::incomplete([reason])
+            }
+        }
     } else {
-        completion
+        ResolutionCompletion::Complete
     };
     if cancellation.is_cancelled() {
         return Ok(None);
@@ -1237,7 +1371,9 @@ pub fn implicit_inputs(
                     owner,
                 )])
             } else if decorated {
-                preservation_completion.combine(&completion)
+                preservation_completion
+                    .combine(&completion)
+                    .combine(&decorators)
             } else {
                 preservation_completion
             };
@@ -1262,6 +1398,7 @@ pub fn implicit_inputs(
             },
         ),
         completion,
+        decorators,
     }))
 }
 

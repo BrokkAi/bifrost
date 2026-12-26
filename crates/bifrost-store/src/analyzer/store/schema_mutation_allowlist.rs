@@ -625,11 +625,12 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     // publication writer (replacing an older writer), its mirror writer, the
     // refused-attempt release writer, and the fresh-generation read; all use
     // the catalog's own connection. #18549 centralizes receipt credit at the
-    // content-write commit boundary; 17 transaction forms remain.
+    // content-write commit boundary; the prior-certified schema-48
+    // publication upgrade also uses that connection; 18 transaction forms remain.
     (
         "bifrost-analysis/src/analyzer/semantic_model/catalog/mod.rs",
         Typed,
-        17,
+        18,
         OwnConnection,
     ),
     // #14415 repair-quarantine verification and repair transactions both use
@@ -886,6 +887,14 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
         1,
         OwnConnection,
     ),
+    // #21856: the three malformed-word readers share one generation-checked
+    // read transaction on a checked-out reader; they never write.
+    (
+        "bifrost-store/src/analyzer/store/recovered_words.rs",
+        Typed,
+        1,
+        Derivation,
+    ),
     (
         "bifrost-store/src/analyzer/store/source_facts.rs",
         Typed,
@@ -994,7 +1003,11 @@ pub(super) const ALLOWED: &[(&str, Kind, usize, Class)] = &[
     // Migration 0604 rebuilds the Rust reverse-gap candidate-name index on the owned schema connection.
     // The populated 0605 upgrade test constructs its predecessor on a test-owned connection.
     // Migration 0607 adds per-procedure Go builtin assumptions.
-    ("bifrost-core/src/cache_db.rs", Ddl, 23, OwnConnection),
+    // Migration 0608 adds policy-unit product read bytes.
+    // Migration 0609 stores the parser-token words of malformed JVM files.
+    // Migration 0611 adds the unavailable configuration input relation.
+    // Migration 0612 adds reference mutability masks and drops the operator RHS flag.
+    ("bifrost-core/src/cache_db.rs", Ddl, 27, OwnConnection),
     ("bifrost-mcp/src/revision_record.rs", Transaction, 1, NotSql),
     (
         "bifrost-store/src/analyzer/store/candidate_isolation.rs",

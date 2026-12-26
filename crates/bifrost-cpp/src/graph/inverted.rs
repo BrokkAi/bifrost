@@ -74,6 +74,7 @@ use brokk_bifrost_core::analyzer::usages::local_inference::{
 };
 use brokk_bifrost_core::analyzer::{CodeUnit, Language, ProjectFile};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use tree_sitter::Node;
 
 /// The C++ half of one file's inverted pass: seed the scan context from the
@@ -88,6 +89,7 @@ pub fn scan_file(
     visibility: &VisibilityIndex<'_>,
     file: &ProjectFile,
     input: &FileEdgeScanInput<'_>,
+    cancellation: Option<&brokk_bifrost_core::CancellationToken>,
 ) -> PerFileEdges {
     let ordinary_type_imports =
         initialized_ordinary_type_imports(input.root(), analyzer, visibility, file, input.source);
@@ -101,6 +103,8 @@ pub fn scan_file(
         recovered_sentinel_classes,
         class_ranges: ClassRangeIndex::build(analyzer.index, file),
         declaring_member_cache: HashMap::default(),
+        bare_call_candidates: HashMap::default(),
+        cancellation,
         input,
         edges: PerFileEdges::default(),
     };
@@ -118,6 +122,8 @@ struct CppScan<'a> {
     recovered_sentinel_classes: Vec<CppSentinelRecoveredClass>,
     class_ranges: ClassRangeIndex,
     declaring_member_cache: HashMap<CodeUnit, HashMap<String, EnclosingMemberOwnerResolution>>,
+    bare_call_candidates: HashMap<String, BTreeSet<CodeUnit>>,
+    cancellation: Option<&'a brokk_bifrost_core::CancellationToken>,
     input: &'a FileEdgeScanInput<'a>,
     edges: PerFileEdges,
 }
@@ -176,11 +182,26 @@ impl CppScan<'_> {
         if self.analyzer.reference_uses_c_semantics(self.file) {
             return;
         }
-        for candidate in self
-            .analyzer
-            .index
-            .lookup_candidates_by_identifier_for_language(Language::Cpp, name)
-        {
+        if !self.bare_call_candidates.contains_key(name) {
+            let names = HashSet::from_iter([name.to_owned()]);
+            let mut candidates = self
+                .analyzer
+                .index
+                .lookup_candidates_by_identifiers_for_language(
+                    Language::Cpp,
+                    &names,
+                    self.cancellation,
+                );
+            if self
+                .cancellation
+                .is_some_and(brokk_bifrost_core::CancellationToken::is_cancelled)
+            {
+                return;
+            }
+            self.bare_call_candidates
+                .insert(name.to_owned(), candidates.remove(name).unwrap_or_default());
+        }
+        for candidate in &self.bare_call_candidates[name] {
             if candidate.kind() != CodeUnitType::Function {
                 continue;
             }
@@ -189,7 +210,7 @@ impl CppScan<'_> {
                 .callable_arity_at_reference(
                     &self.analyzer,
                     self.file,
-                    &candidate,
+                    candidate,
                     call.start_byte(),
                 )
                 .is_none_or(|arity| evidence.accepts(arity) != Some(false))

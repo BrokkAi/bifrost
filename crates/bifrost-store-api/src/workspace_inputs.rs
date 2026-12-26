@@ -232,6 +232,34 @@ pub fn bind_acquired_configuration_digest(
     brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::from_array(hash.finish())
 }
 
+/// Fold the configuration paths a capture could neither read nor prove absent
+/// (path, cause text), ordered by path, into a configuration digest. An empty
+/// set leaves the digest unchanged, so every capture without unavailable
+/// inputs keeps its identity.
+pub fn bind_unavailable_configuration_digest<'a>(
+    configuration: brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest,
+    unavailable: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest {
+    let mut unavailable = unavailable.into_iter().peekable();
+    if unavailable.peek().is_none() {
+        return configuration;
+    }
+    let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+        b"bifrost.captured-configuration-with-unavailable-inputs.v1",
+    );
+    hash.field("configuration", configuration.as_bytes());
+    let mut previous: Option<&str> = None;
+    for (relative_path, cause) in unavailable {
+        debug_assert!(
+            previous.is_none_or(|previous| previous < relative_path),
+            "unavailable configuration inputs ordered by unique path: {previous:?} then {relative_path:?}"
+        );
+        previous = Some(relative_path);
+        hash.field(relative_path, cause.as_bytes());
+    }
+    brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::from_array(hash.finish())
+}
+
 /// Projection-side evidence supplied by the analysis publication producer.
 /// The producer cannot say "known": the store derives that from the blob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

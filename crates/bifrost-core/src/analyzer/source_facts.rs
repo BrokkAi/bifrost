@@ -610,6 +610,11 @@ impl<'source> PrimarySourceFactCollector<'source> {
             .name
             .expect("an out-of-graph lexical declaration needs its exact name occurrence");
         let range = self.occurrence(name).range;
+        if range.start_byte == range.end_byte {
+            // The grammar inserted this name to recover from malformed source.
+            // The located declaration stays, with no name to present.
+            return;
+        }
         self.mark_lexical_identifier(
             declaration,
             kind,

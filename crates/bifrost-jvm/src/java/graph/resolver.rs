@@ -10,8 +10,8 @@ use super::return_type::{
 };
 use crate::java::graph_support::{
     JavaSource, JavaUsageTypeResolution, java_callable_facts, java_method_reference_parts,
-    normalize_java_type_text, resolve_java_canonical_type_components_in,
-    resolve_java_usage_type_components_in, resolve_java_usage_type_resolution_in,
+    resolve_java_canonical_type_components_in, resolve_java_usage_type_components_in,
+    resolve_java_usage_type_resolution_in,
 };
 use crate::java::hierarchy::{
     JavaHierarchyFactError, JavaSuperclass, java_nearest_declaring_ancestors,
@@ -21,10 +21,9 @@ use crate::java::imports::static_import_path;
 use brokk_bifrost_core::analyzer::CodeUnitIndex;
 use brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider;
 use brokk_bifrost_core::analyzer::model::{
-    CallableArity, CodeUnit, Language, ProjectFile, SignatureMetadata,
+    CallableArity, CodeUnit, ProjectFile, SignatureMetadata,
 };
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
-use brokk_bifrost_core::analyzer::symbol_path::parse_symbol_path;
 pub use brokk_bifrost_core::analyzer::usages::common::node_text;
 use brokk_bifrost_core::analyzer::usages::local_inference::LocalInferenceEngine;
 use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisOutcome;
@@ -177,6 +176,24 @@ pub fn java_field_type_text_from_metadata(metadata: &[SignatureMetadata]) -> Opt
         .iter()
         .all(|alternative| alternative.return_type_text() == Some(first))
         .then(|| first.to_owned())
+}
+
+/// Every alternative must agree on the structured nominal field type.
+pub fn java_field_type_name_from_metadata<'a>(
+    unit: &CodeUnit,
+    metadata: &'a [SignatureMetadata],
+) -> Option<&'a brokk_bifrost_core::analyzer::model::StructuredTypeName> {
+    if brokk_bifrost_core::analyzer::common::language_for_file(unit.source())
+        != brokk_bifrost_core::analyzer::model::Language::Java
+    {
+        return None;
+    }
+    let first = metadata.first()?.return_type_identity()?;
+    metadata
+        .iter()
+        .all(|row| row.return_type_identity() == Some(first))
+        .then_some(first)?
+        .nominal_name()
 }
 
 fn normalize_java_signature(signature: &str) -> String {
@@ -429,24 +446,25 @@ fn directly_declared_field_type(
         return FieldTypeResolution::NotDeclared;
     };
     let metadata = ctx.java.signature_metadata(unit);
-    let Some(declared) = java_field_type_text_from_metadata(&metadata) else {
+    let Some(declared) = java_field_type_name_from_metadata(unit, &metadata) else {
         return FieldTypeResolution::Unavailable;
     };
-    let spelled = normalize_java_type_text(&declared);
     // The declaration's own lexical chain binds a simple name first -- a
     // sibling nested type such as `MultiMap.MultiMapEntry` is written
     // unqualified inside `MultiMap` and names no file-scope type -- and only
     // then the declaring file's imports and package.
-    let components = parse_symbol_path(Language::Java, spelled);
-    match java_lexical_type_from_declaration(ctx.java, token, unit, &components) {
+    let components = declared.path();
+    match java_lexical_type_from_declaration(ctx.java, token, unit, components) {
         LexicalTypeResolution::Resolved(resolved) => FieldTypeResolution::Resolved(resolved),
-        LexicalTypeResolution::Blocked => FieldTypeResolution::Unresolved,
+        LexicalTypeResolution::Blocked | LexicalTypeResolution::Stopped => {
+            FieldTypeResolution::Unresolved
+        }
         LexicalTypeResolution::NotFound => resolve_java_usage_type_components_in(
             ctx.java,
             ctx.graph.token,
             ctx.graph.relational_definitions,
             unit.source(),
-            &components,
+            components,
         )
         .map_or(
             FieldTypeResolution::Unresolved,
@@ -1272,7 +1290,9 @@ pub(super) fn resolve_non_nested_type_resolution_for_graph(
     }
     match java_lexical_type_from_node(java, token, graph, file, source, node) {
         LexicalTypeResolution::Resolved(unit) => return JavaUsageTypeResolution::Unique(unit),
-        LexicalTypeResolution::Blocked => return JavaUsageTypeResolution::Missing,
+        LexicalTypeResolution::Blocked | LexicalTypeResolution::Stopped => {
+            return JavaUsageTypeResolution::Missing;
+        }
         LexicalTypeResolution::NotFound => {}
     }
 

@@ -1,5 +1,6 @@
 //! ECMA-334 8.2: file-local declared type syntax, without value inference.
 use super::*;
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
 impl Producer<'_, '_> {
     /// The source application carries its own positional formals, without
@@ -80,8 +81,7 @@ impl Producer<'_, '_> {
                     application,
                     ordinal,
                     argument: identity,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    layers: TypeLayers::NONE,
                 });
             }
         }
@@ -242,8 +242,7 @@ impl Producer<'_, '_> {
                 input,
                 output,
                 ResolutionTypeTransferKind::DeclaredType,
-                0,
-                0,
+                LayerChange::NONE,
                 transform,
             ));
         output
@@ -424,8 +423,7 @@ impl Producer<'_, '_> {
                                         application,
                                         ordinal: dense_ordinal(ordinal, "C# type argument"),
                                         argument,
-                                        indirection_delta: 0,
-                                        reference_indirection_delta: 0,
+                                        layers: TypeLayers::NONE,
                                     });
                                 }
                             }

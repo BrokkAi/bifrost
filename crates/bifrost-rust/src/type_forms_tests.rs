@@ -86,6 +86,34 @@ fn closure_parameter_trailing_comma() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#16954: `safe` used as a macro, parameter or variable name was emitted as ERROR nodes"
+)]
+fn contextual_safe_is_a_name_outside_item_modifiers() {
+    let source = "#[allow(dead_code)] mod m { fn f() {} safe! { a: \"a b c\", } }";
+    let tree = parse_tree(source);
+    assert!(!tree.root_node().has_error());
+    let invocation = first_named_kind(&tree, "macro_invocation");
+    let name = invocation.child_by_field_name("macro").unwrap();
+    assert_eq!(name.kind(), "identifier");
+    assert_eq!(&source[name.byte_range()], "safe");
+
+    let source = "fn g(safe: &str) { let safe = safe; h(safe); }";
+    let tree = parse_tree(source);
+    assert!(!tree.root_node().has_error());
+    let parameter = first_named_kind(&tree, "parameter");
+    let name = parameter.child_by_field_name("pattern").unwrap();
+    assert_eq!(name.kind(), "identifier");
+    assert_eq!(&source[name.byte_range()], "safe");
+
+    let source = "unsafe extern \"C\" { safe fn f(); safe static S: u8; }";
+    let tree = parse_tree(source);
+    assert!(!tree.root_node().has_error());
+    let modifiers = first_named_kind(&tree, "function_modifiers");
+    assert_eq!(modifiers.child(0).unwrap().kind(), "safe");
+}
+
+#[test]
 #[brokk_bifrost_test_macros::hardwon("#16940: nested inferred reference forms remain unsupported")]
 fn inferred_reference_to_slice_remains_error() {
     // #16950 tracks nested inferred reference types.

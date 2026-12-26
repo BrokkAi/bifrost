@@ -211,6 +211,32 @@ pub trait StoreLifecycleApi: Send + Sync {
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
         foreign_source_paths: &[String],
+    ) -> Result<HashSet<String>> {
+        self.workspace_mount_inventories_needed(
+            workspace_id,
+            lang,
+            generation,
+            files,
+            path_symbols,
+            package_files,
+            package_edges,
+            anchors,
+            &HashSet::default(),
+            foreign_source_paths,
+        )
+    }
+    fn workspace_mount_inventories_needed(
+        &self,
+        workspace_id: &WorkspaceId,
+        lang: &str,
+        generation: GenerationId,
+        files: &[WorkspaceFileRow],
+        path_symbols: &[PathSymbolRow],
+        package_files: &[WorkspacePackageFileRow],
+        package_edges: &[WorkspacePackageEdgeRow],
+        anchors: &[WorkspaceAnchorRow],
+        withheld_paths: &HashSet<String>,
+        foreign_source_paths: &[String],
     ) -> Result<HashSet<String>>;
     fn begin_pending_candidate_fence_boxed(
         self: Arc<Self>,
@@ -300,6 +326,32 @@ pub trait StoreBlobApi: Send + Sync {
         generations: &HashMap<String, GenerationId>,
         cancellation: &CancellationToken,
     ) -> Result<crate::structural_vocabulary::StructuralRecoveredBlobInventory>;
+    /// Live blobs of `langs` that store one of `words` (#21856). Only blobs of
+    /// the selected workspace are read.
+    fn malformed_blobs_with_words(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        words: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<BlobKey>>;
+    /// Every malformed blob of `langs`, whatever its words.
+    fn malformed_blobs(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<BlobKey>>;
+    /// Every malformed blob of `langs` with its whole word set.
+    fn malformed_blob_vocabulary(
+        &self,
+        snapshots: &WorkspaceSnapshots,
+        langs: &[String],
+        generations: &HashMap<String, GenerationId>,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(BlobKey, Vec<Box<str>>)>>;
     fn ensure_language_epoch_values(
         &self,
         entries: &[(String, String)],

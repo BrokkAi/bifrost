@@ -434,10 +434,16 @@ impl RelationalDefinitionValue {
     }
 }
 
+/// Answer for one relational definition request. The ambient
+/// `AnalyzerQueryScope` remains the analyzer's completeness channel;
+/// `complete` carries per-ordinal withheld/non-authoritative status so
+/// direct batch callers and caching frontiers that replay answers beyond the
+/// batch capture can re-report gaps to later readers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RelationalDefinitionResult {
     pub ordinal: usize,
     pub value: RelationalDefinitionValue,
+    pub complete: bool,
 }
 
 /// A store failure that is impossible to construct without useful context.

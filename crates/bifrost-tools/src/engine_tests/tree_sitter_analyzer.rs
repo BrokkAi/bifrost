@@ -1206,6 +1206,27 @@ mod tests {
             }
         }
 
+        fn read_file_snapshot(
+            &self,
+            file: &ProjectFile,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            match self.swapped_source() {
+                Some(replacement) => Ok(
+                    brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk(
+                        replacement.into_bytes(),
+                    ),
+                ),
+                None => {
+                    let snapshot = self.delegate.read_file_snapshot(file)?;
+                    if self.delete_after_snapshot.swap(false, Ordering::AcqRel) {
+                        std::fs::remove_file(file.abs_path())?;
+                    }
+                    Ok(snapshot)
+                }
+            }
+        }
+
         fn read_source_snapshot(
             &self,
             file: &ProjectFile,
@@ -1396,16 +1417,13 @@ mod tests {
         let indexed_identity = analyzer.language_content_identity();
 
         file.write(later).expect("later Java source");
-        let stale_query = analyzer.clone();
-        stale_query
-            .fetch_file_state_from_current_source(&file)
-            .expect("stale query observes and parses the later source");
-        let later_oid = Oid::hash_object(ObjectType::Blob, later.as_bytes()).expect("later OID");
-        assert_eq!(
-            analyzer.live_snapshot().oid_for_path(&file),
-            Some(later_oid),
-            "the query must exercise a refresh of the shared live projection"
+        let original_oid = analyzer.live_snapshot().oid_for_path(&file);
+        assert!(
+            analyzer
+                .fetch_file_state_from_current_source(&file)
+                .is_none()
         );
+        assert_eq!(analyzer.live_snapshot().oid_for_path(&file), original_oid);
         assert!(analyzer.indexed_source_matches(&file, indexed));
         assert!(
             !analyzer.indexed_source_matches(&file, later),
@@ -1443,10 +1461,11 @@ mod tests {
         let analyzer = TreeSitterAnalyzer::new(project, JavaAdapter);
 
         second.write(second_later).expect("later second source");
-        analyzer
-            .clone()
-            .fetch_file_state_from_current_source(&second)
-            .expect("stale query observes the later second source");
+        assert!(
+            analyzer
+                .fetch_file_state_from_current_source(&second)
+                .is_none()
+        );
         first.write(first_later).expect("later first source");
 
         let updated = analyzer.update(&BTreeSet::from([first.clone()]));
@@ -2007,10 +2026,7 @@ mod tests {
         let payload = outcome
             .err()
             .expect("a panicking worker must fail the build");
-        let message = payload
-            .downcast_ref::<String>()
-            .cloned()
-            .unwrap_or_else(|| "non-string panic payload".to_string());
+        let message = brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref());
         assert!(
             message.contains("injected analysis panic"),
             "the original panic message must survive propagation: {message}"
@@ -2718,8 +2734,8 @@ mod tests {
         let disk = TreeSitterAnalyzer::new(fixture.project_dyn(), PythonAdapter::default());
         let original = disk.selected_workspace_snapshots();
         let original_python = original.get("python").expect("Python workspace snapshot");
-        // A second project selects a different Python package root for the
-        // same relative source tree.
+        // Build the changed project in an isolated workspace on the same store,
+        // then ensure reprojection leaves both existing heads untouched.
         let configured = crate::inline_project::InlineTestProject::with_language(Language::Python)
             .file("source/pkg/model.py", "class Widget:\n    pass\n")
             .file(
@@ -2727,9 +2743,36 @@ mod tests {
                 "[tool.setuptools.packages.find]\nwhere = ['source']\n",
             )
             .build();
-        let request = disk
-            .clone_with_project(configured.project_dyn())
-            .reproject_workspace();
+        let configured_project = configured.project_dyn();
+        let mut context = store_context_from_store(
+            configured_project.as_ref(),
+            Arc::clone(&disk.store_context.store),
+            false,
+        );
+        context.workspace_id = brokk_bifrost_store::analyzer::store::WorkspaceId::for_session();
+        let configured_analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            configured_project,
+            PythonAdapter::default(),
+            Default::default(),
+            context,
+            None,
+        )
+        .unwrap();
+        let configured_head = configured_analyzer.selected_workspace_snapshots();
+        let request = configured_analyzer.reproject_workspace();
+        let configured_current = disk
+            .store_context
+            .store
+            .workspace_snapshots_for_langs(
+                &configured_analyzer.store_context.workspace_id,
+                &["python".to_string()],
+                configured_analyzer.store_context.generations.as_ref(),
+            )
+            .unwrap();
+        assert_eq!(
+            configured_current.get("python"),
+            configured_head.get("python")
+        );
         let current = disk
             .store_context
             .store
@@ -4150,8 +4193,10 @@ mod tests {
             let actual = analyzer.indexed_source(&file);
             if changed {
                 assert_eq!(actual, None);
+                // #22364: drift with no retained or Git bytes is provider-caused.
                 assert!(scope.captured_read_incompleteness().iter().any(|reason| {
-                    matches!(reason.base_cause(), QueryReadIncomplete::StructureUnavailable(missing) if missing == &file)
+                    reason.base_cause()
+                        == &QueryReadIncomplete::generation_source_unavailable(&file)
                 }));
             } else {
                 assert_eq!(actual.as_deref(), Some(source));
@@ -6856,10 +6901,11 @@ mod tests {
 
         file.write("fn target() {}\nfn consumer() { target(); }\n")
             .expect("edited rust source");
+        let updated = analyzer.update(&BTreeSet::from([file.clone()]));
         let second = {
             let scope =
-                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-            analyzer
+                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&updated);
+            updated
                 .prepared_syntax(scope.token(), &file)
                 .expect("edited syntax")
         };
@@ -6869,21 +6915,26 @@ mod tests {
             second.source(),
             "fn target() {}\nfn consumer() { target(); }\n"
         );
-        assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 2);
+        assert_eq!(updated.prepared_syntax_parse_count_for_test(&file), 1);
 
         // Restoring the original bytes restores the original key, and the
         // still-retained tree answers it without a third parse.
         file.write("fn target() {}\n")
             .expect("restored rust source");
+        let restored_analyzer = updated.update(&BTreeSet::from([file.clone()]));
         let restored = {
-            let scope =
-                brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
-            analyzer
+            let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(
+                &restored_analyzer,
+            );
+            restored_analyzer
                 .prepared_syntax(scope.token(), &file)
                 .expect("restored syntax")
         };
         assert!(Arc::ptr_eq(&first, &restored));
-        assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 2);
+        assert_eq!(
+            restored_analyzer.prepared_syntax_parse_count_for_test(&file),
+            0
+        );
     }
 
     fn file_cache_test_tree(
@@ -7965,17 +8016,10 @@ mod tests {
     }
 
     #[test]
-    fn rust_configuration_capture_failure_keeps_old_head_and_recovers() {
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        struct ConfigurationHistoryRow {
-            generation: i64,
-            rel_path: String,
-            blob_oid: String,
-            valid_from: i64,
-            valid_until: Option<i64>,
-            file_present: Option<bool>,
-        }
-
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22691: an unreadable Cargo manifest published path-derived declaration names"
+    )]
+    fn rust_configuration_capture_publishes_unavailability_and_recovers() {
         let manifest_v1 = "[package]\nname = \"sample\"\nedition = \"2021\"\n";
         let manifest_v2 = "[package]\nname = \"sample\"\nedition = \"2024\"\n";
         let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
@@ -7990,14 +8034,16 @@ mod tests {
         let project_dyn: Arc<dyn Project> = Arc::clone(&project) as Arc<dyn Project>;
         let db = fixture.root().join("workspace-inputs-failure.db");
         let store = ConcreteAnalyzerStore::open_persistent(&db).expect("workspace store");
-        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+        use brokk_bifrost_rust_analysis::analyzer::rust::RustAnalyzer;
+        let initial = RustAnalyzer::new_with_config_store_context(
             Arc::clone(&project_dyn),
-            RustAdapter::for_tests(),
             AnalyzerConfig::default(),
             store_context_from_store(project_dyn.as_ref(), std::sync::Arc::new(store), false),
             None,
         )
         .expect("initial Rust analyzer");
+        crate::engine_tests::ensure_test_analyzer_resolution(&initial);
+        let analyzer = &initial.inner;
         assert!(analyzer.workspace_package_inventory_complete());
 
         let current_configuration = |analyzer: &TreeSitterAnalyzer<RustAdapter>| -> Vec<u8> {
@@ -8024,99 +8070,109 @@ mod tests {
             )
             .expect("current Cargo manifest bytes")
         };
-        let configuration_history_rows = |analyzer: &TreeSitterAnalyzer<RustAdapter>| {
-            let conn = brokk_bifrost_core::cache_db::open_unified_connection(&db)
-                .expect("workspace database");
-            let mut statement = conn
-                .prepare(
-                    "SELECT generation, rel_path, blob_oid, valid_from, valid_until, file_present
-                     FROM workspace_file_versions
-                     WHERE workspace_id = ?1 AND lang = 'rust'
-                       AND input_kind = 'configuration'
-                     ORDER BY generation, valid_from, rel_path",
+        let inventory = || -> String {
+            brokk_bifrost_core::cache_db::open_unified_connection(&db)
+                .unwrap()
+                .query_row(
+                    "SELECT definition_inventory_state FROM workspace_file_versions
+                     WHERE rel_path='src/lib.rs' AND lang='rust' AND valid_until IS NULL",
+                    [],
+                    |row| row.get(0),
                 )
-                .expect("configuration history query");
-            statement
-                .query_map([analyzer.workspace_id().as_str()], |row| {
-                    Ok(ConfigurationHistoryRow {
-                        generation: row.get(0)?,
-                        rel_path: row.get(1)?,
-                        blob_oid: row.get(2)?,
-                        valid_from: row.get(3)?,
-                        valid_until: row.get(4)?,
-                        file_present: row.get(5)?,
-                    })
-                })
-                .expect("configuration history rows")
-                .collect::<std::result::Result<Vec<_>, _>>()
-                .expect("configuration history values")
+                .unwrap()
         };
-
+        let cold = || {
+            RustAnalyzer::new_with_config_store_context(
+                Arc::clone(&project_dyn),
+                AnalyzerConfig::default(),
+                ephemeral_store_context(project_dyn.as_ref()).unwrap(),
+                None,
+            )
+            .unwrap()
+        };
         let old_revision = analyzer.selected_workspace_snapshots()["rust"].revision;
-        assert_eq!(current_configuration(&analyzer), manifest_v1.as_bytes());
-        let initial_configuration_history = configuration_history_rows(&analyzer);
-        // Acquisition also records the two absent local Cargo config
-        // candidates. Only the manifest rows move with this test's edits.
-        assert_eq!(
-            initial_configuration_history
-                .iter()
-                .filter(|row| row.rel_path == "Cargo.toml")
-                .count(),
-            1,
-            "the successful generation records the Cargo manifest"
-        );
+        assert_eq!(current_configuration(analyzer), manifest_v1.as_bytes());
+        assert_eq!(inventory(), "known");
+        assert_eq!(analyzer.get_definitions("sample.sample").len(), 1);
 
-        manifest.write(manifest_v2).expect("updated manifest");
+        manifest.write(manifest_v2).unwrap();
         project.fail_next_capture();
-        let failed = analyzer.update(&BTreeSet::from([manifest.clone()]));
-        // The failed update removed the file only after the immutable listing
-        // was captured, so restore it before opening the next generation.
-        manifest
-            .write(manifest_v2)
-            .expect("restore updated manifest");
-
-        assert!(!failed.workspace_package_inventory_complete());
+        let failed_rust = IAnalyzer::update(&initial, &BTreeSet::from([manifest.clone()]));
+        let failed = &failed_rust.inner;
         assert_eq!(
             failed.selected_workspace_snapshots()["rust"].revision,
-            old_revision,
-            "an incomplete configuration capture must retain the old head"
-        );
-        assert_eq!(current_configuration(&failed), manifest_v1.as_bytes());
-        assert_eq!(
-            configuration_history_rows(&failed),
-            initial_configuration_history,
-            "the failed generation must not publish any configuration history row"
-        );
-        let scope = AnalyzerQueryScope::new(&failed);
-        let error = scope
-            .store_error()
-            .expect("the build failure must reach the query boundary");
-        assert!(
-            error.to_string().contains("Cargo.toml"),
-            "capture failure must name the missing manifest: {error}"
-        );
-        drop(scope);
-
-        let recovered = failed.update(&BTreeSet::from([manifest]));
-        assert!(recovered.workspace_package_inventory_complete());
-        assert_eq!(
-            recovered.selected_workspace_snapshots()["rust"].revision,
             old_revision + 1
         );
-        assert_eq!(current_configuration(&recovered), manifest_v2.as_bytes());
+        assert_eq!(inventory(), "unresolved_anchor");
+        let history = || -> (String, i64, Option<i64>) {
+            brokk_bifrost_core::cache_db::open_unified_connection(&db)
+                .unwrap()
+                .query_row(
+                    "SELECT cause,valid_from,valid_until
+                     FROM workspace_unavailable_configuration_inputs
+                     WHERE lang='rust' AND rel_path='Cargo.toml'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .unwrap()
+        };
         assert_eq!(
-            configuration_history_rows(&recovered)
-                .iter()
-                .filter(|row| row.rel_path == "Cargo.toml")
-                .count(),
-            2,
-            "recovery publishes one new Cargo manifest version"
+            history(),
+            ("read_unavailable".into(), old_revision + 1, None)
         );
-        let scope = AnalyzerQueryScope::new(&recovered);
-        assert!(
-            scope.store_error().is_none(),
-            "a successful rebuild clears the retained construction error"
+        let broken = |rust: &RustAnalyzer| {
+            crate::engine_tests::ensure_test_analyzer_resolution(rust);
+            let current = &rust.inner;
+            for name in ["sample.sample", "sample"] {
+                let scope = AnalyzerQueryScope::capturing_read_incompleteness(current);
+                assert!(current.get_definitions(name).is_empty());
+                assert!(scope.store_error().is_none());
+                let gaps = format!("{:?}", scope.captured_read_incompleteness());
+                assert!(
+                    gaps.contains("Cargo.toml") && gaps.contains("read_unavailable"),
+                    "{gaps}"
+                );
+            }
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(current);
+            assert!(current.get_all_declarations().is_empty());
+            assert!(!scope.captured_read_incompleteness().is_empty());
+        };
+        broken(&failed_rust);
+        manifest.write(manifest_v2).unwrap();
+        project.fail_next_capture();
+        broken(&cold());
+
+        manifest.write(manifest_v2).unwrap();
+        let restored_rust = IAnalyzer::update(&failed_rust, &BTreeSet::from([manifest]));
+        crate::engine_tests::ensure_test_analyzer_resolution(&restored_rust);
+        let recovered = restored_rust.inner;
+        assert_eq!(
+            recovered.selected_workspace_snapshots()["rust"].revision,
+            old_revision + 2
         );
+        assert_eq!(
+            history(),
+            (
+                "read_unavailable".into(),
+                old_revision + 1,
+                Some(old_revision + 2)
+            )
+        );
+        assert_eq!(current_configuration(&recovered), manifest_v2.as_bytes());
+        assert_eq!(inventory(), "known");
+        let fresh = cold();
+        crate::engine_tests::ensure_test_analyzer_resolution(&fresh);
+        let fresh = fresh.inner;
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&recovered);
+        let restored = recovered.get_definitions("sample.sample");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored, fresh.get_definitions("sample.sample"));
+        assert_eq!(
+            recovered.get_all_declarations(),
+            fresh.get_all_declarations()
+        );
+        assert!(scope.captured_read_incompleteness().is_empty());
+        assert!(scope.store_error().is_none());
     }
 
     fn native_configuration_lifecycle<A: LanguageAdapter + Clone>(
@@ -8270,7 +8326,8 @@ mod tests {
             &RustAdapter::for_tests(),
             Some(snapshot.as_ref()),
         )
-        .expect("disk configuration capture");
+        .expect("disk configuration capture")
+        .inputs;
         // Acquisition also retains the absent local Cargo config candidates,
         // so identify the manifest rather than assuming it is the only input.
         let manifests = captured
@@ -8299,7 +8356,8 @@ mod tests {
             &RustAdapter::for_tests(),
             Some(snapshot.as_ref()),
         )
-        .expect("unlisted configuration stays transient");
+        .expect("unlisted configuration stays transient")
+        .inputs;
         let manifests = captured
             .iter()
             .filter(|input| input.relative_path() == "Cargo.toml")
@@ -8343,6 +8401,7 @@ mod tests {
 
         file.write("fn second() { first(); }\n")
             .expect("save changed Rust source");
+        let analyzer = analyzer.update(&BTreeSet::from([file.clone()]));
         let scope =
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
         let second = analyzer
@@ -8351,10 +8410,8 @@ mod tests {
 
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(second.source(), "fn second() { first(); }\n");
-        // Two source identities, one parse each: the counter totals every
-        // parse of the file rather than bucketing by source identity, so "no
-        // identity was parsed twice" reads as one parse per identity.
-        assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 2);
+        // Each generation owns its parse counter.
+        assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 1);
         assert_ne!(
             first.tree().root_node().to_sexp(),
             second.tree().root_node().to_sexp()
@@ -8654,6 +8711,50 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22364: a file with no selected parser variant recorded no read dependency"
+    )]
+    fn refused_variant_live_oid_marks_read_unattributed() {
+        use brokk_bifrost_analysis::analyzer::ReadLedger;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(&root, "Only.cs");
+        let source = format!("//{}\n", "x".repeat(1_100_000));
+        file.write(&source).unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::CSharp));
+        let store_context = ephemeral_store_context(project.as_ref()).unwrap();
+        let store = Arc::clone(&store_context.store);
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            project,
+            CSharpAdapter,
+            AnalyzerConfig::default(),
+            store_context,
+            None,
+        )
+        .unwrap();
+        let oid = git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap();
+        let snapshots = analyzer.selected_workspace_snapshots();
+        assert_eq!(
+            store
+                .csharp_selected_refusal_paths(&snapshots["csharp"])
+                .unwrap()
+                .get("Only.cs"),
+            Some(&oid)
+        );
+        assert!(analyzer.selected_parse_variant(&file).is_none());
+        let ledger = Arc::new(ReadLedger::new());
+        let _scope = AnalyzerQueryScope::with_read_ledger(&analyzer, Arc::clone(&ledger));
+        assert_eq!(analyzer.reusable_live_oid(&file), Some(oid));
+        assert!(
+            ledger.unattributed_reads() > 0,
+            "ledger keys: {:?}",
+            ledger.keys()
+        );
+    }
+
+    #[test]
     fn cancelled_cold_syntax_does_not_hydrate_or_initialize_cache() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
@@ -8828,6 +8929,7 @@ mod tests {
         let raw_oid = Oid::hash_object(ObjectType::Blob, raw).unwrap();
         let decoded_oid = Oid::hash_object(ObjectType::Blob, decoded.as_bytes()).unwrap();
         assert_ne!(raw_oid, decoded_oid);
+        let analyzer = analyzer.update(&BTreeSet::from([file.clone()]));
         project.delete_after_snapshot.store(true, Ordering::Release);
         let (facts, outcome) = analyzer.structural_facts_with_outcome(&file);
         assert!(facts.is_none());
@@ -8877,11 +8979,10 @@ mod tests {
             raw_oid
         );
         let overlay_text = "class Overlay {}\n";
-        let image = super::super::declaration_candidates::image_project_at(
-            &root,
-            &[("Legacy.java", overlay_text), ("New.java", overlay_text)],
-        );
-        let overlay = fresh.clone_with_project(image);
+        file.write(overlay_text).unwrap();
+        let new_file = temp_file(&root, "New.java");
+        new_file.write(overlay_text).unwrap();
+        let overlay = fresh.update(&BTreeSet::from([file.clone(), new_file]));
         let overlay_oid = Oid::hash_object(ObjectType::Blob, overlay_text.as_bytes()).unwrap();
         assert_eq!(
             overlay.content_oid_of(&file, overlay_text),
@@ -8922,6 +9023,7 @@ mod tests {
             Some(first_oid)
         );
         std::fs::write(file.abs_path(), raw_second).expect("second raw source");
+        let analyzer = analyzer.update(&BTreeSet::from([file.clone()]));
         assert_eq!(
             analyzer.content_oid_of(&file, &decoded_second),
             Some(second_oid)
@@ -9273,24 +9375,25 @@ mod tests {
 
         let dirty_source = "fn disk() {}\nfn dirty() {}\n";
         file.write(dirty_source).expect("dirty source");
+        let analyzer = analyzer.update(&BTreeSet::from([file.clone()]));
         assert_eq!(
             analyzer.content_oid_of(&file, dirty_source),
             Some(expected(dirty_source))
         );
         assert_eq!(
             analyzer.blob_hash_count_for_test(),
-            2,
+            1,
             "a dirty rewrite must miss the memo and get its own identity"
         );
         assert_eq!(
             analyzer.content_oid_of(&file, dirty_source),
             Some(expected(dirty_source))
         );
-        assert_eq!(analyzer.blob_hash_count_for_test(), 2);
+        assert_eq!(analyzer.blob_hash_count_for_test(), 1);
 
         let later_source = "fn later() {}\n";
         file.write(later_source).expect("later saved source");
-        let request = analyzer.clone_with_project(Arc::new(TestProject::new(root, Language::Rust)));
+        let request = analyzer.update(&BTreeSet::from([file.clone()]));
         assert_eq!(
             request.resolve_live_oid_for_file(&file),
             Some(expected(later_source)),
@@ -9301,8 +9404,8 @@ mod tests {
             Some(expected(later_source))
         );
         assert_eq!(
-            analyzer.blob_hash_count_for_test(),
-            3,
+            request.blob_hash_count_for_test(),
+            1,
             "the later image is hashed once, through the memo the request clone shares"
         );
     }
@@ -9311,7 +9414,7 @@ mod tests {
         "#746: a cloned analyzer with a new project reused the sibling project's cached source identity"
     )]
     #[test]
-    fn clone_with_project_has_an_independent_query_read_cache() {
+    fn independent_generations_have_independent_query_read_caches() {
         let temp = tempfile::tempdir().expect("temp dir");
         let root = temp.path().canonicalize().expect("canonical temp dir");
         let file = temp_file(&root, "src/main.rs");
@@ -9330,13 +9433,14 @@ mod tests {
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&analyzer);
         let live_oid = analyzer.resolve_live_oid_for_file(&file).expect("live oid");
 
-        // A saved edit gives the cloned analyzer a second, independent image
-        // of the same path.
+        // Build a separate generation through a recording handle after the edit.
         file.write("fn frozen_snapshot() {}\n")
             .expect("snapshot Rust source");
         let snapshot_project = Arc::new(CountingSourceProject::new(&root, Language::Rust));
-        let snapshot =
-            analyzer.clone_with_project(Arc::clone(&snapshot_project) as Arc<dyn Project>);
+        let snapshot = TreeSitterAnalyzer::new(
+            Arc::clone(&snapshot_project) as Arc<dyn Project>,
+            RustAdapter::for_tests(),
+        );
         snapshot_project.reset_reads();
         let _snapshot_scope =
             brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(&snapshot);
@@ -9893,11 +9997,7 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(30))
             .expect("panicking batch must finish")
             .expect_err("batch must panic");
-        let message = payload
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| payload.downcast_ref::<&str>().copied())
-            .unwrap_or_default();
+        let message = brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref());
         assert!(message.contains("injected analysis panic"), "{message}");
         let next = tempfile::tempdir().expect("temp dir");
         let root = next.path().canonicalize().expect("canonical temp dir");
@@ -10370,7 +10470,7 @@ mod tests {
                 &root,
                 &[("target.cpp", overlay), ("other.cpp", unrelated)],
             );
-            let image_analyzer = analyzer.clone_with_project(image);
+            let image_analyzer = TreeSitterAnalyzer::new(image, CppAdapter);
             {
                 let scope = AnalyzerQueryScope::new(&image_analyzer);
                 image_analyzer.declarations(&other);
@@ -10381,13 +10481,6 @@ mod tests {
                     "overlay after unrelated read"
                 );
             }
-            // The selected-file batch consumes retained overlay states; the
-            // tree-backed path must publish that identity before the batch.
-            let oid = Oid::hash_object(ObjectType::Blob, overlay.as_bytes()).unwrap();
-            image_analyzer
-                .store_context
-                .live_paths
-                .refresh([LivePathEntry::overlay(target.clone(), oid)]);
             {
                 let scope = AnalyzerQueryScope::new(&image_analyzer);
                 image_analyzer.declarations_for_files_answer(std::slice::from_ref(&target));
@@ -10421,6 +10514,15 @@ mod tests {
             }
             target.write(overlay).unwrap();
             let updated = analyzer.update(&BTreeSet::from([target.clone()]));
+            {
+                let scope = AnalyzerQueryScope::new(&updated);
+                updated.declarations(&other);
+                assert_eq!(
+                    scope.read_completion(),
+                    Ok(()),
+                    "incremental update must succeed"
+                );
+            }
             let fresh_project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Cpp));
             let fresh = TreeSitterAnalyzer::new(fresh_project, CppAdapter);
             for instance in [&updated, &fresh] {
@@ -10458,33 +10560,17 @@ mod tests {
             target.write(disk).unwrap();
             let project: Arc<dyn Project> = Arc::new(TestProject::new(&root, Language::Cpp));
             let analyzer = TreeSitterAnalyzer::new(project, CppAdapter);
-            let image = super::super::declaration_candidates::image_project_at(
-                &root,
-                &[("target.cpp", overlay)],
-            );
-            let image_analyzer = analyzer.clone_with_project(image);
-            let oid = Oid::hash_object(ObjectType::Blob, overlay.as_bytes()).unwrap();
-            image_analyzer
-                .store_context
-                .live_paths
-                .refresh([LivePathEntry::overlay(target.clone(), oid)]);
+            target.write(overlay).unwrap();
+            let image_analyzer = analyzer.update(&BTreeSet::from([target.clone()]));
             let _request = AnalyzerQueryScope::new(&image_analyzer);
             image_analyzer.class_declarations_in_package("");
             let scans = image_analyzer.package_declaration_scan_count_for_test();
             let materialized = image_analyzer.declarations(&target);
-            image_analyzer
-                .store_context
-                .live_paths
-                .refresh([LivePathEntry::overlay(target.clone(), oid)]);
             let names: Vec<_> = materialized.iter().map(|unit| unit.identifier()).collect();
             assert_eq!(
                 names.contains(&"Fixed"),
                 !partial_overlay,
                 "materialized: {names:?}"
-            );
-            assert!(
-                image_analyzer.live_snapshot().is_overlay_path(&target),
-                "overlay identity lost"
             );
             for _ in 0..2 {
                 let scope = AnalyzerQueryScope::new(&image_analyzer);
@@ -10510,5 +10596,326 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22314: request syntax cells pinned evicted trees for the whole request"
+    )]
+    fn prepared_syntax_request_releases_evicted_tree_under_pressure() {
+        use brokk_bifrost_core::retention_budget::{
+            AllocationCharge, RetentionBudget, SelfCharged,
+        };
+        let config = AnalyzerConfig {
+            retention_budget_bytes: Some(2 * 1024 * 1024),
+            ..AnalyzerConfig::default()
+        };
+        let budget = RetentionBudget::for_test_capacity(config.retention_budget_bytes());
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/main.rs", "fn main() {}")
+            .file("src/other.rs", "fn other() {}")
+            .build();
+        let project = fixture.project_dyn();
+        let store = ConcreteAnalyzerStore::open_ephemeral_with_config(&config, &budget).unwrap();
+        let context = store_context_from_store(project.as_ref(), Arc::new(store), false);
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            project,
+            RustAdapter::for_tests(),
+            config,
+            context,
+            None,
+        )
+        .unwrap();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let root = analyzer.project().root();
+        let file = ProjectFile::new(root, "src/main.rs");
+        let other = ProjectFile::new(root, "src/other.rs");
+        let first = analyzer
+            .prepared_syntax(scope.token(), &file)
+            .expect("first tree");
+        let held = analyzer
+            .prepared_syntax(scope.token(), &other)
+            .expect("held tree");
+        assert!(held.allocation_charge().is_charged());
+        let before = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (cached, before_receipt) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture(
+                &analyzer,
+                || {
+                    analyzer
+                        .prepared_syntax(before.token(), &file)
+                        .expect("cached tree")
+                },
+            );
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert!(before.captured_read_incompleteness().is_empty());
+        drop(cached);
+        drop(before);
+        let first_weak = Arc::downgrade(&first);
+        let held_weak = Arc::downgrade(&held);
+        drop(first);
+        let pressure =
+            AllocationCharge::acquire_required(&budget, budget.capacity_bytes() as usize);
+        assert!(
+            first_weak.upgrade().is_none(),
+            "request retained evicted tree"
+        );
+        assert!(
+            held_weak.upgrade().is_some(),
+            "caller must keep its tree alive"
+        );
+        drop(pressure);
+        let cancellation = CancellationToken::default();
+        cancellation.cancel();
+        assert!(matches!(
+            analyzer.prepared_syntax_limited_cancellable(scope.token(), &file, usize::MAX, Some(&cancellation)),
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSyntaxLimitedOutcome::Cancelled
+        ));
+        let after = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (replacement, after_receipt) =
+            brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt::capture(
+                &analyzer,
+                || {
+                    analyzer
+                        .prepared_syntax(after.token(), &file)
+                        .expect("must rebuild, not report absence")
+                },
+            );
+        assert_eq!(
+            before_receipt.digest(),
+            after_receipt.digest(),
+            "eviction changed the recorded reads"
+        );
+        assert!(!replacement.tree().root_node().has_error());
+        assert!(after.captured_read_incompleteness().is_empty());
+        drop(after);
+        let held_bytes = held.allocation_charge().bytes();
+        let before_drop = budget.accounted_bytes();
+        drop(held);
+        assert!(held_weak.upgrade().is_none());
+        assert_eq!(budget.accounted_bytes(), before_drop - held_bytes);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22314: refused prepared syntax was retained uncharged by a request"
+    )]
+    fn prepared_syntax_request_does_not_pin_refused_tree() {
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        let config = AnalyzerConfig {
+            retention_budget_bytes: Some(1),
+            ..AnalyzerConfig::default()
+        };
+        let budget = RetentionBudget::for_test_capacity(1);
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file("src/main.rs", "fn main() {}")
+            .build();
+        let project = fixture.project_dyn();
+        let store = ConcreteAnalyzerStore::open_ephemeral_with_config(&config, &budget).unwrap();
+        let context = store_context_from_store(project.as_ref(), Arc::new(store), false);
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            project,
+            RustAdapter::for_tests(),
+            config,
+            context,
+            None,
+        )
+        .unwrap();
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let file = ProjectFile::new(analyzer.project().root(), "src/main.rs");
+        let tree = analyzer
+            .prepared_syntax(scope.token(), &file)
+            .expect("valid tree despite refusal");
+        assert!(!tree.tree().root_node().has_error());
+        let weak = Arc::downgrade(&tree);
+        drop(tree);
+        assert!(weak.upgrade().is_none());
+        let tree = analyzer
+            .prepared_syntax(scope.token(), &file)
+            .expect("rebuild after refusal");
+        assert!(!tree.tree().root_node().has_error());
+        assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 2);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22314: evictable request syntax must preserve concurrent and retained-fill reuse"
+    )]
+    fn prepared_syntax_request_concurrent_and_fill_domain_reuse() {
+        use std::time::Duration;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = temp_file(&root, "src/main.rs");
+        file.write("fn target() {}\n").unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
+        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let values = std::thread::scope(|threads| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let mut releases = Vec::new();
+            let mut workers = Vec::new();
+            for _ in 0..8 {
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                releases.push(release_tx);
+                let started_tx = started_tx.clone();
+                let analyzer = &analyzer;
+                let file = &file;
+                workers.push(threads.spawn(move || {
+                    started_tx.send(()).expect("controller alive");
+                    match release_rx.recv_timeout(Duration::from_secs(10)) {
+                        Ok(()) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            panic!("worker release timed out")
+                        }
+                    }
+                    let scope = AnalyzerQueryScope::new(analyzer);
+                    Some(
+                        analyzer
+                            .prepared_syntax(scope.token(), file)
+                            .expect("prepared"),
+                    )
+                }));
+            }
+            drop(started_tx);
+            for _ in 0..8 {
+                started_rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("worker start timed out or panicked");
+            }
+            for release in releases {
+                release.send(()).expect("worker alive");
+            }
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap().unwrap())
+                .collect::<Vec<_>>()
+        });
+        for value in &values {
+            assert!(Arc::ptr_eq(&values[0], value));
+        }
+        assert_eq!(analyzer.prepared_syntax_parse_count_for_test(&file), 1);
+        {
+            let fill = AnalyzerQueryScope::for_retained_fill(&analyzer);
+            let value = analyzer
+                .prepared_syntax(fill.token(), &file)
+                .expect("fill domain tree");
+            assert!(Arc::ptr_eq(&values[0], &value));
+        }
+        assert!(Arc::ptr_eq(
+            &values[0],
+            &analyzer.prepared_syntax(scope.token(), &file).unwrap()
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22314: stale positive syntax markers must not replay against replacement trees"
+    )]
+    fn prepared_syntax_request_ignores_replaced_positive_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = temp_file(&root, "src/main.rs");
+        file.write("fn target() {}\n").unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
+        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let old = analyzer.prepared_syntax(scope.token(), &file).unwrap();
+        let key = analyzer.indexed_syntax_key_for_test(&file).unwrap();
+        let replacement = file_cache_test_tree(Language::Rust, "fn target() {}\n");
+        analyzer.insert_prepared_syntax_for_test(key, &replacement);
+        let result = analyzer
+            .prepared_syntax(scope.token(), &file)
+            .expect("replacement is not absent");
+        assert!(!Arc::ptr_eq(&old, &result));
+        assert!(Arc::ptr_eq(&replacement, &result));
+        assert!(!result.tree().root_node().has_error());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22314: cloned analyzers used the wrong request metadata owner"
+    )]
+    fn prepared_syntax_clones_use_store_owner_in_both_lookup_orders() {
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        for pinned in [false, true] {
+            for registry_first in [false, true] {
+                let config = AnalyzerConfig {
+                    retention_budget_bytes: Some(32 * 1024 * 1024),
+                    ..AnalyzerConfig::default()
+                };
+                let budget = RetentionBudget::for_test_capacity(config.retention_budget_bytes());
+                let fixture =
+                    crate::inline_project::InlineTestProject::with_language(Language::Rust)
+                        .file("src/main.rs", "fn main() {}\n")
+                        .build();
+                let project = fixture.project_dyn();
+                let store =
+                    ConcreteAnalyzerStore::open_ephemeral_with_config(&config, &budget).unwrap();
+                let context = store_context_from_store(project.as_ref(), Arc::new(store), false);
+                let original = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+                    project,
+                    RustAdapter::for_tests(),
+                    config,
+                    context,
+                    None,
+                )
+                .unwrap();
+                let analyzer = if pinned {
+                    original.clone_pinned_view()
+                } else {
+                    original.clone()
+                };
+                let scope = AnalyzerQueryScope::new(&analyzer);
+                let file = ProjectFile::new(analyzer.project().root(), "src/main.rs");
+                if registry_first {
+                    let registry = analyzer.active_query_request_registry().expect("registry");
+                    assert!(registry.owner().ptr_eq(&budget));
+                }
+                let tree = analyzer
+                    .prepared_syntax(scope.token(), &file)
+                    .expect("syntax");
+                assert!(!tree.tree().root_node().has_error());
+                let registry = analyzer.active_query_request_registry().expect("registry");
+                assert!(registry.owner().ptr_eq(&budget));
+                let metadata = analyzer.prepared_syntax_metadata_bytes_for_test();
+                assert!(
+                    metadata > 0,
+                    "metadata was not admitted (pinned={pinned}, registry_first={registry_first})"
+                );
+                assert!(budget.accounted_bytes() >= metadata);
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22314: metadata-only eviction must not lose the source read"
+    )]
+    fn prepared_syntax_metadata_eviction_records_fresh_reads() {
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads_deferred;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = temp_file(&root, "src/main.rs");
+        file.write("fn target() {}\n").unwrap();
+        let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Rust));
+        let analyzer = TreeSitterAnalyzer::new(project, RustAdapter::for_tests());
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let (tree, first) = capture_query_reads_deferred(&analyzer, || {
+            analyzer.prepared_syntax(scope.token(), &file).unwrap()
+        });
+        assert!(!first.keys().is_empty());
+        assert!(analyzer.evict_prepared_syntax_metadata_for_test(&file));
+        let capture = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        let (again, second) = capture_query_reads_deferred(&analyzer, || {
+            analyzer.prepared_syntax(capture.token(), &file).unwrap()
+        });
+        assert!(
+            Arc::ptr_eq(&tree, &again),
+            "workspace tree must survive metadata eviction"
+        );
+        assert!(!second.keys().is_empty(), "source read disappeared");
+        assert_eq!(first.digest(), second.digest());
+        assert!(capture.captured_read_incompleteness().is_empty());
     }
 }

@@ -1,5 +1,6 @@
-#[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_core::analyzer::resolution_facts::FileResolutionFacts;
+#[cfg(any(test, feature = "test-support"))]
+use brokk_bifrost_core::analyzer::type_layers::LayerChange;
 
 #[cfg(any(test, feature = "test-support"))]
 use brokk_bifrost_core::analyzer::resolution_facts::PositionedIdentifierFact;
@@ -223,8 +224,7 @@ pub fn transfer(
         ResolutionTypeSlotId::new(input),
         ResolutionTypeSlotId::new(output),
         kind,
-        indirection_delta,
-        0,
+        LayerChange::pointers(i64::from(indirection_delta)).unwrap(),
         value_transform,
     )
 }
@@ -268,7 +268,7 @@ pub fn selected_transfer_with(
             TypeTransferRule::new(
                 semantic,
                 target,
-                indirection_delta,
+                LayerChange::pointers(indirection_delta).unwrap(),
                 value_transform,
                 completion,
             ),

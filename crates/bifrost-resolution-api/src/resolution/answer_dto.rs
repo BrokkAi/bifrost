@@ -12,6 +12,7 @@ use brokk_bifrost_core::analyzer::structural::callable::{
     ApplicabilityVerdict, CallableRejectionReason, FailingArgument, InvocationPhase,
 };
 use brokk_bifrost_core::analyzer::structural::resolution::RejectionReason;
+use brokk_bifrost_core::analyzer::type_layers::TypeLayers;
 
 pub use brokk_bifrost_store_api::reference_vocabulary::FactReferenceReceiverGap;
 
@@ -302,9 +303,11 @@ pub struct FactMemberOwner {
     /// member was found before a user Deref step; absence makes no claim.
     pub rust_receiver_deref_steps: Option<u8>,
     pub rust_receiver_reference_depth: Option<u8>,
-    /// Query-local Python fact: the target is a nested class whose member
-    /// binding is open only for these reasons, all from its unproven ordinary
-    /// creation. A definition-only reply discharges them; the value keeps them.
+    /// Query-local Python fact: this route proves which class-dictionary entry
+    /// the name selects, and the member binding is open only for these reasons,
+    /// all about the entry's value (an unproven nested-class creation, or a value
+    /// that may be a descriptor). A definition-only reply discharges them; the
+    /// value keeps them. The name describes the first case.
     pub unproven_class_creation: Option<ResolutionCompletion>,
 }
 
@@ -358,8 +361,8 @@ impl FactMemberOwner {
         }
     }
 
-    /// The reasons that are all of this target's openness when its only gap is
-    /// an unproven ordinary class creation (see the field).
+    /// The reasons that are all of this route's openness when only the value is
+    /// unknown (see the field).
     pub fn unproven_class_creation(&self) -> Option<&ResolutionCompletion> {
         self.unproven_class_creation.as_ref()
     }
@@ -469,6 +472,9 @@ pub struct FactResolutionAnswer {
     #[doc(hidden)]
     pub type_bound_receiver: bool,
     pub external_unindexed_receiver: bool,
+    /// Whether an unbound member reference's receiver has no type candidate at
+    /// all: every route's qualifier slot was evaluated and stayed empty.
+    pub untyped_receiver: bool,
     pub observed_type_identity: Option<SemanticId>,
     pub binding: ResolutionAnswer,
     pub root_projections: Box<[LoweredBindingProjection]>,
@@ -618,13 +624,26 @@ pub fn fold_projected_type_shape_with<T>(
     rendered.remove(&shape.root_slot())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 #[doc(hidden)]
 pub struct FactProjectedTypeNode {
     pub slot: SemanticId,
     pub identity: SemanticId,
-    pub indirection: u32,
+    pub layers: TypeLayers,
     pub form: FactProjectedTypeNodeForm,
+}
+
+impl std::fmt::Debug for FactProjectedTypeNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("FactProjectedTypeNode");
+        s.field("slot", &self.slot)
+            .field("identity", &self.identity)
+            .field("indirection", &self.indirection());
+        if self.layers.mutable_references() != 0 {
+            s.field("layers", &self.layers);
+        }
+        s.field("form", &self.form).finish()
+    }
 }
 
 impl FactProjectedTypeNode {
@@ -640,7 +659,7 @@ impl FactProjectedTypeNode {
 
     #[doc(hidden)]
     pub const fn indirection(&self) -> u32 {
-        self.indirection
+        self.layers.indirection()
     }
 
     #[doc(hidden)]
@@ -1229,6 +1248,7 @@ impl super::worker_answer::WorkerAnswer for FactResolutionAnswer {
             absent_member,
             type_bound_receiver,
             external_unindexed_receiver,
+            untyped_receiver,
             observed_type_identity,
             binding,
             root_projections,
@@ -1299,6 +1319,7 @@ impl super::worker_answer::WorkerAnswer for FactResolutionAnswer {
             }),
             type_bound_receiver,
             external_unindexed_receiver,
+            untyped_receiver,
             observed_type_identity: observed_type_identity.splice(translation),
             call_target_boundary: call_target_boundary.splice(translation),
             application_completion: application_completion.splice(translation),
@@ -1343,7 +1364,7 @@ impl super::worker_answer::WorkerAnswer for FactResolutionAnswer {
                                         let FactProjectedTypeNode {
                                             slot,
                                             identity,
-                                            indirection,
+                                            layers,
                                             form,
                                         } = value;
                                         let form = match form {
@@ -1390,7 +1411,7 @@ impl super::worker_answer::WorkerAnswer for FactResolutionAnswer {
                                         FactProjectedTypeNode {
                                             slot: translation.semantic(slot),
                                             identity: translation.semantic(identity),
-                                            indirection,
+                                            layers,
                                             form,
                                         }
                                     })
@@ -1537,7 +1558,7 @@ impl FactResolutionAnswer {
                         nodes.push(FactProjectedTypeNode {
                             slot: node.slot,
                             identity: node.identity,
-                            indirection: node.indirection,
+                            layers: node.layers,
                             form,
                         });
                     }
@@ -1592,6 +1613,7 @@ impl FactResolutionAnswer {
                     }
                     Some(Box::new(super::FactModelMemberSelection {
                         native_target_count: selection.native_target_count,
+                        undeclared_owner: selection.undeclared_owner.clone(),
                         candidates,
                         completion: clone_resolution_completion_with_poll(
                             &selection.completion,
@@ -1604,6 +1626,7 @@ impl FactResolutionAnswer {
             absent_member,
             type_bound_receiver: self.type_bound_receiver,
             external_unindexed_receiver: self.external_unindexed_receiver,
+            untyped_receiver: self.untyped_receiver,
             observed_type_identity: self.observed_type_identity,
             external_argument_reasons: copy(&self.external_argument_reasons, cancelled)?,
             external_call_binding_reasons: copy(&self.external_call_binding_reasons, cancelled)?,
@@ -1643,6 +1666,7 @@ impl FactResolutionAnswer {
             model_member_selection: None,
             type_bound_receiver: false,
             external_unindexed_receiver: false,
+            untyped_receiver: false,
             observed_type_identity: None,
             binding: ResolutionAnswer::new(targets, Vec::new(), completion.clone()),
             root_projections: Box::new([]),
@@ -2294,12 +2318,29 @@ pub enum GoMethodSatisfaction {
     Inconclusive(&'static str),
 }
 
+/// One complete method-set selection for an interface contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GoMethodSelectionWitness {
+    pub contract: SemanticId,
+    pub required_method: SemanticId,
+    pub selected_method: SemanticId,
+    pub receiver: ResolutionTypeRef,
+}
+
 #[derive(Debug, Clone)]
 pub struct GoInterfaceSatisfaction {
     pub owner: SemanticId,
     pub methods: Vec<SemanticId>,
     pub outcome: GoMethodSatisfaction,
     pub candidate_receivers: Vec<ResolutionTypeRef>,
+    pub selection_witnesses: Vec<GoMethodSelectionWitness>,
+    /// The queried method itself definitely fails the contract on every
+    /// checked receiver form, so no type that promotes it can satisfy the
+    /// interface either. Never set for a generic receiver.
+    pub target_rejected: bool,
+    /// The interface's own method set did not close in this file context.
+    /// Another file context can still close it.
+    pub interface_open: bool,
 }
 
 #[derive(Debug, Default)]

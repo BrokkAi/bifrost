@@ -1,13 +1,11 @@
 //! SQL-free Rust, Go and unit-summary capabilities of the analyzer store.
 use crate::inventory::SelectedMountInventory;
 use crate::store_rust_go_types::{
-    GoDomainMembershipRows, GoSelectedProviderPackage, StoredItemMacroDecision,
-    WorkspaceConfigurationInputView,
+    GoDomainMembershipRows, GoSelectedProviderPackage, WorkspaceConfigurationInputView,
 };
 use brokk_bifrost_core::CancellationToken;
 use brokk_bifrost_core::analyzer::CodeUnit;
 use brokk_bifrost_core::analyzer::project::Project;
-use brokk_bifrost_core::gitblob::BlobKey;
 use brokk_bifrost_go::package_discovery::GoPackageDiscovery;
 use brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView;
 use brokk_bifrost_semantic::analyzer::semantic::{
@@ -198,13 +196,6 @@ pub trait AnalyzerStoreRustGoApi: Send + Sync {
         row_budget: usize,
         readiness: &RustInventoryReadinessMemo,
     ) -> Result<Option<RustInventoryAnswer>>;
-    fn rust_item_macro_decisions(
-        &self,
-        snapshots: &WorkspaceSnapshots,
-        key: &BlobKey,
-        rel_path: &str,
-        cancellation: &CancellationToken,
-    ) -> Result<Option<Vec<StoredItemMacroDecision>>>;
     fn sync_workspace_inputs_with_rust_listing(
         &self,
         workspace_id: &WorkspaceId,
@@ -217,10 +208,31 @@ pub trait AnalyzerStoreRustGoApi: Send + Sync {
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
         configuration: &[&dyn WorkspaceConfigurationInputView],
+        unavailable: &[crate::workspace_inputs::UnavailableConfigurationInput],
         foreign_source_paths: &[String],
         refusals: &[WorkspaceSourceRefusalRow],
         inventories: &[WorkspaceFileDefinitionInventory],
         rust_listing: Option<RustListingInput>,
+    ) -> Result<WorkspaceSnapshotId>;
+    fn sync_workspace_inputs_with_rust_capture(
+        &self,
+        workspace_id: &WorkspaceId,
+        lang: &str,
+        generation: GenerationId,
+        files: &[WorkspaceFileRow],
+        path_symbols: &[PathSymbolRow],
+        packages: &[String],
+        package_files: &[WorkspacePackageFileRow],
+        package_edges: &[WorkspacePackageEdgeRow],
+        anchors: &[WorkspaceAnchorRow],
+        configuration: &[&dyn WorkspaceConfigurationInputView],
+        unavailable: &[crate::workspace_inputs::UnavailableConfigurationInput],
+        foreign_source_paths: &[String],
+        refusals: &[WorkspaceSourceRefusalRow],
+        inventories: &[WorkspaceFileDefinitionInventory],
+        withheld_paths: &brokk_bifrost_core::hash::HashSet<String>,
+        rust_listing: Option<RustListingInput>,
+        acquired: Option<&RustCargoAcquiredConfigView>,
     ) -> Result<WorkspaceSnapshotId>;
 }
 
@@ -243,7 +255,6 @@ const _: fn(&dyn crate::store_api::AnalyzerStoreApi) = |store| {
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_drop_inventory_crate;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_impl_children;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_inventory_answer;
-    let _ = <dyn crate::store_api::AnalyzerStoreApi>::rust_item_macro_decisions;
     let _ = <dyn crate::store_api::AnalyzerStoreApi>::sync_workspace_inputs_with_rust_listing;
     let _: &dyn AnalyzerStoreRustGoApi = store;
 };

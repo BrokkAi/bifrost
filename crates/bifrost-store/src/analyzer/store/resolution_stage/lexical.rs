@@ -10,7 +10,9 @@ use crate::analyzer::resolution::{
 use crate::analyzer::store::resolution_prepare::resolution_rows::{self, RootKeyBuilder};
 use crate::analyzer::store::{Result, StoreError};
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
-use rusqlite::{Connection, params};
+use brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition;
+use brokk_bifrost_core::analyzer::source_facts::SourceOccurrenceId;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 /// One fragment query's SQL parameter rows, never retained as read authority.
@@ -484,6 +486,8 @@ pub(super) fn insert_capsule_source(
     connection: &Connection,
     producer: i64,
     host: SelectedResolutionMountOrdinal,
+    host_blob: i64,
+    invocation: SourceOccurrenceId,
     blob: i64,
     cancellation: &CancellationToken,
 ) -> Result<bool> {
@@ -507,9 +511,28 @@ WHERE source.blob_id=?3
         return Ok(false);
     }
     let host_base = codec::encode_semantic(SemanticId::local(host.get(), 0));
-    let cfg = crate::analyzer::store::resolution_prepare::rust_authority::encode_cfg(
-        &brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Always,
-    );
+    // Every replayed reference inherits the host invocation's effective cfg,
+    // which the host's source facts already record (including enclosing inline
+    // module attributes). A condition written inside the transcriber is not
+    // part of this input replay (#23091).
+    let condition: String = connection
+        .prepare_cached(
+            "SELECT cfg_condition FROM main.source_rust_macro_inputs
+             WHERE blob_id=?1 AND invocation_occurrence_id=?2",
+        )?
+        .query_row(params![host_blob, invocation.get()], |row| row.get(0))
+        .optional()?
+        .ok_or_else(|| {
+            StoreError::corrupt(format!(
+                "capsule host blob {host_blob} has no macro input for invocation {invocation:?}"
+            ))
+        })?;
+    let condition = decode_rust_cfg_condition(&condition).ok_or_else(|| {
+        StoreError::corrupt(format!(
+            "capsule host blob {host_blob} invocation {invocation:?} has invalid macro input cfg condition {condition:?}"
+        ))
+    })?;
+    let cfg = crate::analyzer::store::resolution_prepare::rust_authority::encode_cfg(&condition);
     connection
         .prepare_cached(
             r#"

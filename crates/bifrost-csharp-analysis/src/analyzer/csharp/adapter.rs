@@ -291,6 +291,7 @@ impl LanguageAdapter for CSharpAdapter {
         workspace: &WorkspaceId,
         generation: GenerationId,
         captured: &[WorkspaceConfigurationInput],
+        unavailable: &[brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationInput],
     ) -> Result<Option<ParseConfiguration>, StoreError> {
         let captured: Vec<_> = captured
             .iter()
@@ -303,7 +304,14 @@ impl LanguageAdapter for CSharpAdapter {
                 }
             })
             .collect();
-        let set = brokk_bifrost_analysis::analyzer::store::csharp_compilation::AnalyzerStoreCsharpApi::derive_csharp_compilation_set(store, workspace, generation, &captured)?;
+        use brokk_bifrost_analysis::analyzer::store::csharp_compilation::AnalyzerStoreCsharpApi;
+        let set = AnalyzerStoreCsharpApi::derive_csharp_compilation_set(
+            store,
+            workspace,
+            generation,
+            &captured,
+            unavailable,
+        )?;
         Ok(Some(ParseConfiguration {
             rules: ParseRulesState::new(store.new_csharp_rule_index_handle()),
             set: set.map(|set| set.id),

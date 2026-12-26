@@ -418,6 +418,9 @@ pub struct StructuralFactRows {
     /// no fact, so a selection that finds nothing is complete only when no
     /// region could hold a node it selects.
     recovered_regions: Vec<Span>,
+    /// The distinct, sorted words of every parser leaf, kept only for a file
+    /// that is malformed or not proven complete (#21856); empty otherwise.
+    recovered_words: Vec<Box<str>>,
 }
 
 pub type StructuralFactRowsParts = (
@@ -514,7 +517,18 @@ impl StructuralFactRows {
             occurrence_roles,
             coverage: Vec::new(),
             recovered_regions,
+            recovered_words: Vec::new(),
         }
+    }
+
+    /// Attach the leaf words of a malformed or not-proven-complete file.
+    pub fn with_recovered_words(mut self, words: Vec<Box<str>>) -> Self {
+        assert!(
+            words.iter().all(|word| !word.is_empty()) && words.windows(2).all(|w| w[0] < w[1]),
+            "recovered words must be non-empty, distinct and sorted: {words:?}"
+        );
+        self.recovered_words = words;
+        self
     }
 
     pub fn with_coverage(mut self, coverage: Vec<(u32, Role, super::kinds::RoleCoverage)>) -> Self {
@@ -553,6 +567,10 @@ impl StructuralFactRows {
 
     pub fn recovered_regions(&self) -> &[Span] {
         &self.recovered_regions
+    }
+
+    pub fn recovered_words(&self) -> &[Box<str>] {
+        &self.recovered_words
     }
 
     pub fn role_count(&self) -> usize {
@@ -626,6 +644,16 @@ impl StructuralFactRows {
             .saturating_add(
                 (self.recovered_regions.capacity() as u64)
                     .saturating_mul(std::mem::size_of::<Span>() as u64),
+            )
+            .saturating_add(
+                (self.recovered_words.capacity() as u64)
+                    .saturating_mul(std::mem::size_of::<Box<str>>() as u64)
+                    .saturating_add(
+                        self.recovered_words
+                            .iter()
+                            .map(|word| word.len() as u64)
+                            .sum(),
+                    ),
             )
     }
 

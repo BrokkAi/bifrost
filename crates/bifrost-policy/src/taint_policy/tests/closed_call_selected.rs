@@ -35,7 +35,10 @@ fn possible_summary_binding_wins_a_locator_collision() {
         } else {
             vec![("exact", exact.clone()), ("possible", possible)]
         };
-        super::super::dedup_unmaterialized_bindings(&mut bindings);
+        brokk_bifrost_analysis::analyzer::store::active_models::dedup_call_shape_bindings(
+            &mut bindings,
+        )
+        .unwrap();
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].0, "possible");
         assert!(bindings[0].1.possible_runtime_target);
@@ -256,21 +259,31 @@ fn selected_library_summary_cases(cases: &[&str]) {
             root_key.dependencies(),
             UnmodeledCallBehavior::RequireModel,
         );
-        let models = ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+        let models = ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
             vec![],
-            vec![(binding, summary)],
+            vec![summary],
+            vec![brokk_bifrost_flow_api::dataflow::reusable_summary::CallAuthorizedUnmaterializedSummaryBinding::for_call(&call, brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Declared, binding)],
             compatibility,
         )
         .unwrap();
         assert_eq!(
-            models.summary_for_boundary(&kind).unwrap().1.authority,
+            models
+                .summary_for_call_boundary(&call, &kind)
+                .unwrap()
+                .1
+                .authority,
             if case == "possible" {
                 ExternalSummaryShapeAuthority::PossibleRuntimeTarget
             } else {
                 ExternalSummaryShapeAuthority::ResolverValidated
             }
         );
-        let expected_summary = models.summary_for_boundary(&kind).unwrap().0.key().clone();
+        let expected_summary = models
+            .summary_for_call_boundary(&call, &kind)
+            .unwrap()
+            .0
+            .key()
+            .clone();
         // Same selected summary in every arm; only dispatch proof/shape changes.
         let mut actual_boundary = boundary;
         if matches!(case, "unproven" | "possible") {
@@ -875,17 +888,25 @@ fn ordinary_heap_write_case(
         root_key.dependencies(),
         UnmodeledCallBehavior::RequireModel,
     );
-    let models = ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
-        vec![],
-        vec![(binding, summary)],
+    let models = ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
+        vec![], vec![summary], vec![brokk_bifrost_flow_api::dataflow::reusable_summary::CallAuthorizedUnmaterializedSummaryBinding::for_call(&call, brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Declared, binding)],
         compatibility,
     )
     .unwrap();
     assert_eq!(
-        models.summary_for_boundary(&kind).unwrap().1.authority,
+        models
+            .summary_for_call_boundary(&call, &kind)
+            .unwrap()
+            .1
+            .authority,
         ExternalSummaryShapeAuthority::ResolverValidated
     );
-    let expected_summary = models.summary_for_boundary(&kind).unwrap().0.key().clone();
+    let expected_summary = models
+        .summary_for_call_boundary(&call, &kind)
+        .unwrap()
+        .0
+        .key()
+        .clone();
 
     let dispatch = SemanticOutcome::Complete {
         value: DispatchResult::new(
@@ -1600,5 +1621,830 @@ fn possible_singleton_summary_keeps_composition_abstention() {
     assert!(
         outcome.abstained.contains(&render_key),
         "the possible singleton retains require-model's abstention: {outcome:#?}"
+    );
+}
+
+#[test]
+#[hardwon(
+    "#22120: distinct formal locators selecting one authored summary must retain every call authorization"
+)]
+fn issue_22120_same_locator_policy_binding_and_composition_are_call_scoped() {
+    use crate::registry::test_registry_for_workspace;
+    use crate::taint_compose_provider::{CompositionMemo, PolicyCompositionProvider};
+    use brokk_bifrost_analysis::analyzer::semantic::*;
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        CatalogPackSourceKind, CompilerOptions, SemanticModelActivationEvidence, SourceFormat,
+        compile_source, test_snapshot_from_compiled_pack_with_evidences,
+    };
+    use brokk_bifrost_flow::dataflow::{ExternalSummaryCallSlot, UnmodeledCallBehavior};
+    use brokk_bifrost_flow::taint::compose::{
+        CompositionBudget, CompositionProvider, Hop, compose_taint_batch, test_path_observer,
+    };
+    use brokk_bifrost_flow_lib::semantic_summary::UnmaterializedExternalCallOccurrence;
+
+    let source = br#"{
+      "schema_version":16,"pack_id":"test.22120.policy","version":"1.0.0",
+      "producer":{"name":"test","version":"1.0.0"},"language":"go","ecosystem":"go",
+      "compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"NOASSERTION",
+      "completeness":"complete","safety":{"generated_code_only":false,"review_required":false},
+      "shards":[{"id":"s","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":[{
+        "id":"s.fetch","target":{"path":"fixture.go","symbol":"test.Owner.fetch(value)","has_receiver":false,"parameter_count":1},
+        "completeness":"complete","transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}],"effects":[]
+      }]}}] }"#;
+    let pack = compile_source(SourceFormat::Json, source, &CompilerOptions::default()).unwrap();
+    let snapshot = test_snapshot_from_compiled_pack_with_evidences(
+        pack,
+        vec![SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "go".into(),
+            ecosystem: "go".into(),
+            package: None,
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            production_input_digest: None,
+            verified_raw_artifacts: Vec::new(),
+        }],
+        CatalogPackSourceKind::EphemeralWorkspace,
+    );
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("app.py", "def observe(value):\n    pass\n\ndef run(param):\n    first = fetch(param)\n    second = fetch(param)\n    observe(first)\n    observe(second)\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    let cancellation = CancellationToken::default();
+    let mut semantic_budget = SemanticBudget::default();
+    let artifact = workspace
+        .materialize_program_semantics(
+            &project.file("app.py"),
+            &mut SemanticRequest::new(&mut semantic_budget, &cancellation),
+        )
+        .unwrap()
+        .available_value()
+        .cloned()
+        .unwrap();
+    let row = artifact
+        .procedures()
+        .iter()
+        .find(|p| p.locator().declaration().last_segment_name() == Some("run"))
+        .unwrap();
+    let root = artifact.procedure_handle(row.id()).unwrap();
+    let calls = root
+        .semantics()
+        .call_sites()
+        .iter()
+        .take(2)
+        .map(|site| root.call_site_handle(site.id).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 2);
+    let target = UnmaterializedExternalTarget::new_modeled(
+        "test.Owner",
+        "fetch",
+        SemanticLanguage::Standard(Language::Go),
+        1,
+        false,
+    )
+    .unwrap();
+    let locator = target.locator().clone();
+    let target = UnmaterializedExternalTarget::new_for_resolver_owned_call(
+        "test.Owner",
+        "fetch",
+        1,
+        false,
+        None,
+        locator.clone(),
+    );
+    let a = UnmaterializedExternalCallOccurrence::for_call(
+        &calls[0],
+        ExternalSummaryCallSlot::Declared,
+        target.clone().with_target_identity_only(),
+    );
+    let b = UnmaterializedExternalCallOccurrence::for_call(
+        &calls[1],
+        ExternalSummaryCallSlot::Declared,
+        target.clone(),
+    );
+    let state = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let compiler = TaintPolicyCompiler::new(
+        &workspace,
+        &state,
+        Some(Arc::clone(snapshot.active_models())),
+        CodeQueryExecutionLimits::default(),
+        64,
+        &cancellation,
+    )
+    .with_semantic_model_input(SemanticModelInput::Activation(
+        SemanticModelActivationRead::for_test(
+            Some(Arc::clone(&snapshot)),
+            SemanticModelOverlayStatus::Ready,
+        ),
+    ));
+    let bind = |occurrences: &[UnmaterializedExternalCallOccurrence]| {
+        compiler
+            .bind_external_summaries(
+                &[],
+                occurrences,
+                root.artifact().key(),
+                UnmodeledCallBehavior::RequireModel,
+                &mut super::super::StaleSummaryTargets::default(),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let ab = bind(&[a.clone(), b.clone()]);
+    let ba = bind(&[b, a]);
+    let only = bind(&[UnmaterializedExternalCallOccurrence::for_call(
+        &calls[1],
+        ExternalSummaryCallSlot::Declared,
+        target.clone(),
+    )]);
+    assert_eq!(ab.fingerprint(), ba.fingerprint());
+    assert_eq!(ab.fingerprint(), only.fingerprint());
+    assert_eq!(
+        ab.summary_for_call_target(&calls[1], ExternalSummaryCallSlot::Declared, &locator),
+        only.summary_for_call_target(&calls[1], ExternalSummaryCallSlot::Declared, &locator)
+    );
+    assert!(
+        ab.summary_for_call_target(&calls[0], ExternalSummaryCallSlot::Declared, &locator)
+            .is_none()
+    );
+    assert!(ab.summary_for(&locator).is_none());
+    let position = SourcePosition::new(1, 0, 1);
+    let anchor = SourceAnchor::new(SourceSpan::new(position, position).unwrap(), 0);
+    let other_locator = SemanticLocator::new(
+        locator.mount(),
+        locator.path().clone(),
+        locator.language(),
+        locator.declaration().clone(),
+        locator.role(),
+        anchor,
+    );
+    let other_target = UnmaterializedExternalTarget::new_for_resolver_owned_call(
+        "test.Owner",
+        "fetch",
+        1,
+        false,
+        None,
+        other_locator.clone(),
+    );
+    let first_occurrence = UnmaterializedExternalCallOccurrence::for_call(
+        &calls[0],
+        ExternalSummaryCallSlot::Declared,
+        target.clone(),
+    );
+    let second_occurrence = UnmaterializedExternalCallOccurrence::for_call(
+        &calls[1],
+        ExternalSummaryCallSlot::Declared,
+        other_target,
+    );
+    let both = bind(&[first_occurrence.clone(), second_occurrence.clone()]);
+    let reverse = bind(&[second_occurrence.clone(), first_occurrence.clone()]);
+    let first_only = bind(std::slice::from_ref(&first_occurrence));
+    let second_only = bind(std::slice::from_ref(&second_occurrence));
+    assert_eq!(both.fingerprint(), reverse.fingerprint());
+    assert_eq!(
+        both.summary_for_call_target(&calls[0], ExternalSummaryCallSlot::Declared, &locator),
+        first_only.summary_for_call_target(&calls[0], ExternalSummaryCallSlot::Declared, &locator)
+    );
+    assert_eq!(
+        both.summary_for_call_target(&calls[1], ExternalSummaryCallSlot::Declared, &other_locator),
+        second_only.summary_for_call_target(
+            &calls[1],
+            ExternalSummaryCallSlot::Declared,
+            &other_locator
+        )
+    );
+    assert!(
+        both.summary_for_call_target(&calls[0], ExternalSummaryCallSlot::Declared, &locator)
+            .is_some()
+    );
+    assert!(
+        both.summary_for_call_target(&calls[1], ExternalSummaryCallSlot::Declared, &other_locator)
+            .is_some()
+    );
+    let make_dispatch = |call: &CallSiteHandle, selected: UnmaterializedExternalTarget| {
+        let kind = DispatchBoundaryKind::External(Some(locator.clone()));
+        let row = call.procedure().semantics().call_site(call.id()).unwrap();
+        let record = OracleRelationRecord::dispatch_boundary(
+            kind.clone(),
+            [root.evidence_handle(row.evidence).unwrap()],
+            OracleLimits::default(),
+        )
+        .unwrap();
+        let arena = OracleRelationArena::new(
+            OracleRelationOwner::Dispatch(call.clone()),
+            vec![record],
+            OracleLimits::default(),
+        )
+        .unwrap();
+        let boundary = DispatchBoundary {
+            kind,
+            from_import_boundary: false,
+            external_callee_identity: None,
+            exact_external_target: None,
+            unmaterialized_external_target: Some(selected),
+            executed_external_target: None,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            partial_cause: None,
+            provenance: vec![arena.handle(OracleRelationId::new(0)).unwrap()].into_boxed_slice(),
+        };
+        SemanticOutcome::Complete {
+            value: DispatchResult::new(
+                call,
+                vec![],
+                vec![boundary],
+                CandidateCoverage::Exhaustive,
+                OracleLimits::default(),
+            )
+            .unwrap(),
+            work: SemanticWork::default(),
+        }
+    };
+    let dispatch_a = make_dispatch(&calls[0], target.clone().with_target_identity_only());
+    let dispatch_b = make_dispatch(&calls[1], target);
+    // An unobserved dependent body remains partial even when its target is proven.
+    let SemanticOutcome::Complete {
+        value: complete, ..
+    } = &dispatch_b
+    else {
+        panic!("complete dispatch")
+    };
+    assert!(matches!(
+        brokk_bifrost_flow_lib::composition::dispatch_completeness(&dispatch_b, complete),
+        brokk_bifrost_flow_lib::taint::compose::Completeness::Complete
+    ));
+    let mut partial_boundary = complete.boundaries()[0].clone();
+    partial_boundary.completeness = EvidenceCompleteness::Partial("external body".into());
+    partial_boundary.partial_cause = Some(DispatchBoundaryPartialCause::ExternalBodyUnavailable);
+    let partial = DispatchResult::new(
+        &calls[1],
+        vec![],
+        vec![partial_boundary],
+        CandidateCoverage::Exhaustive,
+        OracleLimits::default(),
+    )
+    .unwrap();
+    let partial_answer = SemanticOutcome::Complete {
+        value: partial.clone(),
+        work: SemanticWork::default(),
+    };
+    assert!(!matches!(
+        brokk_bifrost_flow_lib::composition::dispatch_completeness(&partial_answer, &partial),
+        brokk_bifrost_flow_lib::taint::compose::Completeness::Complete
+    ));
+    let policy_text = r#"(policy :schema-version 1 :id "test.22120" :name "call scope" :message "observed" :severity warning
+      :analysis (analysis :type taint :mode may :call-modeling (call-modeling :unmodeled require-model)
+        :sources (endpoint-set :entries [(source :id input :display-name "parameter" :categories [input.test] :selector (rql :schema-version 1 (language python (parameter :name "param"))) :bind matched-value :labels [untrusted])])
+        :sinks (endpoint-set :entries [(sink :id output :display-name "output" :categories [data.test] :selector (rql :schema-version 1 (language python (call :callee (name "observe")))) :dangerous-operand (argument :index 0) :accepts [untrusted])])))"#;
+    let mut registry = test_registry_for_workspace(project.root());
+    let policy = registry
+        .register_policy_bytes(
+            PolicySourceIdentity::new("test:22120.rqlp"),
+            policy_text.as_bytes(),
+        )
+        .unwrap();
+    let spec = policy.resolved_taint().unwrap();
+    let compilation = super::super::with_composition_taint_engine_for_test(|| {
+        TaintPolicyCompiler::new(
+            &workspace,
+            &state,
+            None,
+            CodeQueryExecutionLimits::default(),
+            64,
+            &cancellation,
+        )
+        .compile(policy, spec, None)
+    })
+    .unwrap_or_else(|failure| panic!("{:?}", failure.error));
+    let TaintPolicyCompilation::Plans { roots, .. } = compilation else {
+        panic!("expected plans")
+    };
+    let [policy_root] = roots.as_slice() else {
+        panic!("one root")
+    };
+    assert_eq!(policy_root.engine, TaintEngine::Composition);
+    let plan = policy_root.plan.analysis();
+    for (reverse, summaries) in [(false, ab), (true, ba)] {
+        let cache = DiscoveryMaterializationCache::default();
+        let memo = CompositionMemo::default();
+        let provider = PolicyCompositionProvider::new(
+            &workspace,
+            SemanticExecutionBudget::new(usize::MAX),
+            &cache,
+            plan,
+            &policy_root.external_models,
+            64,
+            super::super::FrontierEndpointBinder::new(
+                TaintPolicyCompiler::new(
+                    &workspace,
+                    &state,
+                    None,
+                    CodeQueryExecutionLimits::default(),
+                    64,
+                    &cancellation,
+                ),
+                policy,
+                spec,
+                plan.universe().clone(),
+            ),
+            &memo,
+        );
+        let provider = if reverse {
+            provider
+                .with_test_call_inputs(
+                    calls[1].durable_key(),
+                    dispatch_b.clone(),
+                    summaries.clone(),
+                )
+                .with_test_call_inputs(calls[0].durable_key(), dispatch_a.clone(), summaries)
+        } else {
+            provider
+                .with_test_call_inputs(
+                    calls[0].durable_key(),
+                    dispatch_a.clone(),
+                    summaries.clone(),
+                )
+                .with_test_call_inputs(calls[1].durable_key(), dispatch_b.clone(), summaries)
+        };
+        let SemanticOutcome::Complete {
+            value: a_dispatch, ..
+        } = &dispatch_a
+        else {
+            panic!("complete dispatch")
+        };
+        let mut a_boundary = a_dispatch.boundaries()[0].clone();
+        a_boundary.completeness = EvidenceCompleteness::Partial("external body".into());
+        a_boundary.partial_cause = Some(DispatchBoundaryPartialCause::ExternalBodyUnavailable);
+        let a_partial = SemanticOutcome::Complete {
+            value: DispatchResult::new(
+                &calls[0],
+                vec![],
+                vec![a_boundary],
+                CandidateCoverage::Exhaustive,
+                OracleLimits::default(),
+            )
+            .unwrap(),
+            work: SemanticWork::default(),
+        };
+        let decision = brokk_bifrost_flow_lib::composition::CallModelSource::dispatch_model(
+            &provider,
+            &calls[0],
+            &a_partial,
+            &[],
+        )
+        .unwrap();
+        assert_ne!(
+            decision.continuation,
+            brokk_bifrost_flow_lib::taint::compose::HopQuality::CERTAIN
+        );
+        let (outcome, accepted_paths) = test_path_observer::observe(|| {
+            compose_taint_batch(
+                plan,
+                &provider,
+                CompositionBudget {
+                    max_procedures: 64,
+                    max_hops: 4096,
+                    max_callers_per_procedure: 64,
+                },
+                &mut SemanticRequest::new(&mut semantic_budget, &cancellation),
+            )
+        });
+        let outcome = outcome.unwrap();
+        assert!(provider.failure().is_none(), "{:?}", provider.failure());
+        let (_, first) = provider
+            .dispatch(
+                &calls[0].durable_key(),
+                &mut SemanticRequest::new(&mut semantic_budget, &cancellation),
+            )
+            .unwrap();
+        let (_, second) = provider
+            .dispatch(
+                &calls[1].durable_key(),
+                &mut SemanticRequest::new(&mut semantic_budget, &cancellation),
+            )
+            .unwrap();
+        assert!(first.is_none());
+        assert!(
+            second
+                .as_ref()
+                .is_some_and(|model| !model.transfers.is_empty()),
+            "{second:?}"
+        );
+        assert!(
+            accepted_paths.iter().any(|path| path.iter().any(
+                |hop| matches!(hop, Hop::Model { call, .. } if call == &calls[1].durable_key())
+            )),
+            "the accepted path must traverse the selected summary: {accepted_paths:#?}"
+        );
+        assert!(provider.test_call_consults_for(&calls[0].durable_key()) > 0);
+        assert!(provider.test_call_consults_for(&calls[1].durable_key()) > 0);
+        assert!(
+            outcome.abstained.contains(&calls[0].durable_key()),
+            "{outcome:#?}"
+        );
+        assert!(
+            !outcome.abstained.contains(&calls[1].durable_key()),
+            "{outcome:#?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon(
+    "#22120: unavailable summary dependency must withhold only dependent roots and preserve independent sibling roots"
+)]
+fn issue_22120_policy_unavailable_dependencies_prune_only_dependent_roots() {
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        SemanticLanguage, StableDigest, UnmaterializedExternalTarget,
+    };
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        CatalogPackSourceKind, CompilerOptions, SemanticModelActivationEvidence, SourceFormat,
+        compile_source, test_snapshot_from_compiled_pack_with_evidences,
+    };
+    use brokk_bifrost_flow::dataflow::{
+        ExternalSummaryCallIdentity, ExternalSummaryCallSlot, UnmodeledCallBehavior,
+    };
+    use brokk_bifrost_flow_lib::semantic_summary::UnmaterializedExternalCallOccurrence;
+    use serde_json::json;
+
+    let records = [
+        ("wrapper", json!([{"kind":"call","event":"e.wrapper","callee":"s.missing"}])),
+        ("ambiguous", json!([{"kind":"ambiguous_call","event":"e.ambiguous","input":{"kind":"parameter","ordinal":0},"candidates":["s.good","s.missing"]}])),
+        ("cycle_a", json!([{"kind":"call","event":"e.a","callee":"s.cycle_b"}])),
+        ("cycle_b", json!([{"kind":"call","event":"e.b1","callee":"s.cycle_a"},{"kind":"call","event":"e.b2","callee":"s.missing"}])),
+        ("missing", json!([])), ("good", json!([])), ("independent", json!([])),
+    ].into_iter().map(|(name,effects)| json!({"id":format!("s.{name}"),"target":{"path":"fixture.go","symbol":format!("test.Owner.{name}(value)"),"has_receiver":false,"parameter_count":1},"completeness":"complete","transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}],"effects":effects})).collect::<Vec<_>>();
+    let source = json!({"schema_version":16,"pack_id":"test.22120.dependencies","version":"1.0.0","producer":{"name":"test","version":"1.0.0"},"language":"go","ecosystem":"go","compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"NOASSERTION","completeness":"complete","safety":{"generated_code_only":false,"review_required":false},"shards":[{"id":"s","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":records}}]});
+    let pack = compile_source(
+        SourceFormat::Json,
+        &serde_json::to_vec(&source).unwrap(),
+        &CompilerOptions::default(),
+    )
+    .unwrap();
+    let snapshot = test_snapshot_from_compiled_pack_with_evidences(
+        pack,
+        vec![SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "go".into(),
+            ecosystem: "go".into(),
+            package: None,
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            production_input_digest: None,
+            verified_raw_artifacts: Vec::new(),
+        }],
+        CatalogPackSourceKind::EphemeralWorkspace,
+    );
+    let project = InlineTestProject::with_language(Language::Python)
+        .file("app.py", "def run(value):\n    return value\n")
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let cancellation = CancellationToken::default();
+    let mut budget = SemanticBudget::default();
+    let artifact = workspace
+        .materialize_program_semantics(
+            &project.file("app.py"),
+            &mut SemanticRequest::new(&mut budget, &cancellation),
+        )
+        .unwrap()
+        .available_value()
+        .cloned()
+        .unwrap();
+    let row = artifact
+        .procedures()
+        .iter()
+        .find(|procedure| procedure.locator().declaration().last_segment_name() == Some("run"))
+        .unwrap();
+    let root = artifact.procedure_handle(row.id()).unwrap();
+    let names = [
+        "wrapper",
+        "ambiguous",
+        "cycle_a",
+        "cycle_b",
+        "good",
+        "independent",
+    ];
+    let occurrences = names
+        .iter()
+        .map(|name| {
+            UnmaterializedExternalCallOccurrence::for_identity(
+                ExternalSummaryCallIdentity::from_digest(StableDigest::sha256(name.as_bytes())),
+                ExternalSummaryCallSlot::Declared,
+                UnmaterializedExternalTarget::new_modeled(
+                    "test.Owner",
+                    *name,
+                    SemanticLanguage::Standard(Language::Go),
+                    1,
+                    false,
+                )
+                .unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let state = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let compiler = TaintPolicyCompiler::new(
+        &workspace,
+        &state,
+        Some(Arc::clone(snapshot.active_models())),
+        CodeQueryExecutionLimits::default(),
+        64,
+        &cancellation,
+    )
+    .with_semantic_model_input(SemanticModelInput::Activation(
+        SemanticModelActivationRead::for_test(
+            Some(Arc::clone(&snapshot)),
+            SemanticModelOverlayStatus::Ready,
+        ),
+    ));
+    let bind = |occurrences: &[UnmaterializedExternalCallOccurrence]| {
+        compiler
+            .bind_external_summaries(
+                &[],
+                occurrences,
+                root.artifact().key(),
+                UnmodeledCallBehavior::RequireModel,
+                &mut super::super::StaleSummaryTargets::default(),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    let both = bind(&occurrences);
+    for (index, occurrence) in occurrences.iter().enumerate() {
+        assert_eq!(
+            both.summary_for_call_identity_target(
+                occurrence.call,
+                occurrence.slot,
+                occurrence.target.locator()
+            )
+            .is_some(),
+            index >= 4,
+            "{}",
+            names[index]
+        );
+    }
+    let independent = bind(&occurrences[5..]);
+    assert_eq!(
+        both.summary_for_call_identity_target(
+            occurrences[5].call,
+            occurrences[5].slot,
+            occurrences[5].target.locator()
+        ),
+        independent.summary_for_call_identity_target(
+            occurrences[5].call,
+            occurrences[5].slot,
+            occurrences[5].target.locator()
+        )
+    );
+}
+
+#[test]
+#[hardwon(
+    "#22120: a partial Python constructor closes only after its own dependency-complete summary binds"
+)]
+fn issue_22120_exact_python_constructor_requires_its_own_bound_summary() {
+    use super::super::exact_python_external_resolution_calls;
+    use brokk_bifrost_analysis::analyzer::semantic::*;
+    use brokk_bifrost_analysis::analyzer::semantic_model::{
+        CatalogPackSourceKind, CompilerOptions, SemanticModelActivationEvidence, SourceFormat,
+        compile_source, test_snapshot_from_compiled_pack_with_evidences,
+    };
+    use brokk_bifrost_flow::dataflow::{ExternalSummaryCallSlot, UnmodeledCallBehavior};
+    use brokk_bifrost_flow_api::dataflow::input::SemanticInputStatus;
+    use brokk_bifrost_flow_api::value_flow::discovery::CallSiteCoverage;
+    use brokk_bifrost_flow_lib::semantic_summary::UnmaterializedExternalCallOccurrence;
+    use std::collections::HashMap;
+
+    let source = br#"{
+      "schema_version":16,"pack_id":"test.22120.python.constructor","version":"1.0.0",
+      "producer":{"name":"test","version":"1.0.0"},"language":"python","ecosystem":"python",
+      "compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"NOASSERTION",
+      "completeness":"complete","safety":{"generated_code_only":false,"review_required":false},
+      "shards":[{"id":"s","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":[
+        {"id":"s.init","target":{"path":"fixture.pyi","symbol":"test.Owner.__init__(value)","has_receiver":true,"parameter_count":1},
+         "completeness":"complete","transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"receiver"}}],
+         "effects":[{"kind":"call","event":"e.init","callee":"s.helper"}]},
+        {"id":"s.helper","target":{"path":"fixture.pyi","symbol":"test.Owner.helper(value)","has_receiver":true,"parameter_count":1},
+         "completeness":"complete","transfers":[],"effects":[]}
+      ]}}]}"#;
+    let pack = compile_source(SourceFormat::Json, source, &CompilerOptions::default()).unwrap();
+    let snapshot = test_snapshot_from_compiled_pack_with_evidences(
+        pack,
+        vec![SemanticModelActivationEvidence {
+            authored_block: None,
+            language: "python".into(),
+            ecosystem: "python".into(),
+            package: None,
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            production_input_digest: None,
+            verified_raw_artifacts: Vec::new(),
+        }],
+        CatalogPackSourceKind::EphemeralWorkspace,
+    );
+    let project = InlineTestProject::with_language(Language::Python)
+        .file(
+            "app.py",
+            "def run(x):\n    a = Owner(x)\n    b = Owner(x)\n    helper(x)\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig {
+        parallelism: Some(1),
+        ..AnalyzerConfig::default()
+    });
+    let cancellation = CancellationToken::default();
+    let artifact = workspace
+        .materialize_program_semantics(
+            &project.file("app.py"),
+            &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+        )
+        .unwrap()
+        .available_value()
+        .unwrap()
+        .clone();
+    let row = artifact
+        .procedures()
+        .iter()
+        .find(|p| p.locator().declaration().last_segment_name() == Some("run"))
+        .unwrap();
+    let root = artifact.procedure_handle(row.id()).unwrap();
+    let calls = root
+        .semantics()
+        .call_sites()
+        .iter()
+        .map(|site| root.call_site_handle(site.id).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 3);
+    let modeled = |member: &str| {
+        let target = UnmaterializedExternalTarget::new_modeled(
+            "test.Owner",
+            member,
+            SemanticLanguage::Standard(Language::Python),
+            1,
+            true,
+        )
+        .unwrap();
+        UnmaterializedExternalTarget::new_for_resolver_owned_call(
+            "test.Owner",
+            member,
+            1,
+            true,
+            None,
+            target.locator().clone(),
+        )
+    };
+    let target = modeled("__init__");
+    let helper = modeled("helper");
+    let occurrence = |index, target| {
+        UnmaterializedExternalCallOccurrence::for_call(
+            &calls[index],
+            ExternalSummaryCallSlot::Declared,
+            target,
+        )
+    };
+    let state = brokk_bifrost_flow::FlowWorkspaceState::default();
+    let compiler = TaintPolicyCompiler::new(
+        &workspace,
+        &state,
+        Some(Arc::clone(snapshot.active_models())),
+        CodeQueryExecutionLimits::default(),
+        64,
+        &cancellation,
+    )
+    .with_semantic_model_input(SemanticModelInput::Activation(
+        SemanticModelActivationRead::for_test(
+            Some(Arc::clone(&snapshot)),
+            SemanticModelOverlayStatus::Ready,
+        ),
+    ));
+    let bind = |occurrences: &[UnmaterializedExternalCallOccurrence]| {
+        compiler
+            .bind_external_summaries(
+                &[],
+                occurrences,
+                root.artifact().key(),
+                UnmodeledCallBehavior::RequireModel,
+                &mut super::super::StaleSummaryTargets::default(),
+            )
+            .unwrap()
+    };
+    let unbound = bind(&[occurrence(0, target.clone()), occurrence(1, target.clone())]);
+    assert!(unbound.as_ref().is_none_or(|set| {
+        set.summary_for_call_target(
+            &calls[1],
+            ExternalSummaryCallSlot::Declared,
+            target.locator(),
+        )
+        .is_none()
+    }));
+    let bound = bind(&[
+        occurrence(0, target.clone().with_target_identity_only()),
+        occurrence(1, target.clone()),
+        occurrence(2, helper),
+    ])
+    .unwrap();
+    assert!(
+        bound
+            .summary_for_call_target(
+                &calls[1],
+                ExternalSummaryCallSlot::Declared,
+                target.locator()
+            )
+            .is_some()
+    );
+    assert!(
+        bound
+            .summary_for_call_target(
+                &calls[0],
+                ExternalSummaryCallSlot::Declared,
+                target.locator()
+            )
+            .is_none()
+    );
+
+    let make_boundary = |call: &CallSiteHandle, complete: bool| {
+        let kind = DispatchBoundaryKind::External(Some(target.locator().clone()));
+        let site = call.procedure().semantics().call_site(call.id()).unwrap();
+        let record = OracleRelationRecord::dispatch_boundary(
+            kind.clone(),
+            [root.evidence_handle(site.evidence).unwrap()],
+            OracleLimits::default(),
+        )
+        .unwrap();
+        let arena = OracleRelationArena::new(
+            OracleRelationOwner::Dispatch(call.clone()),
+            vec![record],
+            OracleLimits::default(),
+        )
+        .unwrap();
+        DispatchBoundary {
+            kind,
+            from_import_boundary: false,
+            external_callee_identity: Some(ResolverOwnedExternalCalleeIdentity::new(
+                Language::Python,
+                "test",
+                "Owner",
+            )),
+            exact_external_target: None,
+            unmaterialized_external_target: Some(target.clone()),
+            executed_external_target: None,
+            proof: ProofStatus::Proven,
+            completeness: if complete {
+                EvidenceCompleteness::Complete
+            } else {
+                EvidenceCompleteness::Partial("body unavailable".into())
+            },
+            partial_cause: (!complete)
+                .then_some(DispatchBoundaryPartialCause::ExternalBodyUnavailable),
+            provenance: vec![arena.handle(OracleRelationId::new(0)).unwrap()].into_boxed_slice(),
+        }
+    };
+    let boundaries = vec![
+        make_boundary(&calls[0], false),
+        make_boundary(&calls[1], false),
+    ];
+    let mut coverage = HashMap::new();
+    for (call, boundary) in calls.iter().zip(&boundaries) {
+        let dispatch = DispatchResult::new(
+            call,
+            vec![],
+            vec![boundary.clone()],
+            CandidateCoverage::Exhaustive,
+            OracleLimits::default(),
+        )
+        .unwrap();
+        coverage.insert(
+            call.durable_key(),
+            CallSiteCoverage::from_dispatch(SemanticInputStatus::Complete, &dispatch),
+        );
+    }
+    assert!(
+        exact_python_external_resolution_calls(&coverage, &boundaries, unbound.as_ref()).is_empty()
+    );
+    let resolved = exact_python_external_resolution_calls(&coverage, &boundaries, Some(&bound));
+    assert_eq!(resolved, vec![calls[1].clone()]);
+    let complete = make_boundary(&calls[0], true);
+    let dispatch = DispatchResult::new(
+        &calls[0],
+        vec![],
+        vec![complete.clone()],
+        CandidateCoverage::Exhaustive,
+        OracleLimits::default(),
+    )
+    .unwrap();
+    coverage.insert(
+        calls[0].durable_key(),
+        CallSiteCoverage::from_dispatch(SemanticInputStatus::Complete, &dispatch),
+    );
+    assert_eq!(
+        exact_python_external_resolution_calls(&coverage, &[complete], None),
+        vec![calls[0].clone()]
     );
 }

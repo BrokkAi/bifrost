@@ -132,9 +132,56 @@ fn query_count_summary(counts: &[usize; QUERY_SHAPE_COUNT]) -> HashMap<&'static 
         .collect()
 }
 
+/// One cached frontier answer together with whether the backing batch
+/// established complete coverage for it.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct FrontierAnswer {
+    value: RelationalDefinitionValue,
+    complete: bool,
+}
+
+impl FrontierAnswer {
+    fn new(value: RelationalDefinitionValue, complete: bool) -> Self {
+        Self { value, complete }
+    }
+
+    #[cfg(test)]
+    fn complete(value: RelationalDefinitionValue) -> Self {
+        Self {
+            value,
+            complete: true,
+        }
+    }
+
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::retention_budget::RetainedBytes;
+        std::mem::size_of::<Self>().saturating_add(
+            self.value
+                .retained_bytes()
+                .saturating_sub(std::mem::size_of::<RelationalDefinitionValue>()),
+        )
+    }
+}
+
+fn record_frontier_answer_gap(question: &RelationalDefinitionQuestion, complete: bool) {
+    if !complete {
+        use brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete;
+        super::i_analyzer::record_withheld_gap_on_current_contexts(
+            QueryReadIncomplete::SemanticEvidenceGap(
+                format!(
+                    "relational frontier answer is partial for {:?} ({:?})",
+                    question.query, question.language_scope
+                )
+                .into(),
+            ),
+        );
+    }
+}
+
 #[derive(Default)]
 struct FrontierState {
-    answers: HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>,
+    answers: HashMap<RelationalDefinitionQuestion, Arc<FrontierAnswer>>,
     pending_set: HashSet<RelationalDefinitionQuestion>,
     pending: Vec<RelationalDefinitionQuestion>,
     ask_count: usize,
@@ -183,9 +230,11 @@ impl RelationalDefinitionFrontier for RecordingRelationalFrontier {
         (self.record_read)(question);
         let mut state = self.state.lock().expect("relational frontier poisoned");
         state.ask_count += 1;
-        if let Some(value) = state.answers.get(question).cloned() {
+        if let Some(answer) = state.answers.get(question).cloned() {
             state.answer_hit_count += 1;
-            return value.as_ref().clone();
+            drop(state);
+            record_frontier_answer_gap(question, answer.complete);
+            return answer.value.clone();
         }
         let FrontierState {
             pending_set,
@@ -212,19 +261,31 @@ impl RecordingRelationalFrontier {
         pending
     }
 
+    #[cfg(test)]
     fn install(
         &self,
         questions: Vec<RelationalDefinitionQuestion>,
         values: Vec<RelationalDefinitionValue>,
     ) {
-        assert_eq!(questions.len(), values.len());
+        self.install_answers(
+            questions,
+            values.into_iter().map(FrontierAnswer::complete).collect(),
+        );
+    }
+
+    fn install_answers(
+        &self,
+        questions: Vec<RelationalDefinitionQuestion>,
+        answers: Vec<FrontierAnswer>,
+    ) {
+        assert_eq!(questions.len(), answers.len());
         let mut state = self.state.lock().expect("relational frontier poisoned");
-        for (question, value) in questions.into_iter().zip(values) {
+        for (question, answer) in questions.into_iter().zip(answers) {
             assert!(
-                value.matches_query(&question.query),
+                answer.value.matches_query(&question.query),
                 "a relational frontier answer must match its query shape"
             );
-            let previous = state.answers.insert(question, Arc::new(value));
+            let previous = state.answers.insert(question, Arc::new(answer));
             assert!(previous.is_none(), "a frontier question is installed once");
         }
     }
@@ -232,22 +293,17 @@ impl RecordingRelationalFrontier {
     /// Copy answers another session already batched into this one, so a
     /// workspace-derived layer resolved once (the Scala hierarchy) does not
     /// have to be re-asked and re-batched by every later request.
-    fn adopt_answers(
-        &self,
-        answers: &HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>,
-    ) {
+    fn adopt_answers(&self, answers: &HashMap<RelationalDefinitionQuestion, Arc<FrontierAnswer>>) {
         let mut state = self.state.lock().expect("relational frontier poisoned");
-        for (question, value) in answers {
+        for (question, answer) in answers {
             state
                 .answers
                 .entry(question.clone())
-                .or_insert_with(|| Arc::clone(value));
+                .or_insert_with(|| Arc::clone(answer));
         }
     }
 
-    fn answer_snapshot(
-        &self,
-    ) -> Arc<HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>> {
+    fn answer_snapshot(&self) -> FrontierAnswers {
         Arc::new(
             self.state
                 .lock()
@@ -290,17 +346,14 @@ struct PendingQuestions {
 /// the worker cannot reach an analyzer, connection pool, or SQLite handle.
 /// The owning runner executes all missing questions after the parallel barrier.
 struct ImmutableRecordingFrontier {
-    answers: Arc<HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>>,
+    answers: FrontierAnswers,
     pending: Mutex<PendingQuestions>,
     record_read: FrontierReadRecorder,
     query_shape_counts: Option<Box<[AtomicUsize; QUERY_SHAPE_COUNT]>>,
 }
 
 impl ImmutableRecordingFrontier {
-    fn new(
-        answers: Arc<HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>>,
-        record_read: FrontierReadRecorder,
-    ) -> Self {
+    fn new(answers: FrontierAnswers, record_read: FrontierReadRecorder) -> Self {
         Self {
             answers,
             pending: Mutex::new(PendingQuestions::default()),
@@ -329,8 +382,9 @@ impl RelationalDefinitionFrontier for ImmutableRecordingFrontier {
         if let Some(counts) = &self.query_shape_counts {
             counts[query_shape(&question.query).1].fetch_add(1, Ordering::Relaxed);
         }
-        if let Some(value) = self.answers.get(question) {
-            return value.as_ref().clone();
+        if let Some(answer) = self.answers.get(question) {
+            record_frontier_answer_gap(question, answer.complete);
+            return answer.value.clone();
         }
         let mut pending = self.pending.lock().expect("relational frontier poisoned");
         let PendingQuestions { set, ordered } = &mut *pending;
@@ -378,23 +432,23 @@ fn execute_and_install_frontier_batch(
         }
     };
     assert_eq!(results.len(), requests.len());
-    let mut values = std::iter::repeat_with(|| None)
+    let mut answers = std::iter::repeat_with(|| None)
         .take(requests.len())
         .collect::<Vec<_>>();
     for result in results {
-        assert!(result.ordinal < values.len());
-        let slot = &mut values[result.ordinal];
+        assert!(result.ordinal < answers.len());
+        let slot = &mut answers[result.ordinal];
         assert!(
             slot.is_none(),
             "a relational batch returned an ordinal twice"
         );
-        *slot = Some(result.value);
+        *slot = Some(FrontierAnswer::new(result.value, result.complete));
     }
-    frontier.install(
+    frontier.install_answers(
         questions,
-        values
+        answers
             .into_iter()
-            .map(|value| value.expect("a relational batch omitted an ordinal"))
+            .map(|answer| answer.expect("a relational batch omitted an ordinal"))
             .collect(),
     );
     FrontierBatchResolution::Installed
@@ -698,18 +752,17 @@ where
 /// rebuilding a workspace-wide definition materialization.
 /// Batched answers a session can hand to another.
 #[doc(hidden)]
-pub type FrontierAnswers =
-    Arc<HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>>;
+pub type FrontierAnswers = Arc<HashMap<RelationalDefinitionQuestion, Arc<FrontierAnswer>>>;
 
 /// Allocator-aware retained-byte estimate of one shared [`FrontierAnswers`] map.
 #[doc(hidden)]
 pub fn estimated_frontier_answers_retained_bytes(answers: &FrontierAnswers) -> usize {
     use brokk_bifrost_core::allocation_size::allocation_size;
     use brokk_bifrost_core::retention_budget::RetainedBytes;
-    type Entry = (RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>);
+    type Entry = (RelationalDefinitionQuestion, Arc<FrontierAnswer>);
     let map_shell = allocation_size(
-        std::mem::size_of::<HashMap<RelationalDefinitionQuestion, Arc<RelationalDefinitionValue>>>(
-        ) + 2 * std::mem::size_of::<usize>(),
+        std::mem::size_of::<HashMap<RelationalDefinitionQuestion, Arc<FrontierAnswer>>>()
+            + 2 * std::mem::size_of::<usize>(),
     );
     let table = if answers.capacity() == 0 {
         0
@@ -722,18 +775,17 @@ pub fn estimated_frontier_answers_retained_bytes(answers: &FrontierAnswers) -> u
     };
     let entries: usize = answers
         .iter()
-        .map(|(question, value)| {
+        .map(|(question, answer)| {
             question
                 .retained_bytes()
                 .saturating_sub(std::mem::size_of::<RelationalDefinitionQuestion>())
                 .saturating_add(allocation_size(
-                    std::mem::size_of::<RelationalDefinitionValue>()
-                        + 2 * std::mem::size_of::<usize>(),
+                    std::mem::size_of::<FrontierAnswer>() + 2 * std::mem::size_of::<usize>(),
                 ))
                 .saturating_add(
-                    value
+                    answer
                         .retained_bytes()
-                        .saturating_sub(std::mem::size_of::<RelationalDefinitionValue>()),
+                        .saturating_sub(std::mem::size_of::<FrontierAnswer>()),
                 )
         })
         .fold(0usize, usize::saturating_add);
@@ -964,6 +1016,7 @@ mod tests {
                             value: RelationalDefinitionValue::PackageRelation(
                                 PackageRelationValue::Exists(batches.get() == 1),
                             ),
+                            complete: true,
                         })
                         .collect(),
                 )
@@ -1027,6 +1080,7 @@ mod tests {
                         value: RelationalDefinitionValue::PackageRelation(
                             PackageRelationValue::Exists(true),
                         ),
+                        complete: true,
                     })
                     .collect(),
             )
@@ -1064,6 +1118,7 @@ mod tests {
                         value: RelationalDefinitionValue::PackageRelation(
                             PackageRelationValue::Exists(true),
                         ),
+                        complete: true,
                     })
                     .collect(),
             )
@@ -1113,6 +1168,7 @@ mod tests {
                             value: RelationalDefinitionValue::PackageRelation(
                                 PackageRelationValue::Exists(true),
                             ),
+                            complete: true,
                         })
                         .collect(),
                 )
@@ -1141,6 +1197,7 @@ mod tests {
                             value: RelationalDefinitionValue::PackageRelation(
                                 PackageRelationValue::Exists(true),
                             ),
+                            complete: true,
                         })
                         .collect(),
                 )
@@ -1188,6 +1245,7 @@ mod tests {
                             value: RelationalDefinitionValue::PackageRelation(
                                 PackageRelationValue::Exists(true),
                             ),
+                            complete: true,
                         })
                         .collect(),
                 )
@@ -1212,6 +1270,7 @@ mod tests {
                     value: RelationalDefinitionValue::PackageRelation(
                         PackageRelationValue::Exists(false),
                     ),
+                    complete: true,
                 }])
             },
             |item, answers| {
@@ -1241,5 +1300,88 @@ mod tests {
             |frontier| exists(frontier, &question),
         );
         assert_eq!(outcome, RelationalFrontierOutcome::Cancelled);
+    }
+
+    #[test]
+    fn incomplete_frontier_answer_replays_gap_across_captures_workers_and_adopted_sessions() {
+        use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+        let analyzer = MultiAnalyzer::default();
+        let partial = package_question("withheld_pkg");
+        let complete = package_question("healthy_pkg");
+        let frontier = Arc::new(RecordingRelationalFrontier {
+            record_read: analyzer.relational_frontier_read_recorder(),
+            ..RecordingRelationalFrontier::default()
+        });
+        let cancellation = CancellationToken::new();
+        let resolved = resolve_relational_frontier_on(
+            &frontier,
+            &cancellation,
+            |requests| {
+                RelationalBatchOutcome::Complete(
+                    requests
+                        .iter()
+                        .map(|request| {
+                            let is_complete = request.name == complete.name;
+                            RelationalDefinitionResult {
+                                ordinal: request.ordinal,
+                                value: RelationalDefinitionValue::PackageRelation(
+                                    PackageRelationValue::Exists(false),
+                                ),
+                                complete: is_complete,
+                            }
+                        })
+                        .collect(),
+                )
+            },
+            |answers| {
+                (
+                    exists(answers.as_ref(), &partial),
+                    exists(answers.as_ref(), &complete),
+                )
+            },
+        );
+        assert_eq!(
+            resolved,
+            RelationalFrontierOutcome::Complete((false, false))
+        );
+
+        let snapshot = frontier.answer_snapshot();
+        let immutable = ImmutableRecordingFrontier::new(
+            Arc::clone(&snapshot),
+            Arc::clone(&frontier.record_read),
+        );
+        let adopted = RecordingRelationalFrontier {
+            record_read: analyzer.relational_frontier_read_recorder(),
+            ..RecordingRelationalFrontier::default()
+        };
+        adopted.adopt_answers(&snapshot);
+
+        // Every later capture hitting the incomplete answer observes the gap,
+        // across direct frontier hits, worker snapshots, and adopted sessions.
+        let before = crate::analyzer::i_analyzer::withheld_gap_without_query_count();
+        for _ in 0..2 {
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            assert!(!exists(&*frontier, &partial));
+            assert!(!scope.captured_read_incompleteness().is_empty());
+
+            let worker_scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            assert!(!exists(&immutable, &partial));
+            assert!(!worker_scope.captured_read_incompleteness().is_empty());
+
+            let adopted_scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            assert!(!exists(&adopted, &partial));
+            assert!(!adopted_scope.captured_read_incompleteness().is_empty());
+        }
+        // Complete answers do not record spurious gaps on reuse.
+        let healthy_scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        assert!(!exists(&*frontier, &complete));
+        assert!(!exists(&immutable, &complete));
+        assert!(!exists(&adopted, &complete));
+        assert!(healthy_scope.captured_read_incompleteness().is_empty());
+        assert_eq!(
+            crate::analyzer::i_analyzer::withheld_gap_without_query_count() - before,
+            0
+        );
     }
 }

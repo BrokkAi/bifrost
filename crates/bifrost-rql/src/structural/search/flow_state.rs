@@ -2389,6 +2389,131 @@ func second(input int) int {
         assert!(Arc::ptr_eq(&narrowed, &complete));
     }
 
+    /// `python-uninitialized-variable` asks for
+    /// [`UNINITIALIZED_READ_AXES`](super::super::python_rule_facts::UNINITIALIZED_READ_AXES)
+    /// only. Every initialization answer must match the complete derivation,
+    /// also in procedures whose properties the narrow one never solved.
+    #[test]
+    fn narrow_initialization_answers_match_the_complete_derivation() {
+        use super::super::python_rule_facts::UNINITIALIZED_READ_AXES;
+        use brokk_bifrost_flow_api::flow_state::{
+            BindingInitializationAnswer, FlowSubject, StateEventClass,
+        };
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .file(
+                "sample.py",
+                r#"def proven(box):
+    value = 1
+    box.field = value
+    return box.field + value
+
+def maybe(flag, box):
+    if flag:
+        box.field = 1
+        value = box.field
+    return value
+
+def caught(flag):
+    if flag:
+        value = 1
+    try:
+        value
+    except UnboundLocalError:
+        value = 2
+    return value
+
+def opened(flag, box):
+    if flag:
+        value = 1
+    else:
+        box.helper().fail("no value")
+    return value
+"#,
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let file = project.file("sample.py");
+        let cancellation = CancellationToken::default();
+        let native = workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut SemanticBudget::default(), &cancellation),
+            )
+            .expect("Python artifact materialization");
+        let artifact = native.available_value().unwrap();
+        let axes = FlowStateAxisSet::of(UNINITIALIZED_READ_AXES);
+        assert!(!axes.needs_property_reaching());
+        let (mut proven, mut maybe, mut open) = (0, 0, 0);
+        for procedure in artifact.procedures() {
+            let procedure = artifact.procedure_handle(procedure.id()).unwrap();
+            let answers = |state: &FileFlowState| {
+                let derivation = &state.procedures[0];
+                derivation
+                    .events
+                    .iter()
+                    .filter(|event| {
+                        event.event_class == StateEventClass::Read
+                            && matches!(event.subject, FlowSubject::Binding { .. })
+                    })
+                    .map(|event| {
+                        let mut request = FlowStateRequest::new(
+                            &cancellation,
+                            FlowStateRequestMemos::new(workspace.retention_budget()),
+                            SemanticModelInput::ModelFree,
+                        );
+                        (
+                            event.site.range,
+                            derivation.binding_initialization_at_read(
+                                &procedure,
+                                event.event,
+                                &mut request,
+                            ),
+                            derivation.binding_read_failure_is_handled(&procedure, event.event),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // Separate caches, so the complete state cannot answer the narrow
+            // request.
+            let narrow = FlowStateTraversalCache::default().for_materialized_procedure_axes(
+                &workspace,
+                &file,
+                native.clone(),
+                &procedure,
+                axes,
+                None,
+            );
+            let complete = FlowStateTraversalCache::default().for_materialized_procedure(
+                &workspace,
+                &file,
+                native.clone(),
+                &procedure,
+                None,
+            );
+            assert!(
+                narrow.procedures[0]
+                    .completeness
+                    .reasons()
+                    .contains(&FlowStateIncompleteReason::PropertyAxesNotDerived)
+            );
+            let narrow_answers = answers(&narrow);
+            assert_eq!(narrow_answers, answers(&complete));
+            for (_, answer, _) in narrow_answers {
+                match answer {
+                    BindingInitializationAnswer::Proven => proven += 1,
+                    BindingInitializationAnswer::MayBeUninitialized => maybe += 1,
+                    BindingInitializationAnswer::Open { .. } => open += 1,
+                    BindingInitializationAnswer::Unreachable => {}
+                }
+            }
+        }
+        assert!(
+            proven > 0 && maybe > 0 && open > 0,
+            "the fixture must reach every kind of answer: {proven} {maybe} {open}"
+        );
+    }
+
     struct SeedFixture {
         _project: BuiltInlineTestProject,
         workspace: WorkspaceAnalyzer,

@@ -29,6 +29,9 @@ pub(crate) struct RustDemandPreparation {
     /// dual-owned module named both the library's `mod error;` and the
     /// binary's, and the reverse could prove neither.
     pub(crate) topologies: Box<[i64]>,
+    /// Whether a file that several of `topologies` compile has no answer,
+    /// rather than an answer from each of them.
+    pub(crate) one_origin: bool,
 }
 
 struct RustDemandInstaller;
@@ -123,9 +126,19 @@ impl DemandInstall for RustDemandInstaller {
 
 impl RustDemandPreparation {
     pub(crate) fn new(topologies: Box<[i64]>) -> Self {
+        Self::with_origin(topologies, false)
+    }
+
+    /// A graph unit whose dependency closure is `closure`, in summary order.
+    pub(crate) fn for_graph_unit(closure: Box<[i64]>) -> Self {
+        Self::with_origin(closure, true)
+    }
+
+    fn with_origin(topologies: Box<[i64]>, one_origin: bool) -> Self {
         let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
             b"bifrost-rust-demand-preparation-v1",
         );
+        hash.field("one_origin", &[u8::from(one_origin)]);
         for topology in &topologies {
             hash.field("topology", &topology.to_be_bytes());
         }
@@ -133,6 +146,7 @@ impl RustDemandPreparation {
             authority: hash.finish(),
             completion: ResolutionCompletion::Complete,
             topologies,
+            one_origin,
         }
     }
 }
@@ -456,7 +470,7 @@ impl<'a, 'store, 'input> DemandRules for RustRules<'a, 'store, 'input> {
             base: self.prepared.base,
             cancellation: self.cancellation,
             session: self.session,
-            topologies: &self.prepared.demand.topologies,
+            demand: self.prepared.demand,
             export_topologies: &self.export_topologies,
         }
         .half(source, frame, scopes, lexical, inputs)

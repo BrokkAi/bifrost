@@ -8239,7 +8239,7 @@ mod tests {
                     .unwrap()
                 );
                 let status = view.order_status(id);
-                (status.complete, status.completion.clone())
+                (status.is_closed(), status.completion.clone())
             });
             let BoundedResolution::Complete { work, .. } = session.finish(()) else {
                 panic!("ordering must not stop the aggregate budget");

@@ -12,9 +12,17 @@ const PATH_INSPECTION_RETRY_DEADLINE: Duration = Duration::from_secs(5);
 const PATH_INSPECTION_RETRY_BACKOFF: Duration = Duration::from_millis(5);
 const PATH_INSPECTION_RETRY_MAX_BACKOFF: Duration = Duration::from_millis(100);
 
+/// Refuse a catalog directory under `BIFROST_FORBID_CACHE_UNDER` (#22307).
+#[doc(hidden)]
+pub fn check_cache_allowed(path: &Path) -> Result<(), CatalogError> {
+    brokk_bifrost_core::gitblob::check_cache_dir_allowed(path)
+        .map_err(|error| CatalogError::io("check catalog cache root", error))
+}
+
 #[doc(hidden)]
 pub fn prepare_root(root: &Path) -> Result<PathBuf, CatalogError> {
     reject_symlink(root, "catalog root")?;
+    check_cache_allowed(root)?;
     let root_existed = root.exists();
     fs::create_dir_all(root).map_err(|error| CatalogError::io("create catalog root", error))?;
     if !root_existed && let Some(parent) = root.parent() {
@@ -23,6 +31,7 @@ pub fn prepare_root(root: &Path) -> Result<PathBuf, CatalogError> {
     let root = root
         .canonicalize()
         .map_err(|error| CatalogError::io("canonicalize catalog root", error))?;
+    check_cache_allowed(&root)?;
     for directory in [
         root.join("objects"),
         root.join("objects/sha256"),

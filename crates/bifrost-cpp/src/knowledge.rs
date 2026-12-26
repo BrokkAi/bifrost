@@ -9,6 +9,10 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 pub struct CppKnowledge;
 
 impl LanguageKnowledge for CppKnowledge {
+    fn method_receiver_may_be_updated_in_place(&self) -> bool {
+        true
+    }
+
     fn declared_type_is_referent_immutable(&self, _canonical_type: &str) -> bool {
         false
     }

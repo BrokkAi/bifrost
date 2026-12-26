@@ -3985,7 +3985,7 @@ impl SemanticArtifact {
         live_source_coverage: bool,
     ) -> u64 {
         use crate::analyzer::semantic::construction_memory::{capacity_bytes, hash_growth_bytes};
-        use crate::analyzer::semantic::retained_weight::heap;
+        use crate::analyzer::semantic::retained_weight::{ProcedureRows, heap};
 
         fn procedure_indexes(parts: &ProcedureSemanticsParts) -> u64 {
             let points = parts.points.len();
@@ -4005,12 +4005,8 @@ impl SemanticArtifact {
                     fact.cases.len(),
                 ))
             });
-            heap(size_of::<ProcedureBody>() + 2 * size_of::<usize>())
-                .saturating_add(capacity_bytes(
-                    size_of::<u32>(),
-                    points.saturating_add(1).saturating_mul(2),
-                ))
-                .saturating_add(capacity_bytes(size_of::<ControlEdgeId>(), edges))
+            heap(PROCEDURE_BODY_ALLOCATION_BYTES)
+                .saturating_add(ProcedureRows::frozen_cfg_index_bytes(points, edges))
                 .saturating_add(capacity_bytes(
                     size_of::<(ValueId, u32)>(),
                     values.saturating_mul(4),
@@ -4095,6 +4091,9 @@ impl SemanticArtifact {
             if let Some((alternate, _)) = parts.candidate_macro_alternate_parts() {
                 bytes = bytes.saturating_add(procedure_indexes(alternate));
                 bytes = bytes.saturating_add(heap(size_of::<GuardedProcedureBody>()));
+                if alternate.occurrence_metadata().is_some() {
+                    bytes = bytes.saturating_add(heap(size_of::<ProcedureBodyMetadata>()));
+                }
             }
         }
         bytes
@@ -4888,7 +4887,14 @@ impl SemanticArtifact {
             .map_or(0, |shared| shared.bytes)
     }
 
-    #[doc(hidden)]
+    pub fn construction_peak_key(&self) -> StableDigest {
+        let mut layer = self;
+        while let Some(base) = layer.shared_ownership_base() {
+            layer = base;
+        }
+        layer.key().public_fingerprint()
+    }
+
     pub fn shared_ownership_base(&self) -> Option<&Arc<Self>> {
         self.ownership_projection.as_ref().map(|view| &view.base)
     }
@@ -7533,6 +7539,206 @@ mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: repeated artifact leases inflated the replay peak"
+    )]
+    fn artifact_peak_is_counted_once_per_scope_and_through_memo() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let (key, parts) = observing_fixture();
+        let mut artifact = SemanticArtifact::try_new(
+            key.clone(),
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            vec![parts.clone()],
+        )
+        .unwrap();
+        artifact.set_construction_peak(1_000_000);
+        let artifact = Arc::new(artifact);
+        let memory = ExecutionMemoryBudget::unlimited();
+        let peak = memory.begin_scope_peak();
+        let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        budget.charge_complete_artifact(&artifact).unwrap();
+        let lease_set =
+            crate::analyzer::semantic::leases::SemanticArtifactLeaseSet::new_with_memory_budget(
+                usize::MAX,
+                memory.clone(),
+            );
+        let mut lease_child = lease_set.snapshot().into_child();
+        let lease_window = lease_child.begin_window(0);
+        let collector = lease_window.collector();
+        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            std::env::temp_dir(),
+            "fixture.rs",
+        );
+        collector.observe_complete(&file, &artifact);
+        assert!(lease_window.overflow().is_none());
+        let leased_bytes = memory.unit_owned_live_bytes();
+        assert!(leased_bytes > 0);
+        let snapshot = budget.replay_snapshot();
+        budget.charge_complete_artifact(&artifact).unwrap();
+        budget.admit_held_artifact(&artifact).unwrap();
+        let admission = budget.memo_admission_since(&snapshot, &Arc::new(()));
+        budget.admit_memo_hit(&admission).unwrap();
+        assert_eq!(peak.additional_bytes(), 1_000_000);
+        let nested = memory.begin_scope_peak();
+        budget.admit_held_artifact(&artifact).unwrap();
+        assert_eq!(nested.additional_bytes(), 1_000_000);
+        drop(nested);
+        let other_key = SemanticArtifactKey::new(
+            key.mount(),
+            crate::analyzer::semantic::WorkspaceRelativePath::new("other.rs").unwrap(),
+            key.language(),
+            key.revision(),
+            key.adapter().clone(),
+            key.ir_version(),
+            key.configuration(),
+            key.dependencies(),
+        );
+        let mut other = SemanticArtifact::try_new(
+            other_key,
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            vec![],
+        )
+        .unwrap();
+        other.set_construction_peak(2_000_000);
+        let other = Arc::new(other);
+        budget.charge_complete_artifact(&other).unwrap();
+        assert_eq!(peak.additional_bytes(), 2_000_000 + leased_bytes);
+        drop(collector);
+        drop(lease_window);
+        assert_eq!(memory.unit_owned_live_bytes(), 0);
+        let later = memory.begin_scope_peak();
+        budget.charge_complete_artifact(&artifact).unwrap();
+        assert_eq!(later.additional_bytes(), 1_000_000);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: an expired memo artifact must replay its construction identity after reacquisition"
+    )]
+    fn expired_memo_artifact_reacquisition_preserves_overlap_peak() {
+        use crate::analyzer::semantic::provider::{
+            MemoDependencyGuard, MemoDependencyReacquirer, MemoDependencyRefusal,
+            MemoSourceDependency,
+        };
+        use brokk_bifrost_core::execution_memory_budget::{
+            ArtifactConstructionReceiptBuilder, ArtifactReceiptEntry, ExecutionMemoryBudget,
+        };
+
+        struct Reacquire(Arc<SemanticArtifact>);
+        impl MemoDependencyReacquirer for Reacquire {
+            fn hold_source(
+                &self,
+                _: &MemoSourceDependency,
+                _: usize,
+            ) -> Result<MemoDependencyGuard, MemoDependencyRefusal> {
+                Err(MemoDependencyRefusal::MissingDependency)
+            }
+            fn artifact(
+                &self,
+                _: &SemanticArtifactKey,
+                _: &crate::analyzer::semantic::SemanticCapabilities,
+            ) -> Result<Arc<SemanticArtifact>, MemoDependencyRefusal> {
+                Ok(Arc::clone(&self.0))
+            }
+        }
+        let (key, _) = observing_fixture();
+        let make_artifact = || {
+            let mut artifact = SemanticArtifact::try_new(
+                key.clone(),
+                crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+                vec![],
+            )
+            .unwrap();
+            artifact.set_construction_peak(90);
+            Arc::new(artifact)
+        };
+        let original = make_artifact();
+        let expired = Arc::downgrade(&original);
+        let mut fill = SemanticBudget::producer();
+        let before = fill.replay_snapshot();
+        let mut first = ArtifactConstructionReceiptBuilder::default();
+        first.record(ArtifactReceiptEntry {
+            key_fingerprint: [1; 32],
+            construction_peak: 100,
+            live_offset_bytes: 0,
+        });
+        fill.record_construction_receipt(&first.finish());
+        fill.charge_complete_artifact(&original).unwrap();
+        let admission = fill.memo_admission_since(&before, &Arc::new(()));
+        drop(before);
+        drop(fill);
+        drop(original);
+        assert!(expired.upgrade().is_none());
+        let replacement = Reacquire(make_artifact());
+        let memory = ExecutionMemoryBudget::unlimited();
+        let peak = memory.begin_scope_peak();
+        memory.record_scoped_artifact_peak([1; 32], 100);
+        let _live = memory.try_reserve(20).unwrap();
+        let mut warm = SemanticBudget::producer().with_execution_memory(memory);
+        warm.admit_memo_hit_with(&admission, Some(&replacement))
+            .unwrap();
+        assert_eq!(peak.additional_bytes(), 110);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21670: first guarded admission missed resident refusal")]
+    fn first_guarded_admission_marks_refusal_without_recounting_base_peak() {
+        use brokk_bifrost_core::{
+            execution_memory_budget::ExecutionMemoryBudget, retention_budget::RetentionBudget,
+        };
+        let (key, parts) = observing_fixture();
+        let mut base = SemanticArtifact::try_new(
+            key,
+            crate::analyzer::semantic::tree_sitter_adapter_capabilities().build(),
+            vec![parts],
+        )
+        .unwrap();
+        base.set_construction_peak(1_000_000);
+        base.charge_published_root(&RetentionBudget::for_test_capacity(1 << 30));
+        let base = Arc::new(base);
+        assert!(!crate::analyzer::semantic::leases::artifact_resident_refused(&base));
+        let memory = ExecutionMemoryBudget::unlimited();
+        let peak = memory.begin_scope_peak();
+        let mut budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        budget.charge_complete_artifact(&base).unwrap();
+        let lease_set =
+            crate::analyzer::semantic::leases::SemanticArtifactLeaseSet::new_with_memory_budget(
+                usize::MAX,
+                memory.clone(),
+            );
+        let mut lease_child = lease_set.snapshot().into_child();
+        let lease_window = lease_child.begin_window(0);
+        let collector = lease_window.collector();
+        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(
+            std::env::temp_dir(),
+            "fixture.rs",
+        );
+        collector.observe_complete(&file, &base);
+        assert!(lease_window.overflow().is_none());
+        assert!(memory.unit_owned_live_bytes() > 0);
+        let construction = budget.construction_scope();
+        let mut guarded = SemanticArtifact::try_new_over_shared_base(
+            &base,
+            std::iter::empty(),
+            &mut budget,
+            &Default::default(),
+        )
+        .unwrap();
+        construction
+            .charge_guarded_and_hand_over(&mut guarded, &RetentionBudget::for_test_capacity(1))
+            .unwrap();
+        let guarded = Arc::new(guarded);
+        assert!(crate::analyzer::semantic::leases::artifact_resident_refused(&guarded));
+        assert_eq!(
+            base.construction_peak_key(),
+            guarded.construction_peak_key()
+        );
+        budget.charge_complete_artifact(&guarded).unwrap();
+        assert!(peak.replay_unproven());
+        assert_eq!(peak.additional_bytes(), 1_000_000);
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon("#16193: a guarded child re-admitted its resident base")]
     fn guarded_child_shares_resident_base_until_last_holder() {
         let (key, parts) = observing_fixture();
@@ -8097,7 +8303,10 @@ mod tests {
     #[test]
     fn observer_sees_validated_parts_and_normalized_builtins() {
         let (key, parts) = observing_fixture();
-        // Origin/master 84e5a66ff6c reservation for this fixture on 64-bit hosts.
+        // Reservation for this 3-point, 2-edge fixture on 64-bit hosts, using
+        // `retained_weight::frozen_cfg_index_bytes` to charge the two separate
+        // `Box<[u32]>` CFG offset arrays individually (+24 B over the earlier
+        // combined-length estimate: 2 * heap(16) = 80 vs heap(32) = 56).
         // std's Mutex and Once are futex words where std has futexes, but a
         // lazily boxed pthread mutex and a queue pointer elsewhere, including
         // macOS. SemanticArtifact is then 16 bytes larger, and its conservative
@@ -8112,7 +8321,7 @@ mod tests {
                 target_os = "dragonfly",
                 windows
             ));
-            let index_bytes = if futex_sync { 3_424 } else { 3_432 };
+            let index_bytes = if futex_sync { 3_448 } else { 3_456 };
             assert_eq!(
                 SemanticArtifact::validation_memory_bounds(&key, std::slice::from_ref(&parts)),
                 (10_748, index_bytes)
@@ -8139,6 +8348,42 @@ mod tests {
         assert_eq!(
             artifact.go_predeclared_builtin_assumptions(),
             &[GoPredeclaredBuiltin::Append, GoPredeclaredBuiltin::Len]
+        );
+        // Freeze reservation must cover both separate CFG offset allocations
+        // and the frozen ProcedureBody header for both this 3-point fixture
+        // and a minimal 1-point, 0-edge procedure.
+        let one_proc = SemanticArtifact::freeze_index_bytes(std::slice::from_ref(&parts), false)
+            - SemanticArtifact::freeze_index_bytes(&[], false);
+        let cfg_bytes =
+            crate::analyzer::semantic::retained_weight::ProcedureRows::frozen_cfg_index_bytes(
+                parts.points.len(),
+                parts.control_edges.len(),
+            );
+        assert!(
+            one_proc
+                >= crate::analyzer::semantic::retained_weight::heap(
+                    PROCEDURE_BODY_ALLOCATION_BYTES
+                ) + cfg_bytes,
+            "freeze reservation {one_proc} must cover body header + CFG arrays {cfg_bytes}"
+        );
+        let mut minimal = parts.clone();
+        minimal.points.truncate(1);
+        minimal.control_edges.clear();
+        minimal.values.clear();
+        minimal.call_sites.clear();
+        minimal.guard_facts.clear();
+        minimal.switch_facts.clear();
+        minimal.go_predeclared_builtin_assumptions.clear();
+        let min_proc = SemanticArtifact::freeze_index_bytes(std::slice::from_ref(&minimal), false)
+            - SemanticArtifact::freeze_index_bytes(&[], false);
+        let min_cfg =
+            crate::analyzer::semantic::retained_weight::ProcedureRows::frozen_cfg_index_bytes(1, 0);
+        assert!(
+            min_proc
+                >= crate::analyzer::semantic::retained_weight::heap(
+                    PROCEDURE_BODY_ALLOCATION_BYTES
+                ) + min_cfg,
+            "1-point freeze reservation {min_proc} must cover body header + CFG arrays {min_cfg}"
         );
         let mut old_budget = SemanticBudget::producer();
         let old = SemanticArtifact::try_new_with_budget(

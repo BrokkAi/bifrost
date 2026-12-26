@@ -7,16 +7,16 @@
 //! a long transaction or workspace lock.
 
 pub use brokk_bifrost_resolution::operation::rust::{
-    LocatedRustReferenceAnswers, SelectedNamedReason, SelectedNamedReasons,
-    SelectedReferenceSearchAnswer, SelectedReferenceSourceSite, SelectedRustBindingDefinition,
-    SelectedRustBindingDefinitionOutcome, SelectedRustBindingDefinitionUnitsOutcome,
-    SelectedRustBindingOwner, SelectedRustBindingSite, SelectedRustBindingWorld,
-    SelectedRustCallerReferenceOutcome, SelectedRustDefinitionSemanticOutcome,
-    SelectedRustFileContextOutcome, SelectedRustGapFrontier, SelectedRustGapFrontierKind,
-    SelectedRustMacroAnchor, SelectedRustMacroExpansionGap, SelectedRustMemberAttribution,
-    SelectedRustMemberReach, SelectedRustReferenceAnswer, SelectedRustRowBindingCandidatesOutcome,
-    SelectedRustSourceDefinition, SelectedRustSourceDefinitionProjection,
-    SelectedRustTypeProjection,
+    LocatedRustReferenceAnswers, ProjectedRustSourceDefinition, SelectedNamedReason,
+    SelectedNamedReasons, SelectedReferenceSearchAnswer, SelectedReferenceSourceSite,
+    SelectedRustBindingDefinition, SelectedRustBindingDefinitionOutcome,
+    SelectedRustBindingDefinitionUnitsOutcome, SelectedRustBindingOwner, SelectedRustBindingSite,
+    SelectedRustBindingWorld, SelectedRustCallerReferenceOutcome,
+    SelectedRustDefinitionSemanticOutcome, SelectedRustFileContextOutcome, SelectedRustGapFrontier,
+    SelectedRustGapFrontierKind, SelectedRustMacroAnchor, SelectedRustMacroExpansionGap,
+    SelectedRustMemberAttribution, SelectedRustMemberReach, SelectedRustReferenceAnswer,
+    SelectedRustRowBindingCandidatesOutcome, SelectedRustSourceDefinition,
+    SelectedRustSourceDefinitionProjection, SelectedRustTypeProjection,
 };
 use brokk_bifrost_rust::cfg::RustMacroDefinitionOutcome;
 use brokk_bifrost_store_api::selection::run_selected_resolution_legacy;
@@ -39,10 +39,41 @@ pub use services::{
     SelectedSourceMembershipRecord, SelectedSourceMembershipRecording,
 };
 
+// Translate a stopped internal Go read at the enclosing operation boundary.
+macro_rules! go_read_or {
+    ($read:expr, $cancelled:expr) => {
+        match $read {
+            Ok(value) => value,
+            Err(crate::analyzer::store::resolution_operation::go_world::GoReadError::Cancelled) => {
+                return Ok($cancelled)
+            }
+            Err(crate::analyzer::store::resolution_operation::go_world::GoReadError::Store(
+                error,
+            )) => return Err(error),
+        }
+    };
+}
+
+// Preserve a selected-read cancellation at a public Go store boundary.
+macro_rules! go_read_or_error {
+    ($read:expr) => {
+        match $read {
+            Ok(value) => value,
+            Err(crate::analyzer::store::resolution_operation::go_world::GoReadError::Cancelled) => {
+                return Err(StoreError::cancelled("Go selected read cancelled"))
+            }
+            Err(crate::analyzer::store::resolution_operation::go_world::GoReadError::Store(
+                error,
+            )) => return Err(error),
+        }
+    };
+}
+
 #[doc(hidden)]
 pub mod go_context;
 #[doc(hidden)]
 pub mod go_hierarchy;
+pub(super) mod go_world;
 pub use go_context::{GO_EXTERNAL_MEMBER_UNPROVIDED, GO_IMPORT_INCOMPLETE};
 #[doc(hidden)]
 pub mod go_named;
@@ -108,7 +139,7 @@ pub(crate) mod python_lexical;
 pub use python_hierarchy::{
     PythonClassHierarchy, PythonHierarchyOwner, PythonHierarchyRead, python_model_c3,
 };
-mod python_members;
+pub(super) mod python_members;
 #[cfg(any(test, feature = "test-support"))]
 pub(super) use python_members::operations::{
     PYTHON_STRUCTURAL_IMPORT_CONTAINERS_SQL, PYTHON_STRUCTURAL_IMPORTED_BUILTINS_SQL,
@@ -1295,20 +1326,12 @@ pub(super) mod rust_reason_identity;
 pub mod rust_reverse;
 #[doc(hidden)]
 pub mod rust_reverse_rows;
-use rust_prefix::RustPrefixResolutionBatch;
-
-pub(crate) use rust_prefix::resolve_rust_type_prefixes;
-pub(crate) use rust_prefix::rust_qualified_prefix;
-
 pub(crate) use rust_reverse_rows::RustReverseConfirmation;
 
 // The planner-statistics pin that shares this builder with the bounded reader
 // lives in a test-support module, so the re-export follows that gate.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) use rust_privacy::selected_rust_declaration_authority_sql;
-
-pub(crate) use rust_privacy::RustSelectedDeclarationAuthorityFact;
-pub(crate) use rust_privacy::read_selected_rust_declaration_authority_with_cancellation;
 
 pub(crate) use rust_reverse::ReferenceOmission;
 pub(crate) use rust_reverse::ReferenceResolution;
@@ -1377,8 +1400,6 @@ use rusqlite::OptionalExtension;
 use crate::CancellationToken;
 
 use crate::analyzer::resolution::lexical_definition::LexicalDefinition;
-
-use crate::analyzer::resolution::SUPPLEMENTAL_LOCAL_KEY_BASE;
 
 use crate::analyzer::resolution::BatchResolutionFragmentSource;
 use crate::analyzer::resolution::BindingFragmentId;
@@ -4510,7 +4531,6 @@ pub struct ReadySelectedResolution<'store: 'input, 'input> {
     /// Per-module Python reads every forward operation of this request shares.
     /// Dropped with the operation.
     python_module_reads: python_demand::PythonModuleReads,
-    python_mutation_memo: Rc<python_members::operations::PythonMutationMemo>,
     /// Exact lexical answers shared for this request in every language.
     /// These entries are dropped with the operation, never retained or pooled.
     operation_candidate_cache: std::rc::Rc<UnconditionalCandidateCache>,
@@ -8072,12 +8092,45 @@ struct SelectedRustDefinitionVocabularies {
 /// model. It degrades itself, not its batch, so the batch keeps every sibling
 /// target that does project.
 ///
-/// `None` reports a batch in which no target projected at all. Every caller
-/// answers that with `MissingDefinitionUnit`, which is the unavailability
-/// those routes already publish for a resolved target with no nominal unit.
+/// A target the projection could not answer is different: these callers publish
+/// the resolved targets as a complete set, so one missing answer withdraws it.
+///
+/// The inner error is the reason no vocabulary can be published: a target the
+/// projection could not answer, or a batch in which every target degraded
+/// itself. Every caller answers it with `MissingDefinitionUnit`, which
+/// is the unavailability those routes already publish for a resolved target
+/// with no nominal unit.
 fn split_projected_rust_definitions(
-    rows: Vec<(SemanticId, SelectedRustSourceDefinition)>,
-) -> Option<SelectedRustDefinitionVocabularies> {
+    mounts: SelectedMountTable<'_, '_>,
+    rows: Vec<ProjectedRustSourceDefinition>,
+) -> Result<
+    std::result::Result<
+        SelectedRustDefinitionVocabularies,
+        super::resolution_selection::MissingDefinitionReason,
+    >,
+> {
+    use super::resolution_selection::MissingDefinitionReason;
+
+    let mut projected = Vec::with_capacity(rows.len());
+    let mut unanswered = None;
+    for (semantic, definition) in rows {
+        match definition {
+            Ok(definition) => projected.push((semantic, definition)),
+            // A reason that names target files must not hide one that names
+            // none, because only named files certify a reused refusal.
+            Err(reason @ MissingDefinitionReason::UncertifiedDefinition) => {
+                return Ok(Err(reason));
+            }
+            Err(reason) => {
+                unanswered.get_or_insert(reason);
+            }
+        }
+    }
+    if let Some(reason) = unanswered {
+        return Ok(Err(reason));
+    }
+    let rows = projected;
+    let missing_reason = unprojected_rows_reason(mounts, &rows)?;
     let requested = rows.len();
     let mut units = Vec::new();
     let mut sites = Vec::new();
@@ -8101,14 +8154,14 @@ fn split_projected_rust_definitions(
         }
     }
     if requested > 0 && names.is_empty() {
-        return None;
+        return Ok(Err(missing_reason));
     }
-    Some(SelectedRustDefinitionVocabularies {
+    Ok(Ok(SelectedRustDefinitionVocabularies {
         units,
         sites,
         lexical,
         names,
-    })
+    }))
 }
 
 impl<'store> SelectedResolutionOperation<'store, '_> {
@@ -9130,8 +9183,7 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
     /// `build_context`.
     ///
     /// Context and demand preparation can read staged macro-generated
-    /// definitions (`append_macro_item_bridges`), so callers must stage their
-    /// macro frontiers before constructing context descriptors.
+    /// definitions, so callers must stage their macro frontiers first.
     #[doc(hidden)]
     pub fn with_prepared_rust_macro_frontiers<T>(
         &self,
@@ -9157,10 +9209,10 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
     /// (including cross-file macro-item hosts), and build its Rust crate
     /// context against the freshly staged definitions.
     ///
-    /// Building crate context before clearing and re-staging the macro overlay
-    /// lets `append_macro_item_bridges` capture staged `BindingNodeId`s from a
-    /// prior unit that `clear_selected_macro_overlay` then deletes while the
-    /// stage allocation counters advance monotonically (#14514).
+    /// The order matters. A context built before the overlay is cleared and
+    /// staged again can hold staged `BindingNodeId`s of a prior unit, which
+    /// `clear_selected_macro_overlay` then deletes while the stage allocation
+    /// counters advance monotonically (#14514).
     #[doc(hidden)]
     pub fn prepare_rust_unit_macro_overlay_and_context(
         &self,
@@ -9178,7 +9230,24 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             ));
         }
         let mut macro_files = files.iter().map(ProjectFile::rel_path).collect::<Vec<_>>();
-        let macro_item_hosts = self.rust_macro_item_hosts(&macro_files)?;
+        // An answer must not depend on which of the crate's files the request
+        // names, so every request stages the macro hosts of the whole crate.
+        let mut macro_item_hosts = Vec::new();
+        for key in &crate_keys {
+            macro_item_hosts.extend(
+                self.ready
+                    .recorded_read()
+                    .selection::<super::selected_read::queries::rust::RustGraphUnitMacroHosts>(key)?
+                    .iter()
+                    .filter_map(|(_, path)| path.as_deref().map(PathBuf::from)),
+            );
+        }
+        // Files outside every crate have no dependency closure.
+        if crate_keys.is_empty() {
+            macro_item_hosts = self.rust_macro_item_hosts(&macro_files)?;
+        }
+        macro_item_hosts.sort_unstable();
+        macro_item_hosts.dedup();
         for host in &macro_item_hosts {
             if !macro_files.contains(&host.as_path()) {
                 macro_files.push(host.as_path());
@@ -9209,9 +9278,13 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
             .rust_macro_capsule(&selected_path_key(file))?
             .expect("selected macro definition has a macro capsule");
         let connection = self.ready.inventory.connection();
-        let site: u32 = connection.prepare_cached(
+        let site: Option<u32> = connection.prepare_cached(
             "SELECT source_site FROM source_native_declaration_bridges WHERE blob_id = ?1 AND declaration_id = ?2",
-        )?.query_row(rusqlite::params![mount.blob_id(), declaration.get()], |row| row.get(0))?;
+        )?.query_row(rusqlite::params![mount.blob_id(), declaration.get()], |row| row.get(0)).optional()?;
+        // A macro that error recovery misparsed can have no native definition.
+        let Some(site) = site else {
+            return Ok(None);
+        };
         let persisted = self.ready.lexical_source();
         let locator = SelectedSemanticLocator::new(
             "rust",
@@ -11843,94 +11916,6 @@ impl<'store> SelectedResolutionOperation<'store, '_> {
         }
         Ok(Some((halves, completion)))
     }
-
-    /// Read the exact native authority for every selected export definition.
-    /// A persisted endpoint's definition node names a source site in the
-    /// blob's interior, and that source site joins `resolution_semantic_sites`
-    /// to the native declaration bridge. An endpoint without ordinary source
-    /// authority remains a structured error.
-    fn rust_declaration_authorities_for_exports(
-        &self,
-        persisted: &SelectedResolutionLexicalSource<'_, '_>,
-        halves: &[SelectedRootPathHalf],
-        cancellation: &CancellationToken,
-        session: Option<&ResolutionSession>,
-    ) -> Result<Option<BTreeMap<BindingNodeId, RustSelectedDeclarationAuthorityFact>>> {
-        let mut authorities = BTreeMap::new();
-        let mut persisted_requests = BTreeSet::new();
-        let mounts = self.mount_table();
-        for half in halves {
-            if cancellation.is_cancelled() || session.is_some_and(|session| !session.scope_step()) {
-                return Ok(None);
-            }
-            let SelectedRootPathHalf::Export {
-                identity,
-                definition,
-                ..
-            } = half
-            else {
-                continue;
-            };
-            let mount = mounts
-                .mount_for_fragment(identity.fragment())?
-                .expect("selected Rust export endpoint names an operation mount");
-            persisted_requests.insert((mount.ordinal(), *definition));
-        }
-        let persisted_requests = persisted_requests.into_iter().collect::<Vec<_>>();
-        let mut site_requests = Vec::with_capacity(persisted_requests.len());
-        let Some(sites) = persisted.definition_source_sites(&persisted_requests, cancellation)?
-        else {
-            return Ok(None);
-        };
-        let mut located = Vec::with_capacity(persisted_requests.len());
-        for (&(mount, definition), site) in persisted_requests.iter().zip(sites) {
-            let Some(site) = site else {
-                // A macro overlay's export names a node the stage minted, not
-                // one the persisted interior holds, so this read has no source
-                // site for it and there is no ordinary declaration authority
-                // to publish. The consumer already skips an export with no
-                // authority, which is the right answer: an exact bridge lands
-                // on a declaration the store can name, and this expansion's is
-                // not one. A persisted node with no source site is still a
-                // store inconsistency and still reported.
-                if definition
-                    .local_key()
-                    .is_some_and(|key| i64::from(key) >= SUPPLEMENTAL_LOCAL_KEY_BASE)
-                {
-                    continue;
-                }
-                return Err(StoreError::corrupt(format!(
-                    "selected Rust export definition node declares no source site: mount={mount:?}, definition={definition:?}"
-                )));
-            };
-            site_requests.push((mount, site));
-            located.push(definition);
-        }
-        let authority_facts = read_selected_rust_declaration_authority_with_cancellation(
-            &self.ready.inventory,
-            &site_requests,
-            cancellation,
-            session,
-        )?;
-        let Some(authority_facts) = authority_facts else {
-            return Ok(None);
-        };
-        if authority_facts.len() != located.len() {
-            return Err(StoreError::corrupt(format!(
-                "selected Rust export authority request/result mismatch: requests={located:?}, authorities={authority_facts:?}"
-            )));
-        }
-        for (definition, authority) in located.into_iter().zip(authority_facts) {
-            if let Some(previous) = authorities.insert(definition, authority.clone())
-                && previous != authority
-            {
-                return Err(StoreError::corrupt(format!(
-                    "selected Rust export definition has conflicting authorities: definition={definition:?}, previous={previous:?}, current={authority:?}"
-                )));
-            }
-        }
-        Ok(Some(authorities))
-    }
 }
 
 /// The lookup question that one foreign macro-invocation inventory item asks of its owner,
@@ -12486,6 +12471,9 @@ enum RustDeclarationProjectionContext<'a> {
     ReferenceProof(&'a crate::analyzer::resolution::ResolutionAnswer),
     PhysicalProof,
     CallerOwner(&'a [([u8; 32], String)]),
+    /// The dependency closure of a graph unit's crate, in summary order. The
+    /// unit's references can bind only to placements in it.
+    GraphUnit(&'a [i64]),
 }
 
 /// Every row of a mount is in one file and a file has one package naming, so
@@ -12584,7 +12572,6 @@ impl RustMountUnits {
             }
         };
         let broadly_invalidated = overlay_delta.map(|delta| delta.broadly_invalidated_topologies());
-        let has_broad_invalidation = broadly_invalidated.is_some_and(|set| !set.is_empty());
         let (unplaced_placements, added_file_topologies) = match overlay_delta {
             Some(delta) => {
                 let rel_path_str = super::rust_crates::stable_path(self.file.rel_path());
@@ -12609,13 +12596,18 @@ impl RustMountUnits {
         // bearing contexts must still verify that their witness/caller topology
         // is not the broadly invalidated crate rather than blindly certifying
         // a sole saved placement in an unrelated crate.
-        let broad_requires_route_check = has_broad_invalidation
-            && matches!(
-                context,
-                RustDeclarationProjectionContext::Reference(_)
-                    | RustDeclarationProjectionContext::ReferenceProof(_)
-                    | RustDeclarationProjectionContext::CallerOwner(_)
-            );
+        // A graph unit has no witness, so an invalidated crate in its closure
+        // leaves it without a certain placement.
+        let broad_requires_route_check = broadly_invalidated.is_some_and(|broadly| match context {
+            RustDeclarationProjectionContext::Reference(_)
+            | RustDeclarationProjectionContext::ReferenceProof(_)
+            | RustDeclarationProjectionContext::CallerOwner(_) => !broadly.is_empty(),
+            RustDeclarationProjectionContext::GraphUnit(closure) => {
+                closure.iter().any(|topology| broadly.contains(topology))
+            }
+            RustDeclarationProjectionContext::Declaration
+            | RustDeclarationProjectionContext::PhysicalProof => false,
+        });
         let overlay_touched = unplaced_placements.is_some_and(|set| !set.is_empty())
             || has_added_edge_or_matching_broad
             || broad_requires_route_check;
@@ -12787,6 +12779,18 @@ impl RustMountUnits {
                     }
                 }
             }
+            RustDeclarationProjectionContext::GraphUnit(closure)
+                if !overlay_touched && projected.len() == placements.len() =>
+            {
+                let mut reachable = placements
+                    .iter()
+                    .zip(projected)
+                    .filter(|(placement, _)| closure.binary_search(&placement.topology).is_ok())
+                    .map(|(_, view)| view);
+                if let (Some(unit), None) = (reachable.next(), reachable.next()) {
+                    return Ok(Ok(unit));
+                }
+            }
             _ => {}
         }
         // A crate-partitioned reverse proof can compare the written source
@@ -12942,53 +12946,20 @@ fn project_rust_reference_owners(
         )? {
             SelectedRustSourceDefinitionProjection::Complete(projected) => {
                 for (semantic, definition) in projected {
-                    projected_by_key.insert(
-                        (hints, semantic),
-                        ProjectedCallerOwner::Resolved(extract_owner(definition)),
-                    );
-                }
-            }
-            SelectedRustSourceDefinitionProjection::Unavailable(
-                MissingDefinitionReason::UncertifiedDefinition,
-            ) => {
-                // Only degrade the specific owner(s) whose placements remain
-                // indistinguishable; still fail closed on unplaced/unpublished
-                // files or store corruption.
-                for owner in owners {
-                    match project_rust_source_definitions_in_context(
-                        ready,
-                        mounts,
-                        std::slice::from_ref(&owner),
-                        cancellation,
-                        &ResolutionSession::unbounded(),
-                        RustDeclarationProjectionContext::CallerOwner(hints),
-                    )? {
-                        SelectedRustSourceDefinitionProjection::Complete(mut projected) => {
-                            let (_, definition) = projected
-                                .pop()
-                                .expect("single owner projection yields one entry");
-                            projected_by_key.insert(
-                                (hints, owner),
-                                ProjectedCallerOwner::Resolved(extract_owner(definition)),
-                            );
+                    let owner = match definition {
+                        Ok(definition) => ProjectedCallerOwner::Resolved(extract_owner(definition)),
+                        // Only degrade the owners whose placements remain
+                        // indistinguishable; still fail closed on
+                        // unplaced/unpublished files or store corruption.
+                        Err(MissingDefinitionReason::UncertifiedDefinition) => {
+                            ProjectedCallerOwner::AmbiguousPlacement
                         }
-                        SelectedRustSourceDefinitionProjection::Unavailable(
-                            MissingDefinitionReason::UncertifiedDefinition,
-                        ) => {
-                            projected_by_key
-                                .insert((hints, owner), ProjectedCallerOwner::AmbiguousPlacement);
-                        }
-                        SelectedRustSourceDefinitionProjection::Unavailable(reason) => {
+                        Err(reason) => {
                             return Ok(SelectedRustReferenceOwnerProjection::Unavailable(reason));
                         }
-                        SelectedRustSourceDefinitionProjection::Cancelled => {
-                            return Ok(SelectedRustReferenceOwnerProjection::Cancelled);
-                        }
-                    }
+                    };
+                    projected_by_key.insert((hints, semantic), owner);
                 }
-            }
-            SelectedRustSourceDefinitionProjection::Unavailable(reason) => {
-                return Ok(SelectedRustReferenceOwnerProjection::Unavailable(reason));
             }
             SelectedRustSourceDefinitionProjection::Cancelled => {
                 return Ok(SelectedRustReferenceOwnerProjection::Cancelled);
@@ -13044,19 +13015,19 @@ fn project_rust_definitions(
                 let units = rows
                     .into_iter()
                     .map(|(_, definition)| match definition {
-                        SelectedRustSourceDefinition::Unit(unit, _) => Some(unit),
-                        SelectedRustSourceDefinition::Lexical(_)
-                        | SelectedRustSourceDefinition::UniverseEntry
-                        | SelectedRustSourceDefinition::WithoutUnit { .. } => None,
+                        Ok(SelectedRustSourceDefinition::Unit(unit, _)) => Some(unit),
+                        Ok(
+                            SelectedRustSourceDefinition::Lexical(_)
+                            | SelectedRustSourceDefinition::UniverseEntry
+                            | SelectedRustSourceDefinition::WithoutUnit { .. },
+                        )
+                        | Err(_) => None,
                     })
                     .collect::<Option<Vec<_>>>();
                 match units {
                     Some(units) => SelectedRustDefinitionProjection::Complete(units),
                     None => SelectedRustDefinitionProjection::Unavailable,
                 }
-            }
-            SelectedRustSourceDefinitionProjection::Unavailable(_) => {
-                SelectedRustDefinitionProjection::Unavailable
             }
             SelectedRustSourceDefinitionProjection::Cancelled => {
                 SelectedRustDefinitionProjection::Cancelled
@@ -13091,6 +13062,8 @@ fn project_rust_source_definitions_in_context(
     session: &ResolutionSession,
     context: RustDeclarationProjectionContext<'_>,
 ) -> Result<SelectedRustSourceDefinitionProjection> {
+    use super::resolution_selection::MissingDefinitionReason;
+
     if !(0..definitions.len()).all(|_| session.scope_step()) {
         return Ok(SelectedRustSourceDefinitionProjection::Cancelled);
     }
@@ -13137,7 +13110,7 @@ fn project_rust_source_definitions_in_context(
                     universe_entries.insert(definition);
                     continue;
                 }
-                return Ok(SelectedRustSourceDefinitionProjection::Unavailable(crate::analyzer::store::resolution_selection::MissingDefinitionReason::UncertifiedDefinition));
+                continue;
             }
         };
         let coordinate = (provenance.mount().ordinal(), provenance.local_key());
@@ -13232,15 +13205,20 @@ fn project_rust_source_definitions_in_context(
     let mut projected = Vec::with_capacity(definitions.len());
     for definition in definitions {
         if universe_entries.contains(definition) {
-            projected.push((*definition, SelectedRustSourceDefinition::UniverseEntry));
+            projected.push((*definition, Ok(SelectedRustSourceDefinition::UniverseEntry)));
             continue;
         }
         if let Some(&host) = stage_coordinates.get(definition) {
             let mount = mounts.mount_by_ordinal(host)?;
             if mount.semantic_language() != Language::Rust {
-                return Ok(SelectedRustSourceDefinitionProjection::Unavailable(
-                    unprojected_definition_reason(mounts, mount.persisted_relative_path())?,
+                projected.push((
+                    *definition,
+                    Err(unprojected_definition_reason(
+                        mounts,
+                        mount.persisted_relative_path(),
+                    )?),
                 ));
+                continue;
             }
             let source_file = ProjectFile::new(
                 ready.project.root().to_path_buf(),
@@ -13252,16 +13230,13 @@ fn project_rust_source_definitions_in_context(
             // `CodeUnit` only when the crate declared it for a cross-file
             // passthrough invocation (`selected_macro_item_unit`), and
             // otherwise it is in no `CodeUnit` either, which is what
-            // `WithoutUnit` names. Refusing the batch for one of them failed
-            // the whole workspace graph on tract with a store error, at
-            // `linalg/src/generic/by_scalar.rs`, where `by_scalar_impl_wrap!`
-            // generates `pub struct SMulByScalar4` and its impl members.
+            // `WithoutUnit` names.
             let projection = match stage_rows.remove(definition) {
                 Some(mut row) => {
                     if row.source_file.is_none() {
                         row.source_file = Some(source_file);
                     }
-                    SelectedRustSourceDefinition::Lexical(row)
+                    Ok(SelectedRustSourceDefinition::Lexical(row))
                 }
                 None => match ready.inventory.selected_macro_item_unit(
                     host,
@@ -13269,40 +13244,36 @@ fn project_rust_source_definitions_in_context(
                     cancellation,
                 )? {
                     None => return Ok(SelectedRustSourceDefinitionProjection::Cancelled),
-                    Some(Some(row)) => {
-                        match RustMountUnits::new(ready, &mount)?.projected_unit(
-                            ready,
-                            &row,
-                            context,
-                            *definition,
-                        )? {
-                            Ok(unit) => SelectedRustSourceDefinition::Unit(unit, None),
-                            Err(reason) => {
-                                return Ok(SelectedRustSourceDefinitionProjection::Unavailable(
-                                    reason,
-                                ));
-                            }
-                        }
-                    }
-                    Some(None) => SelectedRustSourceDefinition::WithoutUnit {
+                    Some(Some(row)) => RustMountUnits::new(ready, &mount)?
+                        .projected_unit(ready, &row, context, *definition)?
+                        .map(|unit| SelectedRustSourceDefinition::Unit(unit, None)),
+                    Some(None) => Ok(SelectedRustSourceDefinition::WithoutUnit {
                         source_file,
                         declaration_range: None,
-                    },
+                    }),
                 },
             };
             projected.push((*definition, projection));
             continue;
         }
         let Some(&coordinate) = coordinates.get(definition) else {
-            return Ok(SelectedRustSourceDefinitionProjection::Unavailable(
-                super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
+            // A shared name that is no universe entry has no source coordinate.
+            projected.push((
+                *definition,
+                Err(MissingDefinitionReason::UncertifiedDefinition),
             ));
+            continue;
         };
         let mount = mounts.mount_by_ordinal(coordinate.0)?;
         if mount.semantic_language() != Language::Rust {
-            return Ok(SelectedRustSourceDefinitionProjection::Unavailable(
-                unprojected_definition_reason(mounts, mount.persisted_relative_path())?,
+            projected.push((
+                *definition,
+                Err(unprojected_definition_reason(
+                    mounts,
+                    mount.persisted_relative_path(),
+                )?),
             ));
+            continue;
         }
         if let Some(row) = rows_by_coordinate.remove(&coordinate) {
             let Some(declaration_range) =
@@ -13314,24 +13285,21 @@ fn project_rust_source_definitions_in_context(
                         | SelectedDeclarationDefinition::Module(range) => range,
                     })
             else {
-                return Ok(SelectedRustSourceDefinitionProjection::Unavailable(
-                    super::resolution_selection::MissingDefinitionReason::UncertifiedDefinition,
+                projected.push((
+                    *definition,
+                    Err(MissingDefinitionReason::UncertifiedDefinition),
                 ));
+                continue;
             };
-            let unit = match RustMountUnits::new(ready, &mount)?.projected_unit(
+            let unit = RustMountUnits::new(ready, &mount)?.projected_unit(
                 ready,
                 &row,
                 context,
                 *definition,
-            )? {
-                Ok(unit) => unit,
-                Err(reason) => {
-                    return Ok(SelectedRustSourceDefinitionProjection::Unavailable(reason));
-                }
-            };
+            )?;
             projected.push((
                 *definition,
-                SelectedRustSourceDefinition::Unit(unit, Some(declaration_range)),
+                unit.map(|unit| SelectedRustSourceDefinition::Unit(unit, Some(declaration_range))),
             ));
         } else if let Some(row) = declaration_by_coordinate.remove(&coordinate) {
             let source_file = ProjectFile::new(
@@ -13340,7 +13308,7 @@ fn project_rust_source_definitions_in_context(
             );
             projected.push((
                 *definition,
-                match row {
+                Ok(match row {
                     SelectedDeclarationDefinition::Lexical(mut row) => {
                         row.source_file = Some(source_file);
                         SelectedRustSourceDefinition::Lexical(row)
@@ -13352,11 +13320,15 @@ fn project_rust_source_definitions_in_context(
                             declaration_range: Some(declaration_range),
                         }
                     }
-                },
+                }),
             ));
         } else {
-            return Ok(SelectedRustSourceDefinitionProjection::Unavailable(
-                unprojected_definition_reason(mounts, mount.persisted_relative_path())?,
+            projected.push((
+                *definition,
+                Err(unprojected_definition_reason(
+                    mounts,
+                    mount.persisted_relative_path(),
+                )?),
             ));
         }
     }
@@ -13415,31 +13387,10 @@ fn project_rust_reference_types(
         session,
         RustDeclarationProjectionContext::Reference(resolution.binding()),
     )? {
-        SelectedRustSourceDefinitionProjection::Complete(rows) => rows,
-        SelectedRustSourceDefinitionProjection::Unavailable(_) => {
-            let mut rows = Vec::new();
-            for identity in nominal {
-                match project_rust_source_definitions_in_context(
-                    ready,
-                    mounts,
-                    &[identity],
-                    cancellation,
-                    session,
-                    RustDeclarationProjectionContext::Reference(resolution.binding()),
-                )? {
-                    SelectedRustSourceDefinitionProjection::Complete(projected) => {
-                        rows.extend(projected);
-                    }
-                    SelectedRustSourceDefinitionProjection::Unavailable(_) => {}
-                    SelectedRustSourceDefinitionProjection::Cancelled => {
-                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                            cancelled_completion(),
-                        ));
-                    }
-                }
-            }
-            rows
-        }
+        SelectedRustSourceDefinitionProjection::Complete(rows) => rows
+            .into_iter()
+            .filter_map(|(identity, definition)| Some((identity, definition.ok()?)))
+            .collect::<Vec<_>>(),
         SelectedRustSourceDefinitionProjection::Cancelled => {
             return Ok(SelectedResolutionOperationOutcome::Cancelled(
                 cancelled_completion(),
@@ -13476,7 +13427,7 @@ fn project_rust_reference_types(
             frontier
                 .possible_values()
                 .iter()
-                .map(|value| (value.ty().identity(), value.ty().indirection()))
+                .map(|value| (value.ty().identity(), value.ty().layers()))
         })
         .collect::<BTreeSet<_>>();
     for (identity, _) in &alternatives {
@@ -13565,6 +13516,10 @@ fn boundary_import_witnesses(
     let mut coordinates = Vec::new();
     let mut witnesses = Vec::new();
     let mut names = Vec::new();
+    // The block of each open glob, and the block of each named import, or
+    // `None` at module level.
+    let mut glob_blocks = Vec::new();
+    let mut named_blocks = Vec::new();
     let mut all_reasons_witnessed = !reasons.is_empty();
     let mut all_coordinates_witnessed = !reasons.is_empty();
     for reason in reasons.iter() {
@@ -13578,24 +13533,33 @@ fn boundary_import_witnesses(
             continue;
         };
         use super::selected_read::queries::rust::{
-            BoundaryImportKey, BoundaryImportNames, BoundaryImportUnits,
+            BoundaryGlobBlocks, BoundaryImportKey, BoundaryImportNames, BoundaryImportUnits,
+            SourceSemantic,
         };
         let read = ready.recorded_read();
         let content = read.mount_content_by_ordinal(ordinal)?;
         let units = read.selection::<BoundaryImportUnits>(&content)?;
         let rows = read.selection::<BoundaryImportNames>(&BoundaryImportKey {
-            content,
+            content: content.clone(),
             mount_ordinal: ordinal,
             semantic_key: key,
             units,
         })?;
+        if rows.is_empty() {
+            let blocks = read.selection::<BoundaryGlobBlocks>(&SourceSemantic {
+                content,
+                key: key.into(),
+            })?;
+            glob_blocks.extend(blocks.into_iter().map(|block| (ordinal, block)));
+        }
         let mut reason_has_witness = false;
         let mut reason_coordinates = Vec::new();
         for row in rows {
             let (
                 segments,
                 name,
-                is_block_local,
+                block_start,
+                block_end,
                 relative_path,
                 import_ordinal,
                 native_scope,
@@ -13626,9 +13590,14 @@ fn boundary_import_witnesses(
             let owner_segments: Vec<String> = serde_json::from_str(&segments)
                 .map_err(|error| StoreError::corrupt(error.to_string()))?;
             let mut full = owner_segments.clone();
-            full.push(name.clone());
+            // `use a::b::{self};` binds the module `a.b` itself.
+            if name != "self" {
+                full.push(name.clone());
+            }
             names.push(full.join("."));
-            if is_block_local {
+            let block = block_start.zip(block_end);
+            named_blocks.push((ordinal, block));
+            if block.is_some() {
                 all_reasons_witnessed = false;
             } else if !owner_segments.is_empty() && !name.is_empty() {
                 witnesses.push((owner_segments, name));
@@ -13642,6 +13611,21 @@ fn boundary_import_witnesses(
         }
         coordinates.push(reason_coordinates);
         all_reasons_witnessed &= reason_has_witness;
+    }
+    // An open glob in a nearer block may bind the name instead of the import, so
+    // neither is proven (#22755). Every scope here encloses the reference, so in
+    // one file two blocks nest, and an import outranks the glob only from the
+    // glob's own block or from inside it.
+    let import_outranked = glob_blocks.iter().any(|(glob_mount, (start, end))| {
+        !named_blocks.iter().any(|(named_mount, block)| {
+            named_mount == glob_mount
+                && block.is_some_and(|(named_start, named_end)| {
+                    *start <= named_start && named_end <= *end
+                })
+        })
+    });
+    if import_outranked {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
     }
     if !all_reasons_witnessed || !all_coordinates_witnessed {
         coordinates.clear();
@@ -15092,9 +15076,6 @@ fn public_rust_call_evidence(
 }
 
 /// Turn one resolved reference into a projected answer.
-///
-/// Shared by the eager and demand point routes so the two cannot drift in what
-/// they do with an answer; they differ only in how the answer was produced.
 fn project_rust_reference_unit(
     _operation: &mut crate::analyzer::resolution::FactResolutionOperation<'_>,
     _answer: &FactResolutionAnswer,
@@ -15203,7 +15184,7 @@ fn assemble_rust_reference_answer<T>(
         SelectedRustSourceDefinitionProjection::Complete(rows) => {
             diagnostic_identities.extend(rows.iter().filter_map(|(semantic, definition)| {
                 match definition {
-                    SelectedRustSourceDefinition::Unit(unit, _) => Some((
+                    Ok(SelectedRustSourceDefinition::Unit(unit, _)) => Some((
                         *semantic,
                         native_units::public_diagnostic_identity(
                             "semantic",
@@ -15215,28 +15196,18 @@ fn assemble_rust_reference_answer<T>(
                     _ => None,
                 }
             }));
-            let missing_reason = unprojected_rows_reason(mounts, &rows)?;
-            match split_projected_rust_definitions(rows) {
-                Some(vocabularies) => vocabularies,
-                None => {
+            match split_projected_rust_definitions(mounts, rows)? {
+                Ok(vocabularies) => vocabularies,
+                Err(reason) => {
                     return Ok(SelectedResolutionOperationOutcome::Unavailable(
                         SelectedResolutionUnavailable::MissingDefinitionUnit {
-                            reason: missing_reason,
+                            reason,
                             storage_language: locator.storage_language().to_owned(),
                             persisted_relative_path: locator.relative_path().to_owned(),
                         },
                     ));
                 }
             }
-        }
-        SelectedRustSourceDefinitionProjection::Unavailable(missing_reason) => {
-            return Ok(SelectedResolutionOperationOutcome::Unavailable(
-                SelectedResolutionUnavailable::MissingDefinitionUnit {
-                    reason: missing_reason,
-                    storage_language: locator.storage_language().to_owned(),
-                    persisted_relative_path: locator.relative_path().to_owned(),
-                },
-            ));
         }
         SelectedRustSourceDefinitionProjection::Cancelled => {
             return Ok(SelectedResolutionOperationOutcome::Cancelled(
@@ -15667,11 +15638,19 @@ fn project_rust_member_attributions(
         cancellation,
         session,
     )? {
-        SelectedRustSourceDefinitionProjection::Complete(owners) => owners,
         // An owner the parser published no declaration for leaves every member
-        // it owns unattributed, which is the honest report: absence, never a
+        // unattributed, which is the honest report: absence, never a
         // plausible-looking depth zero.
-        SelectedRustSourceDefinitionProjection::Unavailable(_) => return Ok(Some(Vec::new())),
+        SelectedRustSourceDefinitionProjection::Complete(owners) => {
+            match owners
+                .into_iter()
+                .map(|(identity, definition)| Some((identity, definition.ok()?)))
+                .collect::<Option<Vec<_>>>()
+            {
+                Some(owners) => owners,
+                None => return Ok(Some(Vec::new())),
+            }
+        }
         SelectedRustSourceDefinitionProjection::Cancelled => return Ok(None),
     };
     let intrinsic_owners = owners
@@ -15817,10 +15796,9 @@ pub fn selected_mount_lookup<'a>(
 /// from the operation's own mounts, so the construction cannot fail.
 ///
 /// `reverse_inventory_completion` is not a detail. It is the evidence about the
-/// root inventory the context was read from, and the eager route puts the
-/// root-half completion here. A request context that claimed `Complete` over an
-/// inventory that was not would turn honest incompleteness into a false exact
-/// answer, so the caller supplies what it actually read.
+/// root inventory the context was read from. A request context that claimed
+/// `Complete` over an inventory that was not would turn honest incompleteness
+/// into a false exact answer, so the caller supplies what it actually read.
 ///
 /// The evidence is about the read and not about one mount, and the context set
 /// combines it into one operand, so it rides on the set's single entry. Giving
@@ -16329,17 +16307,16 @@ fn rust_type_parameter_member_reason(
     let bound_names =
         match project_rust_source_definitions(ready, mounts, &bounds, cancellation, session)? {
             SelectedRustSourceDefinitionProjection::Complete(rows) => {
-                match split_projected_rust_definitions(rows) {
-                    Some(vocabularies) => vocabularies
+                match split_projected_rust_definitions(mounts, rows)? {
+                    Ok(vocabularies) => vocabularies
                         .units
                         .iter()
                         .map(CodeUnit::fq_name)
                         .collect::<BTreeSet<_>>(),
-                    None => return Ok(None),
+                    Err(_) => return Ok(None),
                 }
             }
-            SelectedRustSourceDefinitionProjection::Unavailable(_)
-            | SelectedRustSourceDefinitionProjection::Cancelled => return Ok(None),
+            SelectedRustSourceDefinitionProjection::Cancelled => return Ok(None),
         };
     let parameter_name = lexical
         .reference_lookup_spellings(&[prefix], ResolutionNamespace::Type, cancellation)?
@@ -17252,7 +17229,6 @@ impl AnalyzerStore {
                 go_package_inventory_complete: RefCell::new(None),
                 go_package_inventory_fragments: RefCell::default(),
                 python_module_reads: Default::default(),
-                python_mutation_memo: Default::default(),
                 operation_candidate_cache: std::rc::Rc::new(
                     UnconditionalCandidateCache::for_operation(),
                 ),
@@ -17471,15 +17447,22 @@ impl SelectedResolutionOperation<'_, '_> {
                 .mount_table()
                 .mount_for_path("go", locator.relative_path())?
             {
-                self.go_source_role_for_mount(demand.context_id, mount.ordinal(), cancellation)?
-                    .map(|role| {
-                        self.go_file_preparation_key(
-                            demand.context_id,
-                            mount.ordinal(),
-                            locator.relative_path(),
-                            &role,
-                        )
-                    })
+                go_read_or!(
+                    self.go_source_role_for_mount_read(
+                        demand.context_id,
+                        mount.ordinal(),
+                        cancellation
+                    ),
+                    SelectedResolutionOperationOutcome::Cancelled(cancelled_completion())
+                )
+                .map(|role| {
+                    self.go_file_preparation_key(
+                        demand.context_id,
+                        mount.ordinal(),
+                        locator.relative_path(),
+                        &role,
+                    )
+                })
             } else {
                 None
             };
@@ -17711,7 +17694,7 @@ impl SelectedResolutionOperation<'_, '_> {
                             unreachable!("checked Go demand")
                         };
                         assert_eq!(locator.storage_language(), "go");
-                        self.with_go_forward_operation(
+                        match self.with_go_forward_operation(
                             GoForwardOperationContext {
                                 blueprint,
                                 demand: *demand,
@@ -17725,7 +17708,23 @@ impl SelectedResolutionOperation<'_, '_> {
                             |operation| {
                                 resolve_with_provider(operation, None, None).map(resolve_plain)
                             },
-                        )?
+                        )? {
+                            std::ops::ControlFlow::Continue(answer) => answer,
+                            std::ops::ControlFlow::Break(go_demand::GoForwardStop::Cancelled(
+                                completion,
+                            )) => {
+                                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                    completion,
+                                ));
+                            }
+                            std::ops::ControlFlow::Break(go_demand::GoForwardStop::Unavailable) => {
+                                return Ok(SelectedResolutionOperationOutcome::Unavailable(
+                                    SelectedResolutionUnavailable::GoContextUnavailable {
+                                        persisted_relative_path: locator.relative_path().to_owned(),
+                                    },
+                                ));
+                            }
+                        }
                     } else if let NativeLanguageDemand::Python { environment } = language_demand {
                         assert_eq!(locator.storage_language(), "python");
                         let result = match artifacts.take() {
@@ -18903,7 +18902,8 @@ impl SelectedResolutionOperation<'_, '_> {
             )? {
                 LocatedSemantics::Found(references) => {
                     note_rust_point_work("search_lookup_locators", session);
-                    let answers = ready.with_workspace_forward_fact_operation(
+                    let answers = ready.with_workspace_fact_operation(
+                        RustDemandPreparation::new(Box::new([])),
                         &blueprint,
                         &observed_lexical,
                         &observed_typed,
@@ -19064,15 +19064,12 @@ impl SelectedResolutionOperation<'_, '_> {
 
     /// Resolve and project one Rust reference through the demand provider.
     ///
-    /// The difference from the eager twin above is exactly three things: the
-    /// request starts from a context with no root bridge, the lexical source is
-    /// the closed-relation source over the ordinary composite, and each
+    /// The request starts from a context with no root bridge, the lexical source
+    /// is the closed-relation source over the ordinary composite, and each
     /// reference is resolved by the scheduler, which discovers and closes only
-    /// the endpoint relations that reference actually pauses on. Everything
-    /// after the answer -- projection, definition units, completion, final
-    /// authority -- is the same code the eager route runs.
+    /// the endpoint relations that reference actually pauses on.
     ///
-    /// `point_metrics` stays fresh: batch metrics describe one eager batch
+    /// `point_metrics` stays fresh: batch metrics describe one batch
     /// driver, and a demand answer is composed from per-endpoint relations that
     /// no single batch summarises. The production point path already drops
     /// them (`analyzer/rust/native_points.rs`).
@@ -19563,11 +19560,13 @@ impl SelectedResolutionOperation<'_, '_> {
                             reverse_metrics,
                         )?,
                         SelectedDefinitionRoot::RustSemantic { .. } => ready
-                            .with_rust_workspace_fact_operation(
+                            .with_workspace_fact_operation(
+                                RustDemandPreparation::new(Box::new([])),
                                 &blueprint,
                                 &observed_lexical,
                                 &observed_typed,
                                 cancellation,
+                                &ResolutionSession::unbounded(),
                                 |facts| {
                                     facts.references_to_with_metrics(
                                         maximum_batch_size,
@@ -19737,44 +19736,6 @@ impl SelectedResolutionOperation<'_, '_> {
 }
 
 impl SelectedResolutionOperation<'_, '_> {
-    /// Resolve the positioned Type prefixes against an anchored-only selected
-    /// context. Bare references are deliberately absent from this blueprint;
-    /// only their native lexical prefix references are evaluated here.
-    fn resolve_rust_prefixes_preliminary(
-        &self,
-        context: SelectedResolutionContextSet,
-        halves: &[SelectedRootPathHalf],
-        cancellation: &CancellationToken,
-    ) -> Result<Option<RustPrefixResolutionBatch>> {
-        let prefixes = halves
-            .iter()
-            .filter_map(rust_qualified_prefix)
-            .collect::<Vec<_>>();
-        if prefixes.is_empty() {
-            return Ok(Some(Vec::new().into_boxed_slice()));
-        }
-        let Some(blueprint) = self.prepare_prefix_blueprint(context, cancellation)? else {
-            return Ok(None);
-        };
-        let persisted_lexical = self.ready.lexical_source();
-        let persisted_typed = self.ready.typed_source();
-        let observed_lexical = SeamProfiled::observing(&persisted_lexical);
-        let observed_typed = SeamProfiled::observing(&persisted_typed);
-        let resolutions = resolve_rust_type_prefixes(
-            &blueprint,
-            &observed_lexical,
-            &persisted_lexical,
-            &observed_typed,
-            &self.ready.context_identities,
-            &prefixes,
-            cancellation,
-        )?;
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        Ok(resolutions)
-    }
-
     /// Prepare one query-owned native context for positioned prefix lookup.
     /// Language-specific callers classify the resulting declarations.
     fn prepare_prefix_blueprint(
@@ -20343,6 +20304,9 @@ pub(super) fn lower_rust_context_rows(
     final_lowered: &crate::analyzer::resolution::LoweredResolutionFactsWithIdentityCatalog,
     cancellation: &CancellationToken,
 ) -> Result<Option<TransientRustContextRows>> {
+    use crate::analyzer::resolution::LoweringGapOrigin;
+    use brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind;
+
     let fragment = final_lowered.lexical().fragment();
     let mut rust_reference_context_rows = Vec::new();
     let mut rust_declaration_authority_rows = Vec::new();
@@ -20389,20 +20353,21 @@ pub(super) fn lower_rust_context_rows(
     }
     let mut properties = HashMap::default();
     for property in declaration_properties {
-        if properties
-            .insert(property.declaration, property.visibility.clone())
-            .is_some()
-        {
+        if properties.insert(property.declaration, property).is_some() {
             return Err(StoreError::corrupt(format!(
                 "Rust declaration {} has duplicate property rows",
                 property.declaration
             )));
         }
     }
-    let authority_properties = bridges
-        .into_iter()
-        .map(|(site, declaration)| (site, (declaration, properties.get(&declaration).cloned())))
-        .collect::<BTreeMap<_, _>>();
+    let mut activation_reasons = HashMap::default();
+    for gap in final_lowered.lexical().gaps() {
+        if gap.origin() == LoweringGapOrigin::Extracted(ResolutionGapKind::UnprovenActivation) {
+            activation_reasons
+                .entry(gap.site())
+                .or_insert(gap.reason_semantic());
+        }
+    }
     for site in final_lowered
         .lexical()
         .semantics()
@@ -20415,19 +20380,18 @@ pub(super) fn lower_rust_context_rows(
         let Some(context) = declaration_contexts.get(&site.site()) else {
             continue;
         };
-        let (declaration, visibility) =
-            authority_properties.get(&site.site()).ok_or_else(|| {
-                StoreError::corrupt(format!(
-                    "transient Rust item context lacks its canonical declaration bridge: site={}",
-                    site.site()
-                ))
-            })?;
-        if visibility.is_none() {
+        let declaration = bridges.get(&site.site()).ok_or_else(|| {
+            StoreError::corrupt(format!(
+                "transient Rust item context lacks its canonical declaration bridge: site={}",
+                site.site()
+            ))
+        })?;
+        let Some(property) = properties.get(declaration) else {
             return Err(StoreError::corrupt(format!(
                 "transient Rust item context lacks its canonical visibility property: site={}, declaration={declaration}",
                 site.site()
             )));
-        }
+        };
         if context.declaration() != *declaration {
             return Err(StoreError::corrupt(format!(
                 "transient Rust declaration context bridge disagrees with property bridge: site={}, context_declaration={}, property_declaration={}",
@@ -20442,32 +20406,12 @@ pub(super) fn lower_rust_context_rows(
                 site.semantic(),
                 site.site(),
                 *declaration,
-                visibility.clone(),
+                Some(property.visibility.clone()),
                 context.module_context(),
                 context.module_declaration(),
             )
-            .with_cfg_condition(
-                declaration_properties
-                    .iter()
-                    .find(|property| property.declaration == *declaration)
-                    .expect("item declaration has properties")
-                    .cfg_condition
-                    .clone(),
-            )
-            .with_activation_reason(
-                final_lowered
-                    .lexical()
-                    .gaps()
-                    .iter()
-                    .find(|gap| {
-                        gap.site() == site.site()
-                            && gap.origin()
-                                == crate::analyzer::resolution::LoweringGapOrigin::Extracted(
-                                    brokk_bifrost_core::analyzer::resolution_facts::ResolutionGapKind::UnprovenActivation,
-                                )
-                    })
-                    .map(|gap| gap.reason_semantic()),
-            ),
+            .with_cfg_condition(property.cfg_condition.clone())
+            .with_activation_reason(activation_reasons.get(&site.site()).copied()),
         ));
     }
     Ok(Some(TransientRustContextRows {
@@ -20525,9 +20469,27 @@ pub mod tests;
 mod unit_summary_tests;
 
 impl ReadySelectedResolution<'_, '_> {
+    /// The topologies in the dependency closure of a graph unit's crate, in
+    /// summary order. A unit of files outside every crate has none.
+    fn rust_graph_unit_closure(&self, crate_keys: &[[u8; 32]]) -> Result<Box<[i64]>> {
+        let mut closure = Vec::new();
+        for key in crate_keys {
+            closure.extend(
+                self.recorded_read()
+                    .selection::<super::selected_read::queries::rust::RustCrateClosure>(key)?
+                    .iter()
+                    .map(|(topology, _)| *topology),
+            );
+        }
+        closure.sort_unstable();
+        closure.dedup();
+        Ok(closure.into_boxed_slice())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn with_workspace_fact_operation<T>(
         &self,
+        demand: RustDemandPreparation,
         blueprint: &SelectedFactOperationBlueprint,
         lexical: &dyn BatchResolutionFragmentSource,
         typed: &dyn SelectedTypedFactSource,
@@ -20535,7 +20497,6 @@ impl ReadySelectedResolution<'_, '_> {
         session: &ResolutionSession,
         run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
     ) -> Result<T> {
-        let demand = RustDemandPreparation::new(Box::new([]));
         let paths = self.lexical_source();
         let prepared = PreparedForwardSource::new(self, &demand, lexical, &paths);
         let source = ClosedForwardSource::new(
@@ -20563,32 +20524,6 @@ impl ReadySelectedResolution<'_, '_> {
             run,
         )
     }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_workspace_forward_fact_operation<T>(
-        &self,
-        blueprint: &SelectedFactOperationBlueprint,
-        lexical: &dyn BatchResolutionFragmentSource,
-        typed: &dyn SelectedTypedFactSource,
-        cancellation: &CancellationToken,
-        session: &ResolutionSession,
-        run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
-    ) -> Result<T> {
-        self.with_workspace_fact_operation(blueprint, lexical, typed, cancellation, session, run)
-    }
-
-    #[doc(hidden)]
-    pub fn with_rust_workspace_fact_operation<T>(
-        &self,
-        blueprint: &SelectedFactOperationBlueprint,
-        lexical: &dyn BatchResolutionFragmentSource,
-        typed: &dyn SelectedTypedFactSource,
-        cancellation: &CancellationToken,
-        run: impl FnOnce(&mut crate::analyzer::resolution::FactResolutionOperation<'_>) -> Result<T>,
-    ) -> Result<T> {
-        let session = ResolutionSession::unbounded();
-        self.with_workspace_fact_operation(blueprint, lexical, typed, cancellation, &session, run)
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -20601,11 +20536,6 @@ pub(super) fn rust_crate_point_sql_pins() -> Vec<(&'static str, &'static str, us
                 "rust_point_unresolved_trait_impl_files",
                 super::RUST_UNRESOLVED_TRAIT_IMPL_FILES_SQL,
                 2,
-            ),
-            (
-                "rust_point_item_macro_decisions",
-                super::RUST_ITEM_MACRO_DECISIONS_SQL,
-                3,
             ),
             (
                 "rust_point_selected_macro_item_unit",
@@ -21284,7 +21214,7 @@ mod blueprint_api_boundary_tests {
     use brokk_bifrost_resolution::resolution::local_identity::ResolutionSemanticIdentity;
     use brokk_bifrost_resolution::resolution::snapshot_api::SelectedFactResolutionBlueprintApi;
 
-    struct ForeignBlueprint;
+    pub(super) struct ForeignBlueprint;
     impl SelectedFactResolutionBlueprintApi for ForeignBlueprint {
         fn as_any(&self) -> &dyn std::any::Any {
             self

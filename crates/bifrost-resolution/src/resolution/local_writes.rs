@@ -1,6 +1,7 @@
 //! Attach structured writes through the native lexical graph before publishing
 //! typed rows. All temporary indexes below belong to this one file publication.
 
+use brokk_bifrost_core::analyzer::type_layers::LayerChange;
 use std::borrow::Cow;
 
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
@@ -378,8 +379,7 @@ fn normalized_facts(
                     input,
                     join,
                     ResolutionTypeTransferKind::ValueJoin,
-                    0,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::Preserve,
                 ));
         }
@@ -405,8 +405,7 @@ fn normalized_facts(
                     join,
                     observed,
                     ResolutionTypeTransferKind::Assignment,
-                    boundary.map_or(0, |transfer| transfer.indirection_delta),
-                    boundary.map_or(0, |transfer| transfer.reference_indirection_delta),
+                    boundary.map_or(LayerChange::NONE, |transfer| transfer.change),
                     boundary.map_or(ResolutionTypeTransferValueTransform::Preserve, |transfer| {
                         transfer.value_transform
                     }),
@@ -430,8 +429,7 @@ fn normalized_facts(
                     join,
                     output,
                     ResolutionTypeTransferKind::Initialization,
-                    0,
-                    0,
+                    LayerChange::NONE,
                     ResolutionTypeTransferValueTransform::Preserve,
                 ));
         }
@@ -513,8 +511,7 @@ mod tests {
             static_type,
             ResolutionTypeSlotId::new(0),
             ResolutionTypeTransferKind::DeclaredType,
-            0,
-            0,
+            LayerChange::NONE,
             ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
         );
         facts.type_transfers[0] = static_producer;

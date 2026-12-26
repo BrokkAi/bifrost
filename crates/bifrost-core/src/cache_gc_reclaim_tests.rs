@@ -974,6 +974,48 @@ fn retiring(db: &Path, revision: i64) -> Option<i64> {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: unavailable configuration rows were never pruned with their retired revisions"
+)]
+fn closed_unavailable_configuration_rows_are_pruned_and_open_rows_survive() {
+    let fixture = fixture();
+    let conn = open(&fixture.db);
+    for (path, cause, from, until) in [
+        ("p/pyproject.toml", "refused", 1, Some(2)),
+        ("p/pyproject.toml", "indeterminate", 3, None::<i64>),
+        ("q/setup.py", "non_regular", 3, None),
+    ] {
+        conn.execute(
+            "INSERT INTO workspace_unavailable_configuration_inputs(workspace_id, lang, generation,
+               rel_path, cause, valid_from, valid_until)
+             VALUES(?1, 'rust', 0, ?2, ?3, ?4, ?5)",
+            rusqlite::params![WS, path, cause, from, until],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    run(&fixture.db, ROW_BUDGET, usize::MAX);
+    let conn = open(&fixture.db);
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM workspace_unavailable_configuration_inputs WHERE valid_until IS NOT NULL"
+        ),
+        0,
+        "the closed row's revision retired"
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM workspace_unavailable_configuration_inputs WHERE valid_from = 3"
+        ),
+        2,
+        "rows open at the head survive"
+    );
+    assert_consistent(&conn);
+}
+
+#[test]
 fn closed_versions_unbound_headers_and_retired_revisions_are_reclaimed() {
     let fixture = fixture();
     assert_eq!(
@@ -1112,6 +1154,44 @@ fn a_leased_revision_keeps_its_rows_until_the_lease_drops() {
     drop(lease);
     run(&fixture.db, ROW_BUDGET, usize::MAX);
     assert_eq!(state(&open(&fixture.db)), AFTER_FULL_RECLAIM);
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21881: a pinned revision lost the unavailable configuration rows it was published with"
+)]
+fn a_leased_revision_keeps_its_unavailable_configuration_rows_until_the_lease_drops() {
+    let fixture = fixture();
+    let conn = open(&fixture.db);
+    conn.execute(
+        "INSERT INTO workspace_unavailable_configuration_inputs(workspace_id, lang, generation,
+           rel_path, cause, valid_from, valid_until)
+         VALUES(?1, 'rust', 0, 'p/pyproject.toml', 'refused', 1, 2)",
+        [WS],
+    )
+    .unwrap();
+    drop(conn);
+    let registry = LeaseRegistry::new(&fixture.db);
+    let lease = registry.acquire([key(1)]).unwrap();
+    run(&fixture.db, ROW_BUDGET, usize::MAX);
+    let conn = open(&fixture.db);
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM workspace_unavailable_configuration_inputs"
+        ),
+        1,
+        "the pinned revision still selects its refused manifest"
+    );
+    drop(lease);
+    run(&fixture.db, ROW_BUDGET, usize::MAX);
+    assert_eq!(
+        count(
+            &open(&fixture.db),
+            "SELECT count(*) FROM workspace_unavailable_configuration_inputs"
+        ),
+        0
+    );
 }
 
 #[test]

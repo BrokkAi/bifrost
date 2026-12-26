@@ -29,7 +29,7 @@ pub(super) trait RootBridgeRules {
 
 /// Admit pairs lazily: admission may affect whether the next pair is offered.
 /// Completion evidence remains on each route; cancellation discards all output.
-pub(super) fn assemble_root_bridges<'a, Rules: RootBridgeRules>(
+fn assemble_root_bridges<'a, Rules: RootBridgeRules>(
     operation: &ReadySelectedResolution<'_, '_>,
     pairs: impl Iterator<Item = RootBridgePair<'a, Rules::Extra>>,
     rules: &Rules,

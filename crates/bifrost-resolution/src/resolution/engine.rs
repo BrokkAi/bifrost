@@ -1,6 +1,7 @@
 //! Operation-local stitching over a normalized fragment source.
 
 use super::fact_lowering::LoweredResolutionFragmentSolverExt;
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use std::collections::{BTreeSet, VecDeque};
 
 use brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher;
@@ -2278,6 +2279,7 @@ pub(super) use super::candidate_admission::{endpoint_is_balanced, identity_path}
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum EvaluatedTypeTransfer {
     DeclaredType(TypeTransferRule),
+    OutOfRange(TypeTransferRule),
     Other(TypeTransferRule),
     /// A transfer that changes the value's verified `Option`/`Result` layers.
     Adjusted(TypeTransferRule, UnwrapAdjustment),
@@ -2295,7 +2297,7 @@ impl EvaluatedTypeTransfer {
                 // `.unwrap()`, `.expect(..)` and `?` peel exactly one verified
                 // `Option`/`Result` layer; the layer is the rule's `-1`.
                 assert!(
-                    rule.indirection_delta() == -1 && rule.reference_indirection_delta() == 0,
+                    rule.change() == LayerChange::strip(TypeLayers::pointers(1)),
                     "an unwrap transfer removes one payload layer: {rule:?}"
                 );
                 Self::Adjusted(rule, UnwrapAdjustment::Peel(1))
@@ -2305,30 +2307,57 @@ impl EvaluatedTypeTransfer {
     }
 
     /// A wrapper head's payload projected through a written argument.
-    pub(super) fn wrapper_payload(
-        rule: TypeTransferRule,
-        argument_indirection_delta: i64,
-        head_indirection_delta: i64,
+    pub(super) fn wrapper_payload(rule: &TypeTransferRule, argument: TypeLayers, head: i8) -> Self {
+        let argument_indirection_delta = i64::from(argument.indirection());
+        let head_indirection_delta = i64::from(head);
+        let projected = LayerChange::pointers(head_indirection_delta)
+            .and_then(|head| LayerChange::push(argument).then(head))
+            .and_then(|change| change.then(rule.change()))
+            .map(|change| rule.clone().with_change(change));
+        match projected {
+            Some(rule) => Self::Adjusted(
+                rule,
+                UnwrapAdjustment::WrapperPayload {
+                    argument_indirection_delta,
+                    head_indirection_delta,
+                },
+            ),
+            None => Self::OutOfRange(rule.clone()),
+        }
+    }
+
+    pub(super) fn iteration(
+        rule: &TypeTransferRule,
+        output: SemanticId,
+        layers: TypeLayers,
+        completion: ResolutionCompletion,
     ) -> Self {
-        Self::Adjusted(
-            rule,
-            UnwrapAdjustment::WrapperPayload {
-                argument_indirection_delta,
-                head_indirection_delta,
-            },
-        )
+        let Some(change) = LayerChange::push(layers).then(rule.change()) else {
+            return Self::OutOfRange(rule.with_completion(completion).with_target_slot(output));
+        };
+        Self::Other(TypeTransferRule::new(
+            rule.semantic(),
+            output,
+            change,
+            super::model::TypeTransferValueTransform::ToRuntime { addressable: false },
+            completion,
+        ))
     }
 
     fn rule(&self) -> &TypeTransferRule {
         match self {
-            Self::DeclaredType(rule) | Self::Other(rule) | Self::Adjusted(rule, _) => rule,
+            Self::OutOfRange(rule)
+            | Self::DeclaredType(rule)
+            | Self::Other(rule)
+            | Self::Adjusted(rule, _) => rule,
         }
     }
 
-    fn unwrap_adjustment(&self) -> UnwrapAdjustment {
+    fn apply(&self, value: ResolutionSlotValue) -> TypeTransferApplication {
         match self {
-            Self::Adjusted(_, adjustment) => *adjustment,
-            Self::DeclaredType(_) | Self::Other(_) => UnwrapAdjustment::Peel(0),
+            Self::OutOfRange(_) => TypeTransferApplication::IndirectionOutOfRange,
+            Self::Adjusted(rule, adjustment) => rule.apply_with_unwrap(value, *adjustment),
+            Self::DeclaredType(rule) | Self::Other(rule) => rule.apply(value),
         }
     }
 }
@@ -2380,7 +2409,7 @@ pub(super) fn apply_type_transfer_rules(
             if work.is_multiple_of(CANCELLATION_QUANTUM) && cancellation.is_cancelled() {
                 return Ok((Vec::new(), completion.combine(&cancelled_completion())));
             }
-            match rule.apply_with_unwrap(value, input.unwrap_adjustment()) {
+            match input.apply(value) {
                 TypeTransferApplication::Value(value) => values.push(value),
                 TypeTransferApplication::NoValue => {}
                 TypeTransferApplication::IndirectionOutOfRange => adjustment_failed = true,

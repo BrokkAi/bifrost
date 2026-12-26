@@ -1324,7 +1324,7 @@ mod diagnostic_prose_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod multi_root_exhaustive_tests {
     use super::*;
     use brokk_bifrost_core::analyzer::project::{MultiRootProject, Project};
@@ -1342,7 +1342,6 @@ mod multi_root_exhaustive_tests {
         .unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
     fn sibling_roots_are_exhaustive_until_a_child_row_may_hide_a_document() {
         let temp = tempfile::tempdir().unwrap();

@@ -47,8 +47,7 @@ use crate::hash::{HashMap, HashSet};
 use crate::value_flow::{
     ClosureLimits, DurableProcedureKey, ValueFlowCache, ValueFlowCarrier, ValueFlowMeeting,
     ValueFlowSinkId, ValueFlowSinkOutcome, ValueFlowSummaryResult, WorkspaceValueFlowProvider,
-    solve_value_flow_with_reusable_summaries, solve_value_flow_with_summaries,
-    solve_value_flow_with_witnesses,
+    solve_live_value_flow, solve_value_flow_with_reusable_summaries,
 };
 
 use brokk_bifrost_flow_api::type_flow::result::RootTransactionBar;
@@ -414,10 +413,11 @@ pub fn solve_type_flow_for_root_with_refinements(
                             request.cancellation,
                         )
                         .with_query_plan_config(query_plan_config);
-                        let preliminary = solve_value_flow_with_summaries(
+                        let preliminary = solve_live_value_flow(
                             root,
                             &provider,
-                            plan.value_flow(),
+                            &plan.liveness(request.cancellation),
+                            WitnessRetentionLimits::disabled(),
                             &mut iteration_budget,
                             &mut refinement_request,
                         )?;
@@ -462,7 +462,7 @@ pub fn solve_type_flow_for_root_with_refinements(
                         }
                         let refinement = DefinitionSources::new(
                             &preliminary,
-                            plan.source_refinement_points(),
+                            plan.evidence_reads(),
                             &mut iteration_budget,
                             request.cancellation,
                         )
@@ -502,15 +502,17 @@ pub fn solve_type_flow_for_root_with_refinements(
                         }
                     };
                 }
+                let liveness = plan.liveness(request.cancellation);
                 if plan.refinement_budget_exhausted() {
                     let mut solve_budget = SolverBudget::new(root_solver_limits);
                     let mut solve_request =
                         DataflowRequest::new(&mut solve_budget, request.cancellation)
                             .with_query_plan_config(query_plan_config);
-                    let result = solve_value_flow_with_summaries(
+                    let result = solve_live_value_flow(
                         root,
                         &provider,
-                        plan.value_flow(),
+                        &liveness,
+                        WitnessRetentionLimits::disabled(),
                         &mut iteration_budget,
                         &mut solve_request,
                     )?;
@@ -562,6 +564,7 @@ pub fn solve_type_flow_for_root_with_refinements(
                 let stabilized = summaries.stabilize_demanded_closure(
                     root,
                     &provider,
+                    &liveness,
                     &mut maintenance_semantic_budget,
                     &mut maintenance_request,
                 );
@@ -633,16 +636,17 @@ pub fn solve_type_flow_for_root_with_refinements(
                                 root,
                                 &provider,
                                 &mut summaries,
-                                plan.value_flow(),
+                                &liveness,
                                 WitnessRetentionLimits::disabled(),
                                 &mut trial_semantic_budget,
                                 &mut trial_request,
                             )
                         } else {
-                            solve_value_flow_with_summaries(
+                            solve_live_value_flow(
                                 root,
                                 &provider,
-                                plan.value_flow(),
+                                &liveness,
+                                WitnessRetentionLimits::disabled(),
                                 &mut trial_semantic_budget,
                                 &mut trial_request,
                             )
@@ -744,10 +748,10 @@ pub fn solve_type_flow_for_root_with_refinements(
                                 .with_query_plan_config(query_plan_config);
                         let result = {
                             let _scope = profiling::scope("type_flow.solve");
-                            let result = solve_value_flow_with_witnesses(
+                            let result = solve_live_value_flow(
                                 root,
                                 &provider,
-                                plan.value_flow(),
+                                &liveness,
                                 WitnessRetentionLimits::new(1)
                                     .expect("one alternative is a valid witness retention limit"),
                                 &mut iteration_budget,
@@ -2296,6 +2300,7 @@ mod retry_tests {
         use crate::analyzer::Language;
         use crate::analyzer::semantic::{SemanticCapability, type_flow_adapter};
         use crate::dataflow::SemanticInputStatus;
+        use crate::value_flow::solve_value_flow_with_summaries;
 
         let exceeded = crate::test_support::procedure_budget_error(1, 2);
         for status in [

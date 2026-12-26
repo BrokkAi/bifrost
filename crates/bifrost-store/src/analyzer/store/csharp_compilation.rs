@@ -38,6 +38,7 @@ pub use rule_index::{CSharpRuleIndex, CSharpRuleIndexHandle};
 pub(super) use rule_index::{RULE_COMPILATIONS_SQL, RULE_GAPS_SQL, RULE_ITEMS_SQL};
 use std::sync::Arc;
 
+use super::workspace_inputs::UnavailableConfigurationInput;
 use super::{
     AnalyzerStore, GenerationId, ReaderGuard, Result, StoreError, WorkspaceId, WorkspaceSnapshotId,
 };
@@ -54,7 +55,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 pub use brokk_bifrost_resolution::csharp_compilation::{
     CONFIGURATION_FILE_CAP, CONFIGURATION_TOTAL_BYTE_CAP, IMPLICIT_SYMBOL_TABLE_VERSION,
     MEMBERSHIP_CAP_CODES, PROJECT_FILE_CAP, STORAGE_LANGUAGE, compilation_input_digest,
-    is_membership_cap,
+    compilation_input_digest_with_unavailable, is_membership_cap,
 };
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -366,10 +367,21 @@ pub(super) fn publish(tx: &Transaction<'_>, snapshot: &WorkspaceSnapshotId) -> R
             ));
         }
     }
-    let input_digest = compilation_input_digest(
+    // Capture records an input it could neither read nor prove absent beside,
+    // never among, the retained identities; both streams are in path order.
+    let unavailable =
+        super::workspace_inputs::read_selected_unavailable_configuration(tx, snapshot)?;
+    validate_unavailable_inputs(
+        &unavailable,
+        identities.iter().map(|(path, _, _)| path.as_str()),
+    )?;
+    let input_digest = compilation_input_digest_with_unavailable(
         identities
             .iter()
             .map(|(path, oid, present)| (path.as_str(), oid.as_str(), *present)),
+        unavailable
+            .iter()
+            .map(|input| (input.rel_path.as_str(), input.cause)),
     );
     let set_id = if let Some(set_id) = existing_set(
         tx,
@@ -379,7 +391,7 @@ pub(super) fn publish(tx: &Transaction<'_>, snapshot: &WorkspaceSnapshotId) -> R
     )? {
         set_id
     } else {
-        let Some((inputs, store_gaps)) = selected_inputs(tx, snapshot)? else {
+        let Some((inputs, store_gaps)) = selected_inputs(tx, snapshot, &unavailable)? else {
             return Ok(());
         };
         let Some(set_id) = derive_set(
@@ -494,6 +506,7 @@ fn snapshot_params(snapshot: &WorkspaceSnapshotId) -> (&str, &str, i64, i64) {
 fn selected_inputs(
     tx: &Transaction<'_>,
     snapshot: &WorkspaceSnapshotId,
+    unavailable: &[UnavailableConfigurationInput],
 ) -> Result<Option<(Vec<CSharpConfigurationInput>, Vec<CSharpCompilationGap>)>> {
     let mut statement = tx.prepare_cached(CONFIGURATION_BYTES_SQL)?;
     let rows = statement.query_map(
@@ -514,17 +527,85 @@ fn selected_inputs(
             ))
         },
     )?;
-    bounded_configuration_inputs(rows.map(|row| row.map_err(Into::into)))
+    bounded_configuration_inputs(rows.map(|row| row.map_err(Into::into)), unavailable)
 }
 
+/// `unavailable` must be strictly increasing by path and disjoint from the
+/// retained input paths, which are also strictly increasing.
+fn validate_unavailable_inputs<'a>(
+    unavailable: &[UnavailableConfigurationInput],
+    retained: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    if let Some(pair) = unavailable
+        .windows(2)
+        .find(|pair| pair[0].rel_path >= pair[1].rel_path)
+    {
+        return Err(StoreError::corrupt(format!(
+            "unavailable C# configuration inputs are not strictly ordered: {pair:?}"
+        )));
+    }
+    let mut retained = retained.into_iter().peekable();
+    for input in unavailable {
+        while retained
+            .next_if(|path| *path < input.rel_path.as_str())
+            .is_some()
+        {}
+        if retained.peek() == Some(&input.rel_path.as_str()) {
+            return Err(StoreError::corrupt(format!(
+                "C# configuration input is both retained and unavailable: {}",
+                input.rel_path
+            )));
+        }
+    }
+    Ok(())
+}
+
+type ConfigurationRow = (String, Option<usize>, Option<Vec<u8>>, Option<bool>);
+
+/// Merge the retained rows and the unavailable inputs, both in path order,
+/// under the file and byte caps. An unavailable input is an input with no
+/// bytes; it counts toward the file cap and adds nothing to the byte total.
 fn bounded_configuration_inputs(
-    rows: impl IntoIterator<Item = Result<(String, Option<usize>, Option<Vec<u8>>, Option<bool>)>>,
+    rows: impl IntoIterator<Item = Result<ConfigurationRow>>,
+    unavailable: &[UnavailableConfigurationInput],
 ) -> Result<Option<(Vec<CSharpConfigurationInput>, Vec<CSharpCompilationGap>)>> {
     let mut inputs = Vec::new();
     let mut gaps = Vec::new();
     let mut total = 0_usize;
-    for row in rows {
-        let (rel_path, length, source, present) = row?;
+    let mut rows = rows.into_iter().peekable();
+    let mut unavailable = unavailable.iter().peekable();
+    loop {
+        let take_unavailable = match (rows.peek(), unavailable.peek()) {
+            (None, None) => break,
+            (None, Some(_)) => true,
+            (Some(_), None) | (Some(Err(_)), _) => false,
+            (Some(Ok((path, ..))), Some(input)) => match input.rel_path.cmp(path) {
+                std::cmp::Ordering::Less => true,
+                std::cmp::Ordering::Equal => {
+                    return Err(StoreError::corrupt(format!(
+                        "C# configuration input is both retained and unavailable: {path}"
+                    )));
+                }
+                std::cmp::Ordering::Greater => false,
+            },
+        };
+        if take_unavailable {
+            let input = unavailable.next().expect("peeked an unavailable input");
+            if inputs.len() == MAX_CONFIGURATION_FILES {
+                gaps.push(CSharpCompilationGap {
+                    code: CONFIGURATION_FILE_CAP.into(),
+                    path: input.rel_path.clone(),
+                    evidence: format!("more than {MAX_CONFIGURATION_FILES} configuration inputs"),
+                });
+                break;
+            }
+            inputs.push(CSharpConfigurationInput {
+                rel_path: input.rel_path.clone(),
+                source: CSharpConfigurationSource::Unavailable(input.cause),
+            });
+            continue;
+        }
+        let (rel_path, length, source, present) = rows.next().expect("peeked a retained row")?;
         let Some(present) = present else {
             return Ok(None);
         };
@@ -1108,6 +1189,7 @@ impl AnalyzerStore {
         workspace_id: &super::WorkspaceId,
         generation: super::GenerationId,
         captured: &[super::workspace_inputs::WorkspaceConfigurationInput],
+        unavailable: &[UnavailableConfigurationInput],
     ) -> Result<Option<CSharpCompilationSetRef>> {
         let captured: Vec<_> = captured
             .iter()
@@ -1118,7 +1200,12 @@ impl AnalyzerStore {
                 file_present: input.file_present,
             })
             .collect();
-        self.derive_csharp_compilation_set_from_inputs(workspace_id, generation, &captured)
+        self.derive_csharp_compilation_set_from_inputs(
+            workspace_id,
+            generation,
+            &captured,
+            unavailable,
+        )
     }
 
     pub(crate) fn derive_csharp_compilation_set_from_inputs(
@@ -1126,9 +1213,13 @@ impl AnalyzerStore {
         workspace_id: &super::WorkspaceId,
         generation: super::GenerationId,
         captured: &[CSharpCapturedConfigurationInput<'_>],
+        unavailable: &[UnavailableConfigurationInput],
     ) -> Result<Option<CSharpCompilationSetRef>> {
-        let mut hasher = CanonicalHasher::new(b"bifrost-csharp-compilation-inputs:v2");
-        hasher.field("implicit_symbol_table", IMPLICIT_SYMBOL_TABLE_VERSION);
+        validate_unavailable_inputs(
+            unavailable,
+            captured.iter().map(|input| input.relative_path),
+        )?;
+        let mut identities = Vec::with_capacity(captured.len());
         let mut previous: Option<&str> = None;
         for input in captured {
             assert!(
@@ -1152,19 +1243,32 @@ impl AnalyzerStore {
                     input.relative_path
                 )));
             }
-            hasher.field(input.relative_path, derived_oid.to_string().as_bytes());
-            hasher.field("presence", &[u8::from(input.file_present)]);
+            identities.push((
+                input.relative_path,
+                derived_oid.to_string(),
+                input.file_present,
+            ));
         }
-        let input_digest = hasher.finish();
-        let (inputs, gaps) = bounded_configuration_inputs(captured.iter().map(|input| {
-            let bytes = input.source_bytes;
-            Ok((
-                input.relative_path.to_owned(),
-                Some(bytes.len()),
-                (bytes.len() <= MAX_CONFIGURATION_FILE_BYTES).then(|| bytes.to_vec()),
-                Some(input.file_present),
-            ))
-        }))?
+        let input_digest = compilation_input_digest_with_unavailable(
+            identities
+                .iter()
+                .map(|(path, oid, present)| (*path, oid.as_str(), *present)),
+            unavailable
+                .iter()
+                .map(|input| (input.rel_path.as_str(), input.cause)),
+        );
+        let (inputs, gaps) = bounded_configuration_inputs(
+            captured.iter().map(|input| {
+                let bytes = input.source_bytes;
+                Ok((
+                    input.relative_path.to_owned(),
+                    Some(bytes.len()),
+                    (bytes.len() <= MAX_CONFIGURATION_FILE_BYTES).then(|| bytes.to_vec()),
+                    Some(input.file_present),
+                ))
+            }),
+            unavailable,
+        )?
         .expect("captured configuration inputs retain their bytes");
         let workspace_id = workspace_id.clone();
         self.conn.execute(move |conn| {
@@ -2284,6 +2388,7 @@ mod tests {
                         source_bytes,
                         file_present,
                     }],
+                    &[],
                 )
                 .unwrap_err();
             assert_eq!(error.kind, super::super::StoreErrorKind::Corrupt);
@@ -4249,5 +4354,199 @@ mod tests {
                 .is_none(),
             "valid replacement set must not borrow a different set's reused owner ID"
         );
+    }
+
+    use super::super::workspace_inputs::UnavailableConfigurationCause;
+
+    const OID_A: &str = "1111111111111111111111111111111111111111";
+
+    fn input_unavailable(
+        path: &str,
+        cause: UnavailableConfigurationCause,
+    ) -> UnavailableConfigurationInput {
+        UnavailableConfigurationInput {
+            rel_path: path.to_owned(),
+            cause,
+        }
+    }
+
+    fn digest_with(
+        unavailable: &[UnavailableConfigurationInput],
+        items: &[(&str, &str, bool)],
+    ) -> [u8; 32] {
+        compilation_input_digest_with_unavailable(
+            items.iter().copied(),
+            unavailable
+                .iter()
+                .map(|input| (input.rel_path.as_str(), input.cause)),
+        )
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable C# input shared the cached set of an absent or healthy one"
+    )]
+    fn csharp_input_digest_separates_unavailable_inputs_and_keeps_healthy_digests() {
+        let items = [("A/A.csproj", OID_A, true), ("B/B.csproj", OID_A, true)];
+        assert_eq!(
+            digest_with(&[], &items),
+            compilation_input_digest(items.iter().copied()),
+            "a workspace with no unavailable input keeps its digest byte for byte"
+        );
+        let oversized = digest_with(
+            &[input_unavailable(
+                "C/C.csproj",
+                UnavailableConfigurationCause::Oversized,
+            )],
+            &items,
+        );
+        assert_ne!(oversized, digest_with(&[], &items));
+        assert_ne!(
+            oversized,
+            digest_with(
+                &[input_unavailable(
+                    "C/C.csproj",
+                    UnavailableConfigurationCause::ReadUnavailable
+                )],
+                &items,
+            ),
+            "the cause is part of the identity"
+        );
+        assert_ne!(
+            oversized,
+            digest_with(
+                &[input_unavailable(
+                    "D/D.csproj",
+                    UnavailableConfigurationCause::Oversized
+                )],
+                &items,
+            ),
+            "the path is part of the identity"
+        );
+        let absent = [
+            items[0],
+            items[1],
+            (
+                "C/C.csproj",
+                "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+                false,
+            ),
+        ];
+        assert_ne!(
+            oversized,
+            digest_with(&[], &absent),
+            "unavailable is not the same evidence as absent"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable inputs were dropped or double counted when merged with rows"
+    )]
+    fn csharp_bounded_inputs_merge_unavailable_rows_in_path_order() {
+        let row = |path: &str, bytes: &[u8]| -> Result<ConfigurationRow> {
+            Ok((
+                path.to_owned(),
+                Some(bytes.len()),
+                Some(bytes.to_vec()),
+                Some(true),
+            ))
+        };
+        let unavailable = [
+            input_unavailable(
+                "A/Directory.Build.props",
+                UnavailableConfigurationCause::Oversized,
+            ),
+            input_unavailable("C/C.csproj", UnavailableConfigurationCause::NonRegular),
+        ];
+        let (inputs, gaps) = bounded_configuration_inputs(
+            [row("A/A.csproj", b"a"), row("B/B.csproj", b"b")],
+            &unavailable,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
+        let rendered: Vec<_> = inputs
+            .iter()
+            .map(|input| {
+                (
+                    input.rel_path.as_str(),
+                    match &input.source {
+                        CSharpConfigurationSource::Bytes(_) => "bytes".to_owned(),
+                        CSharpConfigurationSource::Unavailable(cause) => cause.as_str().to_owned(),
+                        other => format!("{other:?}"),
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(
+            rendered,
+            [
+                ("A/A.csproj", "bytes".to_owned()),
+                ("A/Directory.Build.props", "oversized".to_owned()),
+                ("B/B.csproj", "bytes".to_owned()),
+                ("C/C.csproj", "non_regular".to_owned()),
+            ]
+        );
+
+        let error =
+            bounded_configuration_inputs([row("C/C.csproj", b"c")], &unavailable[1..]).unwrap_err();
+        assert_eq!(error.kind, super::super::StoreErrorKind::Corrupt);
+        let error =
+            validate_unavailable_inputs(&unavailable, ["A/Directory.Build.props"]).unwrap_err();
+        assert_eq!(error.kind, super::super::StoreErrorKind::Corrupt);
+        let reversed = [unavailable[1].clone(), unavailable[0].clone()];
+        let error = validate_unavailable_inputs(&reversed, []).unwrap_err();
+        assert_eq!(error.kind, super::super::StoreErrorKind::Corrupt);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable inputs escaped the file cap or counted toward the byte total"
+    )]
+    fn csharp_bounded_inputs_count_unavailable_rows_in_the_file_cap_only() {
+        let rows = (0..MAX_CONFIGURATION_FILES).map(|index| {
+            Ok((
+                format!("P{index:06}/P.csproj"),
+                Some(1),
+                Some(vec![b'x']),
+                Some(true),
+            ))
+        });
+        let unavailable = [input_unavailable(
+            "Z/Z.csproj",
+            UnavailableConfigurationCause::Oversized,
+        )];
+        let (inputs, gaps) = bounded_configuration_inputs(rows, &unavailable)
+            .unwrap()
+            .unwrap();
+        assert_eq!(inputs.len(), MAX_CONFIGURATION_FILES);
+        assert_eq!(
+            gaps.iter()
+                .map(|gap| (gap.code.as_str(), gap.path.as_str()))
+                .collect::<Vec<_>>(),
+            [(CONFIGURATION_FILE_CAP, "Z/Z.csproj")]
+        );
+
+        // Unavailable rows add no bytes: a full byte budget still admits them.
+        let big = vec![b'x'; MAX_CONFIGURATION_FILE_BYTES];
+        let rows = (0..MAX_CONFIGURATION_TOTAL_BYTES / MAX_CONFIGURATION_FILE_BYTES)
+            .map(|index| {
+                Ok((
+                    format!("B{index:03}/B.csproj"),
+                    Some(big.len()),
+                    Some(big.clone()),
+                    Some(true),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let (inputs, gaps) = bounded_configuration_inputs(rows, &unavailable)
+            .unwrap()
+            .unwrap();
+        assert!(gaps.is_empty(), "{gaps:?}");
+        assert!(matches!(
+            inputs.last().unwrap().source,
+            CSharpConfigurationSource::Unavailable(UnavailableConfigurationCause::Oversized)
+        ));
     }
 }

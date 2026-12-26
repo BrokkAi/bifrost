@@ -430,10 +430,11 @@ fn dead_code_and_unused_abstraction_smells_report(
                 }
             }
         }
-        match support.dead_code_coverage(analyzer, &candidates) {
+        match support.dead_code_coverage(analyzer, &candidates, usage_candidate_file_cap) {
             Ok(coverage) => {
                 scope_notes.extend(coverage.note);
                 coverage_vetoes.extend(coverage.vetoes);
+                declaration_syntax.name_reach.extend(coverage.name_reach);
             }
             Err(error) => {
                 analyzer.record_query_failure(error.clone());
@@ -863,6 +864,9 @@ fn dead_code_candidates(
 
     if !targets.is_empty() {
         for fq_name in targets {
+            brokk_bifrost_analysis::analyzer::name_coverage::record_name_coverage(
+                analyzer, fq_name, None,
+            );
             let definitions = analyzer.get_definitions(fq_name);
             if definitions.is_empty() {
                 skipped.push(format!("`{fq_name}`: no definition found"));
@@ -1335,6 +1339,7 @@ mod tests {
                     node.unproven_inbound = self.unproven;
                 }
                 let projection = SelectedWorkspaceUsageGraphProjection {
+                    incomplete_inventory: None,
                     completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
                     relative_import_routes: Vec::new(),
                     scope_obligations: Vec::new(),
@@ -1470,6 +1475,7 @@ mod tests {
             let usage = crate::code_quality::dead_code_smells::GraphIncomingUsage {
                 total: 1,
                 unproven_inbound: 0,
+                non_graph_inbound: 0,
                 callers: BTreeMap::from([(
                     crate::code_quality::dead_code_smells::GraphIncomingCaller::Declaration(
                         caller.clone(),
@@ -2538,7 +2544,7 @@ mod tests {
                 .expect("Sub.foo is indexed");
             let support = language_support_for_hook(lang, "dead_code").expect("JVM support");
             let coverage = support
-                .dead_code_coverage(analyzer.as_ref(), std::slice::from_ref(&candidate))
+                .dead_code_coverage(analyzer.as_ref(), std::slice::from_ref(&candidate), 1000)
                 .expect("coverage");
             // Force the underlying precise proof to run, then apply the same
             // coverage gate that the report applies ahead of routing.
@@ -2599,7 +2605,7 @@ class Sub extends Base {
         assert_eq!(units.len(), 4);
         let coverage = language_support_for_hook(Language::Scala, "dead_code")
             .unwrap()
-            .dead_code_coverage(&analyzer, &units)
+            .dead_code_coverage(&analyzer, &units, 1000)
             .unwrap();
         for unit in &units {
             let veto = coverage.vetoes.get(&unit.declaration_id());
@@ -2726,7 +2732,7 @@ class Sub extends Base {
             }
             let coverage = language_support_for_hook(lang, "dead_code")
                 .unwrap()
-                .dead_code_coverage(analyzer.as_ref(), std::slice::from_ref(&candidate))
+                .dead_code_coverage(analyzer.as_ref(), std::slice::from_ref(&candidate), 1000)
                 .unwrap();
             let veto = coverage.vetoes.get(&candidate.declaration_id());
             assert!(veto.is_some(), "{label}: override veto missing");
@@ -2770,7 +2776,7 @@ class Sub extends Base {
         assert_eq!(candidates.len(), 4);
         let coverage = language_support_for_hook(Language::Scala, "dead_code")
             .unwrap()
-            .dead_code_coverage(&analyzer, &candidates)
+            .dead_code_coverage(&analyzer, &candidates, 1000)
             .unwrap();
         for candidate in &candidates {
             let veto = coverage.vetoes.get(&candidate.declaration_id());
@@ -2947,7 +2953,16 @@ fn analyze_candidate_inner(
         return None;
     }
 
-    let query = query_graph_usages(analyzer, candidate, usage_candidate_file_cap, usage_cap)?;
+    let query = query_graph_usages(
+        analyzer,
+        candidate,
+        usage_candidate_file_cap,
+        usage_cap,
+        declaration_syntax
+            .name_reach
+            .get(&candidate.declaration_id())
+            .map(|files| files.as_ref()),
+    )?;
     analyze_candidate_query(
         declaration_syntax,
         candidate,
@@ -3009,13 +3024,41 @@ fn analyze_candidate_usage_result(
     let (hits, same_owner_count) = match result {
         FuzzyResult::Success {
             hits_by_overload,
+            unproven_by_overload,
             unproven_total_by_overload,
-            ..
         } => {
             let unproven_total: usize = unproven_total_by_overload.values().sum();
             if unproven_total > 0 {
+                // The result lists the first unproven sites and counts them all,
+                // so the reason of an unlisted site is not known here.
+                let listed = unproven_by_overload
+                    .values()
+                    .flatten()
+                    .filter(|hit| hit.kind.included_in(UsageHitSurface::ExternalUsages))
+                    .collect::<Vec<_>>();
+                let dispatch_sites = listed
+                    .iter()
+                    .filter(|hit| hit.reason_kind.as_deref() == Some("dynamic_dispatch"))
+                    .collect::<Vec<_>>();
+                let reason = if let Some(first) = dispatch_sites.iter().min() {
+                    let or_more = if listed.len() < unproven_total {
+                        " or more"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "may be called through an interface (dynamic dispatch) at {}{or_more} of {unproven_total} unproven usage site(s), first at {}:{}",
+                        dispatch_sites.len(),
+                        rel_path_string(&first.file),
+                        first.line
+                    )
+                } else {
+                    format!(
+                        "{unproven_total} structurally matching usage site(s) could not be proven or disproven"
+                    )
+                };
                 skipped.push(format!(
-                    "`{}`: {unproven_total} structurally matching usage site(s) could not be proven or disproven; evidence is inconclusive",
+                    "`{}`: {reason}; evidence is inconclusive",
                     candidate.fq_name()
                 ));
                 return None;
@@ -3080,6 +3123,19 @@ fn analyze_candidate_usage_result(
         .filter(|hit| hit.enclosing != *candidate)
         .collect();
     if non_self_hits.len() > 1 {
+        return None;
+    }
+    // A Go type satisfies an interface without naming it, so code outside the
+    // workspace can call an exported method from a site that no search sees.
+    if language == Language::Go
+        && candidate.is_function()
+        && candidate.owner_is_type_scope()
+        && brokk_bifrost_go::declarations::go_identifier_is_exported(candidate.identifier())
+    {
+        skipped.push(format!(
+            "`{}`: code outside the workspace can call this exported method through an interface; evidence is inconclusive",
+            candidate.fq_name()
+        ));
         return None;
     }
 
@@ -3303,6 +3359,13 @@ fn preflight_precise_candidates(
             .take(2)
             .count()
             > 1;
+        if usage.total == 0 && usage.non_graph_inbound > 0 {
+            skipped.push(non_graph_inbound_inconclusive_reason(
+                &candidate_fqn,
+                usage.non_graph_inbound,
+            ));
+            continue;
+        }
         let decision = precise_inbound_preflight_decision(
             ambiguous_fqn,
             edges.truncated.contains_key(&candidate_fqn),
@@ -3803,6 +3866,13 @@ fn prove_fqn_candidates(
         .filter_map(|candidate| {
             let candidate_fqn = candidate.fq_name();
             let usage = incoming.get(&candidate_fqn).cloned().unwrap_or_default();
+            if usage.non_graph_inbound > 0 {
+                skipped.push(non_graph_inbound_inconclusive_reason(
+                    &candidate_fqn,
+                    usage.non_graph_inbound,
+                ));
+                return None;
+            }
             if let Some(reason) = inbound_usage_inconclusive_reason(
                 &candidate_fqn,
                 edges.truncated.get(&candidate_fqn).copied(),
@@ -3868,6 +3938,12 @@ fn inbound_usage_inconclusive_reason(
 fn unproven_inbound_inconclusive_reason(candidate_fqn: &str, unproven_inbound: usize) -> String {
     format!(
         "`{candidate_fqn}`: {unproven_inbound} structurally matching usage site(s) could not be proven or disproven; evidence is inconclusive"
+    )
+}
+
+fn non_graph_inbound_inconclusive_reason(candidate_fqn: &str, count: usize) -> String {
+    format!(
+        "`{candidate_fqn}`: {count} non-graph reference site(s) may use this declaration; evidence is inconclusive"
     )
 }
 
@@ -3939,6 +4015,7 @@ impl std::fmt::Display for GraphIncomingCaller {
 struct GraphIncomingUsage {
     total: usize,
     unproven_inbound: usize,
+    non_graph_inbound: usize,
     callers: BTreeMap<GraphIncomingCaller, usize>,
 }
 
@@ -3963,6 +4040,12 @@ fn incoming_usage_by_callee(
             .entry(callee.to_string())
             .or_default()
             .unproven_inbound += total;
+    }
+    for (callee, total) in &edges.non_graph_inbound {
+        incoming
+            .entry(callee.to_string())
+            .or_default()
+            .non_graph_inbound += total;
     }
     incoming
 }
@@ -4747,6 +4830,10 @@ struct DeclarationSyntaxCache<'analyzer> {
         ProjectFile,
         Option<brokk_bifrost_analysis::analyzer::declaration_range::DeclarationNameRangeContext>,
     )>,
+    name_reach: HashMap<
+        brokk_bifrost_core::analyzer::model::DeclarationId,
+        std::sync::Arc<HashSet<ProjectFile>>,
+    >,
 }
 
 impl<'analyzer> DeclarationSyntaxCache<'analyzer> {
@@ -4754,6 +4841,7 @@ impl<'analyzer> DeclarationSyntaxCache<'analyzer> {
         Self {
             analyzer,
             files: Vec::new(),
+            name_reach: HashMap::default(),
         }
     }
 
@@ -4882,10 +4970,11 @@ fn query_graph_usages(
     candidate: &CodeUnit,
     usage_candidate_file_cap: usize,
     usage_cap: usize,
+    name_reach: Option<&HashSet<ProjectFile>>,
 ) -> Option<GraphQueryResult> {
     let strategy = graph_strategy_for(candidate)?;
     let (candidates, candidate_files_truncated) =
-        admit_graph_usage_files(analyzer, candidate, usage_candidate_file_cap);
+        admit_graph_usage_files(analyzer, candidate, usage_candidate_file_cap, name_reach);
     let result = strategy.find_usages(
         analyzer,
         std::slice::from_ref(candidate),
@@ -4902,6 +4991,7 @@ fn admit_graph_usage_files(
     analyzer: &dyn IAnalyzer,
     candidate: &CodeUnit,
     usage_candidate_file_cap: usize,
+    name_reach: Option<&HashSet<ProjectFile>>,
 ) -> (HashSet<ProjectFile>, bool) {
     let provider: FallbackCandidateProvider<
         ImportGraphCandidateProvider,
@@ -4911,6 +5001,9 @@ fn admit_graph_usage_files(
         language_support_for_hook(code_unit_language(candidate), "dead_code_reference_scope")
             .and_then(|support| support.dead_code_reference_scope(analyzer))
             .unwrap_or_else(|| provider.find_candidates(candidate, analyzer));
+    if let Some(files) = name_reach {
+        candidates.extend(files.iter().cloned());
+    }
     let candidate_files_truncated = candidates.len() > usage_candidate_file_cap;
     if candidate_files_truncated {
         candidates = candidates
@@ -4929,7 +5022,7 @@ fn query_graph_usage_batches(
 ) -> Vec<GraphQueryResult> {
     let admitted = candidates
         .iter()
-        .map(|candidate| admit_graph_usage_files(analyzer, candidate, file_cap))
+        .map(|candidate| admit_graph_usage_files(analyzer, candidate, file_cap, None))
         .collect::<Vec<_>>();
     let cancellations = candidates
         .iter()

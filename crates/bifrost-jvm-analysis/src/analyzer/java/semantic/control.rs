@@ -1817,10 +1817,20 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let name = brokk_bifrost_jvm::java::structural::java_pattern_binding_name(pattern)
             .expect("simple pattern binder");
         let text = node_text(self.prepared.source(), name).expect("source-backed pattern name");
-        let target = self
-            .local_declaration_value(text, name.start_byte())
-            .expect("pattern local was inventoried");
         let point = self.point(builder, pattern, Vec::new())?;
+        let Some(target) = self.local_declaration_value(text, name.start_byte()) else {
+            // Recovery left the pattern outside every scope a local can have.
+            self.session.record_gap(
+                builder,
+                point,
+                SemanticGapSubject::Point,
+                SemanticCapability::Values,
+                SemanticGapKind::Unknown,
+                "malformed Java pattern binding has no local scope",
+            )?;
+            self.edge(builder, point, next)?;
+            return Ok(point);
+        };
         self.append_effect(builder, point, SemanticEffect::Assignment { target, value })?;
         self.append_effect(
             builder,

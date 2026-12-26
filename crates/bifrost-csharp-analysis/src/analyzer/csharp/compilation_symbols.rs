@@ -1684,31 +1684,98 @@ fn implicit_symbols(framework: &str) -> Result<Vec<String>, &'static str> {
     Ok(symbols)
 }
 
+const ANCESTOR_CONFIGURATION_NAMES: [&str; 3] = [
+    "Directory.Build.props",
+    "Directory.Build.targets",
+    "Directory.Packages.props",
+];
+
+/// The workspace root and every ancestor directory of each project file among
+/// `files` and `inputs` (the latter holds project files admitted from the
+/// build inventory), plus whether any project file was found. A project file
+/// without an exact path key is refused by capture before ancestors are
+/// probed, so it seeds nothing here. The root is always an ancestor, so the
+/// directory count cannot tell a root project from none.
+fn ancestor_configuration_directories(
+    files: &BTreeSet<ProjectFile>,
+    inputs: &BTreeSet<ProjectFile>,
+) -> (BTreeSet<PathBuf>, bool) {
+    let projects = files
+        .iter()
+        .chain(inputs.iter())
+        .filter(|file| {
+            is_csharp_project_file(file.rel_path())
+                && brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path()).is_some()
+        })
+        .collect::<Vec<_>>();
+    let has_project = !projects.is_empty();
+    (
+        brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_ancestor_directories(
+            projects.into_iter(),
+        ),
+        has_project,
+    )
+}
+
+/// Strict capture of the ancestor MSBuild configuration of every project
+/// file among `files` and `inputs`. MSBuild imports the nearest
+/// `Directory.Build.props`, `Directory.Build.targets` and
+/// `Directory.Packages.props` above a project whether or not ignore rules list
+/// them. Only present regular files are admitted; a proven-absent path adds
+/// nothing, so every returned entry is readable. An ancestor that is neither
+/// a regular file nor provably absent fails with its typed error.
 pub(crate) fn capture_ancestor_configuration_paths(
     project: &dyn Project,
     files: &BTreeSet<ProjectFile>,
     inputs: &mut BTreeSet<ProjectFile>,
 ) -> std::io::Result<()> {
-    for file in files
-        .iter()
-        .filter(|file| is_csharp_project_file(file.rel_path()))
-    {
-        for directory in file
-            .rel_path()
-            .parent()
-            .expect("project parent")
-            .ancestors()
-        {
-            for name in [
-                "Directory.Build.props",
-                "Directory.Build.targets",
-                "Directory.Packages.props",
-            ] {
-                // Preserve present and proven-absent inputs from one decision.
-                // Existing unowned ancestors fail instead of becoming absence.
-                let path = directory.join(name);
-                let file = brokk_bifrost_analysis::analyzer::store::workspace_inputs::lookup_optional_metadata_rel(project, &path)?;
-                inputs.insert(file.unwrap_or_else(|| ProjectFile::new(project.root(), path)));
+    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::admit_optional_metadata_rel;
+    let (directories, _) = ancestor_configuration_directories(files, inputs);
+    for directory in directories {
+        for name in ANCESTOR_CONFIGURATION_NAMES {
+            admit_optional_metadata_rel(project, &directory.join(name), inputs)?;
+        }
+    }
+    Ok(())
+}
+
+/// As [`capture_ancestor_configuration_paths`], for capture that records
+/// unavailable evidence. A proven-absent ancestor of a project file is also
+/// recorded in `inputs` as a synthetic absent entry, so compilation
+/// inheritance keeps its negative proof; with no project file there is no
+/// compilation to prove, so absent entries are omitted (an added source then
+/// never changes the captured set). An ancestor that is neither a regular
+/// file nor provably absent is recorded in `unavailable` instead of failing.
+pub(crate) fn capture_ancestor_configuration_paths_capturing_unavailable(
+    project: &dyn Project,
+    files: &BTreeSet<ProjectFile>,
+    inputs: &mut BTreeSet<ProjectFile>,
+    unavailable: &mut std::collections::BTreeMap<
+        ProjectFile,
+        brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+    >,
+) -> std::io::Result<()> {
+    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::{
+        OptionalMetadata, classify_optional_metadata_rel,
+    };
+    let (directories, has_project) = ancestor_configuration_directories(files, inputs);
+    for directory in directories {
+        for name in ANCESTOR_CONFIGURATION_NAMES {
+            let path = directory.join(name);
+            let file = ProjectFile::new(project.root(), path.clone());
+            match classify_optional_metadata_rel(project, &path) {
+                OptionalMetadata::Present(file) => {
+                    inputs.insert(file);
+                }
+                OptionalMetadata::Absent => {
+                    if has_project {
+                        inputs.insert(file);
+                    }
+                }
+                OptionalMetadata::Unavailable(cause) => {
+                    inputs.remove(&file);
+                    unavailable.insert(file, cause);
+                }
             }
         }
     }

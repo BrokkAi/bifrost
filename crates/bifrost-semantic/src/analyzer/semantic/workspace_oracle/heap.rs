@@ -642,43 +642,120 @@ pub fn call_result_materialization_owns_gap(
 }
 
 #[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalSummaryReceiverMode {
+    Receiverless,
+    Instance,
+    ProvenImplicitInstance,
+    FirstFormalExtension,
+}
+
+#[doc(hidden)]
 pub fn complete_external_summary_escapes_value(
     summary: &CompiledProcedureSummary,
-    call_row: &SemanticCallSite,
+    call: &crate::analyzer::semantic::CallSiteHandle,
+    receiver_mode: ExternalSummaryReceiverMode,
+    actual_to_formal: Option<&[u32]>,
     value: crate::analyzer::semantic::ValueId,
 ) -> bool {
-    let inputs = std::iter::once((
-        CompiledSummaryInput::Receiver { path: None },
-        call_row.receiver,
-    ))
-    .chain(
-        call_row
-            .arguments
-            .iter()
-            .enumerate()
-            .filter_map(|(ordinal, argument)| {
-                Some((
-                    CompiledSummaryInput::Parameter {
-                        ordinal: u32::try_from(ordinal).ok()?,
-                        path: None,
-                    },
-                    Some(argument.value),
-                ))
-            }),
-    );
-    inputs
-        .filter(|(_, actual)| *actual == Some(value))
-        .any(|(input, _)| {
+    use crate::analyzer::semantic::{ArgumentDomain, CallArgumentExpansion};
+    use ExternalSummaryReceiverMode::*;
+    let Some(row) = call.procedure().semantics().call_site(call.id()) else {
+        return false;
+    };
+    let (receiver, first_formal_receiver, arguments) = match receiver_mode {
+        Receiverless | ProvenImplicitInstance => (None, None, row.arguments.as_ref()),
+        FirstFormalExtension => {
+            let Some(receiver) = row.receiver else {
+                return false;
+            };
+            (None, Some(receiver), row.arguments.as_ref())
+        }
+        Instance => {
+            if let Some(receiver) = row.receiver {
+                (Some(receiver), None, row.arguments.as_ref())
+            } else if call.receiver_argument_index(true) == Some(0) {
+                let Some(first) = row.arguments.first() else {
+                    return false;
+                };
+                if first.keyword.is_some()
+                    || first.expansion != CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+                {
+                    return false;
+                }
+                (Some(first.value), None, &row.arguments[1..])
+            } else {
+                return false;
+            }
+        }
+    };
+    mapped_summary_escape(
+        arguments,
+        receiver,
+        first_formal_receiver,
+        actual_to_formal,
+        value,
+        |input| {
             summary.effects.iter().any(|effect| {
-                matches!(
-                    effect,
-                    CompiledSummaryEffect::Escape {
-                        input: escaped_input,
-                        ..
-                    } if *escaped_input == input
-                )
+                matches!(effect,
+            CompiledSummaryEffect::Escape { input: escaped, .. } if *escaped == input)
             })
+        },
+    )
+}
+
+fn mapped_summary_escape(
+    arguments: &[crate::analyzer::semantic::SemanticCallArgument],
+    receiver: Option<crate::analyzer::semantic::ValueId>,
+    first_formal_receiver: Option<crate::analyzer::semantic::ValueId>,
+    actual_to_formal: Option<&[u32]>,
+    value: crate::analyzer::semantic::ValueId,
+    escapes: impl Fn(CompiledSummaryInput) -> bool,
+) -> bool {
+    use crate::analyzer::semantic::{ArgumentDomain, CallArgumentExpansion};
+    if receiver == Some(value) && escapes(CompiledSummaryInput::Receiver { path: None }) {
+        return true;
+    }
+    if first_formal_receiver == Some(value)
+        && escapes(CompiledSummaryInput::Parameter {
+            ordinal: 0,
+            path: None,
         })
+    {
+        return true;
+    }
+    if actual_to_formal.is_some_and(|mapping| mapping.len() != arguments.len()) {
+        return false;
+    }
+    let mut matched = false;
+    for (logical, argument) in arguments.iter().enumerate() {
+        let ordinal = match actual_to_formal {
+            Some(mapping) => mapping[logical],
+            None => {
+                if argument.keyword.is_some()
+                    || argument.expansion
+                        != CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+                {
+                    return false;
+                }
+                let Some(formal_index) =
+                    logical.checked_add(usize::from(first_formal_receiver.is_some()))
+                else {
+                    return false;
+                };
+                let Ok(ordinal) = u32::try_from(formal_index) else {
+                    return false;
+                };
+                ordinal
+            }
+        };
+        matched |= argument.value == value
+            && escapes(CompiledSummaryInput::Parameter {
+                ordinal,
+                path: None,
+            });
+    }
+    matched
 }
 
 #[doc(hidden)]
@@ -2986,5 +3063,821 @@ mod allocation_name_resident_tests {
         let reused = retain_allocation_name_rows(&mut staged, 20).unwrap();
         drop(reused);
         assert_eq!(staged.budget.resident().nested_entries, 0);
+    }
+}
+
+#[cfg(test)]
+mod mapped_summary_escape_tests {
+    use super::*;
+    use crate::analyzer::semantic::{
+        ArgumentDomain, CallArgumentExpansion, SemanticCallArgument, ValueId,
+    };
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22157: skipped optional formals must not escape a different actual"
+    )]
+    fn optional_and_rest_arguments_use_formal_mapping() {
+        let arg = |id, keyword: Option<&str>, expansion| SemanticCallArgument {
+            value: ValueId::new(id),
+            keyword: keyword.map(Into::into),
+            expansion,
+        };
+        let positional = CallArgumentExpansion::Direct(ArgumentDomain::Positional);
+        let keyword = CallArgumentExpansion::Direct(ArgumentDomain::Keyword);
+        let has_formal = |input| {
+            matches!(
+                input,
+                CompiledSummaryInput::Parameter {
+                    ordinal: 1,
+                    path: None
+                }
+            )
+        };
+        let secret = arg(1, Some("data"), keyword.clone());
+        assert!(mapped_summary_escape(
+            std::slice::from_ref(&secret),
+            None,
+            None,
+            Some(&[1]),
+            secret.value,
+            has_formal
+        ));
+        let url = arg(0, None, positional.clone());
+        let timeout = arg(2, Some("timeout"), keyword);
+        for value in [url.value, timeout.value] {
+            assert!(!mapped_summary_escape(
+                &[url.clone(), timeout.clone()],
+                None,
+                None,
+                Some(&[0, 2]),
+                value,
+                has_formal
+            ));
+        }
+        let x = arg(3, None, positional.clone());
+        let y = arg(4, None, positional);
+        for value in [x.value, y.value] {
+            assert!(mapped_summary_escape(
+                &[url.clone(), x.clone(), y.clone()],
+                None,
+                None,
+                Some(&[0, 1, 1]),
+                value,
+                has_formal
+            ));
+        }
+        assert!(!mapped_summary_escape(
+            &[url.clone(), timeout.clone()],
+            None,
+            None,
+            None,
+            timeout.value,
+            has_formal
+        ));
+        let spread = arg(5, None, CallArgumentExpansion::LastFormal);
+        assert!(!mapped_summary_escape(
+            std::slice::from_ref(&spread),
+            None,
+            None,
+            None,
+            spread.value,
+            has_formal
+        ));
+        assert!(!mapped_summary_escape(
+            &[url.clone(), x.clone()],
+            None,
+            None,
+            Some(&[0]),
+            x.value,
+            has_formal
+        ));
+        assert!(mapped_summary_escape(
+            std::slice::from_ref(&x),
+            Some(url.value),
+            None,
+            Some(&[1]),
+            x.value,
+            has_formal
+        ));
+        assert!(mapped_summary_escape(
+            &[],
+            Some(url.value),
+            Some(url.value),
+            Some(&[]),
+            url.value,
+            |input| matches!(
+                input,
+                CompiledSummaryInput::Parameter {
+                    ordinal: 0,
+                    path: None
+                }
+            )
+        ));
+    }
+}
+
+#[cfg(test)]
+mod mapped_summary_real_call_tests {
+    use super::*;
+    use crate::analyzer::semantic::*;
+    use brokk_bifrost_semantic_api::analyzer::semantic_model::{
+        CompiledProcedureTarget, Completeness,
+    };
+    use std::sync::Arc;
+    const SOURCE: SourceMappingId = SourceMappingId::new(0);
+    const EVIDENCE: EvidenceId = EvidenceId::new(0);
+
+    fn anchor(start: u32) -> SourceAnchor {
+        SourceAnchor::new(
+            SourceSpan::new(
+                SourcePosition::new(start, 0, start),
+                SourcePosition::new(start + 1, 0, start + 1),
+            )
+            .expect("fixture source span"),
+            0,
+        )
+    }
+
+    fn semantic_value(id: u32, kind: SemanticValueKind) -> SemanticValue {
+        SemanticValue {
+            actual_borrow: Default::default(),
+            static_type_origin: None,
+            static_type_class: Default::default(),
+            id: ValueId::new(id),
+            kind,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn event(effect: SemanticEffect) -> SemanticEvent {
+        SemanticEvent::new(effect, SOURCE, EVIDENCE)
+    }
+
+    struct ContinuationFixture {
+        artifact: Arc<SemanticArtifact>,
+    }
+
+    fn fixture_point(id: u32, events: Vec<SemanticEvent>) -> ProgramPoint {
+        ProgramPoint {
+            id: ProgramPointId::new(id),
+            block: BlockId::new(0),
+            events: events.into_boxed_slice(),
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn fixture_allocation(id: u32, point: ProgramPointId, result: ValueId) -> AllocationSite {
+        AllocationSite {
+            id: AllocationId::new(id),
+            point,
+            result,
+            kind: AllocationKind::Object,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    fn fixture_edge(
+        source_point: ProgramPointId,
+        target_point: ProgramPointId,
+        kind: ControlEdgeKind,
+    ) -> ControlEdge {
+        ControlEdge {
+            source_point,
+            target_point,
+            kind,
+            source: SOURCE,
+            evidence: EVIDENCE,
+        }
+    }
+
+    /// A call whose result is allocated again on its normal continuation,
+    /// alongside an unrelated allocation there that the normal exit reads.
+    ///
+    /// ```text
+    /// entry -> invoke -normal-> continuation -normal-> normal exit
+    ///             \
+    ///              -exceptional-> exceptional exit
+    /// ```
+    fn continuation_fixture(
+        uses_constructed: bool,
+        allocation_before_continuation: bool,
+        arguments: Vec<SemanticCallArgument>,
+        receiver: Option<ValueId>,
+    ) -> ContinuationFixture {
+        continuation_fixture_with_reference(
+            uses_constructed,
+            allocation_before_continuation,
+            arguments,
+            receiver,
+            false,
+        )
+    }
+
+    fn continuation_fixture_with_reference(
+        uses_constructed: bool,
+        allocation_before_continuation: bool,
+        arguments: Vec<SemanticCallArgument>,
+        receiver: Option<ValueId>,
+        type_qualified: bool,
+    ) -> ContinuationFixture {
+        let mount = WorkspaceMountId::hash_bytes(b"continuation-liveness");
+        let path = WorkspaceRelativePath::try_from_path(std::path::Path::new("Continuation.java"))
+            .expect("fixture path");
+        let language =
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Java);
+        let key = SemanticArtifactKey::new(
+            mount,
+            path.clone(),
+            language,
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"continuation-liveness"),
+            },
+            AdapterSemanticsVersion::new(
+                "continuation-liveness",
+                StableDigest::sha256(b"continuation-liveness"),
+            )
+            .expect("fixture adapter name"),
+            SemanticIrVersion::current(),
+            ConfigurationFingerprint::hash_bytes(b"continuation-liveness"),
+            DependencyFingerprint::hash_bytes(b"continuation-liveness"),
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(
+                DeclarationSegmentKind::File,
+                "Continuation.java",
+                anchor(0),
+                0,
+            )
+            .expect("fixture file segment"),
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "run", anchor(1), 0)
+                .expect("fixture function segment"),
+        ])
+        .expect("fixture declaration");
+        let locator = SemanticLocator::new(
+            mount,
+            path,
+            language,
+            declaration,
+            SemanticRole::Procedure,
+            anchor(1),
+        );
+        let mut parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(0),
+            locator.clone(),
+            ProcedureKind::Function,
+            SOURCE,
+            EVIDENCE,
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        parts.source_mappings.push(SourceMapping {
+            id: SOURCE,
+            locator,
+            kind: SourceMappingKind::Exact,
+            ast_identity: None,
+        });
+        parts.evidence_rows.push(Evidence {
+            id: EVIDENCE,
+            proof: ProofStatus::Proven,
+            completeness: EvidenceCompleteness::Complete,
+            sources: vec![SOURCE].into_boxed_slice(),
+        });
+        let callable = ValueId::new(0);
+        let constructed = ValueId::new(1);
+        let ordinary = ValueId::new(2);
+        parts.values.extend([
+            semantic_value(0, SemanticValueKind::Callable),
+            semantic_value(1, SemanticValueKind::Temporary),
+            semantic_value(2, SemanticValueKind::Temporary),
+        ]);
+        let call_site = CallSiteId::new(0);
+        let entry = ProgramPointId::new(0);
+        let invoke = ProgramPointId::new(1);
+        let continuation = ProgramPointId::new(2);
+        let normal_exit = ProgramPointId::new(3);
+        let exceptional_exit = ProgramPointId::new(4);
+        parts.call_sites.push(SemanticCallSite {
+            id: call_site,
+            point: invoke,
+            invocation_mode: CallInvocationMode::Ordinary,
+            execution_timing: ExecutionTiming::SameEvaluation,
+            callee: callable,
+            receiver,
+            member_selection: None,
+            arguments: arguments.into_boxed_slice(),
+            normal_results: Box::new([]),
+            result: Some(constructed),
+            thrown: None,
+            declared_targets: CallableTargetResolution::Proven(CallableTarget::Local(
+                ProcedureId::new(0),
+            )),
+            target_evidence: EVIDENCE,
+            normal_continuation: ControlContinuation::Target(continuation),
+            exceptional_continuation: ControlContinuation::Target(exceptional_exit),
+            source: SOURCE,
+            evidence: EVIDENCE,
+        });
+        parts.allocations.extend([
+            fixture_allocation(0, continuation, constructed),
+            fixture_allocation(1, continuation, ordinary),
+        ]);
+        let continuation_event = event(SemanticEffect::CallContinuation {
+            call_site,
+            kind: CallContinuationKind::Normal,
+        });
+        let allocation_events = [
+            event(SemanticEffect::Allocation {
+                allocation: AllocationId::new(0),
+            }),
+            event(SemanticEffect::Allocation {
+                allocation: AllocationId::new(1),
+            }),
+        ];
+        let continuation_events = if allocation_before_continuation {
+            vec![
+                allocation_events[0].clone(),
+                allocation_events[1].clone(),
+                continuation_event,
+            ]
+        } else {
+            vec![
+                continuation_event,
+                allocation_events[0].clone(),
+                allocation_events[1].clone(),
+            ]
+        };
+        let mut normal_exit_events = vec![event(SemanticEffect::ValueUse {
+            kind: ValueUseKind::Dereference,
+            value: ordinary,
+        })];
+        if uses_constructed {
+            normal_exit_events.push(event(SemanticEffect::ValueUse {
+                kind: ValueUseKind::Dereference,
+                value: constructed,
+            }));
+        }
+        normal_exit_events.push(event(SemanticEffect::NormalExit));
+        parts.points.extend([
+            fixture_point(
+                0,
+                if type_qualified {
+                    vec![
+                        event(SemanticEffect::Entry),
+                        event(SemanticEffect::CallableReference {
+                            result: callable,
+                            callable: CallableValue {
+                                kind: CallableReferenceKind::TypeQualifiedMethod {
+                                    qualifier: ordinary,
+                                },
+                                targets: CallableTargetResolution::Proven(CallableTarget::Local(
+                                    ProcedureId::new(0),
+                                )),
+                                target_evidence: EVIDENCE,
+                                bound_receiver: None,
+                                environment: None,
+                            },
+                        }),
+                    ]
+                } else {
+                    vec![event(SemanticEffect::Entry)]
+                },
+            ),
+            fixture_point(1, vec![event(SemanticEffect::Invoke { call_site })]),
+            fixture_point(2, continuation_events),
+            fixture_point(3, normal_exit_events),
+            fixture_point(
+                4,
+                vec![
+                    event(SemanticEffect::CallContinuation {
+                        call_site,
+                        kind: CallContinuationKind::Exceptional,
+                    }),
+                    event(SemanticEffect::ExceptionalExit),
+                ],
+            ),
+        ]);
+        parts.control_edges.extend([
+            fixture_edge(entry, invoke, ControlEdgeKind::Normal),
+            fixture_edge(invoke, continuation, ControlEdgeKind::Normal),
+            fixture_edge(invoke, exceptional_exit, ControlEdgeKind::Exceptional),
+            fixture_edge(continuation, normal_exit, ControlEdgeKind::Normal),
+        ]);
+        parts.blocks.push(BasicBlock {
+            id: BlockId::new(0),
+            points: vec![entry, invoke, continuation, normal_exit, exceptional_exit]
+                .into_boxed_slice(),
+            source: SOURCE,
+            evidence: EVIDENCE,
+        });
+        let capabilities = tree_sitter_adapter_capabilities().build();
+        let artifact = Arc::new(
+            SemanticArtifact::try_new(key, capabilities, vec![parts]).expect("fixture artifact"),
+        );
+        ContinuationFixture { artifact }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22157: skipped optional formals retain the selected call's actual binding"
+    )]
+    fn selected_call_escape_uses_actual_to_formal() {
+        let arg = |id, keyword: Option<&str>| SemanticCallArgument {
+            value: ValueId::new(id),
+            expansion: if keyword.is_some() {
+                CallArgumentExpansion::Direct(ArgumentDomain::Keyword)
+            } else {
+                CallArgumentExpansion::Direct(ArgumentDomain::Positional)
+            },
+            keyword: keyword.map(Into::into),
+        };
+        let fixture = continuation_fixture(
+            false,
+            false,
+            vec![arg(1, None), arg(2, Some("timeout"))],
+            None,
+        );
+        let procedure = fixture
+            .artifact
+            .procedure_handle(ProcedureId::new(0))
+            .unwrap();
+        let call = procedure.call_site_handle(CallSiteId::new(0)).unwrap();
+        let mut summary = CompiledProcedureSummary {
+            id: "test".into(),
+            model_id: "test".into(),
+            contract_version: 1,
+            content_sha256: "a".repeat(64),
+            target: CompiledProcedureTarget {
+                path: "lib.py".into(),
+                symbol: "f".into(),
+                has_receiver: false,
+                variadic: false,
+                parameter_count: 3,
+                formals: Vec::new(),
+            },
+            completeness: Completeness::Complete,
+            ordinary_heap_unchanged: false,
+            no_concurrency_effects: false,
+            covers_overrides: false,
+            normal_continuation_absent: false,
+            normal_result_count: None,
+            locations: Vec::new(),
+            transfers: Vec::new(),
+            transfer_partitions: Vec::new(),
+            effects: vec![CompiledSummaryEffect::Escape {
+                event: "test".into(),
+                input: CompiledSummaryInput::Parameter {
+                    ordinal: 1,
+                    path: None,
+                },
+            }],
+            concurrency_effects: Vec::new(),
+            returned_callables: Vec::new(),
+            declared_effects: Vec::new(),
+            subject_effects: Vec::new(),
+            lifecycle_coverage: Vec::new(),
+            preconditions: None,
+            result_contracts: Vec::new(),
+            result_use_obligations: Vec::new(),
+            conditional_result_refinements: Vec::new(),
+            conditional_indirect_writes: Vec::new(),
+            normal_return_refinements: Vec::new(),
+            normal_return_type_refinements: Vec::new(),
+            class_decorator_identity: None,
+        };
+        assert!(!complete_external_summary_escapes_value(
+            &summary,
+            &call,
+            ExternalSummaryReceiverMode::Receiverless,
+            Some(&[0, 2]),
+            ValueId::new(2)
+        ));
+        assert!(complete_external_summary_escapes_value(
+            &summary,
+            &call,
+            ExternalSummaryReceiverMode::Receiverless,
+            Some(&[0, 1]),
+            ValueId::new(2)
+        ));
+        assert!(!complete_external_summary_escapes_value(
+            &summary,
+            &call,
+            ExternalSummaryReceiverMode::Receiverless,
+            None,
+            ValueId::new(2)
+        ));
+        let single = continuation_fixture(false, false, vec![arg(2, Some("data"))], None);
+        let single_procedure = single
+            .artifact
+            .procedure_handle(ProcedureId::new(0))
+            .unwrap();
+        let single_call = single_procedure
+            .call_site_handle(CallSiteId::new(0))
+            .unwrap();
+        assert!(complete_external_summary_escapes_value(
+            &summary,
+            &single_call,
+            ExternalSummaryReceiverMode::Receiverless,
+            Some(&[1]),
+            ValueId::new(2)
+        ));
+        let implicit = continuation_fixture(false, false, vec![arg(2, None)], None);
+        let implicit_proc = implicit
+            .artifact
+            .procedure_handle(ProcedureId::new(0))
+            .unwrap();
+        let implicit_call = implicit_proc.call_site_handle(CallSiteId::new(0)).unwrap();
+        for (ordinal, mapping, expected) in [
+            (0, None, true),
+            (0, Some(&[1][..]), false),
+            (1, Some(&[1][..]), true),
+        ] {
+            summary.effects = vec![CompiledSummaryEffect::Escape {
+                event: "implicit".into(),
+                input: CompiledSummaryInput::Parameter {
+                    ordinal,
+                    path: None,
+                },
+            }];
+            assert_eq!(
+                complete_external_summary_escapes_value(
+                    &summary,
+                    &implicit_call,
+                    ExternalSummaryReceiverMode::ProvenImplicitInstance,
+                    mapping,
+                    ValueId::new(2)
+                ),
+                expected
+            );
+            assert!(!complete_external_summary_escapes_value(
+                &summary,
+                &implicit_call,
+                ExternalSummaryReceiverMode::Instance,
+                mapping,
+                ValueId::new(2)
+            ));
+        }
+        summary.effects = vec![CompiledSummaryEffect::Escape {
+            event: "implicit".into(),
+            input: CompiledSummaryInput::Receiver { path: None },
+        }];
+        assert!(!complete_external_summary_escapes_value(
+            &summary,
+            &implicit_call,
+            ExternalSummaryReceiverMode::ProvenImplicitInstance,
+            None,
+            ValueId::new(2)
+        ));
+        for variant in 0..3 {
+            let bad = variant != 0;
+            let first = match variant {
+                1 => arg(1, Some("self")),
+                2 => SemanticCallArgument {
+                    value: ValueId::new(1),
+                    keyword: None,
+                    expansion: CallArgumentExpansion::LastFormal,
+                },
+                _ => arg(1, None),
+            };
+            let explicit = continuation_fixture_with_reference(
+                false,
+                false,
+                vec![first, arg(2, None)],
+                None,
+                true,
+            );
+            let explicit_proc = explicit
+                .artifact
+                .procedure_handle(ProcedureId::new(0))
+                .unwrap();
+            let explicit_call = explicit_proc.call_site_handle(CallSiteId::new(0)).unwrap();
+            assert_eq!(explicit_call.receiver_argument_index(true), Some(0));
+            assert_eq!(
+                complete_external_summary_escapes_value(
+                    &summary,
+                    &explicit_call,
+                    ExternalSummaryReceiverMode::Instance,
+                    None,
+                    ValueId::new(1)
+                ),
+                !bad
+            );
+            summary.effects = vec![CompiledSummaryEffect::Escape {
+                event: "arg".into(),
+                input: CompiledSummaryInput::Parameter {
+                    ordinal: 0,
+                    path: None,
+                },
+            }];
+            assert!(!complete_external_summary_escapes_value(
+                &summary,
+                &explicit_call,
+                ExternalSummaryReceiverMode::Instance,
+                None,
+                ValueId::new(1)
+            ));
+            assert_eq!(
+                complete_external_summary_escapes_value(
+                    &summary,
+                    &explicit_call,
+                    ExternalSummaryReceiverMode::Instance,
+                    None,
+                    ValueId::new(2)
+                ),
+                !bad
+            );
+            assert!(!complete_external_summary_escapes_value(
+                &summary,
+                &explicit_call,
+                ExternalSummaryReceiverMode::Instance,
+                Some(&[1]),
+                ValueId::new(2)
+            ));
+            summary.effects = vec![CompiledSummaryEffect::Escape {
+                event: "arg".into(),
+                input: CompiledSummaryInput::Parameter {
+                    ordinal: 1,
+                    path: None,
+                },
+            }];
+            assert_eq!(
+                complete_external_summary_escapes_value(
+                    &summary,
+                    &explicit_call,
+                    ExternalSummaryReceiverMode::Instance,
+                    Some(&[1]),
+                    ValueId::new(2)
+                ),
+                !bad
+            );
+            summary.effects = vec![CompiledSummaryEffect::Escape {
+                event: "implicit".into(),
+                input: CompiledSummaryInput::Receiver { path: None },
+            }];
+        }
+        summary.effects = vec![CompiledSummaryEffect::Escape {
+            event: "test".into(),
+            input: CompiledSummaryInput::Parameter {
+                ordinal: 1,
+                path: None,
+            },
+        }];
+        let repeated = continuation_fixture(
+            false,
+            false,
+            vec![arg(0, None), arg(1, None), arg(2, None)],
+            None,
+        );
+        let repeated_procedure = repeated
+            .artifact
+            .procedure_handle(ProcedureId::new(0))
+            .unwrap();
+        let repeated_call = repeated_procedure
+            .call_site_handle(CallSiteId::new(0))
+            .unwrap();
+        for value in [ValueId::new(1), ValueId::new(2)] {
+            assert!(complete_external_summary_escapes_value(
+                &summary,
+                &repeated_call,
+                ExternalSummaryReceiverMode::Receiverless,
+                Some(&[0, 1, 1]),
+                value
+            ));
+        }
+        let extension =
+            continuation_fixture(false, false, vec![arg(2, None)], Some(ValueId::new(1)));
+        let extension_procedure = extension
+            .artifact
+            .procedure_handle(ProcedureId::new(0))
+            .unwrap();
+        let extension_call = extension_procedure
+            .call_site_handle(CallSiteId::new(0))
+            .unwrap();
+        for (ordinal, expected_receiver, expected_argument) in [(0, true, false), (1, false, true)]
+        {
+            summary.effects = vec![CompiledSummaryEffect::Escape {
+                event: "extension".into(),
+                input: CompiledSummaryInput::Parameter {
+                    ordinal,
+                    path: None,
+                },
+            }];
+            for mapping in [Some(&[1][..]), None] {
+                assert_eq!(
+                    complete_external_summary_escapes_value(
+                        &summary,
+                        &extension_call,
+                        ExternalSummaryReceiverMode::FirstFormalExtension,
+                        mapping,
+                        ValueId::new(1)
+                    ),
+                    expected_receiver
+                );
+                assert_eq!(
+                    complete_external_summary_escapes_value(
+                        &summary,
+                        &extension_call,
+                        ExternalSummaryReceiverMode::FirstFormalExtension,
+                        mapping,
+                        ValueId::new(2)
+                    ),
+                    expected_argument
+                );
+            }
+        }
+        summary.effects = vec![CompiledSummaryEffect::Escape {
+            event: "receiver".into(),
+            input: CompiledSummaryInput::Receiver { path: None },
+        }];
+        assert!(!complete_external_summary_escapes_value(
+            &summary,
+            &extension_call,
+            ExternalSummaryReceiverMode::FirstFormalExtension,
+            Some(&[1]),
+            ValueId::new(1)
+        ));
+        assert!(!complete_external_summary_escapes_value(
+            &summary,
+            &single_call,
+            ExternalSummaryReceiverMode::FirstFormalExtension,
+            Some(&[1]),
+            ValueId::new(2)
+        ));
+        summary.effects.push(CompiledSummaryEffect::Escape {
+            event: "argument".into(),
+            input: CompiledSummaryInput::Parameter {
+                ordinal: 0,
+                path: None,
+            },
+        });
+        let mixed = continuation_fixture(
+            false,
+            false,
+            vec![
+                arg(0, None),
+                SemanticCallArgument {
+                    value: ValueId::new(2),
+                    expansion: CallArgumentExpansion::LastFormal,
+                    keyword: None,
+                },
+            ],
+            Some(ValueId::new(1)),
+        );
+        let mixed_procedure = mixed
+            .artifact
+            .procedure_handle(ProcedureId::new(0))
+            .unwrap();
+        let mixed_call = mixed_procedure
+            .call_site_handle(CallSiteId::new(0))
+            .unwrap();
+        assert!(!complete_external_summary_escapes_value(
+            &summary,
+            &mixed_call,
+            ExternalSummaryReceiverMode::Instance,
+            None,
+            ValueId::new(0)
+        ));
+        assert!(complete_external_summary_escapes_value(
+            &summary,
+            &mixed_call,
+            ExternalSummaryReceiverMode::Instance,
+            None,
+            ValueId::new(1)
+        ));
+        let trailing = SemanticCallArgument {
+            value: ValueId::new(2),
+            expansion: CallArgumentExpansion::LastFormal,
+            keyword: None,
+        };
+        let keyword_arg = arg(0, Some("named"));
+        let fixture = continuation_fixture(
+            false,
+            false,
+            vec![trailing, keyword_arg],
+            Some(ValueId::new(1)),
+        );
+        let procedure = fixture
+            .artifact
+            .procedure_handle(ProcedureId::new(0))
+            .unwrap();
+        let call = procedure.call_site_handle(CallSiteId::new(0)).unwrap();
+        assert!(complete_external_summary_escapes_value(
+            &summary,
+            &call,
+            ExternalSummaryReceiverMode::Instance,
+            None,
+            ValueId::new(1)
+        ));
+        for value in [ValueId::new(0), ValueId::new(2)] {
+            assert!(!complete_external_summary_escapes_value(
+                &summary,
+                &call,
+                ExternalSummaryReceiverMode::Instance,
+                None,
+                value
+            ));
+        }
     }
 }

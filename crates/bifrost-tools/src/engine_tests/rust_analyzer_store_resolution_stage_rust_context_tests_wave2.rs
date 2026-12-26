@@ -204,4 +204,83 @@ mod rust_departing_wave2_root_tests {
             );
         });
     }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#23079: staged capsule reference contexts hardcoded cfg Always, dropping the host invocation's #[cfg] condition"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: inspect staged facts for diagnostics"
+    )]
+    fn capsule_contexts_inherit_invocation_cfg() {
+        use crate::engine_tests::rust_analyzer_store_resolution_operation_tests::rust_departing_root_tests::{
+            RUST_ROOT_CONSUMER_PATH, RustRootResolutionOperationFixture,
+        };
+        use brokk_bifrost_core::analyzer::model::ProjectFile;
+        use brokk_bifrost_core::analyzer::rust_facts::decode_rust_cfg_condition;
+        use brokk_bifrost_rust::selected_context::RustSelectedManifestMount;
+        use std::path::Path;
+
+        for (attribute, expected) in [
+            ("", RustCfgCondition::Always),
+            (
+                r#"#[cfg(feature = "off")]"#,
+                RustCfgCondition::Atom(r#"feature = "off""#.into()),
+            ),
+        ] {
+            let mut fixture = RustRootResolutionOperationFixture::new();
+            let manifest = concat!(
+                "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+                "[dependencies]\nengine={path='../engine'}\n[features]\noff = []\n"
+            );
+            ProjectFile::new(fixture._project_root.path(), "app/Cargo.toml")
+                .write(manifest)
+                .unwrap();
+            fixture.selected_manifests[0] =
+                RustSelectedManifestMount::from_source("app/Cargo.toml", manifest).unwrap();
+            fixture.replace_persisted_consumer_source(&format!(
+                "pub fn target() {{}}\n\
+                 macro_rules! m {{ ($name:ident) => {{ fn gen() {{ $name(); }} }}; }}\n\
+                 {attribute}\nmod inner {{ use super::target; m!(target); }}\n"
+            ));
+            let live = CancellationToken::new();
+            let operation = fixture.open_ready(&live);
+            assert!(matches!(
+                operation
+                    .prepare_selected_macro_frontiers(Path::new(RUST_ROOT_CONSUMER_PATH), &live)
+                    .unwrap(),
+                SelectedResolutionStageOutcome::Ready
+            ));
+            let inventory = &operation.ready.inventory;
+            let host = inventory
+                .mount_record_for_path("rust", RUST_ROOT_CONSUMER_PATH)
+                .unwrap()
+                .unwrap();
+            let mut query = inventory
+                .connection()
+                .prepare(
+                    "SELECT input.cfg_condition, json(context.cfg)
+                 FROM temp.selected_resolution_stage_reference_contexts context
+                 JOIN temp.selected_resolution_stage_producers producer USING(producer_id)
+                 JOIN main.source_rust_macro_inputs input ON input.blob_id = ?2
+                 WHERE context.host_ordinal = ?1 AND producer.admission_id IS NOT NULL",
+                )
+                .unwrap();
+            let mut rows = query
+                .query(params![host.ordinal().get(), host.blob_id()])
+                .unwrap();
+            let mut count = 0;
+            while let Some(row) = rows.next().unwrap() {
+                let input = decode_rust_cfg_condition(&row.get::<_, String>(0).unwrap()).unwrap();
+                assert_eq!(input, expected);
+                assert_eq!(
+                    rust_authority::decode_cfg(&row.get::<_, String>(1).unwrap()).unwrap(),
+                    input
+                );
+                count += 1;
+            }
+            assert!(count > 0, "no capsule references for {expected:?}");
+        }
+    }
 }

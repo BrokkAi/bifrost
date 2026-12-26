@@ -633,7 +633,8 @@ fn prepare_produced_dependency_semantic_packs(
             continue;
         }
 
-        let source_identity = dependency_source_identity(adapter, dependency, limits);
+        let source_identity = dependency_source_identity(adapter, dependency, limits)
+            .filter(|_| adapter.revalidate_source_identity(dependency));
         let jdk_alias = source_identity.as_ref().filter(|_| {
             dependency.artifacts.iter().any(|artifact| {
                 artifact.kind == crate::analyzer::semantic_model::ExternalArtifactKind::JdkJmodSet
@@ -901,7 +902,9 @@ fn prepare_produced_dependency_semantic_packs(
                 }
                 remember_dependency_source_identity(
                     catalog,
-                    source_identity.as_ref(),
+                    source_identity.as_ref().filter(|_| {
+                        adapter.confirm_exact_source_identity(dependency, &exact_artifacts)
+                    }),
                     &prepared.production.key,
                     &dependency.id,
                     jdk_alias.map(|_| &mut jdk_alias_outcomes),
@@ -988,7 +991,9 @@ fn prepare_produced_dependency_semantic_packs(
                 }
                 remember_dependency_source_identity(
                     catalog,
-                    source_identity.as_ref(),
+                    source_identity.as_ref().filter(|_| {
+                        adapter.confirm_exact_source_identity(dependency, &exact_artifacts)
+                    }),
                     &prepared.production.key,
                     &dependency.id,
                     jdk_alias.map(|_| &mut jdk_alias_outcomes),
@@ -1062,7 +1067,9 @@ fn prepare_produced_dependency_semantic_packs(
                     }
                     remember_dependency_source_identity(
                         catalog,
-                        source_identity.as_ref(),
+                        source_identity.as_ref().filter(|_| {
+                            adapter.confirm_exact_source_identity(dependency, &exact_artifacts)
+                        }),
                         &prepared.production.key,
                         &dependency.id,
                         jdk_alias.map(|_| &mut jdk_alias_outcomes),
@@ -1225,7 +1232,9 @@ fn prepare_produced_dependency_semantic_packs(
                 // mapping that lets a later process find it without reading.
                 remember_dependency_source_identity(
                     catalog,
-                    source_identity.as_ref(),
+                    source_identity.as_ref().filter(|_| {
+                        adapter.confirm_exact_source_identity(dependency, &exact_artifacts)
+                    }),
                     &production.key,
                     &dependency.id,
                     jdk_alias.map(|_| &mut jdk_alias_outcomes),

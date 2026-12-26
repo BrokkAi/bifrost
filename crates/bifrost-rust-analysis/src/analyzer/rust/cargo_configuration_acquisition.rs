@@ -34,6 +34,7 @@ struct Admission<'a> {
     files: usize,
     external_reads: Vec<ExternalDiscoveryRead>,
     supplied: BTreeMap<PathBuf, ProjectSourceSnapshot>,
+    unavailable: BTreeSet<String>,
     cache: BTreeMap<PathBuf, Result<Option<RustCargoConfigDocument>, Failure>>,
     view: RustCargoAcquiredConfigView,
     local: BTreeMap<PathBuf, (ProjectSourceSnapshot, bool)>,
@@ -79,93 +80,119 @@ impl Admission<'_> {
             Failure::FileBytesLimit
         };
         let result = if let Ok(relative) = path.strip_prefix(self.project.root()) {
-            let canonical_root = if self.project.host_external_context().is_some() {
-                self.project.root().to_path_buf()
-            } else {
-                std::fs::canonicalize(self.project.root())
-                    .unwrap_or_else(|_| self.project.root().into())
-            };
-            // The lexical strip_prefix above already establishes containment.
-            // Canonicalization resolves a symlinked root and, on Windows,
-            // returns a verbatim (`\\?\`) spelling. An absent candidate has no
-            // canonical target, so comparing its lexical spelling against the
-            // canonical root would report every absent `.cargo/config` as an
-            // escape. Only a successful canonicalization can prove an escape.
-            let canonical = if self.project.host_external_context().is_some() {
-                Ok(path.to_path_buf())
-            } else {
-                std::fs::canonicalize(path)
-            };
-            if canonical
+            let key = brokk_bifrost_core::path_utils::exact_rel_path_key(relative);
+            if key.is_none() {
+                Err(Failure::Unclassifiable)
+            } else if key
                 .as_ref()
-                .is_ok_and(|physical| !physical.starts_with(&canonical_root))
+                .is_some_and(|key| self.unavailable.contains(key))
             {
-                self.failure(label, Failure::OutsideInclude);
-                return Err(Failure::OutsideInclude);
-            }
-            if let Some(snapshot) = self.supplied.get(relative).cloned() {
-                if snapshot.source().len() as u64 > remaining {
-                    Err(byte_limit)
-                } else {
-                    let bytes = snapshot.source().as_bytes().to_vec();
-                    if git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok()
-                        != Some(snapshot.oid())
-                    {
-                        Err(Failure::Malformed)
-                    } else {
-                        self.local.insert(relative.to_path_buf(), (snapshot, true));
-                        Ok(Some(bytes))
-                    }
-                }
+                Err(Failure::Unreadable)
             } else {
-                // Read the already-contained canonical path, avoiding a second
-                // traversal through a symlink that can change after admission.
+                let canonical_root = if self.project.host_external_context().is_some() {
+                    self.project.root().to_path_buf()
+                } else {
+                    std::fs::canonicalize(self.project.root())
+                        .unwrap_or_else(|_| self.project.root().into())
+                };
+                // The lexical strip_prefix above already establishes containment.
+                // Canonicalization resolves a symlinked root and, on Windows,
+                // returns a verbatim (`\\?\`) spelling. An absent candidate has no
+                // canonical target, so comparing its lexical spelling against the
+                // canonical root would report every absent `.cargo/config` as an
+                // escape. Only a successful canonicalization can prove an escape.
+                let canonical = if self.project.host_external_context().is_some() {
+                    Ok(path.to_path_buf())
+                } else {
+                    std::fs::canonicalize(path)
+                };
+                if canonical
+                    .as_ref()
+                    .is_ok_and(|physical| !physical.starts_with(&canonical_root))
+                {
+                    self.failure(label, Failure::OutsideInclude);
+                    return Err(Failure::OutsideInclude);
+                }
                 let physical = canonical
                     .as_ref()
                     .ok()
                     .and_then(|physical| physical.strip_prefix(&canonical_root).ok())
                     .unwrap_or(relative);
-                let file = ProjectFile::new(self.project.root(), physical);
-                self.project
-                    .has_exact_directory_entry(&file)
-                    .or_else(|error| {
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                        ) {
-                            Ok(false)
+                let physical_key = brokk_bifrost_core::path_utils::exact_rel_path_key(physical);
+                if physical_key
+                    .as_deref()
+                    .is_some_and(|key| self.unavailable.contains(key))
+                {
+                    Err(Failure::Unreadable)
+                } else if let Some(snapshot) = self.supplied.get(relative).cloned() {
+                    if snapshot.source().len() as u64 > remaining {
+                        Err(byte_limit)
+                    } else {
+                        let bytes = snapshot.source().as_bytes().to_vec();
+                        if git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok()
+                            != Some(snapshot.oid())
+                        {
+                            Err(Failure::Malformed)
                         } else {
-                            Err(error)
+                            self.local.insert(relative.to_path_buf(), (snapshot, true));
+                            Ok(Some(bytes))
                         }
-                    })
-                    .map_err(|_| Failure::Unreadable)
-                    .and_then(|exists| {
-                        if !exists {
-                            self.local.insert(
-                                relative.to_path_buf(),
-                                (ProjectSourceSnapshot::disk(String::new()), false),
-                            );
-                            Ok(None)
-                        } else {
-                            self.project
-                                .read_source_snapshot_limited(
-                                    &file,
-                                    usize::try_from(remaining).unwrap_or(usize::MAX),
-                                )
-                                .map_err(|_| Failure::Unreadable)
-                                .and_then(|snapshot| snapshot.ok_or(byte_limit))
-                                .and_then(|snapshot| {
-                                    let bytes = snapshot.source().as_bytes().to_vec();
-                                    if git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).ok()
-                                        != Some(snapshot.oid())
-                                    {
-                                        return Err(Failure::Malformed);
-                                    }
-                                    self.local.insert(relative.to_path_buf(), (snapshot, true));
-                                    Ok(Some(bytes))
-                                })
-                        }
-                    })
+                    }
+                } else {
+                    // Read the already-contained canonical path, avoiding a second
+                    // traversal through a symlink that can change after admission.
+                    if physical_key.is_none() {
+                        Err(Failure::Unclassifiable)
+                    } else {
+                        let file = ProjectFile::new(self.project.root(), physical);
+                        self.project
+                            .has_exact_directory_entry(&file)
+                            .or_else(|error| {
+                                if matches!(
+                                    error.kind(),
+                                    std::io::ErrorKind::NotFound
+                                        | std::io::ErrorKind::NotADirectory
+                                ) {
+                                    Ok(false)
+                                } else {
+                                    Err(error)
+                                }
+                            })
+                            .map_err(|_| Failure::Unreadable)
+                            .and_then(|exists| {
+                                if !exists {
+                                    self.local.insert(
+                                        relative.to_path_buf(),
+                                        (ProjectSourceSnapshot::disk(String::new()), false),
+                                    );
+                                    Ok(None)
+                                } else {
+                                    self.project
+                                        .read_source_snapshot_limited(
+                                            &file,
+                                            usize::try_from(remaining).unwrap_or(usize::MAX),
+                                        )
+                                        .map_err(|_| Failure::Unreadable)
+                                        .and_then(|snapshot| snapshot.ok_or(byte_limit))
+                                        .and_then(|snapshot| {
+                                            let bytes = snapshot.source().as_bytes().to_vec();
+                                            if git2::Oid::hash_object(
+                                                git2::ObjectType::Blob,
+                                                &bytes,
+                                            )
+                                            .ok()
+                                                != Some(snapshot.oid())
+                                            {
+                                                return Err(Failure::Malformed);
+                                            }
+                                            self.local
+                                                .insert(relative.to_path_buf(), (snapshot, true));
+                                            Ok(Some(bytes))
+                                        })
+                                }
+                            })
+                    }
+                }
             }
         } else if self
             .project
@@ -405,12 +432,24 @@ impl Admission<'_> {
 /// `home` is the fixed Cargo-home location acquired by the caller, with its
 /// HOME/CARGO_HOME read receipts. Tests inject it without changing process env.
 /// A missing home identity is incomplete, rather than presumed empty.
+#[cfg(test)]
 pub(crate) fn acquire_with_home(
     project: &dyn Project,
     selected: &[(ProjectFile, ProjectSourceSnapshot)],
     limits: &DependencyPackLimits,
     home: Option<&Path>,
     environment_reads: Vec<RustCargoConfigRead>,
+) -> CargoConfigurationAcquisition {
+    acquire_with_home_capture(project, selected, limits, home, environment_reads, &[])
+}
+
+fn acquire_with_home_capture(
+    project: &dyn Project,
+    selected: &[(ProjectFile, ProjectSourceSnapshot)],
+    limits: &DependencyPackLimits,
+    home: Option<&Path>,
+    environment_reads: Vec<RustCargoConfigRead>,
+    unavailable: &[String],
 ) -> CargoConfigurationAcquisition {
     let mut admission = Admission {
         project,
@@ -420,8 +459,12 @@ pub(crate) fn acquire_with_home(
         external_reads: Vec::new(),
         supplied: selected
             .iter()
+            .filter(|(file, _)| {
+                brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path()).is_some()
+            })
             .map(|(file, snapshot)| (file.rel_path().to_path_buf(), snapshot.clone()))
             .collect(),
+        unavailable: unavailable.iter().cloned().collect(),
         cache: BTreeMap::new(),
         view: RustCargoAcquiredConfigView {
             host_triple: brokk_bifrost_rust::cargo_config::host_target_triple().to_owned(),
@@ -512,6 +555,16 @@ pub(crate) fn acquire_with_home(
                     .unwrap_or(Path::new(""))
                     .to_path_buf(),
             );
+        }
+    }
+    for path in unavailable {
+        if let Some(exact) = brokk_bifrost_core::path_utils::exact_rel_path_key(Path::new(path)) {
+            let path = Path::new(&exact);
+            if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+                owners.insert(path.parent().unwrap_or(Path::new("")).to_path_buf());
+            }
+        } else {
+            admission.view.complete = false;
         }
     }
     let directories = owners
@@ -652,6 +705,31 @@ fn acquire_from_environment(
     limits: &DependencyPackLimits,
     home_name: &'static str,
 ) -> CargoConfigurationAcquisition {
+    acquire_from_environment_capture(project, selected, limits, home_name, &[])
+}
+
+pub(crate) fn acquire_for_capture(
+    project: &dyn Project,
+    selected: &[(ProjectFile, ProjectSourceSnapshot)],
+    limits: &DependencyPackLimits,
+    unavailable: &[String],
+) -> CargoConfigurationAcquisition {
+    acquire_from_environment_capture(
+        project,
+        selected,
+        limits,
+        if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+        unavailable,
+    )
+}
+
+fn acquire_from_environment_capture(
+    project: &dyn Project,
+    selected: &[(ProjectFile, ProjectSourceSnapshot)],
+    limits: &DependencyPackLimits,
+    home_name: &'static str,
+    unavailable: &[String],
+) -> CargoConfigurationAcquisition {
     let mut reads = Vec::new();
     let cargo_home = std::env::var_os("CARGO_HOME");
     let home = std::env::var_os(home_name);
@@ -712,7 +790,14 @@ fn acquire_from_environment(
                 .map(|directory| directory.join(path))
         }
     });
-    let mut acquired = acquire_with_home(project, selected, limits, location.as_deref(), reads);
+    let mut acquired = acquire_with_home_capture(
+        project,
+        selected,
+        limits,
+        location.as_deref(),
+        reads,
+        unavailable,
+    );
     if !external_environment
         .iter()
         .all(ExternalDiscoveryRead::still_matches)
@@ -726,6 +811,51 @@ fn acquire_from_environment(
     }
     acquired.external_reads.extend(external_environment);
     acquired
+}
+
+impl super::RustAnalyzer {
+    /// The environment part of this analyzer's Cargo configuration: everything
+    /// its acquisition read outside the tree, and the host triple it was
+    /// evaluated against. `None` when a read could not be observed or no longer
+    /// matches: a retained analyzer would otherwise certify a base under a
+    /// configuration that a fresh base no longer sees.
+    pub(super) fn cargo_environment_answer(
+        &self,
+    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::StableDigest> {
+        let reads = self.inner.configuration_external_reads();
+        if reads.is_empty() || !self.inner.configuration_external_inputs_unchanged() {
+            return None;
+        }
+        // A relative Cargo home is resolved against the invocation directory by
+        // the live project and against the host checkout by an export, whose
+        // receipt omits it. Name the directory in both, so they compare.
+        let mut reads = reads.to_vec();
+        if let Some(host) = self.inner.project().host_external_context()
+            && let Some((home, directory)) = reads.iter_mut().find_map(|read| match read {
+                ExternalDiscoveryRead::Environment {
+                    value: Some(value),
+                    working_directory,
+                    ..
+                } if !value.is_empty() => Some((value, working_directory)),
+                _ => None,
+            })
+            && Path::new(home).is_relative()
+        {
+            directory.clone_from(&host.host_root);
+        }
+        let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+            b"bifrost.cargo-environment.v1",
+        );
+        hash.field(
+            "host.triple",
+            brokk_bifrost_rust::cargo_config::host_target_triple().as_bytes(),
+        );
+        hash.field(
+            "reads",
+            crate::analyzer::semantic_model::external_reads_identity(&reads).as_bytes(),
+        );
+        Some(brokk_bifrost_analysis::analyzer::semantic::StableDigest::from_array(hash.finish()))
+    }
 }
 
 #[cfg(test)]
@@ -1379,6 +1509,7 @@ mod tests {
                     project.root(),
                     &selected,
                     Some(&acquired.view),
+                    Default::default(),
                     &Default::default(),
                 );
             assert!(
@@ -2098,5 +2229,412 @@ mod tests {
             after_equal.inner.selected_workspace_snapshots()["rust"],
             snapshot_after
         );
+    }
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20816: non-exact Cargo include must not alias an exact retained input")]
+    fn non_exact_cargo_includes_are_unclassifiable() {
+        let (_temp, project, home) = fixture();
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "include=['settings/flags.toml', 'settings\\flags.toml']\n",
+        );
+        put(
+            project.root(),
+            ".cargo/settings/flags.toml",
+            "[build]\ntarget='exact'\n",
+        );
+        put(
+            project.root(),
+            ".cargo/settings\\flags.toml",
+            "[build]\ntarget='other'\n",
+        );
+        let acquired = capture(&project, &home);
+        assert!(!acquired.view.complete);
+        assert!(acquired.view.reads.iter().any(|r| matches!(
+            r.state,
+            State::Unavailable {
+                reason: Failure::Unclassifiable
+            }
+        )));
+        assert_eq!(
+            acquired
+                .local
+                .get(Path::new(".cargo/settings/flags.toml"))
+                .unwrap()
+                .0
+                .source(),
+            "[build]\ntarget='exact'\n"
+        );
+        assert!(
+            !acquired
+                .local
+                .contains_key(Path::new(".cargo/settings\\flags.toml"))
+        );
+        let mut inputs = vec![
+            brokk_bifrost_analysis::analyzer::store::WorkspaceConfigurationInput::new(
+                "Cargo.toml".to_owned(),
+                std::fs::read(project.root().join("Cargo.toml"))
+                    .unwrap()
+                    .into_boxed_slice(),
+            ),
+        ];
+        brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport::acquire_configuration_inputs(&super::super::RustSupport, &project, &mut inputs).unwrap();
+        let exact = inputs
+            .iter()
+            .find(|input| input.relative_path() == ".cargo/settings/flags.toml")
+            .unwrap();
+        assert_eq!(exact.source_bytes(), b"[build]\ntarget='exact'\n");
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "include=[{path='settings\\missing.toml',optional=true}]\n",
+        );
+        let acquired = capture(&project, &home);
+        assert!(!acquired.view.complete);
+        assert!(acquired.view.reads.iter().any(|r| matches!(
+            r.state,
+            State::Unavailable {
+                reason: Failure::Unclassifiable
+            }
+        )));
+        assert!(
+            !acquired
+                .local
+                .contains_key(Path::new(".cargo/settings/missing.toml"))
+        );
+    }
+    #[test]
+    #[hardwon("#22308: selected unavailable Cargo configs respect legacy precedence")]
+    fn unavailable_capture_respects_config_precedence() {
+        let (_temp, project, home) = fixture();
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "[build]\ntarget='modern'\n",
+        );
+        let selected = vec![(
+            ProjectFile::new(project.root(), "Cargo.toml"),
+            project
+                .read_source_snapshot(&ProjectFile::new(project.root(), "Cargo.toml"))
+                .unwrap(),
+        )];
+        let run = |gaps: &[String]| {
+            acquire_with_home_capture(
+                &project,
+                &selected,
+                &DependencyPackLimits::default(),
+                Some(&home),
+                Vec::new(),
+                gaps,
+            )
+        };
+        let legacy = run(&[".cargo/config".into()]);
+        assert!(!legacy.view.complete);
+        assert!(!legacy.local.contains_key(Path::new(".cargo/config.toml")));
+        let modern = run(&[".cargo/config.toml".into()]);
+        assert!(!modern.view.complete);
+        assert!(!modern.local.contains_key(Path::new(".cargo/config.toml")));
+        put(
+            project.root(),
+            ".cargo/config",
+            "[build]\ntarget='legacy'\n",
+        );
+        let masked = run(&[".cargo/config.toml".into()]);
+        assert!(masked.view.complete);
+        assert!(masked.local.contains_key(Path::new(".cargo/config")));
+        assert!(!masked.local.contains_key(Path::new(".cargo/config.toml")));
+    }
+
+    #[test]
+    #[hardwon("#22308: unavailable manifest still discovers its Cargo configuration scope")]
+    fn unavailable_capture_manifest_discovers_config_scope() {
+        let (_temp, project, home) = fixture();
+        put(
+            project.root(),
+            "sub/.cargo/config.toml",
+            "[build]\ntarget='nested'\n",
+        );
+        let acquired = acquire_with_home_capture(
+            &project,
+            &[],
+            &DependencyPackLimits::default(),
+            Some(&home),
+            Vec::new(),
+            &["sub/Cargo.toml".into()],
+        );
+        assert!(
+            acquired
+                .local
+                .contains_key(Path::new("sub/.cargo/config.toml"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22308: included alias cannot bypass unavailable selected configuration")]
+    fn unavailable_capture_blocks_contained_alias_include() {
+        use std::os::unix::fs::symlink;
+        let (_temp, project, home) = fixture();
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "include=['alias.toml']\n",
+        );
+        put(
+            project.root(),
+            ".cargo/real.toml",
+            "[build]\ntarget='hidden'\n",
+        );
+        symlink("real.toml", project.root().join(".cargo/alias.toml")).unwrap();
+        let acquired = acquire_with_home_capture(
+            &project,
+            &[],
+            &DependencyPackLimits::default(),
+            Some(&home),
+            Vec::new(),
+            &[".cargo/real.toml".into()],
+        );
+        assert!(!acquired.view.complete);
+        assert!(!acquired.local.contains_key(Path::new(".cargo/alias.toml")));
+    }
+    #[test]
+    #[hardwon("#22308: unavailable folded input wins over a captured local row")]
+    fn unavailable_capture_drops_conflicting_local_reference() {
+        use brokk_bifrost_analysis::analyzer::store::{
+            StoreLanguageSupport, UnavailableConfigurationCause, UnavailableConfigurationInput,
+            WorkspaceConfigurationCapture, WorkspaceConfigurationInput,
+        };
+        let (_temp, project, _home) = fixture();
+        put(project.root(), ".cargo/config", "[build]\ntarget='local'\n");
+        let mut capture = WorkspaceConfigurationCapture {
+            inputs: vec![WorkspaceConfigurationInput::new(
+                ".cargo/config".into(),
+                b"[build]\ntarget='local'\n".as_slice().into(),
+            )],
+            unavailable: vec![UnavailableConfigurationInput {
+                rel_path: ".cargo/config".into(),
+                cause: UnavailableConfigurationCause::Oversized,
+            }],
+            ..Default::default()
+        };
+        super::super::RustSupport
+            .acquire_configuration_inputs_for_capture(&project, &mut capture)
+            .unwrap();
+        assert!(
+            capture
+                .inputs
+                .iter()
+                .all(|row| row.relative_path() != ".cargo/config")
+        );
+        let view = capture.rust_cargo_acquisition().unwrap();
+        assert!(!view.complete);
+        assert!(!view.local_inputs.contains_key(Path::new(".cargo/config")));
+        assert!(view.owners.values().all(|owner| {
+            owner
+                .local_layers
+                .iter()
+                .all(|layer| layer.path != Path::new(".cargo/config"))
+        }));
+    }
+    #[test]
+    #[hardwon("#22308: real Rust capture retains metadata when all local inputs are unavailable")]
+    fn unavailable_capture_real_rust_has_no_local_rows() {
+        use brokk_bifrost_analysis::analyzer::store::{
+            StoreLanguageSupport, WorkspaceConfigurationCapture,
+        };
+        use brokk_bifrost_store::analyzer::store::language_support::neutral_fixture;
+        struct OptIn;
+        impl StoreLanguageSupport for OptIn {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                true
+            }
+            fn configuration_input_max_bytes(&self, _: &Path) -> Option<usize> {
+                Some(1)
+            }
+            fn acquire_configuration_inputs_for_capture(
+                &self,
+                project: &dyn Project,
+                capture: &mut WorkspaceConfigurationCapture,
+            ) -> std::io::Result<()> {
+                super::super::RustSupport.acquire_configuration_inputs_for_capture(project, capture)
+            }
+        }
+        let _rules = neutral_fixture::demand_installer_fixture(Language::Rust, &OptIn);
+        let (_temp, project, _home) = fixture();
+        put(
+            project.root(),
+            ".cargo/config",
+            "[build]\ntarget='legacy'\n",
+        );
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "[build]\ntarget='modern'\n",
+        );
+        let adapter = super::super::RustAdapter::for_tests();
+        let capture = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer::
+            workspace_configuration_inputs(&project, &adapter, None).unwrap();
+        assert!(capture.inputs.is_empty(), "{:?}", capture.inputs.len());
+        assert!(!capture.unavailable.is_empty());
+        assert!(!capture.rust_cargo_acquisition().unwrap().complete);
+        assert!(!capture.rust_cargo_external_reads().is_empty());
+        let context =
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context(
+                &project,
+            )
+            .unwrap();
+        let analyzer = super::super::RustAnalyzer::new_with_config_store_context(
+            std::sync::Arc::new(project),
+            Default::default(),
+            context,
+            None,
+        )
+        .unwrap();
+        assert!(
+            analyzer
+                .inner
+                .selected_workspace_snapshots()
+                .contains_key("rust")
+        );
+        assert!(!analyzer.inner.configuration_external_inputs_unchanged());
+    }
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22308: incremental and listing-only publications refresh Cargo receipts")]
+    fn configuration_external_receipts_refresh_after_incremental_and_listing_updates() {
+        use brokk_bifrost_analysis::analyzer::IAnalyzer;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::full_update_count_for_test;
+        use std::sync::Arc;
+        let (temp, project, _home) = fixture();
+        put(project.root(), "src/lib.rs", "pub fn example() {}\n");
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "[build]\ntarget='example-target'\n",
+        );
+        let config = ProjectFile::new(project.root(), ".cargo/config.toml");
+        let before = super::super::RustAnalyzer::new(Arc::new(project.clone()));
+        assert!(before.inner.configuration_external_inputs_unchanged());
+        let first_reads = before.inner.configuration_external_reads();
+        assert!(!first_reads.is_empty());
+        let first_snapshot = before.inner.selected_workspace_snapshots()["rust"].clone();
+        let full_before = full_update_count_for_test(project.root());
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "# comment\n[build]\ntarget='example-target'\n",
+        );
+        let updated = before.update(&BTreeSet::from([config]));
+        assert_eq!(full_update_count_for_test(project.root()), full_before);
+        let second_snapshot = updated.inner.selected_workspace_snapshots()["rust"].clone();
+        assert!(second_snapshot.revision > first_snapshot.revision);
+        let second_reads = updated.inner.configuration_external_reads();
+        assert!(!Arc::ptr_eq(&first_reads, &second_reads));
+        assert!(
+            second_reads
+                .iter()
+                .all(ExternalDiscoveryRead::still_matches)
+        );
+        assert!(updated.inner.configuration_external_inputs_unchanged());
+        let external = temp.path().join("other");
+        std::fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(&external, project.root().join("omitted")).unwrap();
+        let listing = project.all_files_with_omissions().unwrap();
+        let full_before_listing = full_update_count_for_test(project.root());
+        let listed = updated.update_with_listing(&BTreeSet::new(), Some(&listing));
+        assert_eq!(
+            full_update_count_for_test(project.root()),
+            full_before_listing
+        );
+        let third_snapshot = listed.inner.selected_workspace_snapshots()["rust"].clone();
+        assert!(third_snapshot.revision > second_snapshot.revision);
+        let third_reads = listed.inner.configuration_external_reads();
+        assert!(!Arc::ptr_eq(&second_reads, &third_reads));
+        assert!(third_reads.iter().all(ExternalDiscoveryRead::still_matches));
+        assert!(listed.inner.configuration_external_inputs_unchanged());
+    }
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#22308: Cargo acquisition checks exact_rel_path_key before consulting unavailable inputs"
+    )]
+    fn unavailable_cannot_mask_non_exact_include() {
+        use brokk_bifrost_analysis::analyzer::store::{
+            StoreLanguageSupport, UnavailableConfigurationCause, UnavailableConfigurationInput,
+            WorkspaceConfigurationCapture, WorkspaceConfigurationInput,
+        };
+        let (_temp, project, home) = fixture();
+        let config = "include=[{path='a\\b.toml',optional=true}]\n";
+        put(project.root(), ".cargo/config.toml", config);
+        put(
+            project.root(),
+            ".cargo/a\\b.toml",
+            "[build]\ntarget='bad'\n",
+        );
+        let acquired = acquire_with_home_capture(
+            &project,
+            &[],
+            &DependencyPackLimits::default(),
+            Some(&home),
+            Vec::new(),
+            &[".cargo/a/b.toml".into()],
+        );
+        assert!(!acquired.view.complete);
+        assert!(!acquired.local.contains_key(Path::new(".cargo/a\\b.toml")));
+        assert!(!acquired.local.contains_key(Path::new(".cargo/a/b.toml")));
+        let mut capture = WorkspaceConfigurationCapture {
+            inputs: vec![WorkspaceConfigurationInput::new(
+                ".cargo/config.toml".into(),
+                config.as_bytes().into(),
+            )],
+            unavailable: vec![UnavailableConfigurationInput {
+                rel_path: ".cargo/a/b.toml".into(),
+                cause: UnavailableConfigurationCause::Oversized,
+            }],
+            ..Default::default()
+        };
+        super::super::RustSupport
+            .acquire_configuration_inputs_for_capture(&project, &mut capture)
+            .unwrap();
+        assert!(!capture.rust_cargo_acquisition().unwrap().complete);
+        assert!(
+            !capture
+                .inputs
+                .iter()
+                .any(|row| row.relative_path() == ".cargo/a\\b.toml")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#22308: Cargo acquisition checks exact_rel_path_key before consulting unavailable inputs"
+    )]
+    fn unavailable_cannot_mask_non_exact_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let (_temp, project, home) = fixture();
+        put(
+            project.root(),
+            ".cargo/config.toml",
+            "include=[{path='alias.toml',optional=true}]\n",
+        );
+        put(
+            project.root(),
+            ".cargo/a\\b.toml",
+            "[build]\ntarget='bad'\n",
+        );
+        symlink("a\\b.toml", project.root().join(".cargo/alias.toml")).unwrap();
+        let acquired = acquire_with_home_capture(
+            &project,
+            &[],
+            &DependencyPackLimits::default(),
+            Some(&home),
+            Vec::new(),
+            &[".cargo/a/b.toml".into()],
+        );
+        assert!(!acquired.view.complete);
+        assert!(!acquired.local.contains_key(Path::new(".cargo/alias.toml")));
     }
 }

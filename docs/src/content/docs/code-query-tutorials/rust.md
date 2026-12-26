@@ -362,7 +362,7 @@ Rust exposes the imported path through `module`, and signed numeric expressions 
 
 ## Closures and named arguments
 
-`has` can prove that a closure contains a return node. Rust calls have no named arguments, so a `call` with `kwargs` matches nothing. The adapter supports the `kwargs` role for attribute arguments, where a `name = value` meta item is named, so the query returns no results and no capability diagnostic.
+`has` can prove that a closure contains a return node. A Rust function call has no named arguments, but a macro invocation is also a `call`, and `format!("{x}", x = 1)` names one. The adapter does not record macro named arguments, so a `call` with `kwargs` returns a capability diagnostic instead of claiming that there are none.
 
 <!-- code-query-case:closure:rql -->
 ```lisp
@@ -408,7 +408,16 @@ Rust exposes the imported path through `module`, and signed numeric expressions 
 ```json
 {
   "results": [],
-  "truncated": false
+  "truncated": false,
+  "diagnostics": [
+    {
+      "code": "unsupported_structural_feature",
+      "impact": "incomplete",
+      "language": "rust",
+      "message": "structural adapter for rust does not support kind/role combination(s): concurrent_spawn:kwargs, call:kwargs",
+      "incompleteness": "content"
+    }
+  ]
 }
 ```
 

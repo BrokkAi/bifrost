@@ -12,7 +12,7 @@ pub fn push_literal_component(path: &mut PathBuf, component: &std::ffi::OsStr) {
         .as_os_str()
         .as_encoded_bytes()
         .last()
-        .is_some_and(|byte| matches!(byte, b'/' | b'\\'));
+        .is_some_and(|byte| *byte == b'/' || (cfg!(windows) && *byte == b'\\'));
     if !path.as_os_str().is_empty() && !ends_with_separator {
         path.as_mut_os_string().push(std::path::MAIN_SEPARATOR_STR);
     }
@@ -117,6 +117,26 @@ mod tests {
         assert_verbatim_path_normalizes_to_ordinary(
             r"\\server\share\repo",
             r"\\?\UNC\server\share\repo",
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_path_identity_tests {
+    use super::*;
+    use crate::analyzer::ProjectFile;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: trailing backslash is a literal Unix path component"
+    )]
+    fn trailing_backslash_component_is_not_separator() {
+        let nested = PathBuf::from("a\\/b.py");
+        assert_eq!(nested.clone().normalize(), nested);
+        let root = Path::new("/workspace");
+        assert_ne!(
+            ProjectFile::new(root, &nested).rel_path(),
+            ProjectFile::new(root, "a\\b.py").rel_path()
         );
     }
 }

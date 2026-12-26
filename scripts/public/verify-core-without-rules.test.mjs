@@ -9,12 +9,23 @@ const incomplete = "bifrost: policy evaluation was incomplete or invalid; see th
 const ruleRoots = [
   "BIFROST_POLICY_PACK_ROOT", "BIFROST_OPEN_POLICY_PACK_ROOT", "BIFROST_POLICY_BUNDLE_ROOT", "BIFROST_FUTURE_RULE_ROOT",
 ];
-function engine({ packs = [], findings = [], restoresRule = false, evaluatesRule = false, buildIdentity = identity } = {}) {
+function engine({ packs = [], findings = [], restoresRule = false, evaluatesRule = false, buildIdentity = identity, offlineSuccess = false } = {}) {
   return async (_binary, args, { env }) => {
     if (args[0] === "--build-identity") return { stdout: buildIdentity };
     if (args.includes("--list-builtin-policies")) {
       assert.deepEqual(args, ["scan", "--list-builtin-policies"]);
       return { stdout: JSON.stringify({ schema_version: 2, packs }) };
+    }
+    if (args[0] === "scan" && env.BIFROST_OPEN_PACKS_OFFLINE === "1") {
+      assert.equal(env.BIFROST_OPEN_PACKS_DISABLE, undefined);
+      const result = {
+        stdout: args.includes("json") ? JSON.stringify({
+          status: "not-evaluated", reason: "offline-cache-miss", detail: "empty cache", findings: [],
+        }) : "",
+        stderr: "no rules were evaluated (offline-cache-miss)\n",
+      };
+      if (offlineSuccess) return result;
+      throw Object.assign(new Error("offline"), result, { code: 2 });
     }
     if (args[0] === "scan") return {
       stdout: JSON.stringify({ schema_version: 1, status: "not-evaluated", reason: "no-active-rule-packs", findings }), stderr: "no rules were evaluated",
@@ -57,6 +68,9 @@ test("host rule channels in the parent environment cannot reach the core check",
 });
 test("embedded product content cannot pass core qualification", async () => {
   await assert.rejects(verifyCoreWithoutRules("bifrost", identity, { exec: engine({ packs: [{ id: "product" }] }) }), /still delivers product rules/u);
+});
+test("#22649: an offline scan exiting zero cannot pass core qualification", async () => {
+  await assert.rejects(verifyCoreWithoutRules("bifrost", identity, { exec: engine({ offlineSuccess: true }) }), /offline human scan must exit 2/u);
 });
 test("a scan that evaluates a rule cannot pass empty-core qualification", async () => {
   await assert.rejects(verifyCoreWithoutRules("bifrost", identity, { exec: engine({ findings: [{ id: "product" }] }) }), /unexpectedly evaluated rules/u);

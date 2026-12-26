@@ -964,7 +964,8 @@ fn sort_with_lookup_progress<T: Copy>(
     Ok(source)
 }
 
-fn procedure_source_extent(procedure: &ProcedureSemantics) -> (usize, usize) {
+#[doc(hidden)]
+pub fn procedure_source_extent(procedure: &ProcedureSemantics) -> (usize, usize) {
     let span = procedure
         .source_mappings()
         .iter()

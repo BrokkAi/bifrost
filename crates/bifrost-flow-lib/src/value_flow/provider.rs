@@ -1096,6 +1096,11 @@ impl<'a> WorkspaceValueFlowProvider<'a> {
             SemanticOutcome::Complete { value: None, .. } => workspace
                 .executable_procedure_handle(procedure, request)
                 .map(|outcome| outcome.map(|selected| selected.handle)),
+            // A refused macro guard keeps its proved body as a partial answer.
+            SemanticOutcome::Unknown { partial, work } => Ok(SemanticOutcome::Unknown {
+                partial: partial.flatten(),
+                work,
+            }),
             outcome => Ok(outcome.map(|_| unreachable!("stopped ownership replay has no handle"))),
         }
     }

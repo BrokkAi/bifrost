@@ -19,9 +19,10 @@ use crate::analyzer::semantic::partial_flow::ports::PortId;
 
 use crate::analyzer::semantic::partial_flow::ports::PortTable;
 
+use crate::analyzer::semantic::FieldMatch;
 use crate::analyzer::semantic::partial_flow::ports::DirectAwaits;
 use crate::analyzer::semantic::partial_flow::ports::call_port_values;
-use crate::analyzer::semantic::partial_flow::ports::canonical_field_member_matches;
+use crate::analyzer::semantic::partial_flow::ports::field_path_match;
 
 #[cfg(test)]
 use crate::analyzer::semantic::partial_flow::ports::heap_ports_overlap;
@@ -3251,7 +3252,7 @@ fn access_port_overlaps_heap_port(
                 }
                 match (read, SelectorKey::from_heap_selector(written)) {
                     (AccessSelector::Field(field), SelectorKey::Field(written)) => {
-                        canonical_field_member_matches(field.locator(), written)
+                        field.locator().field_match(written) != FieldMatch::Different
                     }
                     (AccessSelector::Property(name), SelectorKey::Property(written)) => {
                         name == written
@@ -4166,7 +4167,7 @@ fn compute_partial_flows_filtered_body<
                         };
                         let written_member = |selectors: &[AccessSelector], tail| {
                             if tail == AccessPathTail::Exact
-                                && matches!(selectors, [AccessSelector::Field(field)] if !caller_field_identity_open && direct_fields.as_ref().is_some_and(|fields| fields.iter().any(|written| canonical_field_member_matches(field.locator(), written))))
+                                && matches!(selectors, [AccessSelector::Field(field)] if !caller_field_identity_open && direct_fields.as_ref().is_some_and(|fields| fields.iter().any(|written| field.locator().field_match(written) == FieldMatch::Same)))
                             {
                                 CallWrittenMember::DirectField
                             } else {
@@ -6603,7 +6604,7 @@ pub fn caller_location_carriers(
     origin: &AbstractLocation,
     selectors: &[HeapSelector],
     tail: AccessPathTail,
-) -> Vec<ValueFlowEndpoint> {
+) -> Vec<(ValueFlowEndpoint, FieldMatch)> {
     let mut wanted = heap_selectors(origin.path().selectors()).into_vec();
     let mut lossy = !origin.path().is_exact() || tail == AccessPathTail::Summary;
     for selector in selectors {
@@ -6636,13 +6637,103 @@ pub fn caller_location_carriers(
         let path = location.path();
         if path.root() == origin.path().root()
             && path.tail() == wanted_tail
-            && *heap_selectors(path.selectors()) == *wanted
-            && seen.insert(endpoint)
+            && path.selectors().len() == wanted.len()
         {
-            carriers.push(endpoint.clone());
+            let found = field_path_match(&heap_selectors(path.selectors()), &wanted);
+            if found != FieldMatch::Different && seen.insert(endpoint) {
+                carriers.push((endpoint.clone(), found));
+            }
         }
     }
     carriers
+}
+
+/// The locations of one caller whose path has a Rust field, grouped by root
+/// and by the key of the path's last Rust field. The first Rust member builds
+/// the groups, so a lookup without one never scans the caller's relations.
+pub struct CallerMemberIndex<'snapshot> {
+    snapshot: &'snapshot ValueFlowSnapshot,
+    members: std::cell::OnceCell<CallerMembers<'snapshot>>,
+}
+
+type CallerMembers<'snapshot> =
+    HashMap<(&'snapshot AccessPathRoot, &'snapshot str), Vec<&'snapshot AbstractLocation>>;
+
+impl<'snapshot> CallerMemberIndex<'snapshot> {
+    pub fn new(snapshot: &'snapshot ValueFlowSnapshot) -> Self {
+        Self {
+            snapshot,
+            members: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn build(snapshot: &'snapshot ValueFlowSnapshot) -> CallerMembers<'snapshot> {
+        let mut members = CallerMembers::new();
+        let mut seen = HashSet::new();
+        for endpoint in snapshot
+            .relations()
+            .iter()
+            .flat_map(|relation| [&relation.source, &relation.target])
+        {
+            if let ValueFlowEndpoint::Location(location) = endpoint
+                && let Some(key) = last_rust_field_key(location)
+                && seen.insert(location)
+            {
+                members
+                    .entry((location.path().root(), key))
+                    .or_default()
+                    .push(location.as_ref());
+            }
+        }
+        members
+    }
+
+    /// The caller's own spellings of a location that a call substituted into
+    /// it. A read or a write placed on them meets the caller's stores, loads
+    /// and overwrites of the member. Only a Rust field has two spellings: with
+    /// its declaration, or with its key alone. The location itself stays unless
+    /// a spelling is proven to name the same member, because an unproven one
+    /// can name another struct's field.
+    pub fn spellings(&self, location: AbstractLocation) -> Vec<(AbstractLocation, FieldMatch)> {
+        let path = location.path();
+        let Some(named) = last_rust_field_key(&location).and_then(|key| {
+            let members: &CallerMembers<'_> =
+                self.members.get_or_init(|| Self::build(self.snapshot));
+            members.get(&(path.root(), key))
+        }) else {
+            return vec![(location, FieldMatch::Same)];
+        };
+        let wanted = heap_selectors(path.selectors());
+        let mut spellings = named
+            .iter()
+            .filter(|found| found.path().tail() == path.tail())
+            .filter_map(|found| {
+                match field_path_match(&heap_selectors(found.path().selectors()), &wanted) {
+                    FieldMatch::Different => None,
+                    matched => Some(((*found).clone(), matched)),
+                }
+            })
+            .collect::<Vec<_>>();
+        if !spellings
+            .iter()
+            .any(|(_, found)| *found == FieldMatch::Same)
+        {
+            spellings.push((location, FieldMatch::Same));
+        }
+        spellings
+    }
+}
+
+fn last_rust_field_key(location: &AbstractLocation) -> Option<&str> {
+    location
+        .path()
+        .selectors()
+        .iter()
+        .rev()
+        .find_map(|selector| match selector {
+            AccessSelector::Field(field) => field.locator().rust_field_key(),
+            _ => None,
+        })
 }
 
 /// Spell a member from a callee location with the caller's use-site scope.
@@ -6684,14 +6775,6 @@ fn caller_member_locator(
         locator.role(),
         locator.anchor(),
     )
-}
-
-/// The spelling of a returned member in a proven caller continuation.
-pub fn caller_returned_member_locator(
-    locator: &crate::analyzer::semantic::SemanticLocator,
-    caller: &ProcedureHandle,
-) -> crate::analyzer::semantic::SemanticLocator {
-    caller_member_locator(locator, caller)
 }
 
 /// Substitute a callee read into a caller origin without strengthening its
@@ -8391,7 +8474,7 @@ mod state_budget_tests {
                             tail,
                             &written_port
                         ),
-                        heap_ports_overlap(&read_port, &written_port)
+                        heap_ports_overlap(&read_port, &written_port) != FieldMatch::Different
                     );
                 }
             }

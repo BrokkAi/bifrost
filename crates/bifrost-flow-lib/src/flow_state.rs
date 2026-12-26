@@ -12975,6 +12975,21 @@ mod tests {
 
     impl Fixture {
         fn new(language: Language, sources: &[(&str, &str)]) -> Self {
+            let (project, files) = Self::inline_project(language, sources);
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            Self::with_workspace(project, files, workspace)
+        }
+
+        fn certified(language: Language, sources: &[(&str, &str)]) -> Self {
+            let (project, files) = Self::inline_project(language, sources);
+            let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+            Self::with_workspace(project, files, workspace)
+        }
+
+        fn inline_project(
+            language: Language,
+            sources: &[(&str, &str)],
+        ) -> (BuiltInlineTestProject, Vec<ProjectFile>) {
             let mut project = InlineTestProject::with_language(language);
             for (relative_path, source) in sources {
                 project = project.file(*relative_path, *source);
@@ -12984,7 +12999,14 @@ mod tests {
                 .iter()
                 .map(|(relative_path, _)| project.file(relative_path))
                 .collect::<Vec<_>>();
-            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            (project, files)
+        }
+
+        fn with_workspace(
+            project: BuiltInlineTestProject,
+            files: Vec<ProjectFile>,
+            workspace: WorkspaceAnalyzer,
+        ) -> Self {
             crate::test_support::ensure_test_semantic_ir(&workspace);
             Self {
                 _project: project,
@@ -18491,7 +18513,7 @@ func multiCleanup(result *item) int {
 
     #[test]
     fn active_nonreturn_models_project_only_exact_external_normal_edges() {
-        let fixture = Fixture::new(Language::Go, &[("main.go", GO_AUTOMATIC_NONRETURN)]);
+        let fixture = Fixture::certified(Language::Go, &[("main.go", GO_AUTOMATIC_NONRETURN)]);
         let raw = fixture.state(0);
         let empty_fixture = Fixture::new(Language::Go, &[("main.go", GO_AUTOMATIC_NONRETURN)]);
         let empty_models_activation = empty_fixture.activate_empty_models();
@@ -18744,7 +18766,7 @@ func spawnedDie() {
 
     #[test]
     fn workspace_nonreturn_fixed_point_projects_only_proved_root_file_calls() {
-        let fixture = Fixture::new(
+        let fixture = Fixture::certified(
             Language::Go,
             &[
                 ("main.go", GO_WORKSPACE_NONRETURN_CALLERS),
@@ -19108,7 +19130,7 @@ func detached(helper func()) { go helper() }
 
     #[test]
     fn workspace_nonreturn_cfg_exhaustion_retains_raw_edges_and_reports_incomplete() {
-        let fixture = Fixture::new(
+        let fixture = Fixture::certified(
             Language::Go,
             &[
                 ("main.go", GO_WORKSPACE_NONRETURN_CALLERS),
@@ -21619,7 +21641,7 @@ def caller_b(flag):
         "#14156: Go seeds under active nonreturn models restarted the optional proof ledger and rediscovered shared callees"
     )]
     fn go_seeds_share_one_optional_ledger_and_the_existing_discovery_cache() {
-        let fixture = Fixture::new(
+        let fixture = Fixture::certified(
             Language::Go,
             &[
                 ("main.go", GO_WORKSPACE_NONRETURN_CALLERS),

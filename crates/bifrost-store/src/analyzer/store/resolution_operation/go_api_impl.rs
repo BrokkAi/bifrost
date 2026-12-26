@@ -177,6 +177,31 @@ impl<'store, 'input> GoSelectedOperation<'input> for SelectedResolutionOperation
             cancellation,
         )
     }
+    fn go_point_spelled_receiver_type_anchor(
+        &self,
+        context_id: i64,
+        caller_path: &str,
+        anchor_kind: u8,
+        owner_type_name: &str,
+        type_start_byte: usize,
+        type_end_byte: usize,
+        anchor_name: &str,
+        member_name: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(i64, String, GoReceiverTypeAnchor)>> {
+        SelectedResolutionOperation::go_point_spelled_receiver_type_anchor(
+            self,
+            context_id,
+            caller_path,
+            anchor_kind,
+            owner_type_name,
+            type_start_byte,
+            type_end_byte,
+            anchor_name,
+            member_name,
+            cancellation,
+        )
+    }
     fn go_point_binding_type_anchor(
         &self,
         context_id: i64,
@@ -745,6 +770,17 @@ mod tests {
             None,
         );
         let candidate = GoReverseCandidate {
+            additional_worlds: std::sync::Arc::from([]),
+            world: brokk_bifrost_resolution::operation::go::GoWorldCandidate::Attested(
+                brokk_bifrost_resolution::operation::go::GoWorldCandidateKey {
+                    world: brokk_bifrost_resolution::operation::go::GoWorldKey {
+                        context_id: 0,
+                        world: brokk_bifrost_resolution::resolution::go_external_authority::GoBuildWorld::Production,
+                    },
+                    package_id: 0, mount_ordinal: 0, file_version_id: None,
+                    source_role: "go".into(), mode: brokk_bifrost_resolution::operation::go::GoCandidateMode::Saved, overlay_masked: false,
+                }
+            ),
             locator: SelectedSemanticLocator::new(
                 "go",
                 "fixture.go",
@@ -752,7 +788,7 @@ mod tests {
                 LoweredSemanticRole::Reference,
             ),
             source_role: "go".into(),
-            unit_key: [0; 32],
+            unit_key: Some([0; 32]),
             package_id: 0,
             summary_role: "go".into(),
             mount_ordinal: 0,
@@ -818,7 +854,9 @@ mod tests {
         let mut memo = GoReverseConfirmationMemoHandle::default();
         assert!(memo.try_backend_mut::<()>().is_some());
         let candidates = GoReverseCandidateSet {
+            proof_budget: None,
             target: SemanticId::local(0, 0),
+            target_is_package_function: false,
             family: Default::default(),
             target_declarations: vec![],
             target_surfaces: vec![],
@@ -833,6 +871,7 @@ mod tests {
             },
             candidates: vec![],
             candidate_inventory_complete: true,
+            callable_only_in_package: false,
         };
         let error = op
             .confirm_go_reverse_candidates_with_memo(

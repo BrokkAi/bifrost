@@ -312,7 +312,7 @@ payload_tags! {
     }
     IncompleteReasonTag for SemanticIncompleteReason { Lifecycle, Pointer }
     OutcomeTag for SemanticIrLoweringOutcome {
-        Complete, ExceededBudget, Unsupported, Incomplete, Error, Panicked,
+        Complete, ExceededBudget, Unsupported, Incomplete, Error,
     }
 }
 

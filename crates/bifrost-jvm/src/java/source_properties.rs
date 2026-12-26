@@ -361,8 +361,8 @@ class Outer {
         parsed
             .source_declaration_metadata
             .iter()
-            .all(|link| link.declaration != value),
-        "annotation elements have source properties but remain native-only metadata"
+            .any(|link| link.declaration == value),
+        "annotation elements publish source-linked display metadata"
     );
 }
 

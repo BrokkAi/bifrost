@@ -18,7 +18,7 @@ use brokk_bifrost_core::analyzer::structural::facts::{
     decode_integer_literal_digits,
 };
 use brokk_bifrost_core::analyzer::structural::kinds::{
-    NormalizedKind, Role, RoleCoverage, RoleCoverageGap,
+    KindRoleSupport, NormalizedKind, Role, RoleCoverage, RoleCoverageGap,
 };
 use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, PYTHON_MATERIALIZATION_SUPPORT, SourceExportBinding,
@@ -35,8 +35,8 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    CollectionCoverage, CollectionElement, ComparisonOperator, LoopChildFrequency, RoleSink,
-    StructuralSpec,
+    CollectionCoverage, CollectionElement, ComparisonOperator, KindRoleCapabilityTable,
+    LoopChildFrequency, RoleSink, StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::{Language, Range};
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -81,6 +81,10 @@ pub(crate) fn python_unwrap_type(mut node: Node<'_>) -> Node<'_> {
 }
 
 fn attach_python_argument_roles(sink: &mut RoleSink<'_>, arguments: Node<'_>) {
+    if arguments.kind() == "generator_expression" {
+        attach_argument_role_with_derived_name(sink, arguments, structural_expression_name_node);
+        return;
+    }
     for index in 0..arguments.named_child_count() {
         if !sink.should_continue() {
             break;
@@ -101,7 +105,11 @@ fn attach_python_argument_roles(sink: &mut RoleSink<'_>, arguments: Node<'_>) {
                 }
             }
             "list_splat" | "dictionary_splat" if python_literal_pack_arguments(argument, sink) => {}
-            _ => attach_argument_role_with_derived_name(sink, argument, expression_name_node),
+            _ => attach_argument_role_with_derived_name(
+                sink,
+                argument,
+                structural_expression_name_node,
+            ),
         }
     }
 }
@@ -116,20 +124,30 @@ pub(crate) fn python_parenthesized_expression_child(node: Node<'_>) -> Option<No
     children.next().is_none().then_some(child)
 }
 
-fn python_unwrap_parenthesized(mut node: Node<'_>) -> Node<'_> {
-    while node.kind() == "parenthesized_expression" {
-        let Some(child) = python_parenthesized_expression_child(node) else {
-            break;
-        };
-        node = child;
+fn structural_expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
+    let mut current = expression;
+    loop {
+        match current.kind() {
+            "parenthesized_expression" => current = python_parenthesized_expression_child(current)?,
+            "attribute" => current = current.child_by_field_name("attribute")?,
+            "call" => current = current.child_by_field_name("function")?,
+            _ => return expression_name_node(current),
+        }
     }
-    node
+}
+
+/// The expression inside `node`'s parentheses, or `node` itself.
+pub fn python_unwrap_parenthesized(node: Node<'_>) -> Node<'_> {
+    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression_with(
+        node,
+        python_parenthesized_expression_child,
+    )
 }
 
 /// Unwrap transparent grouping parentheses on a Python assignment target
 /// (`(value) = 1`, `(self.field) = 1`), stopping at real tuple unpacking
 /// patterns that carry a comma separator (`(a, b) = ...`, `(a,) = ...`).
-fn python_assignment_name_node<'tree>(target: Node<'tree>) -> Option<Node<'tree>> {
+pub(crate) fn python_assignment_name_node<'tree>(target: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = target;
     loop {
         current = python_unwrap_parenthesized(current);
@@ -152,7 +170,7 @@ fn python_assignment_name_node<'tree>(target: Node<'tree>) -> Option<Node<'tree>
             current = only_child;
             continue;
         }
-        return expression_name_node(current);
+        return structural_expression_name_node(current);
     }
 }
 
@@ -182,7 +200,7 @@ pub(crate) fn python_assignment_targets(target: Node<'_>) -> Vec<Node<'_>> {
 
 fn add_python_assignment_names(sink: &mut RoleSink<'_>, target: Node<'_>) {
     for current in python_assignment_targets(target) {
-        if let Some(name) = expression_name_node(current) {
+        if let Some(name) = structural_expression_name_node(current) {
             sink.add_name(name);
         }
     }
@@ -227,7 +245,11 @@ fn python_literal_pack_arguments(argument: Node<'_>, sink: &mut RoleSink<'_>) ->
                 return false;
             }
             for element in elements {
-                attach_argument_role_with_derived_name(sink, element, expression_name_node);
+                attach_argument_role_with_derived_name(
+                    sink,
+                    element,
+                    structural_expression_name_node,
+                );
             }
             true
         }
@@ -914,7 +936,12 @@ fn attach_decorators(sink: &mut RoleSink<'_>, definition: Node<'_>) {
             continue;
         };
         if child.kind() == "decorator" {
-            attach_role_with_derived_name(sink, Role::Decorator, child, expression_name_node);
+            attach_role_with_derived_name(
+                sink,
+                Role::Decorator,
+                child,
+                structural_expression_name_node,
+            );
         }
     }
 }
@@ -1574,13 +1601,164 @@ fn python_indirection_relation(
 pub fn callee_spine_step(kind: &str) -> Option<CalleeSpineStep> {
     use CalleeSpineStep::{Field, Name};
     match kind {
+        "parenthesized_expression" => Some(CalleeSpineStep::Operand(
+            python_parenthesized_expression_child,
+        )),
         "identifier" => Some(Name),
         "attribute" => Some(Field("attribute")),
         _ => None,
     }
 }
 
+const PYTHON_KIND_ROLE_CAPABILITIES: KindRoleCapabilityTable = KindRoleCapabilityTable::new(&[
+    (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Receiver, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Arg, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Kwarg, KindRoleSupport::Total),
+    (NormalizedKind::Decorator, Role::Arg, KindRoleSupport::Total),
+    (
+        NormalizedKind::Decorator,
+        Role::Kwarg,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::BinaryExpression,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::BinaryExpression,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::BinaryExpression,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Comparison,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Comparison,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Comparison,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Function,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Method,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Class,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Lambda,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Module,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Parameter,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Import,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Import, Role::Module, KindRoleSupport::Total),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Object,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Field,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::CollectionLiteral,
+        Role::Element,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (
+        NormalizedKind::TupleLiteral,
+        Role::Element,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (
+        NormalizedKind::ListLiteral,
+        Role::Element,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (NormalizedKind::Return, Role::Value, KindRoleSupport::Total),
+    (NormalizedKind::Throw, Role::Value, KindRoleSupport::Total),
+    (
+        NormalizedKind::Assertion,
+        Role::Test,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::If, Role::Test, KindRoleSupport::Total),
+    (
+        NormalizedKind::ForLoop,
+        Role::Iterable,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ObjectProperty,
+        Role::Key,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ObjectProperty,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    // A `concatenated_string` records every `string` child, a `string` every
+    // replacement field expression, and any other string literal has no parts.
+    (
+        NormalizedKind::StringLiteral,
+        Role::Part,
+        KindRoleSupport::Total,
+    ),
+]);
+
 impl StructuralSpec for PythonStructuralSpec {
+    fn kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        Some(&PYTHON_KIND_ROLE_CAPABILITIES)
+    }
+
     fn certified_role_kinds(&self, role: Role) -> &'static [NormalizedKind] {
         if role == Role::Element {
             &[
@@ -2035,6 +2213,7 @@ impl StructuralSpec for PythonStructuralSpec {
                         function,
                         terminal_callee_leaf(function, callee_spine_step),
                     );
+                    let function = python_unwrap_parenthesized(function);
                     if function.kind() == "attribute"
                         && let Some(object) = function.child_by_field_name("object")
                     {
@@ -2042,7 +2221,7 @@ impl StructuralSpec for PythonStructuralSpec {
                             sink,
                             Role::Receiver,
                             object,
-                            expression_name_node,
+                            structural_expression_name_node,
                         );
                     }
                 }
@@ -2056,7 +2235,12 @@ impl StructuralSpec for PythonStructuralSpec {
                     sink.role_named(Role::Field, attribute, attribute);
                 }
                 if let Some(object) = node.child_by_field_name("object") {
-                    attach_role_with_derived_name(sink, Role::Object, object, expression_name_node);
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Object,
+                        object,
+                        structural_expression_name_node,
+                    );
                 }
             }
             NormalizedKind::Function | NormalizedKind::Method | NormalizedKind::Class => {
@@ -2077,15 +2261,30 @@ impl StructuralSpec for PythonStructuralSpec {
                     add_python_assignment_names(sink, left);
                 }
                 if let Some(right) = node.child_by_field_name("right") {
-                    attach_role_with_derived_name(sink, Role::Right, right, expression_name_node);
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Right,
+                        right,
+                        structural_expression_name_node,
+                    );
                 }
             }
             NormalizedKind::BinaryExpression => {
                 if let Some(left) = node.child_by_field_name("left") {
-                    attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Left,
+                        left,
+                        structural_expression_name_node,
+                    );
                 }
                 if let Some(right) = node.child_by_field_name("right") {
-                    attach_role_with_derived_name(sink, Role::Right, right, expression_name_node);
+                    attach_role_with_derived_name(
+                        sink,
+                        Role::Right,
+                        right,
+                        structural_expression_name_node,
+                    );
                 }
                 if let Some(operator) = node.child_by_field_name("operator") {
                     sink.role_named(Role::Operator, operator, operator);
@@ -2095,14 +2294,19 @@ impl StructuralSpec for PythonStructuralSpec {
                 let shape = python_comparison_shape(node);
                 if shape.operator_count == 1 && shape.operand_count == 2 {
                     if let Some(left) = shape.left {
-                        attach_role_with_derived_name(sink, Role::Left, left, expression_name_node);
+                        attach_role_with_derived_name(
+                            sink,
+                            Role::Left,
+                            left,
+                            structural_expression_name_node,
+                        );
                     }
                     if let Some(right) = shape.right {
                         attach_role_with_derived_name(
                             sink,
                             Role::Right,
                             right,
-                            expression_name_node,
+                            structural_expression_name_node,
                         );
                     }
                     if let Some(operator) = shape.operator {
@@ -2181,7 +2385,7 @@ impl StructuralSpec for PythonStructuralSpec {
                 if let Some(expression) =
                     python_first_named_operand(node).map(python_unwrap_parenthesized)
                 {
-                    if let Some(name) = expression_name_node(expression) {
+                    if let Some(name) = structural_expression_name_node(expression) {
                         sink.set_name(name);
                         if python_is_identifier(expression) || expression.kind() == "attribute" {
                             sink.role_named(Role::Callee, expression, name);
@@ -2200,7 +2404,7 @@ impl StructuralSpec for PythonStructuralSpec {
                         sink,
                         Role::Iterable,
                         right,
-                        expression_name_node,
+                        structural_expression_name_node,
                     );
                 }
             }
@@ -2258,7 +2462,7 @@ impl StructuralSpec for PythonStructuralSpec {
                             )
                         }
                     },
-                    expression_name_node,
+                    structural_expression_name_node,
                 );
             }
             NormalizedKind::ObjectProperty => {
@@ -2276,6 +2480,31 @@ impl StructuralSpec for PythonStructuralSpec {
                     };
                     if part.kind() == "string" {
                         sink.role(Role::Part, part);
+                    }
+                }
+            }
+            NormalizedKind::StringLiteral => {
+                // The format spec of a replacement field can hold further
+                // replacement fields: `f"{value:{width}}"`.
+                let mut cursor = node.walk();
+                let mut depth = usize::from(cursor.goto_first_child());
+                while depth > 0 && sink.should_continue() {
+                    let child = cursor.node();
+                    if matches!(
+                        child.kind(),
+                        "interpolation" | "format_specifier" | "format_expression"
+                    ) {
+                        if let Some(expression) = child.child_by_field_name("expression") {
+                            sink.role(Role::Part, expression);
+                        }
+                        if cursor.goto_first_child() {
+                            depth += 1;
+                            continue;
+                        }
+                    }
+                    while depth > 0 && !cursor.goto_next_sibling() {
+                        cursor.goto_parent();
+                        depth -= 1;
                     }
                 }
             }
@@ -3284,6 +3513,23 @@ class DomainNameValidator(RegexValidator):
                     "{}",
                     clause.to_sexp()
                 );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod kind_role_table_invariants {
+    use super::*;
+
+    #[test]
+    fn declared_pairs_are_reachable_valid_and_well_typed() {
+        for spec in [&PYTHON_STRUCTURAL_SPEC as &dyn StructuralSpec] {
+            let table = spec.kind_role_capabilities().expect("adapter opted in");
+            for &(kind, role, support) in table.entries() {
+                assert!(spec.emits_kind(kind), "{:?} {:?}", kind, role);
+                assert!(role.valid_for(kind), "{:?} {:?}", kind, role);
+                assert!(support.valid_for_role(role), "{:?} {:?}", kind, role);
             }
         }
     }

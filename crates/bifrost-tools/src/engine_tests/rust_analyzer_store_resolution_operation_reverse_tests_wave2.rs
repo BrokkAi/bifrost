@@ -694,6 +694,84 @@ pub fn caller() -> u8 { helper() }
     }
 
     #[test]
+    #[hardwon(
+        "#22695: a graph unit kept a dependency's only saved placement after an edit let its own crate mount any file"
+    )]
+    fn a_graph_unit_withholds_saved_placements_when_an_edit_invalidates_its_crate() {
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::tests::rust_root_test_support::parsed_operation_source_state;
+        use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
+        use brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter;
+        use brokk_bifrost_store::analyzer::operation::stage::{
+            GraphStageOperation, RustGraphDefinition,
+        };
+        use brokk_bifrost_store::analyzer::store::resolution_operation::SelectedRustBindingDefinition;
+        use brokk_bifrost_store::analyzer::store::resolution_selection::SelectedResolutionOverlayMask;
+
+        // A file that includes itself invalidates every placement of its own
+        // crate, and of no other crate.
+        let edited_source = format!("{RUST_ROOT_CONSUMER_SOURCE}include!(\"lib.rs\");\n");
+        let fixture = RustRootResolutionOperationFixture::new();
+        let cancellation = CancellationToken::new();
+        let masks = [SelectedResolutionOverlayMask::replacement(
+            "rust",
+            RUST_ROOT_CONSUMER_PATH,
+        )];
+        let provider_projections = |edited: bool| {
+            let operation = if edited {
+                let (state, _) = parsed_operation_source_state(
+                    fixture._project_root.path(),
+                    RUST_ROOT_CONSUMER_PATH,
+                    &edited_source,
+                    &RustAdapter::for_tests(),
+                );
+                let replacement = fixture.publish_counterfactual_content(
+                    RUST_ROOT_CONSUMER_PATH,
+                    &edited_source,
+                    &state,
+                    &cancellation,
+                );
+                fixture.open_content_selected(&masks, vec![replacement], &cancellation)
+            } else {
+                fixture.open_ready(&cancellation)
+            };
+            let SelectedRustBindingDefinitionUnitsOutcome::Ready(units) = operation
+                .rust_binding_definition_units(&cancellation)
+                .expect("selected declaration inventory")
+            else {
+                panic!("fixture inventory must be ready");
+            };
+            let target = units
+                .iter()
+                .find(|(_, unit)| {
+                    unit.source().rel_path() == std::path::Path::new(RUST_ROOT_PROVIDER_PATH)
+                        && unit.short_name() == "target"
+                })
+                .map(|(SelectedRustBindingDefinition::Stable(semantic), _)| *semantic)
+                .expect("provider target declaration");
+            [RUST_ROOT_CONSUMER_PATH, RUST_ROOT_PROVIDER_PATH].map(|path| {
+                let keys = operation
+                    .rust_crate_keys_for_file(std::path::Path::new(path), &cancellation)
+                    .expect("crate of the file");
+                assert_eq!(keys.len(), 1, "{path}");
+                let projected = GraphStageOperation::project_rust_graph_definitions(
+                    &operation,
+                    &keys,
+                    &[target],
+                    &cancellation,
+                    &ResolutionSession::unbounded(),
+                )
+                .expect("graph projection")
+                .expect("not cancelled");
+                assert_eq!(projected.len(), 1);
+                matches!(projected[0].1, RustGraphDefinition::Unit(_))
+            })
+        };
+        assert_eq!(provider_projections(false), [true, true]);
+        // The provider's own unit cannot reach the edited crate.
+        assert_eq!(provider_projections(true), [false, true]);
+    }
+
+    #[test]
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"

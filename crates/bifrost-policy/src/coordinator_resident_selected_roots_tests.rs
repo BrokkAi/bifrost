@@ -4145,6 +4145,14 @@ fn resident_relational_roots_fall_back_for_nonportable_workspace_path() {
     assert!(
         workspace
             .analyzer()
+            .selected_path_evidence_denials()
+            .iter()
+            .any(|(_, file)| file.rel_path() == Path::new(foreign)),
+        "a non-exact Unix path must be refused as path evidence"
+    );
+    assert!(
+        !workspace
+            .analyzer()
             .analyzed_files()
             .iter()
             .any(|file| file.rel_path() == Path::new(foreign))
@@ -4304,7 +4312,8 @@ fn resident_relational_roots_fall_back_for_unindexed_nonportable_template() {
     assert_eq!(scope.fallback_origin(), None);
     assert_selected_run_matches_whole(selected, whole);
 
-    // Non-binary refused source with a nonportable Unix filename also triggers WorkspaceFallback.
+    // A non-exact Unix source is refused as path evidence instead of entering
+    // the analyzed or content-refused inventories.
     let refused_root = tempfile::tempdir().unwrap();
     let foreign_refused = r"foreign\Long.kt";
     fs::write(
@@ -4343,9 +4352,10 @@ fn resident_relational_roots_fall_back_for_unindexed_nonportable_template() {
     assert!(
         refused_workspace
             .analyzer()
-            .known_refused_sources()
+            .selected_path_evidence_denials()
             .iter()
-            .any(|(_, entry)| entry.path() == Path::new(foreign_refused))
+            .any(|(_, file)| file.rel_path() == Path::new(foreign_refused)),
+        "a non-exact Unix path must be refused as path evidence"
     );
     let run_refused = |options: &PolicyEvaluationOptions| {
         evaluate_policy_inputs_with_analyzer(

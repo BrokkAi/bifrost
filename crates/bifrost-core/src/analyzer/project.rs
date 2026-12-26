@@ -684,33 +684,456 @@ fn contained_selected_path_absence(root: &Path, rel_path: &Path) -> SelectedPath
     }
 }
 
-/// Normalize a path component for conservative case-fold collision detection
-/// across case-insensitive volumes (mirrors `rust_case_fold_key`).
-pub fn probe_case_fold_key(text: &str) -> String {
-    let mut current: String = text
-        .chars()
-        .flat_map(char::to_uppercase)
-        .flat_map(char::to_lowercase)
-        .collect();
-    for _ in 0..4 {
-        let next: String = current
+/// Conservative component comparison for negative path proofs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PathComponentEquivalence {
+    Known {
+        key: String,
+        short_name_candidate: bool,
+    },
+    Uncertain,
+}
+
+/// Produce a portable comparison key, or refuse an unsafe component.
+pub fn path_component_equivalence(component: &std::ffi::OsStr) -> PathComponentEquivalence {
+    use unicode_normalization::UnicodeNormalization;
+    let Some(text) = component.to_str() else {
+        return PathComponentEquivalence::Uncertain;
+    };
+    let text = text.trim_end_matches(['.', ' ']);
+    if text.is_empty() {
+        return PathComponentEquivalence::Uncertain;
+    }
+    let short_name_candidate = text
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'~' && w[1].is_ascii_digit());
+    if text.is_ascii() {
+        return if text.bytes().any(|b| b.is_ascii_control()) {
+            PathComponentEquivalence::Uncertain
+        } else {
+            PathComponentEquivalence::Known {
+                key: text.to_ascii_lowercase(),
+                short_name_candidate,
+            }
+        };
+    }
+    if text.chars().any(|c| c.is_control() || matches!(c, '\u{0130}' | '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}' | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fff8}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')) {
+        return PathComponentEquivalence::Uncertain;
+    }
+    let mut key: String = text.nfd().collect();
+    for _ in 0..5 {
+        let next: String = key
             .chars()
             .flat_map(char::to_uppercase)
             .flat_map(char::to_lowercase)
+            .nfd()
             .collect();
-        if next == current {
-            return current;
+        if next == key {
+            let key = key.trim_end_matches(['.', ' ']).to_owned();
+            return if key.is_empty() {
+                PathComponentEquivalence::Uncertain
+            } else {
+                PathComponentEquivalence::Known {
+                    key,
+                    short_name_candidate,
+                }
+            };
         }
-        current = next;
+        key = next;
     }
-    current
+    PathComponentEquivalence::Uncertain
+}
+
+/// Return whether two components can name the same path on a supported volume.
+pub fn components_may_alias(a: &PathComponentEquivalence, b: &PathComponentEquivalence) -> bool {
+    match (a, b) {
+        (
+            PathComponentEquivalence::Known {
+                key: a,
+                short_name_candidate: sa,
+            },
+            PathComponentEquivalence::Known {
+                key: b,
+                short_name_candidate: sb,
+            },
+        ) => *sa || *sb || a == b,
+        _ => true,
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct DirectoryComponentEquivalence {
+    total: usize,
+    uncertain: usize,
+    short: usize,
+    folded: HashMap<Box<str>, usize>,
+}
+
+impl DirectoryComponentEquivalence {
+    /// Build a summary of immediate directory entries.
+    pub fn from_names<'a>(names: impl IntoIterator<Item = Option<&'a std::ffi::OsStr>>) -> Self {
+        let mut result = Self::default();
+        for name in names {
+            result.insert_name(name);
+        }
+        result
+    }
+    /// Add one immediate directory entry.
+    pub fn insert_name(&mut self, name: Option<&std::ffi::OsStr>) {
+        self.total += 1;
+        match name.map(path_component_equivalence) {
+            Some(PathComponentEquivalence::Known {
+                key,
+                short_name_candidate,
+            }) => {
+                self.short += usize::from(short_name_candidate);
+                *self.folded.entry(key.into_boxed_str()).or_default() += 1;
+            }
+            _ => self.uncertain += 1,
+        }
+    }
+    /// Check a missing entry.
+    pub fn has_aliasing_entry(&self, component: &std::ffi::OsStr) -> bool {
+        let PathComponentEquivalence::Known {
+            key,
+            short_name_candidate,
+        } = path_component_equivalence(component)
+        else {
+            return true;
+        };
+        self.uncertain > 0
+            || self.short > 0
+            || (short_name_candidate && self.total > 0)
+            || self.folded.contains_key(key.as_str())
+    }
+    /// Check a distinct sibling of an exact entry.
+    pub fn has_other_aliasing_sibling(&self, component: &std::ffi::OsStr) -> bool {
+        let PathComponentEquivalence::Known {
+            key,
+            short_name_candidate,
+        } = path_component_equivalence(component)
+        else {
+            return true;
+        };
+        self.uncertain > 0
+            || self.short.saturating_sub(usize::from(short_name_candidate)) > 0
+            || (short_name_candidate && self.total.saturating_sub(1) > 0)
+            || self.folded.get(key.as_str()).copied().unwrap_or(0) > 1
+    }
+}
+impl crate::retention_budget::RetainedBytes for DirectoryComponentEquivalence {
+    fn retained_bytes(&self) -> usize {
+        self.folded.keys().fold(
+            std::mem::size_of::<Self>().saturating_add(self.folded.capacity().saturating_mul(128)),
+            |sum, key| sum.saturating_add(key.len()),
+        )
+    }
+}
+
+fn strip_leading_curdir(path: &Path) -> &Path {
+    path.strip_prefix(Path::new(".")).unwrap_or(path)
+}
+
+/// Indexed component equivalence evidence from a frozen listing.
+#[derive(Clone, Default, Debug)]
+pub struct ListingComponentEquivalenceIndex {
+    parents: HashMap<PathBuf, DirectoryComponentEquivalence>,
+}
+
+impl ListingComponentEquivalenceIndex {
+    /// Index exact paths and all their ancestor components once.
+    pub fn new<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut children = HashSet::new();
+        for path in paths {
+            let path = strip_leading_curdir(path);
+            let mut parent = PathBuf::new();
+            for component in path.components() {
+                let std::path::Component::Normal(name) = component else {
+                    break;
+                };
+                children.insert((parent.clone(), name.to_os_string()));
+                crate::path_normalization::push_literal_component(&mut parent, name);
+            }
+        }
+        let mut index = Self::default();
+        for (parent, name) in children {
+            let entry = index.parents.entry(parent).or_default();
+            entry.total += 1;
+            match path_component_equivalence(&name) {
+                PathComponentEquivalence::Uncertain => entry.uncertain += 1,
+                PathComponentEquivalence::Known {
+                    key,
+                    short_name_candidate,
+                } => {
+                    entry.short += usize::from(short_name_candidate);
+                    *entry.folded.entry(key.into_boxed_str()).or_default() += 1;
+                }
+            }
+        }
+        index
+    }
+
+    /// Conservative retained allocation estimate.
+    pub fn retained_bytes(&self) -> usize {
+        self.parents.iter().fold(
+            self.parents.capacity().saturating_mul(256),
+            |sum, (path, entry)| {
+                sum.saturating_add(path.as_os_str().len().saturating_mul(4))
+                    .saturating_add(crate::retention_budget::RetainedBytes::retained_bytes(
+                        entry,
+                    ))
+            },
+        )
+    }
+
+    /// Whether a missing child might be an alias of a listed child.
+    pub fn has_aliasing_entry(&self, parent: &Path, component: &std::ffi::OsStr) -> bool {
+        if matches!(
+            path_component_equivalence(component),
+            PathComponentEquivalence::Uncertain
+        ) {
+            return true;
+        }
+        self.parents
+            .get(parent)
+            .is_some_and(|entry| entry.has_aliasing_entry(component))
+    }
+
+    /// Whether an exact child has another equivalent sibling.
+    pub fn has_other_aliasing_sibling(&self, parent: &Path, component: &std::ffi::OsStr) -> bool {
+        if matches!(
+            path_component_equivalence(component),
+            PathComponentEquivalence::Uncertain
+        ) {
+            return true;
+        }
+        self.parents
+            .get(parent)
+            .is_some_and(|entry| entry.has_other_aliasing_sibling(component))
+    }
+
+    /// Check every path prefix before accepting a negative proof.
+    pub fn negative_path_may_alias(
+        &self,
+        path: &Path,
+        exact_child_exists: impl Fn(&Path) -> bool,
+    ) -> bool {
+        let mut parent = PathBuf::new();
+        for component in path.components() {
+            let std::path::Component::Normal(name) = component else {
+                return true;
+            };
+            let mut prefix = parent.clone();
+            crate::path_normalization::push_literal_component(&mut prefix, name);
+            if exact_child_exists(&prefix) {
+                if self.has_other_aliasing_sibling(&parent, name) {
+                    return true;
+                }
+            } else {
+                return self.has_aliasing_entry(&parent, name);
+            }
+            parent = prefix;
+        }
+        false
+    }
+}
+
+impl crate::retention_budget::RetainedBytes for ListingComponentEquivalenceIndex {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.retained_bytes())
+    }
+}
+
+/// Compare listing paths without retaining an index.
+pub fn direct_negative_path_may_alias<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    path: &Path,
+    exact_child_exists: impl Fn(&Path) -> bool,
+) -> bool {
+    let mut steps = Vec::new();
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        let std::path::Component::Normal(name) = component else {
+            return true;
+        };
+        let wanted = path_component_equivalence(name);
+        if matches!(wanted, PathComponentEquivalence::Uncertain) {
+            return true;
+        }
+        crate::path_normalization::push_literal_component(&mut prefix, name);
+        let exact = exact_child_exists(&prefix);
+        steps.push((name, exact, wanted));
+        if !exact {
+            break;
+        }
+    }
+    // Walk each listed path component by component alongside the probe; never
+    // strip a parent and reparse the remainder, which can read a literal name
+    // such as `b:dir` as a Windows prefix.
+    for listed in paths {
+        let mut listed_components = strip_leading_curdir(listed).components();
+        for (name, exact, wanted) in &steps {
+            let Some(std::path::Component::Normal(other)) = listed_components.next() else {
+                break;
+            };
+            if (!exact || other != *name)
+                && components_may_alias(&path_component_equivalence(other), wanted)
+            {
+                return true;
+            }
+            if other != *name {
+                break;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Default)]
+enum EquivalenceOwnerState {
+    #[default]
+    Empty,
+    Single(Weak<EquivalenceRegion>),
+    Disabled,
+}
+struct EquivalenceRegion {
+    listing: crate::retention_budget::BudgetRegion<u8, ListingComponentEquivalenceIndex>,
+    budget: crate::retention_budget::RetentionBudget,
+    retired: AtomicBool,
+    oversized: AtomicBool,
+    retry: AtomicUsize,
+    filling: AtomicBool,
+}
+struct EquivalenceFillGuard<'a>(&'a AtomicBool);
+impl Drop for EquivalenceFillGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+/// Weak lease for a lazily retained listing index.
+#[derive(Default)]
+pub struct BudgetedEquivalenceSlot {
+    owner: Mutex<EquivalenceOwnerState>,
+}
+impl std::fmt::Debug for BudgetedEquivalenceSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetedEquivalenceSlot")
+            .finish_non_exhaustive()
+    }
+}
+impl BudgetedEquivalenceSlot {
+    /// Adopt one budget; conflicting owners disable retained reuse.
+    pub fn adopt_retention_budget(
+        &self,
+        budget: &crate::retention_budget::RetentionBudget,
+        label: &'static str,
+    ) -> Option<Arc<dyn Send + Sync>> {
+        let mut owner = self.owner.lock().expect("equivalence owner poisoned");
+        let old = match &*owner {
+            EquivalenceOwnerState::Disabled => return None,
+            EquivalenceOwnerState::Empty => None,
+            EquivalenceOwnerState::Single(weak) => weak.upgrade(),
+        };
+        if let Some(old) = old {
+            if old.budget.ptr_eq(budget) {
+                return Some(old);
+            }
+            old.retired.store(true, Ordering::SeqCst);
+            *owner = EquivalenceOwnerState::Disabled;
+            drop(owner);
+            old.listing.invalidate_all();
+            return None;
+        }
+        let region = Arc::new(EquivalenceRegion {
+            listing: budget.region(label, Some(1)),
+            budget: budget.clone(),
+            retired: AtomicBool::new(false),
+            oversized: AtomicBool::new(false),
+            retry: AtomicUsize::new(0),
+            filling: AtomicBool::new(false),
+        });
+        *owner = EquivalenceOwnerState::Single(Arc::downgrade(&region));
+        Some(region)
+    }
+    /// Use a retained index when available, otherwise compare directly.
+    pub fn negative_path_may_alias(
+        &self,
+        path: &Path,
+        exact: impl Fn(&Path) -> bool,
+        build: impl FnOnce() -> ListingComponentEquivalenceIndex,
+        fallback: impl FnOnce() -> bool,
+    ) -> bool {
+        let region = {
+            let owner = self.owner.lock().expect("equivalence owner poisoned");
+            match &*owner {
+                EquivalenceOwnerState::Single(weak) => {
+                    weak.upgrade().filter(|r| !r.retired.load(Ordering::SeqCst))
+                }
+                _ => None,
+            }
+        };
+        let Some(region) = region else {
+            return fallback();
+        };
+        if let Some(index) = region.listing.get(&0) {
+            return index.negative_path_may_alias(path, exact);
+        }
+        let minimum = std::mem::size_of::<ListingComponentEquivalenceIndex>()
+            .saturating_add(crate::retention_budget::ENTRY_OVERHEAD_BYTES);
+        if region.retired.load(Ordering::SeqCst)
+            || region.oversized.load(Ordering::Relaxed)
+            || region.budget.capacity_bytes() < minimum as u64
+            || region
+                .retry
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_ok()
+            || region
+                .filling
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return fallback();
+        }
+        let _guard = EquivalenceFillGuard(&region.filling);
+        if region.retired.load(Ordering::SeqCst) {
+            return fallback();
+        }
+        let index = build();
+        let answer = index.negative_path_may_alias(path, exact);
+        if !region.retired.load(Ordering::SeqCst) {
+            match region.listing.insert(0, index) {
+                crate::retention_budget::BudgetedValue::RequestOwned {
+                    cause:
+                        crate::retention_budget::RefusalCause::Oversized
+                        | crate::retention_budget::RefusalCause::WeightOverflow,
+                    ..
+                } => region.oversized.store(true, Ordering::Relaxed),
+                crate::retention_budget::BudgetedValue::RequestOwned {
+                    cause: crate::retention_budget::RefusalCause::NoCapacity,
+                    ..
+                } => region.retry.store(32, Ordering::Relaxed),
+                crate::retention_budget::BudgetedValue::Retained(_) => {
+                    region.retry.store(0, Ordering::Relaxed)
+                }
+                _ => {}
+            }
+            if region.retired.load(Ordering::SeqCst) {
+                region.listing.invalidate_all();
+            }
+        }
+        answer
+    }
 }
 
 /// Check whether `parent` contains any entry whose name case-folds to `wanted`
 /// or is non-UTF-8, or if `parent` cannot be read. Returns `true` (fail-closed)
 /// on collision, non-UTF-8 entry, or I/O error.
 fn directory_has_case_fold_collision_or_error(parent: &Path, wanted: &str) -> bool {
-    let wanted_key = probe_case_fold_key(wanted);
+    let wanted_key = path_component_equivalence(wanted.as_ref());
+    if matches!(wanted_key, PathComponentEquivalence::Uncertain) {
+        return true;
+    }
     let Ok(entries) = std::fs::read_dir(parent) else {
         return true;
     };
@@ -722,7 +1145,7 @@ fn directory_has_case_fold_collision_or_error(parent: &Path, wanted: &str) -> bo
         let Some(name_str) = file_name.to_str() else {
             return true;
         };
-        if probe_case_fold_key(name_str) == wanted_key {
+        if components_may_alias(&path_component_equivalence(name_str.as_ref()), &wanted_key) {
             return true;
         }
     }
@@ -734,7 +1157,10 @@ fn directory_has_case_fold_collision_or_error(parent: &Path, wanted: &str) -> bo
 /// existing ancestor directories on case-sensitive filesystems (e.g. both
 /// `src/foo/` and `src/FOO/` present).
 fn directory_has_other_case_fold_sibling_or_error(parent: &Path, exact_name: &str) -> bool {
-    let wanted_key = probe_case_fold_key(exact_name);
+    let wanted_key = path_component_equivalence(exact_name.as_ref());
+    if matches!(wanted_key, PathComponentEquivalence::Uncertain) {
+        return true;
+    }
     let Ok(entries) = std::fs::read_dir(parent) else {
         return true;
     };
@@ -746,7 +1172,9 @@ fn directory_has_other_case_fold_sibling_or_error(parent: &Path, exact_name: &st
         let Some(name_str) = file_name.to_str() else {
             return true;
         };
-        if name_str != exact_name && probe_case_fold_key(name_str) == wanted_key {
+        if name_str != exact_name
+            && components_may_alias(&path_component_equivalence(name_str.as_ref()), &wanted_key)
+        {
             return true;
         }
     }
@@ -1120,6 +1548,14 @@ pub struct ProjectFileSnapshot {
     origin: ProjectSourceOrigin,
 }
 
+impl crate::retention_budget::RetainedBytes for ProjectFileSnapshot {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(crate::allocation_size::allocation_size(
+            self.bytes.capacity(),
+        ))
+    }
+}
+
 impl ProjectFileSnapshot {
     pub fn disk(bytes: Vec<u8>) -> Self {
         Self {
@@ -1132,6 +1568,9 @@ impl ProjectFileSnapshot {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
     pub const fn oid(&self) -> Oid {
         self.oid
     }
@@ -1140,10 +1579,12 @@ impl ProjectFileSnapshot {
     }
 
     pub fn decode(self) -> io::Result<ProjectSourceSnapshot> {
+        let (source, lossless) = decode_source_bytes_with_fidelity(self.bytes)?;
         Ok(ProjectSourceSnapshot {
-            source: decode_source_bytes(self.bytes)?.into(),
+            source: source.into(),
             oid: self.oid,
             origin: self.origin,
+            lossless,
         })
     }
 }
@@ -1154,6 +1595,7 @@ pub struct ProjectSourceSnapshot {
     source: Arc<str>,
     oid: Oid,
     origin: ProjectSourceOrigin,
+    lossless: bool,
 }
 
 impl ProjectSourceSnapshot {
@@ -1165,18 +1607,13 @@ impl ProjectSourceSnapshot {
                 .expect("hashing project source text"),
             source,
             origin: ProjectSourceOrigin::Disk,
+            lossless: true,
         }
     }
 
     /// Decode disk or revision bytes while retaining their exact blob identity.
     pub fn disk_bytes(bytes: Vec<u8>) -> io::Result<Self> {
-        let oid = Oid::hash_object(ObjectType::Blob, &bytes).expect("hashing project source bytes");
-        let source = decode_source_bytes(bytes)?.into();
-        Ok(Self {
-            source,
-            oid,
-            origin: ProjectSourceOrigin::Disk,
-        })
+        ProjectFileSnapshot::disk(bytes).decode()
     }
 
     pub fn disk_bytes_limited(bytes: Vec<u8>, max_bytes: usize) -> io::Result<Option<Self>> {
@@ -1193,6 +1630,20 @@ impl ProjectSourceSnapshot {
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// Whether decoded source preserves every original byte.
+    pub const fn is_lossless(&self) -> bool {
+        self.lossless
+    }
+
+    /// Recover the original raw snapshot without hashing when decoding was lossless.
+    pub fn lossless_file_snapshot(&self) -> Option<ProjectFileSnapshot> {
+        self.lossless.then(|| ProjectFileSnapshot {
+            bytes: self.source.as_bytes().to_vec(),
+            oid: self.oid,
+            origin: self.origin,
+        })
     }
 
     /// Consume the snapshot and retain its immutable source allocation.
@@ -1842,6 +2293,11 @@ pub trait SelectedConfigurationView: Send + Sync {
 }
 
 pub trait Project: AsProject + Send + Sync {
+    /// The root parent's native component lookup policy, when held by this view.
+    fn parent_lookup_policy(&self) -> crate::contained_read::ParentLookupPolicy {
+        crate::contained_read::ParentLookupPolicy::Uncertain
+    }
+
     /// Prove that this selected view refuses every path under a prefix.
     fn proves_closed_refused_prefix(&self, _rel_path: &Path) -> bool {
         false
@@ -2035,6 +2491,24 @@ pub trait Project: AsProject + Send + Sync {
         }
     }
 
+    /// Whether the selected input is known to be unavailable in this view.
+    fn selected_configuration_unavailable_kind_with_conn(
+        &self,
+        _conn: &dyn crate::analyzer::pinned_reads::PinnedSelectionReads,
+        _path: &Path,
+    ) -> io::Result<Option<super::project_reads::WorkspacePathKind>> {
+        Ok(None)
+    }
+
+    /// Read selected raw configuration bytes using an existing store read.
+    fn selected_configuration_bytes_with_conn(
+        &self,
+        _conn: &dyn crate::analyzer::pinned_reads::PinnedSelectionReads,
+        path: &Path,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.selected_configuration_bytes(path)
+    }
+
     /// Read optional configuration using an existing store read. Store-backed
     /// projects select retained bytes through this connection, including absence.
     fn configuration_source_with_conn(
@@ -2046,6 +2520,31 @@ pub trait Project: AsProject + Send + Sync {
             return Ok(None);
         };
         self.read_source(&file).map(Some)
+    }
+
+    /// The selected generation's status for configuration coordinate `path`,
+    /// without copying its bytes, stating the working tree, or recording a
+    /// project path read. `Ok(None)` means this project holds no selected
+    /// configuration authority for `path`. Store, key, alias and
+    /// sibling-snapshot conflict errors propagate as `Err`.
+    fn selected_configuration_coordinate_status(
+        &self,
+        _path: &Path,
+    ) -> io::Result<Option<super::configuration::SelectedCoordinateStatus>> {
+        Ok(None)
+    }
+
+    /// The cause `path` is recorded unavailable with in the selected
+    /// generation, if any. Derived from
+    /// [`Project::selected_configuration_coordinate_status`].
+    fn selected_unavailable_configuration_cause(
+        &self,
+        path: &Path,
+    ) -> io::Result<Option<super::configuration::UnavailableConfigurationCause>> {
+        Ok(match self.selected_configuration_coordinate_status(path)? {
+            Some(super::configuration::SelectedCoordinateStatus::Unavailable(cause)) => Some(cause),
+            _ => None,
+        })
     }
 
     /// How much of the workspace under [`Project::root`] this project exposes.
@@ -2063,21 +2562,18 @@ pub trait Project: AsProject + Send + Sync {
     }
     fn analyzer_languages(&self) -> BTreeSet<Language>;
     fn all_files(&self) -> io::Result<BTreeSet<ProjectFile>>;
-    /// Visible immediate file and directory entries from this project's authoritative view.
-    /// Disk enumeration owners override this to avoid a workspace walk.
-    fn directory_entries(&self, parent: &Path) -> io::Result<BTreeSet<ProjectFile>> {
-        let mut entries = BTreeSet::new();
-        for file in self.authoritative_files()? {
-            let mut path = file.rel_path();
-            while let Some(ancestor) = path.parent() {
-                if ancestor == parent {
-                    entries.insert(ProjectFile::new(self.root(), path));
-                    break;
-                }
-                path = ancestor;
-            }
-        }
-        Ok(entries)
+    /// Visible immediate entries of `parent` from this project's authoritative view,
+    /// each classified without following links. Disk enumeration owners override
+    /// this to avoid a workspace walk.
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
+        Ok(derived_directory_entries(
+            self.root(),
+            &self.authoritative_files()?,
+            parent,
+        ))
     }
 
     /// Recheck membership against the current project view without using a
@@ -2510,8 +3006,9 @@ pub trait Project: AsProject + Send + Sync {
     ///
     /// A mutable live project answers `None`: its source identity comes from
     /// the working tree, and the live path map is the authority. A tree-backed
-    /// view answers with its own inventory OID, so a request that clones an
-    /// analyzer onto that view reads the tree's bytes rather than the checkout's.
+    /// view answers with its own inventory OID. An analyzer reads that view's
+    /// bytes when built or updated over it; analyzers cannot be cloned onto
+    /// a different project handle.
     fn revision_blob_oid(&self, _file: &ProjectFile) -> Option<Oid> {
         None
     }
@@ -2551,7 +3048,7 @@ pub trait Project: AsProject + Send + Sync {
     fn has_exact_directory_entry(&self, file: &ProjectFile) -> io::Result<bool> {
         Ok(self
             .directory_entries(file.rel_path().parent().expect("file parent"))?
-            .contains(file))
+            .contains_key(file))
     }
 
     /// Patch an exact member already admitted by the directory view.
@@ -2586,6 +3083,20 @@ pub trait Project: AsProject + Send + Sync {
 
     fn read_disk_bytes(&self, file: &ProjectFile) -> io::Result<Vec<u8>> {
         read_open_file(self.open_disk_file(file)?)
+    }
+
+    /// The physical bytes of `file` only when they fit `max_bytes`; `None`
+    /// means the file is over the limit. One open, no retry: a refusal from
+    /// [`Project::open_disk_file`] is returned as is, and an oversized file is
+    /// refused from its handle's size before any of it is read. Providers
+    /// that serve disk bytes without a handle override this and must bound
+    /// the read before copying the body.
+    fn read_disk_bytes_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        read_open_file_limited(self.open_disk_file(file)?, max_bytes)
     }
 
     /// Read the source text of `file`. Default reads from disk and decodes it
@@ -2789,6 +3300,85 @@ pub fn advance_analyzer_input_epoch() {
     ANALYZER_INPUT_EPOCH.fetch_add(1, Ordering::AcqRel);
 }
 
+/// What an immediate directory entry is, decided without following links. A
+/// link is never classified by its target: an in-workspace, escaping, dangling
+/// or looping link is a `Symlink` and callers decide whether to read through it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DirectoryEntryKind {
+    File,
+    Directory,
+    Symlink,
+    /// A Git submodule entry of a revision tree.
+    Gitlink,
+    /// A FIFO, socket, device or other non-regular entry.
+    Other,
+    /// The entry exists but its type could not be determined.
+    Unknown,
+}
+
+/// The immediate children of `parent` implied by a set of listed files: each
+/// listed file directly below `parent` is a `File`, and each directory that
+/// holds a listed file below `parent` is a `Directory`.
+fn derived_directory_entries(
+    root: &Path,
+    files: &BTreeSet<ProjectFile>,
+    parent: &Path,
+) -> BTreeMap<ProjectFile, DirectoryEntryKind> {
+    let mut entries = BTreeMap::new();
+    for file in files {
+        let mut path = file.rel_path();
+        while let Some(ancestor) = path.parent() {
+            if ancestor == parent {
+                let kind = if path == file.rel_path() {
+                    DirectoryEntryKind::File
+                } else {
+                    DirectoryEntryKind::Directory
+                };
+                entries.insert(ProjectFile::new(root, path), kind);
+                break;
+            }
+            path = ancestor;
+        }
+    }
+    entries
+}
+
+/// Record each symlink the listing omitted at or below `parent` as an
+/// immediate entry: the link itself is a `Symlink`, even when a walk also lists
+/// a readable file link as a file, and a directory holding only omitted links
+/// is a `Directory` unless the entry is already present.
+fn add_symlink_omission_entries(
+    entries: &mut BTreeMap<ProjectFile, DirectoryEntryKind>,
+    root: &Path,
+    omissions: &[WorkspaceFileOmission],
+    parent: &Path,
+) {
+    use WorkspaceFileOmissionReason::{
+        DanglingSymlink, Symlink, SymlinkToDirectory, UnreadableSymlink,
+    };
+    for omission in omissions {
+        if !matches!(
+            omission.reason,
+            Symlink | SymlinkToDirectory | DanglingSymlink | UnreadableSymlink
+        ) {
+            continue;
+        }
+        let mut path = omission.path.as_path();
+        while let Some(ancestor) = path.parent() {
+            if ancestor == parent {
+                let file = ProjectFile::new(root, path);
+                if path == omission.path.as_path() {
+                    entries.insert(file, DirectoryEntryKind::Symlink);
+                } else {
+                    entries.entry(file).or_insert(DirectoryEntryKind::Directory);
+                }
+                break;
+            }
+            path = ancestor;
+        }
+    }
+}
+
 fn disk_has_exact_directory_entry(file: &ProjectFile) -> io::Result<bool> {
     for entry in std::fs::read_dir(file.abs_path().parent().expect("file parent"))? {
         if entry?.file_name() == file.rel_path().file_name().expect("file name") {
@@ -2823,7 +3413,7 @@ fn workspace_walk_builder(root: &Path) -> WalkBuilder {
 fn disk_directory_entries(
     project: &dyn Project,
     parent: &Path,
-) -> io::Result<BTreeSet<ProjectFile>> {
+) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
     let snapshot = directory_git_snapshot(project.root())?;
     disk_directory_entries_with_snapshot(project, parent, snapshot.as_ref())
 }
@@ -2891,11 +3481,11 @@ fn disk_directory_entries_with_snapshot(
     project: &dyn Project,
     parent: &Path,
     snapshot: Option<&DirectoryGitSnapshot>,
-) -> io::Result<BTreeSet<ProjectFile>> {
+) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
     let root = project.root();
     let owned = project.analyzer_owned_paths();
     let repo = snapshot.map(|snapshot| &snapshot.repo);
-    let mut files = BTreeSet::new();
+    let mut files = BTreeMap::new();
     let directory = root.join(parent);
     let scope = directory.clone();
     // Start at the workspace so nested reads inherit its ignore layers. Prune
@@ -2915,39 +3505,50 @@ fn disk_directory_entries_with_snapshot(
             continue;
         }
         let path = entry.path();
-        if !entry
-            .file_type()
-            .is_some_and(|kind| kind.is_file() || kind.is_dir())
-            || owned.contains(path)
-        {
+        if entry.file_name() == ".git" || owned.contains(path) {
             continue;
         }
+        let kind = entry
+            .file_type()
+            .map_or(DirectoryEntryKind::Unknown, |kind| {
+                if kind.is_symlink() {
+                    DirectoryEntryKind::Symlink
+                } else if kind.is_dir() {
+                    DirectoryEntryKind::Directory
+                } else if kind.is_file() {
+                    DirectoryEntryKind::File
+                } else {
+                    DirectoryEntryKind::Other
+                }
+            });
         let relative = path
             .strip_prefix(root)
             .expect("directory entry belongs to project");
         if relative.to_str().is_none() {
             continue;
         }
-        // Git point membership accepts files, not directory containers.
-        // Keep containers traversable; the final file probe still enforces
-        // ignored paths and nested-repository membership.
+        // Git membership judges regular files by their content path and links by
+        // their own name alone, using the owning repository's index and ignore
+        // rules across submodules and rejecting untracked nested repositories.
+        // Directories stay visible. A link target is never read here.
         if let Some(repo) = repo
-            && entry.file_type().is_some_and(|kind| kind.is_file())
+            && matches!(kind, DirectoryEntryKind::File | DirectoryEntryKind::Symlink)
         {
             let workdir = repo
                 .workdir()
                 .ok_or_else(|| io::Error::other("repository has no working directory"))?;
             let workdir_relative = path.strip_prefix(workdir).map_err(io::Error::other)?;
-            if !snapshot
-                .expect("repository membership")
-                .membership
-                .contains(workdir_relative)
-                .map_err(io::Error::other)?
-            {
+            let membership = &snapshot.expect("repository membership").membership;
+            let member = if kind == DirectoryEntryKind::Symlink {
+                membership.contains_link_name(workdir_relative)
+            } else {
+                membership.contains(workdir_relative)
+            };
+            if !member.map_err(io::Error::other)? {
                 continue;
             }
         }
-        files.insert(ProjectFile::new(root, relative));
+        files.insert(ProjectFile::new(root, relative), kind);
     }
     Ok(files)
 }
@@ -2959,7 +3560,45 @@ fn disk_directory_entries_with_snapshot(
 /// build file a language captures as configuration. An omitted entry named by
 /// `explicitly_read` is admitted under its exact spelling without refreshing
 /// the listing: it is an input, not a workspace member.
-pub fn resolve_update_paths_with_refresh(
+///
+/// The refreshed listing and its own ignore observation stay together.
+///
+/// `retained_inputs` lists the inputs of that kind the previous generation
+/// read. A directory event names none of its children, and neither listing
+/// holds an ignored one, so this set is what resolves it to them (#15055). It
+/// is built only when an update names a path outside the listing.
+pub fn resolve_observed_update_paths_with_refresh(
+    project: &dyn Project,
+    changed: &BTreeSet<ProjectFile>,
+    previous: &SharedWorkspaceFileListing,
+    observed: &mut ObservedWorkspaceFileListing,
+    explicitly_read: &dyn Fn(&ProjectFile) -> bool,
+    retained_inputs: &dyn Fn() -> BTreeSet<ProjectFile>,
+) -> io::Result<BTreeSet<ProjectFile>> {
+    observed.omission_digest = None;
+    resolve_update_paths_with_listing_refresh(
+        project,
+        changed,
+        previous,
+        &mut observed.listing,
+        explicitly_read,
+        retained_inputs,
+        || {
+            // The owner's refresh always publishes, even if a reader refilled
+            // the slot the invalidation emptied.
+            let refreshed =
+                publishing_workspace_listing(|| project.all_files_with_ignore_observation())?;
+            observed.ignore_observation = refreshed.ignore_observation;
+            observed.selection = refreshed.selection;
+            Ok(refreshed.listing)
+        },
+    )
+}
+
+/// Resolve reported updates against a listing without an ignore observation or
+/// retained inputs.
+#[cfg(test)]
+fn resolve_update_paths_with_refresh(
     project: &dyn Project,
     changed: &BTreeSet<ProjectFile>,
     listing: &mut SharedWorkspaceFileListing,
@@ -2972,34 +3611,8 @@ pub fn resolve_update_paths_with_refresh(
         &previous,
         listing,
         explicitly_read,
+        &BTreeSet::new,
         || project.all_files_with_omissions(),
-    )
-}
-
-/// Keep the refreshed listing and its own ignore observation together.
-pub fn resolve_observed_update_paths_with_refresh(
-    project: &dyn Project,
-    changed: &BTreeSet<ProjectFile>,
-    previous: &SharedWorkspaceFileListing,
-    observed: &mut ObservedWorkspaceFileListing,
-    explicitly_read: &dyn Fn(&ProjectFile) -> bool,
-) -> io::Result<BTreeSet<ProjectFile>> {
-    observed.omission_digest = None;
-    resolve_update_paths_with_listing_refresh(
-        project,
-        changed,
-        previous,
-        &mut observed.listing,
-        explicitly_read,
-        || {
-            // The owner's refresh always publishes, even if a reader refilled
-            // the slot the invalidation emptied.
-            let refreshed =
-                publishing_workspace_listing(|| project.all_files_with_ignore_observation())?;
-            observed.ignore_observation = refreshed.ignore_observation;
-            observed.selection = refreshed.selection;
-            Ok(refreshed.listing)
-        },
     )
 }
 
@@ -3024,6 +3637,7 @@ fn resolve_update_paths_with_listing_refresh(
     previous: &SharedWorkspaceFileListing,
     listing: &mut SharedWorkspaceFileListing,
     explicitly_read: &dyn Fn(&ProjectFile) -> bool,
+    retained_inputs: &dyn Fn() -> BTreeSet<ProjectFile>,
     mut refresh_listing: impl FnMut() -> io::Result<SharedWorkspaceFileListing>,
 ) -> io::Result<BTreeSet<ProjectFile>> {
     let (resolved, mut refresh, explicit_inputs) = resolve_update_paths_with_explicit_inputs(
@@ -3157,16 +3771,14 @@ fn resolve_update_paths_with_listing_refresh(
         scopes.push(file);
     }
     let mut descendants = BTreeSet::new();
-    for scope in scopes {
-        descendants.extend(
-            listed_descendants(previous.files(), scope.root(), scope.rel_path())
-                .chain(listed_descendants(
-                    listing.files(),
-                    scope.root(),
-                    scope.rel_path(),
-                ))
-                .cloned(),
-        );
+    if !scopes.is_empty() {
+        let retained_inputs = retained_inputs();
+        for scope in scopes {
+            for members in [&**previous.files(), &**listing.files(), &retained_inputs] {
+                descendants
+                    .extend(listed_descendants(members, scope.root(), scope.rel_path()).cloned());
+            }
+        }
     }
     resolved.extend(descendants);
     resolved.extend(aliases);
@@ -3227,12 +3839,17 @@ fn resolve_update_paths_with_explicit_inputs(
                         entry.insert(project.directory_entries(&canonical_parent)?)
                     }
                 };
-                if entries.contains(&candidate) {
+                if entries.get(&candidate) == Some(&DirectoryEntryKind::Directory) {
                     canonical_parent.push(component);
                     continue;
                 }
                 let mut matching = None;
-                for entry in entries.iter() {
+                // A link or other non-directory entry is never a parent alias,
+                // and a dangling link would fail the identity probe.
+                for (entry, _) in entries
+                    .iter()
+                    .filter(|(_, kind)| **kind == DirectoryEntryKind::Directory)
+                {
                     if same_file::is_same_file(candidate.abs_path(), entry.abs_path())? {
                         matching = Some(entry.rel_path().to_path_buf());
                         break;
@@ -3277,7 +3894,11 @@ fn resolve_update_paths_with_explicit_inputs(
                     entry.insert(project.directory_entries(parent)?)
                 }
             };
-            if entries.contains(&canonical_file) {
+            // A link leaf is an omitted entry, not a listed member.
+            if matches!(
+                entries.get(&canonical_file),
+                Some(DirectoryEntryKind::File | DirectoryEntryKind::Directory)
+            ) {
                 path_resolved.insert(canonical_file);
                 return Ok((path_resolved, false));
             }
@@ -3297,7 +3918,12 @@ fn resolve_update_paths_with_explicit_inputs(
             // A directory is never listed itself; one holding listed files is a
             // directory-update scope whose spelling must resolve too.
             let mut matched = false;
-            for entry in entries.iter() {
+            for (entry, _) in entries.iter().filter(|(_, kind)| {
+                matches!(
+                    kind,
+                    DirectoryEntryKind::File | DirectoryEntryKind::Directory
+                )
+            }) {
                 if (listed.contains(entry)
                     || listed_descendants(listed, entry.root(), entry.rel_path())
                         .next()
@@ -3499,13 +4125,20 @@ impl std::error::Error for BinarySourceRejection {}
 /// object database -- and the two readings of one file must not decode
 /// differently.
 pub fn decode_source_bytes(bytes: Vec<u8>) -> io::Result<String> {
+    decode_source_bytes_with_fidelity(bytes).map(|(source, _)| source)
+}
+
+fn decode_source_bytes_with_fidelity(bytes: Vec<u8>) -> io::Result<(String, bool)> {
     match String::from_utf8(bytes) {
-        Ok(text) => Ok(text),
+        Ok(text) => Ok((text, true)),
         Err(error) if is_nul_binary_source(error.as_bytes()) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             BinarySourceRejection,
         )),
-        Err(error) => Ok(String::from_utf8_lossy(error.as_bytes()).into_owned()),
+        Err(error) => Ok((
+            String::from_utf8_lossy(error.as_bytes()).into_owned(),
+            false,
+        )),
     }
 }
 
@@ -3685,7 +4318,10 @@ impl Project for TestProject {
         disk_has_exact_directory_entry(file)
     }
 
-    fn directory_entries(&self, parent: &Path) -> io::Result<BTreeSet<ProjectFile>> {
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
         disk_directory_entries(self, parent)
     }
 
@@ -5626,13 +6262,18 @@ impl FilesystemProject {
             }
             let result = parent.probe_child_component(name);
             let missing = matches!(result, ChildComponentProbe::Absent);
-            let key = probe_case_fold_key(name_text);
+            let key = path_component_equivalence(name);
+            if matches!(key, PathComponentEquivalence::Uncertain) {
+                return Ok(PresentOrUnproven);
+            }
             for sibling in parent.read_dir_held()? {
                 let sibling = sibling?.file_name();
                 let Some(sibling) = sibling.to_str() else {
                     return Ok(PresentOrUnproven);
                 };
-                if (missing || sibling != name_text) && probe_case_fold_key(sibling) == key {
+                if (missing || sibling != name_text)
+                    && components_may_alias(&path_component_equivalence(sibling.as_ref()), &key)
+                {
                     return Ok(PresentOrUnproven);
                 }
             }
@@ -6327,6 +6968,13 @@ impl FilesystemProject {
 }
 
 impl Project for FilesystemProject {
+    fn parent_lookup_policy(&self) -> crate::contained_read::ParentLookupPolicy {
+        self.contained_root.as_ref().map_or(
+            crate::contained_read::ParentLookupPolicy::Uncertain,
+            |root| root.lookup_policy(),
+        )
+    }
+
     fn proves_closed_refused_prefix(&self, rel_path: &Path) -> bool {
         self.lookup_literal(rel_path).1 == WorkspacePathKind::Refused
             && self
@@ -6335,6 +6983,11 @@ impl Project for FilesystemProject {
                 .is_some_and(|root| root.proves_closed_refused_link(rel_path))
     }
 
+    /// Live filesystem enumeration reports `opendir()` and Git stderr
+    /// failures as omissions (`#21264`), while a mid-stream `readdir()` error
+    /// inside Git's `dir.c::read_cached_dir` (e.g. `EIO`/`ESTALE` on untracked
+    /// files after `opendir()` succeeds) returns exit 0 with empty stderr and
+    /// is treated as an explicit upstream Git/OS boundary (`#22082`).
     fn configuration_listing_omissions_complete(&self) -> bool {
         record_omission_certification(self.as_project(), true);
         true
@@ -6555,7 +7208,10 @@ impl Project for FilesystemProject {
         Ok(false)
     }
 
-    fn directory_entries(&self, parent: &Path) -> io::Result<BTreeSet<ProjectFile>> {
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
         if !self.held_listing {
             // Hold the lock across the walk: the shared repository is Send but not Sync.
             let mut listing = self
@@ -6590,7 +7246,7 @@ impl Project for FilesystemProject {
             rules.push(held_gitignore(&dir, Path::new(".gitignore"))?);
         }
         let owned_paths = self.analyzer_owned_paths();
-        let mut files = BTreeSet::new();
+        let mut files = BTreeMap::new();
         for entry in dir.read_dir_held()? {
             let entry = entry?;
             let name = entry.file_name();
@@ -6599,13 +7255,32 @@ impl Project for FilesystemProject {
             if name == ".git" || relative.to_str().is_none() || owned_paths.contains(&absolute) {
                 continue;
             }
-            let kind = entry.file_type()?;
-            if kind.is_dir()
-                || kind.is_file()
-                    && (tracked.contains(&relative)
-                        || !excluded && !held_ignore_matches(&rules, &absolute, false))
+            let mut file_type = entry.file_type()?;
+            if file_type == cap_std::fs::FileType::unknown() {
+                // The directory entry carried no type. Resolve it without
+                // following links, through the held directory.
+                match entry.metadata() {
+                    Ok(metadata) => file_type = metadata.file_type(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                    Err(_) => {}
+                }
+            }
+            let kind = if file_type.is_symlink() {
+                DirectoryEntryKind::Symlink
+            } else if file_type.is_dir() {
+                DirectoryEntryKind::Directory
+            } else if file_type.is_file() {
+                DirectoryEntryKind::File
+            } else if file_type == cap_std::fs::FileType::unknown() {
+                DirectoryEntryKind::Unknown
+            } else {
+                DirectoryEntryKind::Other
+            };
+            if !matches!(kind, DirectoryEntryKind::File | DirectoryEntryKind::Symlink)
+                || tracked.contains(&relative)
+                || !excluded && !held_ignore_matches(&rules, &absolute, false)
             {
-                files.insert(ProjectFile::new(self.root.clone(), relative));
+                files.insert(ProjectFile::new(self.root.clone(), relative), kind);
             }
         }
         Ok(files)
@@ -7149,8 +7824,10 @@ pub struct FileSetProject {
     project_reads: ProjectReadSlot,
     root: PathBuf,
     files: BTreeSet<ProjectFile>,
+    equivalence: Arc<BudgetedEquivalenceSlot>,
     omissions: Arc<Vec<WorkspaceFileOmission>>,
     directory_symlink_omissions: Arc<[usize]>,
+    known_absent_omissions: Arc<[PathBuf]>,
     receipt: ProjectReadReceipt,
     languages: BTreeSet<Language>,
 }
@@ -7170,6 +7847,39 @@ fn directory_symlink_omissions(omissions: &[WorkspaceFileOmission]) -> Arc<[usiz
     Arc::from(indices)
 }
 
+fn known_absent_omissions(omissions: &[WorkspaceFileOmission]) -> Arc<[PathBuf]> {
+    use WorkspaceFileOmissionReason::{DanglingSymlink, NotSelected, NotSupplied};
+    let mut covering = Vec::new();
+    for omission in omissions {
+        if matches!(omission.reason, NotSelected | DanglingSymlink | NotSupplied) {
+            continue;
+        }
+        let Some(path) = crate::analyzer_owned_paths::normalize_relative(&omission.path) else {
+            return Arc::from([]);
+        };
+        if path.as_os_str().is_empty() {
+            return Arc::from([]);
+        }
+        covering.push(path);
+    }
+    covering.sort_unstable();
+    covering.dedup_by(|later, kept| later.starts_with(&*kept));
+    let mut known: Vec<_> = omissions
+        .iter()
+        .filter(|o| matches!(o.reason, DanglingSymlink | NotSupplied))
+        .filter_map(|o| crate::analyzer_owned_paths::normalize_relative(&o.path))
+        .filter(|p| !p.as_os_str().is_empty())
+        .filter(|p| {
+            let end = covering.partition_point(|q| q.as_path() <= p.as_path());
+            !covering[..end].last().is_some_and(|q| p.starts_with(q))
+                && !covering.get(end).is_some_and(|q| q.starts_with(p))
+        })
+        .collect();
+    known.sort_unstable();
+    known.dedup();
+    Arc::from(known)
+}
+
 impl FileSetProject {
     fn has_directory_symlink_omission_covering(&self, relative: &Path) -> bool {
         let end = self
@@ -7178,6 +7888,47 @@ impl FileSetProject {
         self.directory_symlink_omissions[..end]
             .last()
             .is_some_and(|&i| relative.starts_with(&self.omissions[i].path))
+    }
+
+    fn has_exact_known_absent_omission(&self, path: &Path) -> bool {
+        self.known_absent_omissions
+            .binary_search_by(|candidate| candidate.as_path().cmp(path))
+            .is_ok()
+    }
+
+    fn has_known_absent_omission_or_ancestor(&self, prefix: &Path) -> bool {
+        let idx = self
+            .known_absent_omissions
+            .partition_point(|path| path.as_path() < prefix);
+        self.known_absent_omissions
+            .get(idx)
+            .is_some_and(|path| path.starts_with(prefix))
+    }
+
+    fn negative_path_may_alias(&self, path: &Path) -> bool {
+        let normalized = crate::analyzer_owned_paths::normalize_relative(path);
+        let exact = |prefix: &Path| {
+            self.files
+                .contains(&ProjectFile::new(self.root.clone(), prefix))
+                || self.has_listed_descendant(prefix)
+                || if normalized.as_deref() == Some(prefix) {
+                    self.has_exact_known_absent_omission(prefix)
+                } else {
+                    self.has_known_absent_omission_or_ancestor(prefix)
+                }
+        };
+        let paths = || {
+            self.files
+                .iter()
+                .map(|f| f.rel_path())
+                .chain(self.omissions.iter().map(|o| o.path.as_path()))
+        };
+        self.equivalence.negative_path_may_alias(
+            path,
+            exact,
+            || ListingComponentEquivalenceIndex::new(paths()),
+            || direct_negative_path_may_alias(paths(), path, exact),
+        )
     }
 
     fn has_listed_descendant(&self, relative: &Path) -> bool {
@@ -7305,9 +8056,11 @@ impl FileSetProject {
                 hash.value(component.as_os_str().as_encoded_bytes());
             });
         }
+        let equivalence = Arc::new(BudgetedEquivalenceSlot::default());
         let membership_digest = membership.finish();
         let view_content_digest = Self::view_content_digest(membership_digest, &omissions);
         let directory_symlink_omissions = directory_symlink_omissions(&omissions);
+        let known_absent_omissions = known_absent_omissions(&omissions);
         let languages = detect_languages_in_files(&files);
         let receipt = BifrostIgnoreMatcher::build_with(&root, &files, |_| Ok(None))
             .expect("explicit file set has no ignore-rule inputs")
@@ -7327,8 +8080,10 @@ impl FileSetProject {
             project_reads: ProjectReadSlot::default(),
             root,
             files,
+            equivalence,
             omissions: Arc::new(omissions),
             directory_symlink_omissions,
+            known_absent_omissions,
             receipt,
             languages,
         }
@@ -7380,6 +8135,8 @@ impl FileSetProject {
     pub fn with_omissions(mut self, omissions: Arc<Vec<WorkspaceFileOmission>>) -> Self {
         self.view_content_digest = Self::view_content_digest(self.membership_digest, &omissions);
         self.directory_symlink_omissions = directory_symlink_omissions(&omissions);
+        self.known_absent_omissions = known_absent_omissions(&omissions);
+        self.equivalence = Arc::new(BudgetedEquivalenceSlot::default());
         self.omissions = omissions;
         self
     }
@@ -7435,6 +8192,20 @@ impl FileSetProject {
 }
 
 impl Project for FileSetProject {
+    fn parent_lookup_policy(&self) -> crate::contained_read::ParentLookupPolicy {
+        self.live_delegate.as_ref().map_or(
+            crate::contained_read::ParentLookupPolicy::Uncertain,
+            |project| project.parent_lookup_policy(),
+        )
+    }
+
+    fn adopt_retention_budget(
+        &self,
+        budget: &crate::retention_budget::RetentionBudget,
+    ) -> Option<Arc<dyn Send + Sync>> {
+        self.equivalence
+            .adopt_retention_budget(budget, "core.fileset_path_equivalence")
+    }
     fn proves_closed_refused_prefix(&self, rel_path: &Path) -> bool {
         let Some(normalized) = crate::analyzer_owned_paths::normalize_relative(rel_path) else {
             return false;
@@ -7474,6 +8245,23 @@ impl Project for FileSetProject {
             |delegate| delegate.analyzer_owned_paths(),
         )
     }
+    /// The listed entries plus the symlinks the listing omitted.
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
+        if self.live_delegate.is_some() && self.live_inventory.is_some() {
+            let listing = self.authoritative_files_with_omissions()?;
+            let mut entries = derived_directory_entries(self.root(), listing.files(), parent);
+            add_symlink_omission_entries(&mut entries, self.root(), listing.omissions(), parent);
+            return Ok(entries);
+        }
+        let mut entries =
+            derived_directory_entries(self.root(), &self.authoritative_files()?, parent);
+        add_symlink_omission_entries(&mut entries, self.root(), &self.omissions, parent);
+        Ok(entries)
+    }
+
     fn source_path_refusal(&self, relative: &Path) -> Option<SourcePathRefusal> {
         if let Some(normalized) = crate::analyzer_owned_paths::normalize_relative(relative)
             && self.omits_unselected_directory_symlink(&normalized)
@@ -7601,15 +8389,19 @@ impl Project for FileSetProject {
         if self.files.contains(&file) {
             return SelectedPathAbsence::Present;
         }
-        let Some(delegate) = &self.live_delegate else {
-            return SelectedPathAbsence::Absent;
+        let result = match &self.live_delegate {
+            Some(delegate) => match delegate.probe_selected_path_absence(rel_path) {
+                SelectedPathAbsence::Present if self.live_inventory.is_none() => {
+                    SelectedPathAbsence::Absent
+                }
+                other => other,
+            },
+            None => SelectedPathAbsence::Absent,
         };
-        match delegate.probe_selected_path_absence(rel_path) {
-            SelectedPathAbsence::Present if self.live_inventory.is_some() => {
-                SelectedPathAbsence::Present
-            }
-            SelectedPathAbsence::Present => SelectedPathAbsence::Absent,
-            other => other,
+        if result == SelectedPathAbsence::Absent && self.negative_path_may_alias(rel_path) {
+            SelectedPathAbsence::Unknown
+        } else {
+            result
         }
     }
 
@@ -7624,8 +8416,9 @@ impl Project for FileSetProject {
         {
             return SelectedPathAbsence::Unavailable;
         }
-        if self.probe_selected_path_absence(rel_path) != SelectedPathAbsence::Absent {
-            return SelectedPathAbsence::Present;
+        match self.probe_selected_path_absence(rel_path) {
+            SelectedPathAbsence::Absent => {}
+            other => return other,
         }
         // The membership guard precedes any disk access. Check containment
         // separately so an escaping link is not mistaken for a nonmember.
@@ -7729,6 +8522,8 @@ impl Project for FileSetProject {
             WorkspacePathKind::Directory
         } else if self.has_directory_symlink_omission_covering(rel_path) {
             WorkspacePathKind::Refused
+        } else if self.negative_path_may_alias(rel_path) {
+            WorkspacePathKind::Indeterminate
         } else {
             WorkspacePathKind::Absent
         };
@@ -9482,7 +10277,10 @@ impl Project for MultiRootProject {
             .has_exact_directory_entry(&ProjectFile::new(owned.checkout.root(), owned.checkout_rel))
     }
 
-    fn directory_entries(&self, parent: &Path) -> io::Result<BTreeSet<ProjectFile>> {
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
         validate_authority_rel(parent)?;
         self.verify_bindings()?;
         let owned = match self.select_checkout_verified(&self.root.join(parent))? {
@@ -9491,10 +10289,10 @@ impl Project for MultiRootProject {
                 return Err(self.unowned_error(&workspace_rel));
             }
         };
-        let mut entries = BTreeSet::new();
-        for entry in owned.checkout.directory_entries(&owned.checkout_rel)? {
+        let mut entries = BTreeMap::new();
+        for (entry, kind) in owned.checkout.directory_entries(&owned.checkout_rel)? {
             if let Some(file) = self.listed_file_for_verified_root(owned.checkout, entry)? {
-                entries.insert(file);
+                entries.insert(file, kind);
             }
         }
         Ok(entries)
@@ -10183,7 +10981,17 @@ fn enforce_total_certified_entries_cap(
 const MAX_CERTIFIED_GIT_TARGETS: usize = 256;
 
 /// Certify directory links against a whole inventory and its skipped paths.
-fn certify_directory_link_entries(
+///
+/// Sets a `SymlinkToDirectory` row's `directory_entries` to the sorted paths
+/// below its target, relative to the link, or to `None` when the link cannot
+/// be certified.
+///
+/// Callers must pass an authoritative, complete inventory: `files` lists
+/// every regular file of the tree, and every entry not in `files` is listed
+/// exhaustively in `omissions` or lies under a path in `skipped_paths`. Never
+/// pass a filtered, synthetic or partial tree: an entry missing from all
+/// three inputs would be certified as absent from a link target.
+pub fn certify_directory_link_entries(
     files: &[PathBuf],
     omissions: &mut [WorkspaceFileOmission],
     skipped_paths: &BTreeSet<PathBuf>,
@@ -10663,6 +11471,22 @@ pub trait BoundedListingResolver: Send + Sync + std::any::Any {
         may_hide_below: &dyn Fn(&str) -> bool,
         cancellation: &crate::CancellationToken,
     ) -> Result<bool, ConfigurationListingError>;
+    /// Whether a named entry or any file below a named directory is omitted.
+    fn any_omitted_named_entry(
+        &self,
+        file_names: &[&str],
+        dir_names: &[&str],
+        cancellation: &crate::CancellationToken,
+    ) -> Result<bool, ConfigurationListingError>;
+
+    /// Directories whose direct omitted entries can match `match_name`.
+    fn dirs_with_omitted_direct_files(
+        &self,
+        dirs: &[&str],
+        match_name: &dyn Fn(&str) -> bool,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<Vec<String>, ConfigurationListingError>;
+
     /// The probe paths that name an omitted file: the tree holds a blob of any
     /// mode there, or an ancestor is a gitlink, and the image did not
     /// materialize it. A probe the tree does not hold is not omitted.
@@ -13539,6 +14363,395 @@ pub fn age_ignore_test_inputs(root: &Path) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn source_snapshot_recovers_only_losslessly_decoded_bytes() {
+        use super::ProjectFileSnapshot;
+        let raw = ProjectFileSnapshot::disk("hello 🌍".as_bytes().to_vec());
+        let decoded = raw.clone().decode().unwrap();
+        assert!(decoded.is_lossless());
+        assert_eq!(decoded.lossless_file_snapshot(), Some(raw));
+        let raw = ProjectFileSnapshot::disk(vec![b'a', 0xff]);
+        let decoded = raw.clone().decode().unwrap();
+        assert_eq!(decoded.oid(), raw.oid());
+        assert!(!decoded.is_lossless());
+        assert_eq!(decoded.lossless_file_snapshot(), None);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: exact known-absent omissions do not alias themselves"
+    )]
+    fn fileset_known_absent_omission_equivalence() {
+        use super::*;
+        use WorkspaceFileOmissionReason::{
+            BoundedTree, DanglingSymlink, NotSelected, NotSupplied, WalkError,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let omission = |path: &str, reason| WorkspaceFileOmission {
+            path: path.into(),
+            reason,
+            link_target: None,
+            bounded: None,
+            directory_entries: None,
+        };
+        let cases = vec![
+            (
+                vec![],
+                vec![
+                    omission("", NotSelected),
+                    omission("other/missing", DanglingSymlink),
+                    omission("supplied", NotSupplied),
+                ],
+                vec![
+                    ("other/missing", WorkspacePathKind::Absent),
+                    ("other", WorkspacePathKind::Indeterminate),
+                    ("supplied", WorkspacePathKind::Absent),
+                    ("OTHER/missing", WorkspacePathKind::Indeterminate),
+                    ("other/MISSING", WorkspacePathKind::Indeterminate),
+                    ("other/\u{130}", WorkspacePathKind::Indeterminate),
+                ],
+            ),
+            (
+                vec![],
+                vec![
+                    omission("missing", DanglingSymlink),
+                    omission("MISSING", DanglingSymlink),
+                ],
+                vec![
+                    ("missing", WorkspacePathKind::Indeterminate),
+                    ("MISSING", WorkspacePathKind::Indeterminate),
+                ],
+            ),
+            (
+                vec!["MISSING"],
+                vec![omission("missing", DanglingSymlink)],
+                vec![("missing", WorkspacePathKind::Indeterminate)],
+            ),
+            (
+                vec![],
+                vec![
+                    omission("dir", WalkError),
+                    omission("dir/ok", DanglingSymlink),
+                ],
+                vec![("dir/ok", WorkspacePathKind::Indeterminate)],
+            ),
+            (
+                vec![],
+                vec![omission("", BoundedTree), omission("ok", DanglingSymlink)],
+                vec![("ok", WorkspacePathKind::Indeterminate)],
+            ),
+            (
+                vec![],
+                vec![omission("ok", WalkError), omission("ok", DanglingSymlink)],
+                vec![("ok", WorkspacePathKind::Indeterminate)],
+            ),
+            (
+                vec![],
+                vec![
+                    omission("dir/bad", WalkError),
+                    omission("dir/ok", DanglingSymlink),
+                ],
+                vec![
+                    ("dir", WorkspacePathKind::Indeterminate),
+                    ("dir/ok", WorkspacePathKind::Absent),
+                    ("dir/bad", WorkspacePathKind::Indeterminate),
+                    ("dir/bad/child", WorkspacePathKind::Indeterminate),
+                    ("dir/BAD", WorkspacePathKind::Indeterminate),
+                ],
+            ),
+            (
+                vec![],
+                vec![
+                    omission("dir/ok/child", WalkError),
+                    omission("dir/ok", DanglingSymlink),
+                ],
+                vec![("dir/ok", WorkspacePathKind::Indeterminate)],
+            ),
+        ];
+        for (files, omissions, checks) in cases {
+            let project = FileSetProject::from_listing(
+                root.path(),
+                files.iter().map(PathBuf::from),
+                omissions.clone(),
+            );
+            let refreshed = FileSetProject::new(root.path(), files.iter().map(PathBuf::from))
+                .with_omissions(Arc::new(omissions));
+            for project in [&project, &refreshed] {
+                let verify = || {
+                    for (path, expected) in &checks {
+                        assert_eq!(
+                            project.observe_rel_path(Path::new(path)).kind,
+                            *expected,
+                            "observe_rel_path({path})"
+                        );
+                        assert_eq!(
+                            project.observe_directory(Path::new(path)),
+                            *expected,
+                            "observe_directory({path})"
+                        );
+                    }
+                };
+                verify();
+                let budget = crate::retention_budget::RetentionBudget::for_test_capacity(1_000_000);
+                let _lease = project.adopt_retention_budget(&budget).unwrap();
+                verify();
+            }
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: leading dot components in omissions retain alias evidence"
+    )]
+    fn equivalence_strips_leading_curdir_in_listings() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        for raw in ["./Dir/hidden.rs", "././Dir/hidden.rs"] {
+            let listed = Path::new(raw);
+            let query = Path::new("dir/hidden.rs");
+            let index = ListingComponentEquivalenceIndex::new([listed]);
+            assert!(index.negative_path_may_alias(query, |_| false));
+            assert!(direct_negative_path_may_alias([listed], query, |_| false));
+            let project = FileSetProject::from_listing(
+                root.path(),
+                [],
+                vec![WorkspaceFileOmission {
+                    path: listed.to_path_buf(),
+                    reason: WorkspaceFileOmissionReason::WalkError,
+                    link_target: None,
+                    bounded: None,
+                    directory_entries: None,
+                }],
+            );
+            assert_eq!(
+                project.observe_rel_path(query).kind,
+                WorkspacePathKind::Indeterminate
+            );
+            let budget = crate::retention_budget::RetentionBudget::for_test_capacity(1_000_000);
+            let _lease = project.adopt_retention_budget(&budget).unwrap();
+            assert_eq!(
+                project.observe_rel_path(query).kind,
+                WorkspacePathKind::Indeterminate
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: budgeted listing equivalence must match direct inspection"
+    )]
+    fn fileset_equivalence_budget_and_direct_parity() {
+        use super::*;
+        use crate::retention_budget::RetentionBudget;
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg_attr(not(unix), expect(unused_mut))]
+        let mut files = vec![
+            PathBuf::from("src/Foo.rs"),
+            PathBuf::from("src/foo.rs"),
+            PathBuf::from("other/file.rs"),
+            PathBuf::from("short/LONGFI~1.TS"),
+        ];
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            files.push(PathBuf::from("opaque").join(std::ffi::OsString::from_vec(vec![255])));
+        }
+        let project = FileSetProject::new(dir.path(), files);
+        let cases = [
+            "src/missing.rs",
+            "src/FOO.RS",
+            "SRC/other.rs",
+            "short/unrelated.ts",
+            "other/missing.rs",
+            "opaque/missing.rs",
+            "empty/\u{130}",
+        ];
+        let baseline: Vec<_> = cases
+            .iter()
+            .map(|p| project.observe_rel_path(Path::new(p)).kind)
+            .collect();
+        let budget = RetentionBudget::for_test_capacity(1_000_000);
+        assert_eq!(budget.accounted_bytes(), 0);
+        let lease = project.adopt_retention_budget(&budget).unwrap();
+        let same = project.adopt_retention_budget(&budget).unwrap();
+        let indexed: Vec<_> = cases
+            .iter()
+            .map(|p| project.observe_rel_path(Path::new(p)).kind)
+            .collect();
+        assert_eq!(baseline, indexed);
+        assert!(budget.accounted_bytes() > 0);
+        let second = RetentionBudget::for_test_capacity(1_000_000);
+        assert!(project.adopt_retention_budget(&second).is_none());
+        assert_eq!(budget.accounted_bytes(), 0);
+        assert_eq!(
+            baseline,
+            cases
+                .iter()
+                .map(|p| project.observe_rel_path(Path::new(p)).kind)
+                .collect::<Vec<_>>()
+        );
+        drop((lease, same));
+        assert_eq!(budget.accounted_bytes(), 0);
+        let zero = FileSetProject::new(dir.path(), [PathBuf::from("src/Foo.rs")]);
+        let limited = RetentionBudget::for_test_capacity(0);
+        let _lease = zero.adopt_retention_budget(&limited).unwrap();
+        assert_eq!(
+            zero.observe_rel_path(Path::new("src/foo.rs")).kind,
+            WorkspacePathKind::Indeterminate
+        );
+        assert_eq!(limited.accounted_bytes(), 0);
+        let tiny_project = FileSetProject::new(dir.path(), [PathBuf::from("src/Foo.rs")]);
+        let tiny = RetentionBudget::for_test_capacity(64);
+        let _tiny_lease = tiny_project.adopt_retention_budget(&tiny).unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                tiny_project.observe_rel_path(Path::new("src/foo.rs")).kind,
+                WorkspacePathKind::Indeterminate
+            );
+        }
+        assert_eq!(tiny.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: listing negative proofs must account for portable component aliases"
+    )]
+    fn path_component_equivalence_and_fileset_negative_proofs() {
+        use super::*;
+        use std::ffi::OsStr;
+        let equiv = |s: &str| path_component_equivalence(OsStr::new(s));
+        for (a, b) in [
+            ("HELLO", "hello"),
+            ("caf\u{e9}", "cafe\u{301}"),
+            ("Stra\u{df}e", "STRASSE"),
+            ("\u{212a}", "k"),
+            ("\u{fb01}", "fi"),
+            ("\u{17f}", "s"),
+            ("foo.rs.", "foo.rs"),
+        ] {
+            assert!(components_may_alias(&equiv(a), &equiv(b)), "{a:?} {b:?}");
+        }
+        for name in ["...", "\u{130}", "foo\u{200b}"] {
+            assert_eq!(equiv(name), PathComponentEquivalence::Uncertain);
+        }
+        for name in ["PROGRA~1", "LONGFI~1.TS"] {
+            assert!(matches!(
+                equiv(name),
+                PathComponentEquivalence::Known {
+                    short_name_candidate: true,
+                    ..
+                }
+            ));
+        }
+        let root = tempfile::tempdir().unwrap();
+        let project = FileSetProject::new(
+            root.path(),
+            [
+                PathBuf::from("src/caf\u{e9}.rs"),
+                PathBuf::from("other/X.rs"),
+            ],
+        );
+        assert_eq!(
+            project.observe_rel_path(Path::new("src/caf\u{e9}.rs")).kind,
+            WorkspacePathKind::File
+        );
+        assert_eq!(
+            project.observe_rel_path(Path::new("src")).kind,
+            WorkspacePathKind::Directory
+        );
+        assert_eq!(
+            project.observe_rel_path(Path::new("other/missing.rs")).kind,
+            WorkspacePathKind::Absent
+        );
+        for path in [
+            "src/cafe\u{301}.rs",
+            "SRC/missing.rs",
+            "src/caf\u{e9}.rs.",
+            "src/FOO~1.TS",
+        ] {
+            assert_eq!(
+                project.observe_rel_path(Path::new(path)).kind,
+                WorkspacePathKind::Indeterminate,
+                "{path}"
+            );
+            assert_eq!(
+                project.probe_selected_path_absence(Path::new(path)),
+                SelectedPathAbsence::Unknown
+            );
+            assert_eq!(
+                project.lookup_literal(Path::new(path)).1,
+                WorkspacePathKind::Indeterminate
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: filesystem absence proofs must include portable component aliases"
+    )]
+    fn filesystem_negative_proofs_include_portable_aliases() {
+        use super::*;
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/caf\u{e9}.rs"), b"x").unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let held = FilesystemProject::new_from_capability(
+            Arc::new(ContainedRoot::open(root.path()).unwrap()),
+            true,
+            Arc::default(),
+        )
+        .unwrap();
+        for path in [
+            "src/cafe\u{301}.rs",
+            "src/caf\u{e9}.rs.",
+            "src/FILE~1.RS",
+            "SRC/missing.rs",
+        ] {
+            for view in [&project, &held] {
+                assert_eq!(
+                    view.probe_exact_path_absence(Path::new(path)),
+                    ProjectPathAbsence::PresentOrUnproven,
+                    "{path}"
+                );
+            }
+        }
+        assert_eq!(
+            held.probe_exact_path_absence(Path::new("src/safe.rs")),
+            ProjectPathAbsence::ProvenAbsent
+        );
+        assert_eq!(
+            project.probe_exact_path_absence(Path::new("src/safe.rs")),
+            ProjectPathAbsence::ProvenAbsent
+        );
+        std::fs::create_dir(root.path().join("empty")).unwrap();
+        assert_eq!(
+            project.probe_exact_path_absence(Path::new("empty/\u{130}")),
+            ProjectPathAbsence::PresentOrUnproven
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22101: non UTF-8 listing names make only their parent uncertain"
+    )]
+    fn fileset_opaque_component_is_scoped_to_its_parent() {
+        use super::*;
+        use std::os::unix::ffi::OsStringExt;
+        let root = tempfile::tempdir().unwrap();
+        let opaque = PathBuf::from("opaque").join(std::ffi::OsString::from_vec(vec![0xff]));
+        let project = FileSetProject::new(root.path(), [opaque, PathBuf::from("other/file.rs")]);
+        assert_eq!(
+            project
+                .observe_rel_path(Path::new("opaque/missing.rs"))
+                .kind,
+            WorkspacePathKind::Indeterminate
+        );
+        assert_eq!(
+            project.observe_rel_path(Path::new("other/missing.rs")).kind,
+            WorkspacePathKind::Absent
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -14443,6 +15656,7 @@ mod tests {
                     &previous,
                     &mut fresh,
                     &|_| false,
+                    &BTreeSet::new,
                 )
                 .unwrap_or_else(|error| panic!("{route}/{case}: {error:?}"));
                 // #18691: change this known-limitation expectation when
@@ -14470,6 +15684,7 @@ mod tests {
                             &next,
                             &mut observed,
                             &|_| false,
+                            &BTreeSet::new,
                         )
                         .unwrap();
                         assert_eq!(
@@ -15192,7 +16407,10 @@ mod tests {
         let entries = disk_directory_entries(&project, Path::new("sub")).unwrap();
         assert_eq!(
             entries,
-            BTreeSet::from([ProjectFile::new(&root, "sub/visible.rs")])
+            BTreeMap::from([(
+                ProjectFile::new(&root, "sub/visible.rs"),
+                DirectoryEntryKind::File
+            )])
         );
     }
 
@@ -19030,7 +20248,11 @@ mod tests {
             source.all_files().unwrap()
         );
         assert_eq!(
-            source.directory_entries(Path::new("")).unwrap(),
+            source
+                .directory_entries(Path::new(""))
+                .unwrap()
+                .into_keys()
+                .collect::<BTreeSet<_>>(),
             source.all_files().unwrap()
         );
         assert_eq!(
@@ -19115,12 +20337,15 @@ mod tests {
             fn read_source(&self, file: &ProjectFile) -> io::Result<String> {
                 self.0.read_source(file)
             }
-            fn directory_entries(&self, parent: &Path) -> io::Result<BTreeSet<ProjectFile>> {
+            fn directory_entries(
+                &self,
+                parent: &Path,
+            ) -> io::Result<BTreeMap<ProjectFile, DirectoryEntryKind>> {
                 Ok(self
                     .0
                     .directory_entries(parent)?
                     .into_iter()
-                    .filter(|file| file.rel_path() != Path::new("Foo.rs"))
+                    .filter(|(file, _)| file.rel_path() != Path::new("Foo.rs"))
                     .collect())
             }
         }
@@ -19895,7 +21120,8 @@ mod tests {
         assert!(!project.configuration_listing_omissions_complete());
     }
 
-    #[cfg(unix)]
+    // The fixture needs `Repo` and `repo` to be two directories, so it needs a case-sensitive volume.
+    #[cfg(target_os = "linux")]
     #[test]
     fn multi_root_unproven_alias_policy_yields_no_certified_listing() {
         let temp = TempDir::new().unwrap();
@@ -24563,6 +25789,31 @@ mod d1_selected_path_absence_tests {
     /// distinguish presence, genuine absence, a contained refusal and an
     /// unprovable observation, so an old `PathAbsent` receipt can never
     /// replay across a disk refusal.
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22101: live inventory positives precede alias uncertainty")]
+    fn fileset_live_positive_precedes_alias_uncertainty() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("Foo.rs"), b"x").unwrap();
+        std::fs::write(root.join("foo.rs"), b"x").unwrap();
+        if std::fs::metadata(root.join("FOO.rs")).is_ok() {
+            return;
+        }
+        let delegate = Arc::new(FilesystemProject::new(&root).unwrap());
+        let inventory = Arc::new(delegate.all_files().unwrap());
+        let image = FileSetProject::new(&root, [PathBuf::from("Foo.rs")])
+            .with_live_delegate(delegate, inventory);
+        assert_eq!(
+            image.probe_selected_path_absence(Path::new("foo.rs")),
+            SelectedPathAbsence::Present
+        );
+        assert_eq!(
+            image.probe_selected_path_absence(Path::new("FOO.rs")),
+            SelectedPathAbsence::Unknown
+        );
+    }
+
     #[test]
     #[hardwon("#14723: an old PathAbsent receipt replayed after a disk refusal")]
     fn filesystem_backed_projects_report_typed_absence_outcomes() {
@@ -26728,6 +27979,7 @@ mod certified_directory_link_tests {
 #[cfg(test)]
 mod bounded_raw_snapshot_tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use brokk_bifrost_test_macros::hardwon;
 
     fn raw(project: &dyn Project, file: &ProjectFile, max: usize) -> Option<(Vec<u8>, Oid)> {
@@ -26778,7 +28030,8 @@ mod bounded_raw_snapshot_tests {
         );
     }
 
-    #[cfg(unix)]
+    // macOS reports a socket's buffered bytes as its length, so only Linux passes the open-time check.
+    #[cfg(target_os = "linux")]
     #[test]
     #[hardwon(
         "#21893: a bounded raw read of a growing file read to EOF instead of stopping at the bound"
@@ -26903,5 +28156,466 @@ mod bounded_raw_snapshot_tests {
                 "{bytes:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod listing_literal_component_tests {
+    use super::{ListingComponentEquivalenceIndex, direct_negative_path_may_alias};
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    /// Both forms of the negative proof, with the exact-child questions each
+    /// asked, for one probe over the literal `listed` paths.
+    fn both_forms(listed: &[&Path], probe: &str) -> (bool, bool, Vec<PathBuf>, Vec<PathBuf>) {
+        let asked_index = RefCell::new(Vec::new());
+        let asked_direct = RefCell::new(Vec::new());
+        let probe = Path::new(probe);
+        let index = ListingComponentEquivalenceIndex::new(listed.iter().copied());
+        let indexed = index.negative_path_may_alias(probe, |prefix| {
+            asked_index.borrow_mut().push(prefix.to_path_buf());
+            listed.iter().any(|row| row.starts_with(prefix))
+        });
+        let direct = direct_negative_path_may_alias(listed.iter().copied(), probe, |prefix| {
+            asked_direct.borrow_mut().push(prefix.to_path_buf());
+            listed.iter().any(|row| row.starts_with(prefix))
+        });
+        (indexed, direct, asked_index.take(), asked_direct.take())
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22400: listing comparisons keep a literal drive-like component such as b:dir whole"
+    )]
+    fn literal_prefix_like_components_compare_alike_in_both_forms() {
+        let listed = [Path::new("pkg/b:dir/file.rs")];
+        for (probe, expected) in [
+            ("pkg/b:dir/other.rs", false),
+            ("pkg/b:dir/FILE.RS", true),
+            ("pkg/B:DIR/other.rs", true),
+            ("pkg/NAME~1", true),
+            ("other/b:dir/other.rs", false),
+        ] {
+            let (indexed, direct, asked_index, asked_direct) = both_forms(&listed, probe);
+            assert_eq!(indexed, expected, "indexed {probe}");
+            assert_eq!(direct, expected, "direct {probe}");
+            assert_eq!(asked_index, asked_direct, "questions for {probe}");
+        }
+        let (_, _, asked_index, asked_direct) = both_forms(&listed, "pkg/b:dir/other.rs");
+        let expected = [
+            Path::new("pkg"),
+            Path::new("pkg/b:dir"),
+            Path::new("pkg/b:dir/other.rs"),
+        ];
+        assert_eq!(asked_index, expected);
+        assert_eq!(asked_direct, expected);
+        let siblings = [
+            Path::new("pkg/b:dir/file.rs"),
+            Path::new("pkg/B:DIR/other.rs"),
+        ];
+        let (indexed, direct, _, _) = both_forms(&siblings, "pkg/b:dir/missing.rs");
+        assert!(indexed && direct);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod directory_entry_kind_tests {
+    use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+    use std::os::unix::fs::symlink;
+
+    /// A workspace whose `examples` directory holds a real directory and every
+    /// kind of link, with `outside` beyond the workspace root.
+    fn linked_examples(root: &Path, outside: &Path) {
+        std::fs::create_dir_all(root.join("examples/real")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("examples/real/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("shared/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("README.md"), "readme\n").unwrap();
+        std::fs::write(root.join("examples/plain.rs"), "fn main() {}\n").unwrap();
+        symlink("../shared", root.join("examples/inside")).unwrap();
+        symlink(outside, root.join("examples/outside")).unwrap();
+        symlink("missing", root.join("examples/dangling")).unwrap();
+        symlink("..", root.join("examples/loop")).unwrap();
+        symlink("../README.md", root.join("examples/link_file")).unwrap();
+    }
+
+    fn expected_examples(root: &Path) -> BTreeMap<ProjectFile, DirectoryEntryKind> {
+        use DirectoryEntryKind::{Directory, File, Symlink};
+        [
+            ("real", Directory),
+            ("plain.rs", File),
+            ("inside", Symlink),
+            ("outside", Symlink),
+            ("dangling", Symlink),
+            ("loop", Symlink),
+            ("link_file", Symlink),
+        ]
+        .into_iter()
+        .map(|(name, kind)| {
+            (
+                ProjectFile::new(root, Path::new("examples").join(name)),
+                kind,
+            )
+        })
+        .collect()
+    }
+
+    #[test]
+    #[hardwon(
+        "#22544: directory_entries omitted links, so layout discovery could not classify them"
+    )]
+    fn directory_entries_classify_links_without_following_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().join("workspace");
+        let outside = temp.path().canonicalize().unwrap().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        linked_examples(&root, &outside);
+        let held = Arc::new(crate::contained_read::ContainedRoot::open(&root).unwrap());
+        let projects: [(&str, Box<dyn Project>); 3] = [
+            ("test", Box::new(TestProject::new(&root, Language::None))),
+            (
+                "filesystem",
+                Box::new(FilesystemProject::new(&root).unwrap()),
+            ),
+            (
+                "held",
+                Box::new(FilesystemProject::new_with_contained_root(held).unwrap()),
+            ),
+        ];
+        let expected = expected_examples(&root);
+        for (label, project) in &projects {
+            assert_eq!(
+                project.directory_entries(Path::new("examples")).unwrap(),
+                expected,
+                "{label}"
+            );
+            for exact in expected.keys() {
+                assert!(project.has_exact_directory_entry(exact).unwrap(), "{label}");
+            }
+            // Nothing below the real directory is reported through a link.
+            assert_eq!(
+                project
+                    .directory_entries(Path::new(""))
+                    .unwrap()
+                    .get(&ProjectFile::new(&root, "examples")),
+                Some(&DirectoryEntryKind::Directory),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22544: untracked ignored links were listed while ignored files were not")]
+    fn directory_entries_apply_git_ignore_rules_to_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("examples")).unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        std::fs::write(root.join("shared/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(root.join("examples/plain.rs"), "fn main() {}\n").unwrap();
+        for link in [
+            "examples/ignored_link",
+            "examples/tracked_link",
+            "examples/fresh_link",
+            "ignored_dir/inner_link",
+        ] {
+            symlink("../shared", root.join(link)).unwrap();
+        }
+        let repo = git2::Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("examples/tracked_link")).unwrap();
+        index.write().unwrap();
+        // Ignoring a tracked link does not hide it.
+        std::fs::write(
+            root.join(".gitignore"),
+            "examples/ignored_link\nexamples/tracked_link\nignored_dir/\n",
+        )
+        .unwrap();
+        let held = Arc::new(crate::contained_read::ContainedRoot::open(&root).unwrap());
+        let projects: [(&str, Box<dyn Project>); 3] = [
+            ("test", Box::new(TestProject::new(&root, Language::None))),
+            (
+                "filesystem",
+                Box::new(FilesystemProject::new(&root).unwrap()),
+            ),
+            (
+                "held",
+                Box::new(FilesystemProject::new_with_contained_root(held).unwrap()),
+            ),
+        ];
+        let expected: BTreeMap<_, _> = [
+            ("plain.rs", DirectoryEntryKind::File),
+            ("tracked_link", DirectoryEntryKind::Symlink),
+            ("fresh_link", DirectoryEntryKind::Symlink),
+        ]
+        .into_iter()
+        .map(|(name, kind)| {
+            (
+                ProjectFile::new(&root, Path::new("examples").join(name)),
+                kind,
+            )
+        })
+        .collect();
+        for (label, project) in &projects {
+            assert_eq!(
+                project.directory_entries(Path::new("examples")).unwrap(),
+                expected,
+                "{label}"
+            );
+            assert_eq!(
+                project.directory_entries(Path::new("ignored_dir")).unwrap(),
+                BTreeMap::new(),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22544: links in nested repositories and submodules ignored their owning repository"
+    )]
+    fn directory_entries_judge_links_by_their_owning_repository() {
+        use crate::gitblob::test_repo::{commit_all, init_repo};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/main.rs"), "fn main() {}\n").unwrap();
+        let outer = init_repo(&root);
+        // An untracked nested repository is not a member of the outer one.
+        let nested = root.join("examples/nested_repo");
+        git2::Repository::init(&nested).unwrap();
+        symlink("../../shared", nested.join("link")).unwrap();
+        // A materialized submodule is governed by its own index and ignore rules.
+        let sub = root.join("examples/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let child = init_repo(&sub);
+        std::fs::write(sub.join(".gitignore"), "ignored_link\n").unwrap();
+        symlink("../../shared", sub.join("tracked_link")).unwrap();
+        commit_all(&child, "child");
+        symlink("../../shared", sub.join("ignored_link")).unwrap();
+        symlink("../../shared", sub.join("fresh_link")).unwrap();
+        let mut index = outer.index().unwrap();
+        index.add_path(Path::new("examples/sub")).unwrap();
+        index.write().unwrap();
+        // The outer rules do not hide the submodule's tracked link.
+        std::fs::write(root.join(".gitignore"), "examples/sub/tracked_link\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        let names = |parent: &str| -> BTreeMap<String, DirectoryEntryKind> {
+            project
+                .directory_entries(Path::new(parent))
+                .unwrap()
+                .into_iter()
+                .map(|(file, kind)| (file.rel_path().display().to_string(), kind))
+                .collect()
+        };
+        assert_eq!(names("examples/nested_repo"), BTreeMap::new());
+        assert_eq!(
+            names("examples/sub"),
+            BTreeMap::from([
+                (
+                    "examples/sub/.gitignore".to_string(),
+                    DirectoryEntryKind::File
+                ),
+                (
+                    "examples/sub/fresh_link".to_string(),
+                    DirectoryEntryKind::Symlink
+                ),
+                (
+                    "examples/sub/tracked_link".to_string(),
+                    DirectoryEntryKind::Symlink
+                ),
+            ])
+        );
+    }
+
+    #[test]
+    #[hardwon("#22544: an escaping submodule file link aborted directory enumeration")]
+    fn directory_entries_list_escaping_submodule_links_by_name() {
+        use crate::gitblob::test_repo::{commit_all, init_repo};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("shared")).unwrap();
+        std::fs::write(root.join("shared/main.rs"), "fn main() {}\n").unwrap();
+        let outer = init_repo(&root);
+        let sub = root.join("examples/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let child = init_repo(&sub);
+        std::fs::write(sub.join(".gitignore"), "ignored_escape\n").unwrap();
+        std::fs::write(sub.join("sibling.rs"), "fn sibling() {}\n").unwrap();
+        // The target is a regular file outside the submodule, inside the workspace.
+        symlink("../../shared/main.rs", sub.join("escaping_file_link")).unwrap();
+        let head = commit_all(&child, "child");
+        symlink("../../shared/main.rs", sub.join("fresh_escape")).unwrap();
+        symlink("../../shared/main.rs", sub.join("ignored_escape")).unwrap();
+        // A link standing where the outer index records a gitlink.
+        symlink("../shared", root.join("examples/linked_sub")).unwrap();
+        let mut index = outer.index().unwrap();
+        index.add_path(Path::new("examples/sub")).unwrap();
+        index
+            .add(&git2::IndexEntry {
+                ctime: git2::IndexTime::new(0, 0),
+                mtime: git2::IndexTime::new(0, 0),
+                dev: 0,
+                ino: 0,
+                mode: 0o160000,
+                uid: 0,
+                gid: 0,
+                file_size: 0,
+                id: head,
+                flags: 0,
+                flags_extended: 0,
+                path: b"examples/linked_sub".to_vec(),
+            })
+            .unwrap();
+        index.write().unwrap();
+        // The full listing refuses an escaping submodule source, so an ordinary
+        // project cannot be constructed here; a directory read must still work.
+        let project = TestProject::new(&root, Language::None);
+        let kinds = |parent: &str| -> BTreeMap<String, DirectoryEntryKind> {
+            project
+                .directory_entries(Path::new(parent))
+                .unwrap()
+                .into_iter()
+                .map(|(file, kind)| (file.rel_path().display().to_string(), kind))
+                .collect()
+        };
+        assert_eq!(
+            kinds("examples/sub"),
+            BTreeMap::from([
+                (
+                    "examples/sub/.gitignore".to_string(),
+                    DirectoryEntryKind::File
+                ),
+                (
+                    "examples/sub/escaping_file_link".to_string(),
+                    DirectoryEntryKind::Symlink
+                ),
+                (
+                    "examples/sub/fresh_escape".to_string(),
+                    DirectoryEntryKind::Symlink
+                ),
+                (
+                    "examples/sub/sibling.rs".to_string(),
+                    DirectoryEntryKind::File
+                ),
+            ])
+        );
+        assert_eq!(
+            kinds("examples").get("examples/linked_sub"),
+            Some(&DirectoryEntryKind::Symlink)
+        );
+    }
+
+    #[test]
+    #[hardwon("#22544: a directory holding only omitted links was missing from its parent")]
+    fn file_set_lists_omission_only_directories_and_keeps_file_links_as_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let omission = |path: &str, reason| WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::from(path),
+            reason,
+            bounded: None,
+        };
+        let project = FileSetProject::from_listing(
+            &root,
+            [PathBuf::from("a.rs"), PathBuf::from("link_file.rs")],
+            vec![
+                omission(
+                    "solo/only_link",
+                    WorkspaceFileOmissionReason::DanglingSymlink,
+                ),
+                omission("link_file.rs", WorkspaceFileOmissionReason::Symlink),
+            ],
+        );
+        let at = |parent: &str| project.directory_entries(Path::new(parent)).unwrap();
+        assert_eq!(
+            at(""),
+            BTreeMap::from([
+                (ProjectFile::new(&root, "a.rs"), DirectoryEntryKind::File),
+                (
+                    ProjectFile::new(&root, "link_file.rs"),
+                    DirectoryEntryKind::Symlink
+                ),
+                (
+                    ProjectFile::new(&root, "solo"),
+                    DirectoryEntryKind::Directory
+                ),
+            ])
+        );
+        assert_eq!(
+            at("solo"),
+            BTreeMap::from([(
+                ProjectFile::new(&root, "solo/only_link"),
+                DirectoryEntryKind::Symlink
+            )])
+        );
+    }
+
+    #[test]
+    #[hardwon("#22544: a live-backed file set read stale omissions for its directory entries")]
+    fn live_backed_file_set_reads_the_delegates_fresh_omissions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        symlink("a.rs", root.join("link_file.rs")).unwrap();
+        let delegate = Arc::new(FilesystemProject::new(&root).unwrap());
+        let inventory = delegate.all_files().unwrap();
+        let project = FileSetProject::new(
+            &root,
+            inventory.iter().map(|file| file.rel_path().to_path_buf()),
+        )
+        .with_live_delegate(Arc::clone(&delegate), Arc::new(inventory));
+        // A link appears after selection without changing the file inventory.
+        std::fs::create_dir_all(root.join("solo")).unwrap();
+        symlink("missing", root.join("solo/only_link")).unwrap();
+        let entries = project.directory_entries(Path::new("")).unwrap();
+        assert_eq!(
+            entries.get(&ProjectFile::new(&root, "link_file.rs")),
+            Some(&DirectoryEntryKind::Symlink),
+            "{entries:?}"
+        );
+        assert_eq!(
+            entries.get(&ProjectFile::new(&root, "solo")),
+            Some(&DirectoryEntryKind::Directory),
+            "{entries:?}"
+        );
+        assert_eq!(
+            entries.get(&ProjectFile::new(&root, "a.rs")),
+            Some(&DirectoryEntryKind::File)
+        );
+    }
+
+    #[test]
+    #[hardwon("#22544: an update through a linked parent consulted every link as a spelling alias")]
+    fn update_resolution_skips_link_entries_as_aliases() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("realdir")).unwrap();
+        std::fs::write(root.join("realdir/x.rs"), "fn x() {}\n").unwrap();
+        symlink("realdir", root.join("a_link")).unwrap();
+        symlink("missing", root.join("dangling")).unwrap();
+        symlink("realdir/x.rs", root.join("leaf_link.rs")).unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        let listed = project.all_files().unwrap();
+        // A linked parent resolves to the real directory it names, without
+        // probing the dangling sibling or adopting the link itself.
+        let changed = BTreeSet::from([ProjectFile::new(&root, "a_link/x.rs")]);
+        let (resolved, refresh) = resolve_update_paths(&project, &changed, &listed).unwrap();
+        assert_eq!(
+            resolved,
+            BTreeSet::from([ProjectFile::new(&root, "realdir/x.rs")])
+        );
+        assert!(!refresh);
+        // A link leaf is an omitted entry: it needs a fresh listing and is
+        // never adopted or matched as an alias.
+        let changed = BTreeSet::from([ProjectFile::new(&root, "leaf_link.rs")]);
+        let (resolved, refresh) = resolve_update_paths(&project, &changed, &listed).unwrap();
+        assert!(resolved.is_empty(), "{resolved:?}");
+        assert!(refresh);
     }
 }

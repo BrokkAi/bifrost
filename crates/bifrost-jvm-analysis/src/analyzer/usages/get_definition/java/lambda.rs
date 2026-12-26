@@ -1633,7 +1633,11 @@ fn source_interface_inventory(
         if !session.charge_scope_step()
             || matches!(
                 owner.kind(),
-                "class_declaration" | "enum_declaration" | "record_declaration" | "program"
+                "class_declaration"
+                    | "enum_declaration"
+                    | "record_declaration"
+                    | "annotation_type_declaration"
+                    | "program"
             )
         {
             return None;

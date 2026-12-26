@@ -117,10 +117,28 @@ pub fn call_reference_range_for_call(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallInvocationRole {
+    Ordinary,
+    ExplicitCreation,
+}
+
 #[doc(hidden)]
 pub struct ExactCall<'tree> {
     pub node: Node<'tree>,
     pub reference: ExactCallReference,
+}
+
+impl ExactCall<'_> {
+    pub fn invocation_role(&self, language: Language) -> CallInvocationRole {
+        match (language, self.node.kind()) {
+            (Language::Java | Language::CSharp | Language::Php, "object_creation_expression")
+            | (Language::Cpp | Language::JavaScript | Language::TypeScript, "new_expression")
+            | (Language::Scala, "instance_expression")
+            | (Language::Kotlin, "constructor_invocation") => CallInvocationRole::ExplicitCreation,
+            _ => CallInvocationRole::Ordinary,
+        }
+    }
 }
 
 #[doc(hidden)]

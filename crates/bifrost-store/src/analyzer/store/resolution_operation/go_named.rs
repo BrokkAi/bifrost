@@ -5,6 +5,7 @@ use super::go_context::GoPackageInventoryState;
 use super::go_context::{GoContextSelection, GoDotImportContext};
 use super::placement_access::read_placement_rows;
 use super::*;
+use crate::analyzer::resolution::go_external_authority::GoBuildWorld;
 use crate::analyzer::resolution::selected_context::PreparedContextSnapshot;
 use crate::analyzer::resolution::{
     LoweredGoPackageImport, SelectedGoImportBindingDescriptor, SharedNameInterner,
@@ -14,7 +15,61 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     ResolutionGoPackageImportKind, ResolutionNamespace, ResolutionSiteId,
 };
 
-pub(super) type GoSourceRoleReadKey = (i64, SelectedResolutionMountOrdinal, [u8; 32], (u64, u64));
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static GO_IMPORT_CANCEL_STAGE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static GO_IMPORT_CANCEL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GO_IMPORT_MODEL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static GO_IMPORT_CANCEL_TOKEN: std::cell::RefCell<Option<CancellationToken>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Arm a selected-read cancellation at an import witness (1) or nested unresolved read (2).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn arm_go_import_cancel_for_test(stage: u8, token: CancellationToken) {
+    assert!(stage == 1 || stage == 2);
+    GO_IMPORT_CANCEL_STAGE.set(stage);
+    GO_IMPORT_CANCEL_HITS.set(0);
+    GO_IMPORT_MODEL_HITS.set(0);
+    GO_IMPORT_CANCEL_TOKEN.with(|slot| *slot.borrow_mut() = Some(token));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn go_import_cancel_hits_for_test() -> usize {
+    GO_IMPORT_CANCEL_HITS.get()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn go_import_model_hits_for_test() -> usize {
+    GO_IMPORT_MODEL_HITS.get()
+}
+
+pub(super) enum GoCallerAdmission {
+    Placed {
+        world: crate::analyzer::resolution::go_external_authority::GoBuildWorld,
+        package_id: i64,
+        selection: std::sync::Arc<super::go_world::GoBuildWorldSelection>,
+    },
+    PartialInventoryTest {
+        package_id: i64,
+    },
+    IgnoredCaller {
+        package_id: i64,
+    },
+    Unavailable,
+    Cancelled,
+}
+
+pub(super) type GoSourceRoleReadKey = (
+    i64,
+    SelectedResolutionMountOrdinal,
+    [u8; 32],
+    (u64, u64),
+    Option<crate::analyzer::resolution::go_external_authority::GoBuildWorld>,
+    Option<i64>,
+);
 
 pub use brokk_bifrost_resolution::operation::stage::{GoDemandContext, GoPackageStageUnit};
 
@@ -27,6 +82,8 @@ pub(crate) struct GoPreparedContextCacheKey {
     caller_mount: SelectedResolutionMountOrdinal,
     caller_path: String,
     source_role: String,
+    world: Option<crate::analyzer::resolution::go_external_authority::GoBuildWorld>,
+    caller_package_id: Option<i64>,
     derivation_identity: [u8; 32],
     active_model_set_hash: Option<String>,
 }
@@ -71,6 +128,9 @@ impl GoPublishedBlueprint {
 }
 
 type GoWitnessGeneration = ([u8; 32], (u64, u64), u64, u64);
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static GO_IMPORT_BATCH_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) }; }
 
 #[derive(Default)]
 pub(super) struct GoPreparedContextMemo {
@@ -434,8 +494,8 @@ impl RestoredForRequest for GoPreparedImportContextSnapshot {
 
 pub use brokk_bifrost_resolution::operation::go::GoPreparedImportContextOutcome;
 
-pub(crate) static SELECTED_EXTERNAL_IMPORTS: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
+pub(crate) static SELECTED_EXTERNAL_IMPORTS: std::sync::LazyLock<String> = std::sync::LazyLock::new(
+    || {
         format!(
             r#"
 SELECT imports.source_spelling,target.tool_import_path,target.package_name,
@@ -443,9 +503,10 @@ SELECT imports.source_spelling,target.tool_import_path,target.package_name,
 FROM ({}) caller
 JOIN main.go_package_instances importer
   ON importer.context_id=caller.context_id AND importer.package_id=caller.package_id
- AND ((caller.source_role='go' AND importer.for_test='')
+ AND ((?3 IS NOT NULL AND caller.package_id=?3)
+   OR (?3 IS NULL AND ((caller.source_role='go' AND importer.for_test='')
    OR (caller.source_role IN ('test','xtest') AND importer.for_test<>'')
-   OR (caller.source_role IN ('test','xtest') AND importer.provider_provenance='source_inventory'))
+   OR (caller.source_role IN ('test','xtest') AND importer.provider_provenance='source_inventory'))))
 JOIN main.go_package_imports imports
   ON imports.context_id=caller.context_id
  AND imports.importer_package_id=caller.package_id
@@ -461,7 +522,8 @@ ORDER BY imports.source_spelling,target.tool_import_path
 "#,
             super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
         )
-    });
+    },
+);
 
 pub(crate) static SELECTED_UNRESOLVED_IMPORTS: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
@@ -471,9 +533,10 @@ SELECT DISTINCT imports.source_spelling
 FROM ({}) caller
 JOIN main.go_package_instances importer
   ON importer.context_id=caller.context_id AND importer.package_id=caller.package_id
- AND ((caller.source_role='go' AND importer.for_test='')
+ AND ((?3 IS NOT NULL AND caller.package_id=?3)
+   OR (?3 IS NULL AND ((caller.source_role='go' AND importer.for_test='')
    OR (caller.source_role IN ('test','xtest') AND importer.for_test<>'')
-   OR (caller.source_role IN ('test','xtest') AND importer.provider_provenance='source_inventory'))
+   OR (caller.source_role IN ('test','xtest') AND importer.provider_provenance='source_inventory'))))
 JOIN main.go_package_imports imports
   ON imports.context_id=caller.context_id
  AND imports.importer_package_id=caller.package_id
@@ -633,7 +696,7 @@ SELECT requested.value ->> 0, imports.source_spelling, imports.complete,
         WHERE provider.context_id=target.context_id AND provider.package_id=target.package_id
           AND (provider.source_role='go'
                OR (provider.source_role='test' AND target.for_test<>''))
-        LIMIT 1)
+        LIMIT 1), requested.key
 FROM json_each(?2) requested
 CROSS JOIN temp.selected_resolution_mounts mounted ON mounted.mount_ordinal=requested.value ->> 0
 CROSS JOIN ({}) caller
@@ -641,7 +704,8 @@ CROSS JOIN ({}) caller
  AND caller.source_role=requested.value ->> 2
 JOIN main.go_package_instances package
   ON package.context_id=caller.context_id AND package.package_id=caller.package_id
- AND ((caller.source_role='go' AND package.for_test='')
+ AND ((requested.value ->> 3 IS NOT NULL AND package.package_id=requested.value ->> 3)
+   OR (requested.value ->> 3 IS NULL AND ((caller.source_role='go' AND package.for_test='')
    OR (caller.source_role IN ('test','xtest') AND package.for_test<>'')
    OR (caller.source_role='test' AND package.for_test='' AND package.complete=0
        AND NOT EXISTS(
@@ -655,7 +719,7 @@ JOIN main.go_package_instances package
            AND selected_test.source_role='test'
            AND selected_package.for_test<>''
        ))
-   OR (caller.source_role IN ('test','xtest') AND package.provider_provenance='source_inventory'))
+   OR (caller.source_role IN ('test','xtest') AND package.provider_provenance='source_inventory'))))
 CROSS JOIN main.source_imports i ON i.blob_id=mounted.blob_id
 CROSS JOIN main.go_package_imports imports
   ON imports.context_id=caller.context_id AND imports.importer_package_id=caller.package_id
@@ -719,6 +783,8 @@ pub(super) struct GoImportAuthority {
     context_id: i64,
     file_version: i64,
     source_role: String,
+    world: Option<brokk_bifrost_resolution::resolution::go_external_authority::GoBuildWorld>,
+    package_id: Option<i64>,
 }
 
 impl GoImportAuthority {
@@ -727,12 +793,18 @@ impl GoImportAuthority {
         context_id: i64,
         file_version: i64,
         source_role: &str,
+        witness: (
+            Option<brokk_bifrost_resolution::resolution::go_external_authority::GoBuildWorld>,
+            Option<i64>,
+        ),
     ) -> Self {
         Self {
             mount: mount.get(),
             context_id,
             file_version,
             source_role: source_role.to_owned(),
+            world: witness.0,
+            package_id: witness.1,
         }
     }
 }
@@ -848,17 +920,36 @@ impl SelectedResolutionOperation<'_, '_> {
     /// Return this caller's complete, source-less standard/dependency import
     /// targets. The vector is request-owned and bounded by this file's imports.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_selected_external_imports(
         &self,
         context_id: i64,
         caller_path: &str,
         cancellation: &CancellationToken,
     ) -> Result<Vec<GoSelectedExternalImport>> {
+        let effective = self.go_effective_cancellation(cancellation);
+        match self.go_selected_external_imports_read(context_id, caller_path, &effective) {
+            Ok(imports) => Ok(imports),
+            Err(super::go_world::GoReadError::Cancelled) => {
+                Err(StoreError::cancelled("Go import read cancelled"))
+            }
+            Err(super::go_world::GoReadError::Store(error)) => Err(error),
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn go_selected_external_imports_read(
+        &self,
+        context_id: i64,
+        caller_path: &str,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Vec<GoSelectedExternalImport>, super::go_world::GoReadError> {
         if cancellation.is_cancelled() {
-            return Ok(Vec::new());
+            return Err(super::go_world::GoReadError::Cancelled);
         }
         let Some(source) = self.mount_table().mount_for_path("go", caller_path)? else {
+            if cancellation.is_cancelled() {
+                return Err(super::go_world::GoReadError::Cancelled);
+            }
             return Ok(Vec::new());
         };
         let record = self
@@ -870,43 +961,75 @@ impl SelectedResolutionOperation<'_, '_> {
             &record,
         )?
         else {
+            if cancellation.is_cancelled() {
+                return Err(super::go_world::GoReadError::Cancelled);
+            }
             return Ok(Vec::new());
         };
         let connection = self.ready.inventory.connection();
-        let mut statement = connection.prepare_cached(&SELECTED_EXTERNAL_IMPORTS)?;
-        let mut rows = statement.query(rusqlite::params![context_id, version])?;
+        let mut statement = connection
+            .prepare_cached(&SELECTED_EXTERNAL_IMPORTS)
+            .map_err(StoreError::from)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if GO_IMPORT_CANCEL_STAGE.get() == 1 {
+            GO_IMPORT_CANCEL_STAGE.set(0);
+            GO_IMPORT_CANCEL_HITS.set(GO_IMPORT_CANCEL_HITS.get() + 1);
+            GO_IMPORT_CANCEL_TOKEN.with(|slot| {
+                slot.borrow_mut()
+                    .take()
+                    .expect("armed import token")
+                    .cancel()
+            });
+        }
+        let (world, package) = self.go_world_witness(context_id, source.ordinal(), cancellation)?;
+        let package = world.map(|_| package.unwrap_or(-1));
+        let mut rows = statement
+            .query(rusqlite::params![context_id, version, package])
+            .map_err(StoreError::from)?;
         let mut imports = Vec::new();
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next().map_err(StoreError::from)? {
             if cancellation.is_cancelled() {
-                return Ok(Vec::new());
+                return Err(super::go_world::GoReadError::Cancelled);
             }
             imports.push(GoSelectedExternalImport {
-                source_spelling: row.get(0)?,
-                import_path: row.get(1)?,
-                package_name: row.get(2)?,
+                source_spelling: row.get(0).map_err(StoreError::from)?,
+                import_path: row.get(1).map_err(StoreError::from)?,
+                package_name: row.get(2).map_err(StoreError::from)?,
                 provenance: GoExternalPackageProvenance::GoTool {
-                    provider_kind: row.get(3)?,
-                    module_path: row.get(4)?,
-                    module_version: row.get(5)?,
+                    provider_kind: row.get(3).map_err(StoreError::from)?,
+                    module_path: row.get(4).map_err(StoreError::from)?,
+                    module_version: row.get(5).map_err(StoreError::from)?,
                 },
             });
         }
         drop(rows);
         drop(statement);
+        if cancellation.is_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
         if self.ready.model_authority().is_none() {
             return Ok(imports);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if GO_IMPORT_CANCEL_STAGE.get() == 2 && !imports.is_empty() {
+            GO_IMPORT_CANCEL_STAGE.set(3);
+        }
         for spelling in
-            self.go_selected_unresolved_imports(context_id, caller_path, cancellation)?
+            self.go_selected_unresolved_imports_read(context_id, caller_path, cancellation)?
         {
             if cancellation.is_cancelled() {
-                return Ok(Vec::new());
+                return Err(super::go_world::GoReadError::Cancelled);
             }
+            #[cfg(any(test, feature = "test-support"))]
+            GO_IMPORT_MODEL_HITS.set(GO_IMPORT_MODEL_HITS.get() + 1);
             if let Some(provider) =
                 self.model_declared_go_package(source.semantic_language(), &spelling)
             {
                 imports.push(provider);
             }
+        }
+        if cancellation.is_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
         }
         Ok(imports)
     }
@@ -915,17 +1038,36 @@ impl SelectedResolutionOperation<'_, '_> {
     /// source file. A caller may match these to a semantic model by exact
     /// import path; no path-derived package name is supplied here.
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_selected_unresolved_imports(
         &self,
         context_id: i64,
         caller_path: &str,
         cancellation: &CancellationToken,
     ) -> Result<Vec<String>> {
+        let effective = self.go_effective_cancellation(cancellation);
+        match self.go_selected_unresolved_imports_read(context_id, caller_path, &effective) {
+            Ok(imports) => Ok(imports),
+            Err(super::go_world::GoReadError::Cancelled) => {
+                Err(StoreError::cancelled("Go import read cancelled"))
+            }
+            Err(super::go_world::GoReadError::Store(error)) => Err(error),
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    fn go_selected_unresolved_imports_read(
+        &self,
+        context_id: i64,
+        caller_path: &str,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Vec<String>, super::go_world::GoReadError> {
         if cancellation.is_cancelled() {
-            return Ok(Vec::new());
+            return Err(super::go_world::GoReadError::Cancelled);
         }
         let Some(source) = self.mount_table().mount_for_path("go", caller_path)? else {
+            if cancellation.is_cancelled() {
+                return Err(super::go_world::GoReadError::Cancelled);
+            }
             return Ok(Vec::new());
         };
         let record = self
@@ -937,17 +1079,40 @@ impl SelectedResolutionOperation<'_, '_> {
             &record,
         )?
         else {
+            if cancellation.is_cancelled() {
+                return Err(super::go_world::GoReadError::Cancelled);
+            }
             return Ok(Vec::new());
         };
         let connection = self.ready.inventory.connection();
-        let mut statement = connection.prepare_cached(&SELECTED_UNRESOLVED_IMPORTS)?;
-        let mut rows = statement.query(rusqlite::params![context_id, version])?;
+        let mut statement = connection
+            .prepare_cached(&SELECTED_UNRESOLVED_IMPORTS)
+            .map_err(StoreError::from)?;
+        #[cfg(any(test, feature = "test-support"))]
+        if GO_IMPORT_CANCEL_STAGE.get() == 3 {
+            GO_IMPORT_CANCEL_STAGE.set(0);
+            GO_IMPORT_CANCEL_HITS.set(GO_IMPORT_CANCEL_HITS.get() + 1);
+            GO_IMPORT_CANCEL_TOKEN.with(|slot| {
+                slot.borrow_mut()
+                    .take()
+                    .expect("armed import token")
+                    .cancel()
+            });
+        }
+        let (world, package) = self.go_world_witness(context_id, source.ordinal(), cancellation)?;
+        let package = world.map(|_| package.unwrap_or(-1));
+        let mut rows = statement
+            .query(rusqlite::params![context_id, version, package])
+            .map_err(StoreError::from)?;
         let mut imports = Vec::new();
-        while let Some(row) = rows.next()? {
+        while let Some(row) = rows.next().map_err(StoreError::from)? {
             if cancellation.is_cancelled() {
-                return Ok(Vec::new());
+                return Err(super::go_world::GoReadError::Cancelled);
             }
-            imports.push(row.get(0)?);
+            imports.push(row.get(0).map_err(StoreError::from)?);
+        }
+        if cancellation.is_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
         }
         Ok(imports)
     }
@@ -960,24 +1125,33 @@ impl SelectedResolutionOperation<'_, '_> {
         path: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<GoImportDiagnosticView>> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go import diagnostics cancelled"));
+        }
         let Some(source) = self.mount_table().mount_for_path("go", path)? else {
             return Ok(None);
         };
-        let Some(role) =
-            self.go_source_role_for_mount(context_id, source.ordinal(), cancellation)?
-        else {
+        let Some(role) = go_read_or_error!(self.go_source_role_for_mount_read(
+            context_id,
+            source.ordinal(),
+            cancellation
+        )) else {
             return Ok(None);
         };
-        let GoPreparedImportContextOutcome::Ready(prepared) = self
-            .go_file_import_context_at_stage(
-                context_id,
-                path,
-                &role,
-                GoPreparationStage::ImportBase,
-                cancellation,
-            )?
-        else {
-            return Ok(None);
+        let prepared = match self.go_file_import_context_at_stage(
+            context_id,
+            path,
+            &role,
+            GoPreparationStage::ImportBase,
+            cancellation,
+        )? {
+            GoPreparedImportContextOutcome::Ready(prepared) => prepared,
+            GoPreparedImportContextOutcome::Unavailable => return Ok(None),
+            GoPreparedImportContextOutcome::Cancelled => {
+                return Err(StoreError::cancelled("Go import diagnostics cancelled"));
+            }
         };
         Ok(Some(
             prepared
@@ -995,42 +1169,92 @@ impl SelectedResolutionOperation<'_, '_> {
         path: &str,
         cancellation: &CancellationToken,
     ) -> Result<GoPreparedImportContextOutcome> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
         if cancellation.is_cancelled() {
             return Ok(GoPreparedImportContextOutcome::Cancelled);
         }
         let Some(source) = self.mount_table().mount_for_path("go", path)? else {
             return Ok(GoPreparedImportContextOutcome::Unavailable);
         };
-        let Some(source_role) =
-            self.go_source_role_for_mount(context_id, source.ordinal(), cancellation)?
-        else {
-            return Ok(if cancellation.is_cancelled() {
-                GoPreparedImportContextOutcome::Cancelled
-            } else {
-                GoPreparedImportContextOutcome::Unavailable
-            });
+        let Some(source_role) = go_read_or!(
+            self.go_source_role_for_mount_read(context_id, source.ordinal(), cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        ) else {
+            return Ok(GoPreparedImportContextOutcome::Unavailable);
         };
         self.go_file_import_context_with_role(context_id, path, &source_role, cancellation)
     }
 
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_source_role_for_mount(
         &self,
         context_id: i64,
         mount: SelectedResolutionMountOrdinal,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
+        match self.go_source_role_for_mount_read(context_id, mount, cancellation) {
+            Ok(role) => Ok(role),
+            Err(super::go_world::GoReadError::Cancelled) => {
+                Err(StoreError::cancelled("Go source role read cancelled"))
+            }
+            Err(super::go_world::GoReadError::Store(error)) => Err(error),
         }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub(super) fn go_source_role_for_mount_read(
+        &self,
+        context_id: i64,
+        mount: SelectedResolutionMountOrdinal,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Option<String>, super::go_world::GoReadError> {
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
+        let active_world = self
+            .ready
+            .go_definition_contexts
+            .borrow()
+            .active_world
+            .clone();
+        if let Some(world) = active_world {
+            if world.context_id != context_id {
+                return Ok(None);
+            }
+            let (_, placement) = self
+                .ready
+                .go_world_mount(&world, mount.get(), cancellation)?;
+            return Ok(placement.map(|placement| placement.source_role));
+        }
+        let (world, package) = self.go_world_witness(context_id, mount, cancellation)?;
         let key = (
             context_id,
             mount,
             self.ready.inventory.scope_identity(),
             self.ready.inventory.staged_read_epoch(),
+            world,
+            package,
         );
-        if let Some(role) = self.go_source_roles.borrow().get(&key) {
-            return Ok(role.clone());
+        if let Some(role) = self.go_source_roles.borrow().get(&key).cloned() {
+            let witnessed = role.as_ref().is_none_or(|role| {
+                self.ready
+                    .go_definition_contexts
+                    .borrow()
+                    .top_level_worlds
+                    .contains_key(&(
+                        context_id,
+                        mount.get(),
+                        role.clone(),
+                        self.ready.inventory.scope_identity(),
+                        self.ready.inventory.staged_read_epoch(),
+                    ))
+            });
+            if witnessed {
+                if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                    return Err(super::go_world::GoReadError::Cancelled);
+                }
+                return Ok(role);
+            }
         }
         let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
         assert_eq!(record.semantic_language(), Language::Go);
@@ -1050,8 +1274,8 @@ impl SelectedResolutionOperation<'_, '_> {
         )?;
         let mut source_role = None;
         for role in roles {
-            if cancellation.is_cancelled() {
-                return Ok(None);
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                return Err(super::go_world::GoReadError::Cancelled);
             }
             if source_role
                 .as_ref()
@@ -1060,6 +1284,55 @@ impl SelectedResolutionOperation<'_, '_> {
                 return Ok(None);
             }
             source_role = Some(role);
+        }
+        if let Some(role) = source_role.as_deref() {
+            let admission =
+                self.go_caller_admission(context_id, mount, version, role, cancellation)?;
+            let (world, package_id) = match admission {
+                GoCallerAdmission::Placed {
+                    world, package_id, ..
+                } => (world, package_id),
+                GoCallerAdmission::Cancelled => {
+                    return Err(super::go_world::GoReadError::Cancelled);
+                }
+                GoCallerAdmission::PartialInventoryTest { .. }
+                | GoCallerAdmission::IgnoredCaller { .. } => {
+                    if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled()
+                    {
+                        return Err(super::go_world::GoReadError::Cancelled);
+                    }
+                    self.go_source_roles
+                        .borrow_mut()
+                        .insert_bounded(key, source_role.clone());
+                    return Ok(source_role);
+                }
+                GoCallerAdmission::Unavailable => {
+                    if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled()
+                    {
+                        return Err(super::go_world::GoReadError::Cancelled);
+                    }
+                    return Ok(source_role);
+                }
+            };
+            let witness_key = (
+                context_id,
+                mount.get(),
+                role.to_owned(),
+                self.ready.inventory.scope_identity(),
+                self.ready.inventory.staged_read_epoch(),
+            );
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                return Err(super::go_world::GoReadError::Cancelled);
+            }
+            let mut memo = self.ready.go_definition_contexts.borrow_mut();
+            if memo.top_level_worlds.len() >= 4096 {
+                memo.top_level_worlds.clear();
+            }
+            memo.top_level_worlds
+                .insert(witness_key, (world, package_id));
+        }
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
         }
         self.go_source_roles
             .borrow_mut()
@@ -1195,22 +1468,167 @@ impl SelectedResolutionOperation<'_, '_> {
         Ok(GraphFileSkipReason::Unplaced)
     }
 
+    pub(super) fn go_caller_admission(
+        &self,
+        context_id: i64,
+        mount: SelectedResolutionMountOrdinal,
+        version: i64,
+        role: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<GoCallerAdmission> {
+        use crate::analyzer::store::selected_read::queries::go::GoWorldPackageDetails;
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Ok(GoCallerAdmission::Cancelled);
+        }
+        let active = self
+            .ready
+            .go_definition_contexts
+            .borrow()
+            .active_world
+            .clone();
+        if let Some(selection) = active {
+            if role == "ignored" || selection.context_id != context_id {
+                return Ok(GoCallerAdmission::Unavailable);
+            }
+            let (_, placement) = go_read_or!(
+                self.ready
+                    .go_world_mount(&selection, mount.get(), cancellation),
+                GoCallerAdmission::Cancelled
+            );
+            if let Some(placement) = placement
+                && placement.source_role == role
+                && placement.file_version_id == Some(version)
+            {
+                return Ok(GoCallerAdmission::Placed {
+                    world: selection.world,
+                    package_id: placement.package_id,
+                    selection,
+                });
+            }
+            return Ok(if cancellation.is_cancelled() {
+                GoCallerAdmission::Cancelled
+            } else {
+                GoCallerAdmission::Unavailable
+            });
+        }
+        if matches!(role, "go" | "cgo") {
+            let (_, placement) = go_read_or!(
+                self.ready
+                    .go_production_mount(context_id, mount.get(), cancellation),
+                GoCallerAdmission::Cancelled
+            );
+            if let Some(placement) = placement
+                && placement.source_role == role
+                && placement.file_version_id == Some(version)
+            {
+                let Some(selection) = go_read_or!(
+                    self.select_go_world(context_id, GoBuildWorld::Production, cancellation),
+                    GoCallerAdmission::Cancelled
+                ) else {
+                    return Ok(GoCallerAdmission::Cancelled);
+                };
+                return Ok(GoCallerAdmission::Placed {
+                    world: GoBuildWorld::Production,
+                    package_id: placement.package_id,
+                    selection,
+                });
+            }
+            return Ok(if cancellation.is_cancelled() {
+                GoCallerAdmission::Cancelled
+            } else {
+                GoCallerAdmission::Unavailable
+            });
+        }
+        let Some(package_id) = go_read_or!(
+            self.go_selected_package_id(context_id, version, role, cancellation),
+            GoCallerAdmission::Cancelled
+        ) else {
+            return Ok(GoCallerAdmission::Unavailable);
+        };
+        let details = go_read_or!(
+            self.ready
+                .go_selection::<GoWorldPackageDetails>(&(context_id, package_id), cancellation),
+            GoCallerAdmission::Cancelled
+        );
+        let [(_, _, for_test, _, _, provenance, complete)] = details.as_slice() else {
+            return Ok(GoCallerAdmission::Unavailable);
+        };
+        if for_test.is_empty() && role == "ignored" {
+            return Ok(GoCallerAdmission::IgnoredCaller { package_id });
+        }
+        if for_test.is_empty()
+            && matches!(role, "test" | "xtest")
+            && (provenance == "source_inventory" || (role == "test" && !complete))
+        {
+            return Ok(GoCallerAdmission::PartialInventoryTest { package_id });
+        }
+        let world = if for_test.is_empty() {
+            GoBuildWorld::Production
+        } else {
+            let anchors = go_read_or!(self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoWorldAnchorPoint>(&(context_id, for_test.clone()), cancellation), GoCallerAdmission::Cancelled);
+            let [(anchor, kind)] = anchors.as_slice() else {
+                return Ok(GoCallerAdmission::Unavailable);
+            };
+            if kind != "workspace" {
+                return Ok(GoCallerAdmission::Unavailable);
+            }
+            GoBuildWorld::Test {
+                tested_ordinary_package_id: *anchor,
+            }
+        };
+        let Some(selection) = go_read_or!(
+            self.select_go_world(context_id, world, cancellation),
+            GoCallerAdmission::Cancelled
+        ) else {
+            return Ok(GoCallerAdmission::Unavailable);
+        };
+        let (_, placement) = go_read_or!(
+            self.ready
+                .go_world_mount(&selection, mount.get(), cancellation),
+            GoCallerAdmission::Cancelled
+        );
+        if placement.is_some_and(|p| p.package_id == package_id && p.source_role == role) {
+            Ok(GoCallerAdmission::Placed {
+                world,
+                package_id,
+                selection,
+            })
+        } else {
+            Ok(GoCallerAdmission::Unavailable)
+        }
+    }
+
     #[doc(hidden)]
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     pub fn go_package_stage_unit_for_path(
         &self,
         context_id: i64,
         path: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<GoPackageStageUnit>> {
-        if cancellation.is_cancelled() {
-            return Ok(None);
+        match self.go_package_stage_unit_for_path_read(context_id, path, cancellation) {
+            Ok(value) => Ok(value),
+            Err(super::go_world::GoReadError::Cancelled) => {
+                Err(StoreError::cancelled("Go package stage was cancelled"))
+            }
+            Err(super::go_world::GoReadError::Store(error)) => Err(error),
+        }
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
+    pub(super) fn go_package_stage_unit_for_path_read(
+        &self,
+        context_id: i64,
+        path: &str,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Option<GoPackageStageUnit>, super::go_world::GoReadError> {
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
         }
         let Some(source) = self.mount_table().mount_for_path("go", path)? else {
             return Ok(None);
         };
         let Some(source_role) =
-            self.go_source_role_for_mount(context_id, source.ordinal(), cancellation)?
+            self.go_source_role_for_mount_read(context_id, source.ordinal(), cancellation)?
         else {
             return Ok(None);
         };
@@ -1225,10 +1643,28 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(None);
         };
-        let package_id = self.go_selected_package_id(context_id, version, &source_role)?;
-        Ok(package_id.map(|package_id| GoPackageStageUnit {
+        let (package_id, world) = match self.go_caller_admission(
+            context_id,
+            source.ordinal(),
+            version,
+            &source_role,
+            cancellation,
+        )? {
+            GoCallerAdmission::Placed {
+                package_id, world, ..
+            } => (package_id, Some(world)),
+            GoCallerAdmission::PartialInventoryTest { package_id }
+            | GoCallerAdmission::IgnoredCaller { package_id } => (package_id, None),
+            GoCallerAdmission::Unavailable => return Ok(None),
+            GoCallerAdmission::Cancelled => return Err(super::go_world::GoReadError::Cancelled),
+        };
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Err(super::go_world::GoReadError::Cancelled);
+        }
+        Ok(Some(GoPackageStageUnit {
             context_id,
             package_id,
+            world,
             source_role,
         }))
     }
@@ -1240,10 +1676,70 @@ impl SelectedResolutionOperation<'_, '_> {
         path: &str,
         source_role: &str,
     ) -> GoPreparedContextKey {
+        let active_world = self
+            .ready
+            .go_definition_contexts
+            .borrow()
+            .active_world
+            .clone();
+        let (mut world, mut caller_package_id) = if let Some(active_world) =
+            active_world.filter(|world| world.context_id == context_id)
+        {
+            let package = if matches!(
+                active_world.world,
+                crate::analyzer::resolution::go_external_authority::GoBuildWorld::Production
+            ) {
+                let key = (
+                    (
+                        context_id,
+                        active_world.world,
+                        self.ready.inventory.scope_identity(),
+                        self.ready.inventory.staged_read_epoch(),
+                    ),
+                    caller_mount.get(),
+                );
+                self.ready
+                    .go_definition_contexts
+                    .borrow()
+                    .production_placements
+                    .get(&key)
+                    .and_then(|(_, placement)| placement.as_ref())
+                    .map(|placement| placement.package_id)
+            } else {
+                active_world
+                    .placement(caller_mount.get())
+                    .map(|placement| placement.package_id)
+            };
+            (Some(active_world.world), package)
+        } else {
+            (None, None)
+        };
+        if caller_package_id.is_none() {
+            let key = (
+                context_id,
+                caller_mount.get(),
+                source_role.to_owned(),
+                self.ready.inventory.scope_identity(),
+                self.ready.inventory.staged_read_epoch(),
+            );
+            if let Some((selected_world, package)) = self
+                .ready
+                .go_definition_contexts
+                .borrow()
+                .top_level_worlds
+                .get(&key)
+                && world.is_none_or(|active| active == *selected_world)
+            {
+                world = Some(*selected_world);
+                caller_package_id = Some(*package);
+            }
+        }
         GoPreparedContextKey {
             kind: GoPreparedContextKind::File,
             stage: GoPreparationStage::Full,
             context_id,
+            world,
+            caller_package_id,
             caller_mount,
             caller_path: path.to_owned(),
             source_role: source_role.to_owned(),
@@ -1260,6 +1756,8 @@ impl SelectedResolutionOperation<'_, '_> {
         source_role: &str,
         cancellation: &CancellationToken,
     ) -> Result<GoPreparedImportContextOutcome> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
         let outcome = self.go_file_import_context_at_stage(
             context_id,
             path,
@@ -1283,17 +1781,88 @@ impl SelectedResolutionOperation<'_, '_> {
         stage: GoPreparationStage,
         cancellation: &CancellationToken,
     ) -> Result<GoPreparedImportContextOutcome> {
-        if cancellation.is_cancelled() {
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
             return Ok(GoPreparedImportContextOutcome::Cancelled);
         }
         let Some(source) = self.mount_table().mount_for_path("go", path)? else {
             return Ok(GoPreparedImportContextOutcome::Unavailable);
         };
         assert_eq!(source.semantic_language(), Language::Go);
+        let record = self
+            .ready
+            .inventory
+            .mount_record_by_ordinal(source.ordinal())?;
+        let version = match record.file_version_id() {
+            Some(version) => Some(version),
+            None => go_read_or!(self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(&source.ordinal().get(), cancellation), GoPreparedImportContextOutcome::Cancelled),
+        };
+        let Some(version) = version else {
+            return Ok(GoPreparedImportContextOutcome::Unavailable);
+        };
+        let active = self
+            .ready
+            .go_definition_contexts
+            .borrow()
+            .active_world
+            .is_some();
+        let mut partial_guard = None;
+        let _world_guard = match self.go_caller_admission(
+            context_id,
+            source.ordinal(),
+            version,
+            source_role,
+            cancellation,
+        )? {
+            GoCallerAdmission::Placed {
+                world,
+                package_id,
+                selection,
+            } => {
+                if active {
+                    None
+                } else {
+                    let witness_key = (
+                        context_id,
+                        source.ordinal().get(),
+                        source_role.to_owned(),
+                        self.ready.inventory.scope_identity(),
+                        self.ready.inventory.staged_read_epoch(),
+                    );
+                    let mut memo = self.ready.go_definition_contexts.borrow_mut();
+                    if memo.top_level_worlds.len() >= 4096 {
+                        memo.top_level_worlds.clear();
+                    }
+                    memo.top_level_worlds
+                        .insert(witness_key, (world, package_id));
+                    drop(memo);
+                    Some(self.enter_go_world(selection))
+                }
+            }
+            GoCallerAdmission::PartialInventoryTest { package_id }
+            | GoCallerAdmission::IgnoredCaller { package_id } => {
+                partial_guard = Some(self.enter_go_partial_inventory_scope(
+                    context_id,
+                    package_id,
+                    source.ordinal(),
+                ));
+                None
+            }
+            GoCallerAdmission::Unavailable => {
+                return Ok(GoPreparedImportContextOutcome::Unavailable);
+            }
+            GoCallerAdmission::Cancelled => return Ok(GoPreparedImportContextOutcome::Cancelled),
+        };
+        let _partial_guard = partial_guard;
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Ok(GoPreparedImportContextOutcome::Cancelled);
+        }
         let mut key = self.go_file_preparation_key(context_id, source.ordinal(), path, source_role);
         if stage == GoPreparationStage::ImportBase
             && let Some(full) = self.go_prepared_contexts.get(&key)
         {
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                return Ok(GoPreparedImportContextOutcome::Cancelled);
+            }
             assert_eq!(full.stage, GoPreparationStage::Full);
             self.record_go_package_inventory_state(&full.package_inventory);
             return Ok(GoPreparedImportContextOutcome::Ready(Box::new(full)));
@@ -1308,6 +1877,15 @@ impl SelectedResolutionOperation<'_, '_> {
             let Some(selection) = self.go_context_selection(context_id, source_role)? else {
                 return Ok(None);
             };
+            let (world, caller_package_id) =
+                match self.go_world_witness(context_id, source.ordinal(), cancellation) {
+                    Ok(witness) => witness,
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        outcome = GoPreparedImportContextOutcome::Cancelled;
+                        return Ok(None);
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                };
             let cache_key = GoPreparedContextCacheKey {
                 kind: GoPreparedContextKind::File,
                 stage,
@@ -1316,6 +1894,8 @@ impl SelectedResolutionOperation<'_, '_> {
                 caller_mount: source.ordinal(),
                 caller_path: path.to_owned(),
                 source_role: source_role.to_owned(),
+                world,
+                caller_package_id,
                 derivation_identity: super::super::go_package_context::derivation_identity(),
                 active_model_set_hash: self
                     .ready
@@ -1380,13 +1960,19 @@ impl SelectedResolutionOperation<'_, '_> {
         if let Some(context) = prepared {
             // prepare can return a completed value without admitting it.
             // Ready consumers attach projections to the admitted memo entry.
-            if cancellation.is_cancelled() || cancellation.soft_deadline_passed() {
+            if cancellation.is_cancelled()
+                || self.ready.inventory.selected_read_cancelled()
+                || cancellation.soft_deadline_passed()
+            {
                 return Ok(GoPreparedImportContextOutcome::Cancelled);
             }
             if !inventory_recorded {
                 self.record_go_package_inventory_state(&context.package_inventory);
             }
             return Ok(GoPreparedImportContextOutcome::Ready(Box::new(context)));
+        }
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Ok(GoPreparedImportContextOutcome::Cancelled);
         }
         Ok(outcome)
     }
@@ -1448,14 +2034,95 @@ impl SelectedResolutionOperation<'_, '_> {
             if let Some(version) =
                 super::go_context::go_placement_file_version(connection, &record)?
             {
-                let authority =
-                    GoImportAuthority::new(source.ordinal(), context_id, version, source_role);
+                let witness = match self.go_caller_admission(
+                    context_id,
+                    source.ordinal(),
+                    version,
+                    source_role,
+                    cancellation,
+                )? {
+                    GoCallerAdmission::Placed {
+                        world, package_id, ..
+                    } => (Some(world), Some(package_id)),
+                    GoCallerAdmission::Cancelled => return Ok(false),
+                    GoCallerAdmission::PartialInventoryTest { .. }
+                    | GoCallerAdmission::IgnoredCaller { .. } => (None, None),
+                    GoCallerAdmission::Unavailable => continue,
+                };
+                let authority = GoImportAuthority::new(
+                    source.ordinal(),
+                    context_id,
+                    version,
+                    source_role,
+                    witness,
+                );
                 if !self.go_import_inputs_loaded(&authority) {
-                    pending.push((source.ordinal(), version, source_role));
+                    pending.push((source.ordinal(), version, source_role, authority));
                 }
             }
         }
         self.load_go_import_inputs(context_id, &pending, cancellation)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_prefetch_import_inputs_for_test(
+        &self,
+        context_id: i64,
+        files: &[(&str, &str)],
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        self.prefetch_go_import_inputs(context_id, files, cancellation)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_prefetch_import_inputs_in_world_for_test(
+        &self,
+        context_id: i64,
+        world: brokk_bifrost_resolution::resolution::go_external_authority::GoBuildWorld,
+        files: &[(&str, &str)],
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        let Some(selection) =
+            go_read_or!(self.select_go_world(context_id, world, cancellation), false)
+        else {
+            return Ok(false);
+        };
+        let _guard = self.enter_go_world(selection);
+        self.prefetch_go_import_inputs(context_id, files, cancellation)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_file_import_context_in_world_for_test(
+        &self,
+        context_id: i64,
+        world: brokk_bifrost_resolution::resolution::go_external_authority::GoBuildWorld,
+        path: &str,
+        role: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<GoPreparedImportContextOutcome> {
+        let Some(selection) = go_read_or!(
+            self.select_go_world(context_id, world, cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        ) else {
+            return Ok(GoPreparedImportContextOutcome::Unavailable);
+        };
+        let _guard = self.enter_go_world(selection);
+        self.go_file_import_context_with_role(context_id, path, role, cancellation)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn reset_go_import_batch_reads_for_test(&self) {
+        GO_IMPORT_BATCH_READS.with(|reads| reads.set((0, 0)));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_import_batch_reads_for_test(&self) -> (usize, usize) {
+        GO_IMPORT_BATCH_READS.with(|reads| reads.get())
     }
 
     /// One statement for the bindings of all listed mounts (staged rows first,
@@ -1465,7 +2132,7 @@ impl SelectedResolutionOperation<'_, '_> {
     pub(super) fn load_go_import_inputs(
         &self,
         context_id: i64,
-        files: &[(SelectedResolutionMountOrdinal, i64, &str)],
+        files: &[(SelectedResolutionMountOrdinal, i64, &str, GoImportAuthority)],
         cancellation: &CancellationToken,
     ) -> Result<bool> {
         if files.is_empty() {
@@ -1474,7 +2141,7 @@ impl SelectedResolutionOperation<'_, '_> {
         let connection = self.ready.inventory.connection();
         let syntax_files: Vec<_> = files
             .iter()
-            .filter(|(mount, _, _)| {
+            .filter(|(mount, _, _, _)| {
                 !self
                     .go_import_inputs
                     .borrow()
@@ -1484,12 +2151,12 @@ impl SelectedResolutionOperation<'_, '_> {
             .collect();
         let mut loaded: HashMap<u32, GoMountImportInputs> = syntax_files
             .iter()
-            .map(|(mount, _, _)| (mount.get(), GoMountImportInputs::default()))
+            .map(|(mount, _, _, _)| (mount.get(), GoMountImportInputs::default()))
             .collect();
         let mounts = serde_json::to_string(
             &syntax_files
                 .iter()
-                .map(|(mount, _, _)| mount.get())
+                .map(|(mount, _, _, _)| mount.get())
                 .collect::<Vec<_>>(),
         )
         .map_err(|error| StoreError::new(format!("Go mount request is not JSON: {error}")))?;
@@ -1541,12 +2208,11 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let mut selected: HashMap<_, _> = files
             .iter()
-            .map(|(mount, version, role)| {
-                let authority = GoImportAuthority::new(*mount, context_id, *version, role);
+            .map(|(_, _, _, authority)| {
                 (
                     authority.clone(),
                     GoSelectedImportInputs {
-                        authority,
+                        authority: authority.clone(),
                         imports: HashMap::default(),
                     },
                 )
@@ -1555,10 +2221,22 @@ impl SelectedResolutionOperation<'_, '_> {
         let requested = serde_json::to_string(
             &files
                 .iter()
-                .map(|(mount, version, role)| (mount.get(), version, role))
+                .map(|(mount, version, role, authority)| {
+                    (
+                        mount.get(),
+                        version,
+                        role,
+                        authority.world.map(|_| authority.package_id.unwrap_or(-1)),
+                    )
+                })
                 .collect::<Vec<_>>(),
         )
         .map_err(|error| StoreError::new(format!("Go file request is not JSON: {error}")))?;
+        #[cfg(any(test, feature = "test-support"))]
+        GO_IMPORT_BATCH_READS.with(|reads| {
+            let (batch, singleton) = reads.get();
+            reads.set((batch + 1, singleton + usize::from(files.len() == 1)));
+        });
         let mut statement = connection.prepare_cached(&GO_FILE_IMPORT_ROWS)?;
         let mut rows = statement.query(rusqlite::params![context_id, requested])?;
         while let Some(row) = rows.next()? {
@@ -1641,14 +2319,16 @@ impl SelectedResolutionOperation<'_, '_> {
                     )));
                 }
             }
-            let authority = GoImportAuthority {
-                mount,
-                context_id,
-                file_version: row.get(7)?,
-                source_role: row.get(8)?,
-            };
+            let request_index: usize = row.get(16)?;
+            let authority = &files
+                .get(request_index)
+                .ok_or_else(|| StoreError::corrupt("invalid Go import request index"))?
+                .3;
+            if authority.mount != mount {
+                return Err(StoreError::corrupt("Go import request mount mismatch"));
+            }
             selected
-                .get_mut(&authority)
+                .get_mut(authority)
                 .expect("Go import row names a requested authority")
                 .imports
                 .insert(
@@ -1825,11 +2505,16 @@ impl SelectedResolutionOperation<'_, '_> {
         let connection = self.ready.inventory.connection();
         let version = super::go_context::go_placement_file_version(connection, &record)?
             .expect("package context requires a selected placement");
-        let authority = GoImportAuthority::new(source.ordinal(), context_id, version, source_role);
+        let witness = go_read_or!(
+            self.go_world_witness(context_id, source.ordinal(), cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        );
+        let authority =
+            GoImportAuthority::new(source.ordinal(), context_id, version, source_role, witness);
         if !self.go_import_inputs_loaded(&authority)
             && !self.load_go_import_inputs(
                 context_id,
-                &[(source.ordinal(), version, source_role)],
+                &[(source.ordinal(), version, source_role, authority.clone())],
                 cancellation,
             )?
         {
@@ -2050,8 +2735,14 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(GoPreparedImportContextOutcome::Cancelled);
         };
+        let (world, caller_package_id) = go_read_or!(
+            self.go_world_witness(context_id, source.ordinal(), cancellation),
+            GoPreparedImportContextOutcome::Cancelled
+        );
         let demand = GoDemandContext {
             context_id,
+            world,
+            caller_package_id,
             import_packages,
             modeled_imports,
             import_name_completions: HashMap::from_iter([(
@@ -2497,6 +3188,8 @@ mod snapshot_tests {
                 kind: GoPreparedContextKind::File,
                 stage: GoPreparationStage::Full,
                 context_id: 1,
+                world: None,
+                caller_package_id: None,
                 caller_mount: SelectedResolutionMountOrdinal::new(1),
                 caller_path: "net.go".into(),
                 source_role: "go".into(),
@@ -2562,6 +3255,8 @@ mod snapshot_tests {
                 .unwrap(),
                 demand: GoDemandContext {
                     context_id: 1,
+                    world: None,
+                    caller_package_id: None,
                     import_packages: HashMap::default(),
                     context_completions: HashMap::default(),
                     import_name_completions: HashMap::default(),
@@ -2685,6 +3380,9 @@ mod blueprint_witness_tests {
     use super::*;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21396: post-guard Go preparation retains its blueprint authority"
+    )]
     fn go_blueprint_witness_rejects_changed_inventory_and_dead_tokens() {
         let (store, workspace, snapshots) =
             crate::analyzer::store::resolution_selection::tests::qualifier_completion_gap_fixture();
@@ -2726,16 +3424,43 @@ mod blueprint_witness_tests {
                 .unwrap()
         };
         operation.record_go_package_inventory_state(&inventory);
-        let key = GoPreparedContextKey {
-            kind: GoPreparedContextKind::File,
-            stage: GoPreparationStage::Full,
-            context_id: 1,
-            caller_mount: SelectedResolutionMountOrdinal::new(0),
-            caller_path: "fixture.go".into(),
-            source_role: "go".into(),
-            scope: operation.ready.inventory.scope_identity(),
-            stage_epoch: operation.ready.inventory.staged_read_epoch(),
+        use crate::analyzer::resolution::go_external_authority::{
+            GoBuildWorld, GoDeclaringPackage, GoWorldPlacement,
         };
+        let mount = SelectedResolutionMountOrdinal::new(0);
+        let scope = operation.ready.inventory.scope_identity();
+        let epoch = operation.ready.inventory.staged_read_epoch();
+        let world = operation
+            .select_go_world(1, GoBuildWorld::Production, &cancellation)
+            .unwrap()
+            .unwrap();
+        let placement = GoWorldPlacement {
+            world: GoBuildWorld::Production,
+            context_id: 1,
+            package_id: 7,
+            mount,
+            file_version_id: Some(9),
+            source_role: "go".into(),
+        };
+        {
+            let mut memo = operation.ready.go_definition_contexts.borrow_mut();
+            memo.production_placements.insert(
+                ((1, GoBuildWorld::Production, scope, epoch), 0),
+                (GoDeclaringPackage::Selected(7), Some(placement)),
+            );
+            memo.top_level_worlds.insert(
+                (1, 0, "go".into(), scope, epoch),
+                (GoBuildWorld::Production, 7),
+            );
+        }
+        let guarded_key = {
+            let _guard = operation.enter_go_world(world);
+            operation.go_file_preparation_key(1, mount, "fixture.go", "go")
+        };
+        let key = operation.go_file_preparation_key(1, mount, "fixture.go", "go");
+        assert_eq!(key, guarded_key);
+        assert_eq!(key.world, Some(GoBuildWorld::Production));
+        assert_eq!(key.caller_package_id, Some(7));
         operation.go_prepared_contexts.admit(
             key.clone(),
             GoPreparedImportContext {
@@ -2743,6 +3468,8 @@ mod blueprint_witness_tests {
                 context: context.clone(),
                 demand: GoDemandContext {
                     context_id: 1,
+                    world: None,
+                    caller_package_id: None,
                     import_packages: HashMap::default(),
                     context_completions: HashMap::default(),
                     import_name_completions: HashMap::default(),

@@ -54,9 +54,7 @@ fn analyze_file_from_analyzer(
     file: &ProjectFile,
 ) -> Option<(Option<Arc<SummaryFileProjection>>, DensityFile)> {
     let projection = analyzer.summary_file_projection(file);
-    let source = analyzer
-        .indexed_source(file)
-        .or_else(|| analyzer.project().read_source(file).ok())?;
+    let source = analyzer.indexed_source(file)?;
     let density = analyze_file(analyzer, file, &source, projection.as_deref())?;
     Some((projection, density))
 }

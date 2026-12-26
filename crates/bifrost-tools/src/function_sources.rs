@@ -5,12 +5,13 @@ use brokk_bifrost_analysis::analyzer::i_analyzer::{
 };
 use brokk_bifrost_core::analyzer::code_unit_index::FileDeclarationsInventory;
 use brokk_bifrost_core::analyzer::model::{CodeUnit, Language, ProjectFile};
-use brokk_bifrost_core::analyzer::test_paths;
 use brokk_bifrost_core::analyzer::tree_walk::expanded_comment_start;
 use brokk_bifrost_core::path_utils;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+
+use crate::searchtools::scan_usages::declaration_test_status;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -255,23 +256,11 @@ fn list_function_sources_with_selection(
             {
                 continue;
             }
-            let language = Language::from_path(file.rel_path());
             // An unclassified function is kept with an unknown status: it belongs
             // to the inventory either way. Only a request that excludes tests
             // depends on the verdict, so only that one is incomplete.
-            let is_test = if test_paths::is_test_like_path(&rel_path, language) {
-                Some(true)
-            } else {
-                match analyzer.in_test_region(&unit) {
-                    Ok(value) => Some(value),
-                    Err(reason) => {
-                        if !params.include_tests {
-                            analyzer.record_query_incomplete(reason);
-                        }
-                        None
-                    }
-                }
-            };
+            let is_test =
+                declaration_test_status(analyzer, &unit, &rel_path, !params.include_tests);
             if is_test == Some(true) && !params.include_tests {
                 continue;
             }
@@ -1154,7 +1143,7 @@ mod tests {
             "{reference:?}"
         );
         let result = list_function_sources(&analyzer, params());
-        assert!(!result.incomplete.is_empty(), "{result:?}");
+        assert!(result.incomplete.is_empty(), "{result:?}");
         assert!(result.summary.skipped_files.is_empty(), "{result:?}");
         let workspace = list_function_sources(
             &analyzer,
@@ -1171,6 +1160,363 @@ mod tests {
                 .any(|record| record.name == "healthy"),
             "{workspace:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: rejected Unix path twins cannot replace or retire the indexed sibling"
+    )]
+    fn issue_20816_live_path_twins_survive_updates() {
+        use brokk_bifrost_analysis::{CodeUnitIndex, TreeSitterAnalyzer};
+        use brokk_bifrost_js_ts_analysis::analyzer::javascript::JavascriptAdapter;
+        use std::collections::BTreeSet;
+
+        let project = InlineTestProject::new()
+            .file("a/b.js", "function healthy() {}\n")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(project.project_dyn(), JavascriptAdapter);
+        let good = project.file("a/b.js");
+        let bad = project.file(r"a\b.js");
+        let oid = analyzer.indexed_blob_oid(&good).unwrap();
+        bad.write("function different() {}\n").unwrap();
+        let updated = analyzer.update(&BTreeSet::from([bad.clone()]));
+        assert_eq!(updated.indexed_blob_oid(&good), Some(oid));
+        assert_eq!(updated.indexed_blob_oid(&bad), None);
+        assert!(!updated.indexed_source_files().complete);
+        std::fs::remove_file(bad.abs_path()).unwrap();
+        let restored = updated.update(&BTreeSet::from([bad.clone()]));
+        assert_eq!(restored.indexed_blob_oid(&good), Some(oid));
+        assert!(restored.indexed_source_files().complete);
+        let result = list_function_sources(
+            &restored,
+            ListFunctionSourcesParams {
+                paths: Some(vec!["a/b.js".into()]),
+                include_tests: true,
+            },
+        );
+        assert!(
+            result.records.iter().any(|record| record.name == "healthy"),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: Python slash and backslash twins keep separate live identities"
+    )]
+    fn issue_20816_python_twins_and_reverse_order() {
+        use brokk_bifrost_analysis::{CodeUnitIndex, TreeSitterAnalyzer};
+        use brokk_bifrost_python_analysis::analyzer::python::adapter::PythonAdapter;
+        use std::collections::BTreeSet;
+        let project = InlineTestProject::new()
+            .file(r"a\b.py", "def wrong(): pass\n")
+            .file("a/__init__.py", "")
+            .build();
+        let analyzer = TreeSitterAnalyzer::new(project.project_dyn(), PythonAdapter::default());
+        let bad = project.file(r"a\b.py");
+        let good = project.file("a/b.py");
+        assert!(analyzer.indexed_blob_oid(&bad).is_none());
+        good.write("def healthy(): pass\n").unwrap();
+        let updated = analyzer.update(&BTreeSet::from([good.clone()]));
+        let oid = updated.indexed_blob_oid(&good).unwrap();
+        assert!(updated.indexed_blob_oid(&bad).is_none());
+        let cold = TreeSitterAnalyzer::new(project.project_dyn(), PythonAdapter::default());
+        assert_eq!(cold.indexed_blob_oid(&good), Some(oid));
+        assert!(cold.indexed_blob_oid(&bad).is_none());
+        let result = list_function_sources(
+            &updated,
+            ListFunctionSourcesParams {
+                paths: Some(vec!["a/b.py".into()]),
+                include_tests: true,
+            },
+        );
+        assert!(
+            result
+                .records
+                .iter()
+                .any(|record| record.name == "healthy" && record.fq_name.contains("a.b")),
+            "{result:?}"
+        );
+        std::fs::remove_file(bad.abs_path()).unwrap();
+        let restored = updated.update(&BTreeSet::from([bad]));
+        assert_eq!(restored.indexed_blob_oid(&good), Some(oid));
+        let result = list_function_sources(
+            &restored,
+            ListFunctionSourcesParams {
+                paths: Some(vec!["a/b.py".into()]),
+                include_tests: true,
+            },
+        );
+        assert!(
+            result
+                .records
+                .iter()
+                .any(|record| record.name == "healthy" && record.fq_name.contains("a.b")),
+            "{result:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: C and C++ header twins cannot alias the selected header"
+    )]
+    fn issue_20816_cpp_header_twins() {
+        use brokk_bifrost_analysis::CodeUnitIndex;
+        use brokk_bifrost_cpp_analysis::analyzer::cpp::CppAnalyzer;
+        let project = InlineTestProject::new()
+            .file("inc/h.h", "int healthy(void);\n")
+            .file(r"inc\h.h", "int wrong(void);\n")
+            .file(
+                "use.c",
+                "#include \"inc/h.h\"\nint c(void) { return healthy(); }\n",
+            )
+            .file(
+                "use.cpp",
+                "#include \"inc/h.h\"\nint cpp() { return healthy(); }\n",
+            )
+            .build();
+        let analyzer = CppAnalyzer::new(project.project_dyn());
+        for path in ["use.c", "use.cpp"] {
+            assert!(
+                analyzer.indexed_blob_oid(&project.file(path)).is_some(),
+                "{path}"
+            );
+        }
+        let snapshots = analyzer.selected_workspace_snapshots_for_reads().unwrap();
+        for language in ["cpp", "cpp:c"] {
+            assert!(snapshots.contains_key(language), "{snapshots:?}");
+        }
+        let inventory = analyzer.source_file_inventory();
+        assert!(!inventory.complete, "{inventory:?}");
+        assert!(
+            inventory
+                .rows
+                .iter()
+                .any(|file| file.rel_path() == std::path::Path::new("inc/h.h")),
+            "{inventory:?}"
+        );
+        assert!(
+            !inventory
+                .rows
+                .iter()
+                .any(|file| file.rel_path() == std::path::Path::new(r"inc\h.h")),
+            "{inventory:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: configuration twins do not overwrite selected package inputs"
+    )]
+    fn issue_20816_configuration_twins() {
+        use brokk_bifrost_analysis::TreeSitterAnalyzer;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+        use brokk_bifrost_python_analysis::analyzer::python::adapter::PythonAdapter;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use std::sync::Arc;
+        let config = "[tool.setuptools.packages.find]\nwhere = ['src']\n";
+        let project = InlineTestProject::new()
+            .file("dir/pyproject.toml", config)
+            .file(r"dir\pyproject.toml", "[bad\n")
+            .file("dir/src/a.py", "def healthy(): pass\n")
+            .build();
+        let database = tempfile::tempdir().unwrap();
+        let db = database.path().join("cache.db");
+        let selected = project.project_dyn();
+        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let context = store_context_from_store(
+            selected.as_ref(),
+            crate::engine_tests::shared_store_for_test(store),
+            false,
+        );
+        let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+            selected,
+            PythonAdapter::default(),
+            AnalyzerConfig::default(),
+            context,
+            None,
+        )
+        .unwrap();
+        let result = list_function_sources(
+            &analyzer,
+            ListFunctionSourcesParams {
+                paths: Some(vec!["dir/src/a.py".into()]),
+                include_tests: true,
+            },
+        );
+        assert!(
+            result.records.iter().any(|record| record.name == "healthy"),
+            "{result:?}"
+        );
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mut statement = conn.prepare("SELECT blob_oid FROM workspace_file_versions WHERE lang='python' AND input_kind='configuration' AND rel_path='dir/pyproject.toml' AND valid_until IS NULL").unwrap();
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let expected = git2::Oid::hash_object(git2::ObjectType::Blob, config.as_bytes())
+            .unwrap()
+            .to_string();
+        assert_eq!(rows, vec![expected]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: non-UTF-8 live paths do not alias a portable key"
+    )]
+    fn issue_20816_non_utf8_live_path() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = std::ffi::OsString::from_vec(b"bad\xff.js".to_vec());
+        let probe = tempfile::tempdir().unwrap();
+        match std::fs::write(probe.path().join(&name), "") {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
+            Err(error) => panic!("{error:?}"),
+        }
+        let project = InlineTestProject::new()
+            .file(
+                std::path::PathBuf::from(name.clone()),
+                "function bad() {}\n",
+            )
+            .file("good.js", "function good() {}\n")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let inventory = workspace.analyzer().source_file_inventory();
+        assert!(!inventory.complete, "{inventory:?}");
+        assert!(
+            !inventory
+                .rows
+                .iter()
+                .any(|file| file.rel_path() == std::path::Path::new(&name))
+        );
+        assert!(
+            inventory
+                .rows
+                .iter()
+                .any(|file| file.rel_path() == std::path::Path::new("good.js"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: non-exact Python twins cannot overwrite or close a persisted module anchor"
+    )]
+    fn issue_20816_persisted_python_twins_keep_anchor() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+        use brokk_bifrost_analysis::{CodeUnitIndex, TreeSitterAnalyzer};
+        use brokk_bifrost_python_analysis::analyzer::python::adapter::PythonAdapter;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use std::{collections::BTreeSet, sync::Arc};
+
+        let project = InlineTestProject::new()
+            .file("a/__init__.py", "")
+            .file("a/b.py", "def healthy(): pass\n")
+            .build();
+        let database = tempfile::tempdir().unwrap();
+        let db = database.path().join("cache.db");
+        let build = || {
+            let project = project.project_dyn();
+            let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+            let context = store_context_from_store(
+                project.as_ref(),
+                crate::engine_tests::shared_store_for_test(store),
+                false,
+            );
+            TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+                project,
+                PythonAdapter::default(),
+                AnalyzerConfig::default(),
+                context,
+                None,
+            )
+            .unwrap()
+        };
+        let good = project.file("a/b.py");
+        let bad = project.file(r"a\b.py");
+        let trailing = project.file("a\\/b.py");
+        let analyzer = build();
+        let oid = analyzer.indexed_blob_oid(&good).unwrap();
+        let assert_row = || {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let (stored_oid, anchor): (String, String) = conn.query_row(
+                "SELECT v.blob_oid, a.package_name FROM workspace_file_versions v JOIN workspace_file_anchor_rows a ON a.file_version_id=v.file_version_id WHERE v.lang='python' AND v.rel_path='a/b.py' AND v.input_kind='source' AND v.valid_until IS NULL AND a.anchor_kind='own_module' AND a.anchor_pop=0", [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).unwrap();
+            assert_eq!(stored_oid, oid.to_string());
+            assert_eq!(anchor, "a.b");
+        };
+        assert_row();
+        bad.write("def wrong(): pass\n").unwrap();
+        trailing.write("def also_wrong(): pass\n").unwrap();
+        let updated = analyzer.update(&BTreeSet::from([bad.clone(), trailing.clone()]));
+        assert_eq!(updated.indexed_blob_oid(&good), Some(oid));
+        assert!(!updated.source_file_inventory().complete);
+        assert_row();
+        drop(analyzer);
+        drop(updated);
+        let reopened = build();
+        assert_eq!(reopened.indexed_blob_oid(&good), Some(oid));
+        assert!(!reopened.source_file_inventory().complete);
+        assert_row();
+        std::fs::remove_file(bad.abs_path()).unwrap();
+        std::fs::remove_file(trailing.abs_path()).unwrap();
+        let restored = reopened.update(&BTreeSet::from([bad, trailing]));
+        assert_eq!(restored.indexed_blob_oid(&good), Some(oid));
+        assert!(restored.source_file_inventory().complete);
+        assert_row();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: reopening closes rows produced for non-exact legacy paths"
+    )]
+    fn issue_20816_reopen_retires_legacy_polluted_row() {
+        use brokk_bifrost_analysis::TreeSitterAnalyzer;
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+        use brokk_bifrost_python_analysis::analyzer::python::adapter::PythonAdapter;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        use std::sync::Arc;
+        let project = InlineTestProject::new()
+            .file("healthy.py", "def healthy(): pass\n")
+            .file(r"old\polluted.py", "def wrong(): pass\n")
+            .build();
+        let database = tempfile::tempdir().unwrap();
+        let db = database.path().join("cache.db");
+        let build = || {
+            let project = project.project_dyn();
+            let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+            let context = store_context_from_store(
+                project.as_ref(),
+                crate::engine_tests::shared_store_for_test(store),
+                false,
+            );
+            TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+                project,
+                PythonAdapter::default(),
+                AnalyzerConfig::default(),
+                context,
+                None,
+            )
+            .unwrap()
+        };
+        drop(build());
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let inserted = conn.execute("INSERT INTO workspace_file_versions(workspace_id,lang,generation,rel_path,blob_oid,input_kind,projection_digest,valid_from,file_present,decision_digest,assignment_digest) SELECT workspace_id,lang,generation,'old/polluted.py',blob_oid,input_kind,projection_digest,valid_from,file_present,decision_digest,assignment_digest FROM workspace_file_versions WHERE lang='python' AND rel_path='healthy.py' AND input_kind='source' AND valid_until IS NULL", []).unwrap();
+        assert_eq!(inserted, 1);
+        drop(conn);
+        let analyzer = build();
+        assert!(!analyzer.source_file_inventory().complete);
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let open: i64 = conn.query_row("SELECT count(*) FROM workspace_file_versions WHERE lang='python' AND rel_path='old/polluted.py' AND valid_until IS NULL", [], |row| row.get(0)).unwrap();
+        assert_eq!(open, 0);
     }
 
     #[cfg(unix)]
@@ -1213,9 +1559,7 @@ mod tests {
             .file("healthy.js", "function healthy() {}\n")
             .build();
         let mut analyzer = TreeSitterAnalyzer::new(project.project_dyn(), JavascriptAdapter);
-        // Real coexisting spellings panic during publication (workspace paths
-        // are unique). Reproduce the collapsed store key with both captured
-        // indexed identities, without repairing that preexisting producer bug.
+        // #20816 refuses the non-exact spelling before it can alias the indexed file.
         let map = LivePathMap::trust_filesystem_generation();
         map.replace_all(analyzer.indexed_live_snapshot.all_paths().map(|file| {
             LivePathEntry::filesystem(
@@ -1232,7 +1576,12 @@ mod tests {
                 .unwrap(),
         )]);
         analyzer.indexed_live_snapshot = map.snapshot();
-        for (path, complete) in [("src/api.js", false), ("healthy.js", true)] {
+        assert!(
+            map.snapshot()
+                .oid_for_path(&project.file("src\\api.js"))
+                .is_none()
+        );
+        for (path, complete) in [("src/api.js", true), ("healthy.js", true)] {
             let result = list_function_sources(
                 &analyzer,
                 ListFunctionSourcesParams {

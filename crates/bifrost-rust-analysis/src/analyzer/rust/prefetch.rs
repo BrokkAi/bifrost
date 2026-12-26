@@ -3,11 +3,14 @@
 //! scalar and execution work in its original call order.
 //!
 //! Rust owns selected readers and grammar handling. Framework callers use the
-//! forward and reverse LanguageSupport capabilities; both share the file-worker
-//! scheduler here and transport checked answers back in request order.
+//! forward and reverse LanguageSupport capabilities. A single file runs inline
+//! on the selected reader. Parallel answers return in request order.
 
 use brokk_bifrost_analysis::analyzer::languages::ExternalCalleeFileEvidence;
-use brokk_bifrost_analysis::analyzer::operation::RustSelectedOperation;
+use brokk_bifrost_analysis::analyzer::operation::{RustSelectedOperation, SelectedOperationExt};
+use brokk_bifrost_core::analyzer::carried_context::CarriedContext;
+use brokk_bifrost_resolution::resolution::model::ResolutionCompletion;
+
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 
 use brokk_bifrost_analysis::analyzer::languages::ExternalCalleeSite;
@@ -296,6 +299,38 @@ fn capture_file_answer<A>(
     value
 }
 
+fn guarded_file_work<T>(
+    context: &CarriedContext,
+    analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+    cancellation: &CancellationToken,
+    semantic_model_input: &SemanticModelInput,
+    file: &ProjectFile,
+    work: impl FnOnce() -> Result<T>,
+) -> (Result<T>, QueryReadReceipt) {
+    context.run(|| {
+        let (outcome, reads) = QueryReadReceipt::capture_deferred(analyzer, || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _cancellation = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
+                let _models = AnalyzerQueryScope::with_semantic_model_input(
+                    analyzer,
+                    semantic_model_input.clone(),
+                );
+                // Every file owns its model selection read, including deliberate absence.
+                SemanticModelInput::capture(analyzer);
+                work()
+            }))
+        });
+        let outcome = outcome.unwrap_or_else(|panic| {
+            let panic = brokk_bifrost_core::hosted_resident::rethrow_if_enabled(panic);
+            Err(StoreError::new(format!(
+                "caller native worker panicked for {file}: {}",
+                brokk_bifrost_core::panic_report::panic_payload_message(panic.as_ref()),
+            )))
+        });
+        (outcome, reads)
+    })
+}
+
 fn prefetch_file_groups<'a, A: WorkerAnswer + 'static>(
     workspace: &'a WorkspaceAnalyzer,
     files: &[(ProjectFile, Vec<Range>)],
@@ -321,9 +356,17 @@ fn prefetch_file_groups<'a, A: WorkerAnswer + 'static>(
         factory_reads.replay(analyzer);
         return Ok(Vec::new());
     };
+    // Bound the selected input to this borrow, so inline and worker callbacks
+    // both receive a selection covered by the factory reference.
+    fn open<'selection>(
+        factory: &'selection RustDefinitionOperationFactory<'selection>,
+        cancellation: &CancellationToken,
+    ) -> Result<SelectedOperationOpenOutcome<'selection>> {
+        factory.open(cancellation)
+    }
     let (selected, open_reads) =
-        QueryReadReceipt::capture_deferred(analyzer, || factory.open(cancellation));
-    let selected: Box<dyn RustSelectedOperation<'a> + 'a> = match selected {
+        QueryReadReceipt::capture_deferred(analyzer, || open(&factory, cancellation));
+    let mut selected = match selected {
         Err(error) => {
             factory_reads.replay(analyzer);
             open_reads.replay(analyzer);
@@ -336,10 +379,51 @@ fn prefetch_file_groups<'a, A: WorkerAnswer + 'static>(
             return Ok(Vec::new());
         }
     };
+    let context = CarriedContext::current();
+    if let [(file, ranges)] = files {
+        if cancellation.soft_deadline_passed() || cancellation.is_cancelled() {
+            factory_reads.replay(analyzer);
+            open_reads.replay(analyzer);
+            return Ok(Vec::new());
+        }
+        // Keep the selected reader's certified frontier. Both answer types already
+        // contain only checked publication data, so no identity transport is needed.
+        let factory = &factory;
+        let (outcome, worker_reads) = guarded_file_work(
+            &context,
+            analyzer,
+            cancellation,
+            &semantic_model_input,
+            file,
+            move || {
+                let mut selected = selected;
+                let result =
+                    capture_file_answer(analyzer, || work(factory, &mut *selected, file, ranges));
+                selected.observe_macro_retention_result(result.is_ok());
+                selected.finish_native(result?, &ResolutionCompletion::Complete, cancellation)
+            },
+        );
+        let (_, reads) = QueryReadReceipt::capture_deferred(analyzer, || {
+            factory_reads.replay(analyzer);
+            open_reads.replay(analyzer);
+            worker_reads.replay(analyzer);
+        });
+        reads.replay(analyzer);
+        return match outcome {
+            Ok(SelectedResolutionOperationOutcome::Native(answer)) => {
+                Ok(vec![(file.clone(), answer, reads)])
+            }
+            Ok(_) => Ok(Vec::new()),
+            Err(error) => {
+                analyzer.record_query_incomplete(QueryReadIncomplete::StoreFailure(error.clone()));
+                Err(error)
+            }
+        };
+    }
+    selected.share_macro_frontier_reads_with_workers();
     let workers = selected.rust_workers();
     let workers = &*workers;
     let results = files.iter().map(|_| Mutex::new(None)).collect::<Vec<_>>();
-    let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
     rayon::scope(|scope| {
         for ((file, ranges), result) in files.iter().zip(&results) {
             if cancellation.soft_deadline_passed() || cancellation.is_cancelled() {
@@ -350,45 +434,24 @@ fn prefetch_file_groups<'a, A: WorkerAnswer + 'static>(
             let semantic_model_input = &semantic_model_input;
             let work = &work;
             scope.spawn(move |_| {
-                context.run(|| {
-                    let (outcome, worker_reads) =
-                        QueryReadReceipt::capture_deferred(analyzer, || {
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let _cancellation =
-                                    AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
-                                let _models = AnalyzerQueryScope::with_semantic_model_input(
-                                    analyzer,
-                                    semantic_model_input.clone(),
-                                );
-                                // Each worker answer owns the model selection read,
-                                // including a deliberate absence, that prepared it.
-                                SemanticModelInput::capture(analyzer);
-                                workers.run_worker(cancellation, &mut |operation| {
-                                    let answer = capture_file_answer(analyzer, || {
-                                        work(factory, operation, file, ranges)
-                                    })?;
-                                    Ok(SelectedResolutionOperationOutcome::Native(
-                                        ErasedWorkerAnswer::new(answer),
-                                    ))
-                                })
-                            }))
-                        });
-                    let outcome = match outcome {
-                        Ok(outcome) => outcome,
-                        Err(panic) => {
-                            let panic =
-                                brokk_bifrost_core::hosted_resident::rethrow_if_enabled(panic);
-                            Err(StoreError::new(format!(
-                                "caller native worker panicked for {file}: {}",
-                                brokk_bifrost_core::panic_report::panic_payload_message(
-                                    panic.as_ref()
-                                ),
-                            )))
-                        }
-                    };
-                    *result.lock().expect("caller worker result lock") =
-                        Some((outcome, worker_reads));
-                })
+                let delivery = guarded_file_work(
+                    context,
+                    analyzer,
+                    cancellation,
+                    semantic_model_input,
+                    file,
+                    || {
+                        workers.run_worker(cancellation, &mut |operation| {
+                            let answer = capture_file_answer(analyzer, || {
+                                work(factory, operation, file, ranges)
+                            })?;
+                            Ok(SelectedResolutionOperationOutcome::Native(
+                                ErasedWorkerAnswer::new(answer),
+                            ))
+                        })
+                    },
+                );
+                *result.lock().expect("caller worker result lock") = Some(delivery);
             });
         }
     });
@@ -616,6 +679,71 @@ mod receipt_tests {
     }
 
     #[test]
+    fn single_file_finalization_keeps_failed_and_cancelled_reads() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+        use brokk_bifrost_store::analyzer::store::resolution_operation;
+        use resolution_operation::take_rust_selected_operation_opens_for_test as take_opens;
+
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='inline'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", "pub fn f() {}")
+            .build();
+        let workspace = WorkspaceAnalyzer::build_scoped_persisted(
+            fixture.project_dyn(),
+            AnalyzerConfig::default(),
+        )
+        .expect("fixture store");
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = workspace.analyzer();
+        let files = [(fixture.file("src/lib.rs"), vec![])];
+        let gap = QueryReadIncomplete::SemanticEvidenceGap("inline read".into());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let owner = std::thread::current().id();
+            let run = |callback: fn(&CancellationToken) -> Result<SelectedFileTargets>| {
+                let cancellation = CancellationToken::new();
+                take_opens();
+                let (result, reads) = QueryReadReceipt::capture_deferred(analyzer, || {
+                    prefetch_file_groups(
+                        &workspace,
+                        &files,
+                        &cancellation,
+                        SemanticModelInput::capture(analyzer),
+                        |_, _, _, _| {
+                            assert_eq!(std::thread::current().id(), owner);
+                            analyzer.record_query_incomplete(gap.clone());
+                            callback(&cancellation)
+                        },
+                    )
+                });
+                assert_eq!(take_opens(), 1);
+                assert!(reads.incomplete_reasons().contains(&gap));
+                (result, reads)
+            };
+            let (failed, reads) = run(|_| Err(StoreError::new("inline failed")));
+            assert!(failed.err().unwrap().to_string().contains("inline failed"));
+            assert!(reads.incomplete_reasons().iter().any(|reason| matches!(
+                reason, QueryReadIncomplete::StoreFailure(error)
+                    if error.to_string().contains("inline failed")
+            )));
+            let (cancelled, _) = run(|token| {
+                token.cancel();
+                Ok(SelectedFileTargets {
+                    source_available: true,
+                    targets: Vec::new(),
+                })
+            });
+            assert!(cancelled.unwrap().is_empty());
+        });
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#16206: an early handback failure dropped later joined workers' receipts"
     )]
@@ -704,5 +832,157 @@ mod receipt_tests {
                 "{path}'s failure is recorded in the enclosing completion: {reasons:?}"
             );
         }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22647: selected call workers rebuilt the macro frontier without a receipt channel"
+    )]
+    fn selected_workers_replay_macro_frontier_reads() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerConfig;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads;
+        use brokk_bifrost_analysis::analyzer::store::concrete_store_for_test;
+        use brokk_bifrost_store::analyzer::store::resolution_operation;
+
+        let source = concat!(
+            "macro_rules! make { () => { pub fn generated() { target(); } }; }\n",
+            "make!();\npub fn target() {}\npub fn direct() { target(); target(); }\n",
+        );
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='selected_reuse'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", "pub mod a; pub mod b; pub mod c;")
+            .file("src/a.rs", source)
+            .file("src/b.rs", source)
+            .file("src/c.rs", source)
+            .build();
+        let workspace = WorkspaceAnalyzer::build_scoped_persisted(
+            fixture.project_dyn(),
+            AnalyzerConfig::default(),
+        )
+        .expect("disk store for independent worker readers");
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = workspace.analyzer();
+        let store = concrete_store_for_test(workspace.store().expect("fixture store").as_ref());
+        let start_byte = source.find("direct() { target").unwrap() + "direct() { ".len();
+        let range = Range {
+            start_byte,
+            end_byte: start_byte + "target".len(),
+            start_line: 4,
+            end_line: 4,
+        };
+        // Same blob, distinct module identities and independent worker receipts.
+        let files = ["src/a.rs", "src/b.rs"].map(|path| (fixture.file(path), vec![range]));
+        // The single-threaded path declines worker prefetch.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let run = |batch: &[(ProjectFile, Vec<Range>)]| {
+            let recording = resolution_operation::record_macro_front_reasons_for_test(store);
+            let (answers, reads) = pool.install(|| {
+                capture_query_reads(analyzer, || {
+                    prefetch_selected_files(
+                        &workspace,
+                        batch,
+                        &CancellationToken::new(),
+                        SemanticModelInput::capture(analyzer),
+                    )
+                    .expect("prefetch")
+                })
+            });
+            let reasons = recording.take();
+            assert!(!reasons.contains(&"no_receipt_channel"), "{reasons:?}");
+            (answers, reads, reasons.contains(&"exact_set"))
+        };
+        let mut expected = None;
+        let mut steady_reads = None;
+        let mut hit = false;
+        for attempt in 0..10 {
+            let (answers, reads, reused) = run(&files);
+            hit |= reused;
+            assert_eq!(answers.len(), files.len());
+            let mut targets = Vec::new();
+            for ((file, answer), (requested, _)) in answers.iter().zip(&files) {
+                assert_eq!(file, requested);
+                assert!(answer.source_available);
+                assert_eq!(answer.targets.len(), 1);
+                let (callee, lookup) = &answer.targets[0];
+                assert_eq!(*callee, range);
+                assert_eq!(lookup.outcome.status, DefinitionLookupStatus::Resolved);
+                let definitions = &lookup.outcome.definitions;
+                assert_eq!(definitions.len(), 1);
+                assert_eq!(definitions[0].source().rel_path(), file.rel_path());
+                assert_eq!(definitions[0].identifier(), "target");
+                targets.push(format!("{:?}", answer.targets));
+            }
+            assert_eq!(&targets, expected.get_or_insert_with(|| targets.clone()));
+            // Initial capsule publication can advance the store's data version.
+            if attempt >= 2 {
+                assert!(!reads.keys().is_empty());
+                let observed = (
+                    format!("{:?}", reads.keys()),
+                    reads.unattributed_reads(),
+                    reads.execution_dependences(),
+                );
+                assert_eq!(
+                    &observed,
+                    steady_reads.get_or_insert_with(|| observed.clone())
+                );
+            }
+        }
+        // A sibling worker must neither contribute reads nor lose this file's reads.
+        let (parallel, _, _) = run(&files);
+        for ((_, answer), request) in parallel.iter().zip(&files) {
+            let (single, _, _) = run(std::slice::from_ref(request));
+            let isolated = &single[0].1;
+            assert_eq!(answer.reads.digest(), isolated.reads.digest());
+            assert_eq!(answer.reads.channels(), isolated.reads.channels());
+            assert_eq!(
+                answer.reads.incomplete_reasons(),
+                isolated.reads.incomplete_reasons()
+            );
+        }
+        assert!(hit, "worker never reused the exact caller frontier");
+
+        let second_start = source.rfind("target").unwrap();
+        let second = Range {
+            start_byte: second_start,
+            end_byte: second_start + "target".len(),
+            ..range
+        };
+        // A distinct module keeps the first group cold even after the parallel probes.
+        let group = [(fixture.file("src/c.rs"), vec![range, second])];
+        let (cold, _, _) = run(&group);
+        let expected = &cold[0].1;
+        assert_eq!(expected.targets.len(), 2);
+        for (target, requested) in expected.targets.iter().zip([range, second]) {
+            let (single, _, _) = run(&[(group[0].0.clone(), vec![requested])]);
+            assert_eq!(
+                format!("{target:?}"),
+                format!("{:?}", single[0].1.targets[0])
+            );
+        }
+        let inline_hit = (0..5).any(|_| {
+            let (batch, _, reused) = run(&group);
+            let answer = &batch[0].1;
+            assert_eq!(
+                format!("{:?}", expected.targets),
+                format!("{:?}", answer.targets)
+            );
+            assert_eq!(answer.reads.digest(), expected.reads.digest());
+            assert_eq!(answer.reads.channels(), expected.reads.channels());
+            assert_eq!(
+                answer.reads.incomplete_reasons(),
+                expected.reads.incomplete_reasons()
+            );
+            reused
+        });
+        assert!(
+            inline_hit,
+            "single-file prefetch never reused the exact frontier"
+        );
     }
 }

@@ -485,6 +485,7 @@ seam_methods! {
     GenericParameterDeclarations => "generic_parameter_declarations", "SelectedTypedFactSource";
     DeferredParticipationUsesReceiver => "deferred_participation_uses_receiver", "SelectedTypedFactSource";
     GoPackageMemberSources => "go_package_member_sources", "SelectedTypedFactSource";
+    GoDeclaringPackages => "go_declaring_packages", "SelectedTypedFactSource";
     GoSourcePlacementProofs => "go_source_placement_proofs", "SelectedTypedFactSource";
     DeferredMemberParticipation => "deferred_member_participation", "SelectedTypedFactSource";
     DeferredMemberOwnerProofs => "deferred_member_owner_proofs", "SelectedTypedFactSource";
@@ -2891,6 +2892,19 @@ where
             .go_package_member_sources(definitions, cancellation)
     }
 
+    fn go_declaring_packages(
+        &self,
+        definitions: &[SemanticId],
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<Vec<super::go_external_authority::GoDeclaringPackage>>> {
+        record_call(SeamMethod::GoDeclaringPackages, definitions.len());
+        let outcome = self.inner.go_declaring_packages(definitions, cancellation);
+        if let Ok(Some(rows)) = &outcome {
+            record_rows(SeamMethod::GoDeclaringPackages, rows.len());
+        }
+        outcome
+    }
+
     fn go_source_placement_proofs(
         &self,
         sources: &[SemanticId],
@@ -3562,7 +3576,7 @@ mod tests {
         // classification are all counted.
         // #16663 replaces the generated-items capability with the generated-item
         // scope rule and its discharge read.
-        assert_eq!(typed.len(), 137, "SelectedTypedFactSource: {typed:?}");
+        assert_eq!(typed.len(), 138, "SelectedTypedFactSource: {typed:?}");
 
         let forwarded = SeamMethod::ALL
             .iter()
@@ -3612,7 +3626,7 @@ mod tests {
         // receiver-participation capability and #13601's unseeded Rust root
         // classification are all counted; #16663 replaces the generated-items
         // capability with two generated-item scope methods.
-        assert_eq!(METHOD_COUNT, 170);
+        assert_eq!(METHOD_COUNT, 171);
     }
 
     #[cfg(test)]

@@ -4,9 +4,7 @@ use brokk_bifrost_analysis::analyzer::store::language_support::{
     SelectedTypeOwner,
 };
 use brokk_bifrost_core::analyzer::Language;
-use brokk_bifrost_core::analyzer::resolution_facts::{
-    ResolutionBinaryOperator, ResolutionBinaryReference,
-};
+use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator;
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_resolution::resolution::{
     ResolutionCompletion, ResolutionIncompleteReason, ResolutionSlotValue, ResolutionTypeRef,
@@ -28,8 +26,7 @@ fn operand_name(
 ) -> Result<Option<String>> {
     if value.addressable().is_none()
         || value.obligation().is_some()
-        || value.ty().indirection() != 0
-        || value.ty().reference_indirection() != 0
+        || !value.ty().layers().is_empty()
     {
         return Ok(None);
     }
@@ -87,7 +84,6 @@ impl BinaryOperationTypeProvider for KotlinBinaryOperationTypeProvider {
         output: SemanticId,
         left: ResolutionSlotValue,
         right: ResolutionSlotValue,
-        _right_reference: ResolutionBinaryReference,
         cancellation: &CancellationToken,
     ) -> Result<BinaryOperationTypeProof> {
         let left = operand_name(source, left, cancellation)?;

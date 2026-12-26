@@ -5840,15 +5840,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let declaration = self
             .access_owner_type(base)
             .and_then(|owner| self.member_declaration_for(&owner, &name, access));
-        let member = self.member_locator(name_node, declaration.as_ref())?;
-        if declaration
+        if let Some(declaration) = declaration
             .as_ref()
-            .is_some_and(|declaration| declaration.is_static)
+            .filter(|declaration| declaration.is_static)
         {
-            let location = self.session.add_memory_location(
+            // The declaration anchor keeps one identity for every access in
+            // this procedure; only identity across procedures is unmodeled,
+            // and the location records its own gap for that (#22699).
+            let location = self.session.add_unmodeled_static_memory_location(
                 builder,
                 point,
-                MemoryLocationKind::Static { member },
+                declaration.anchor,
+                "C++ static member identity across procedures is not modeled",
             )?;
             return Ok(Some(MemoryTarget {
                 location,
@@ -5862,6 +5865,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(base_value) = self.access_base_value(builder, base)? else {
             return Ok(None);
         };
+        let member = self.member_locator(name_node, declaration.as_ref())?;
         let location = self.session.add_memory_location(
             builder,
             point,
@@ -6127,15 +6131,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // a proven absence rather than as missing information. The decline is
         // scoped to the location, so the value stratum is untouched, and it is
         // deliberately asymmetric: *reading* a caller-owned object at a point
-        // is fully represented (#2665).
-        if !self.access_root_is_procedure_local(target) {
+        // is fully represented (#2665). A static location already records its
+        // own gap, whatever object the write names it through.
+        if store.kind != MemoryAccessKind::Static && !self.access_root_is_procedure_local(target) {
             self.add_gap(
                 builder,
                 point,
                 SemanticGapSubject::MemoryLocation(store.location),
                 match store.kind {
                     MemoryAccessKind::Index => SemanticCapability::IndexMemory,
-                    MemoryAccessKind::Static => SemanticCapability::StaticMemory,
                     _ => SemanticCapability::FieldMemory,
                 },
                 SemanticGapKind::Unsupported,
@@ -6232,7 +6236,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), CppLoweringError> {
         let capability = match access.kind {
             MemoryAccessKind::Index => SemanticCapability::IndexMemory,
-            MemoryAccessKind::Static => SemanticCapability::StaticMemory,
             _ => SemanticCapability::FieldMemory,
         };
         let (kind, detail) = match access.identity {
@@ -6244,10 +6247,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             MemoryIdentity::Unresolved if access.kind == MemoryAccessKind::Index => (
                 SemanticGapKind::Unknown,
                 "subscripted access is structured, but a non-constant index leaves the element identity unresolved",
-            ),
-            MemoryIdentity::Unresolved if access.kind == MemoryAccessKind::Static => (
-                SemanticGapKind::Unknown,
-                "static member access is structured, but its declaration identity is not resolved",
             ),
             MemoryIdentity::Unresolved => (
                 SemanticGapKind::Unknown,

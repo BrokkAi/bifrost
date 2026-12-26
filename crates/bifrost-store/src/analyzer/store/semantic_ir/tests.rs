@@ -32,46 +32,137 @@ fn encoded_json_node_count_matches_sqlite_tree() {
 }
 
 #[test]
-fn persisted_decode_reservation_matches_the_written_documents() {
+fn streamed_reservation_keeps_only_one_large_image_at_a_time() {
+    use crate::analyzer::semantic::SourceMappingId;
     use row_fixture::{fixture, insert, prepare};
     let store = AnalyzerStore::open_ephemeral().unwrap();
-    let fixture = fixture();
-    let (_, blob_id) = insert(&store, "decode reservation census", &prepare(&fixture));
+    let mut fixture = fixture();
+    for (index, part) in fixture.parts.iter_mut().enumerate() {
+        let template = part.source_mappings[0].clone();
+        for id in part.source_mappings.len()..(1000 + 100 * index) {
+            let mut mapping = template.clone();
+            mapping.id = SourceMappingId::new(id as u32);
+            part.source_mappings.push(mapping);
+        }
+    }
+    let (_, blob) = insert(&store, "large late procedure", &prepare(&fixture));
+    // Procedure zero references later procedures. An isolated one-row
+    // reference check would fail before reaching the largest row.
+    let parts = store.read_semantic_ir(blob, &fixture.scope).unwrap();
+    assert_eq!(parts.last().unwrap().source_mappings.len(), 1400);
     let conn = store.conn.lock().unwrap();
-    let (peak, recorded): (i64, i64) = conn.query_row(
-        "SELECT construction_peak, decoded_reservation_bytes FROM semantic_ir_publications WHERE blob_id=?1",
-        [blob_id], |row| Ok((row.get(0)?, row.get(1)?)),
-    ).unwrap();
-    let (nodes, bytes, procedures): (i64, i64, i64) = conn
+    let (_, bytes) = super::decode::read_construction_metadata(&conn, blob).unwrap();
+    let nodes: usize = conn
         .query_row(
-            "WITH docs(doc) AS (
-          SELECT go_predeclared_builtins FROM semantic_ir_publications WHERE blob_id=?1
-          UNION ALL SELECT texts FROM semantic_ir_publications WHERE blob_id=?1
-          UNION ALL SELECT declaration_segments FROM semantic_ir_publications WHERE blob_id=?1
-          UNION ALL SELECT locators FROM semantic_ir_publications WHERE blob_id=?1
-          UNION ALL SELECT body FROM semantic_ir_procedures WHERE blob_id=?1
-          UNION ALL SELECT go_predeclared_builtins FROM semantic_ir_procedures WHERE blob_id=?1 AND go_predeclared_builtins IS NOT NULL
-        ) SELECT (SELECT count(*) FROM docs, json_tree(docs.doc)),
-                 (SELECT coalesce(sum(length(doc)),0) FROM docs),
-                 (SELECT count(*) FROM semantic_ir_procedures WHERE blob_id=?1)",
-            [blob_id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            "SELECT count(*) FROM semantic_ir_procedures, json_tree(body) WHERE blob_id=?1",
+            [blob],
+            |row| row.get(0),
         )
         .unwrap();
-    let expected = super::decode::decoded_reservation_bytes(
-        u64::try_from(peak).unwrap(),
-        usize::try_from(nodes).unwrap(),
-        usize::try_from(bytes).unwrap(),
-        usize::try_from(procedures).unwrap(),
+    use brokk_bifrost_core::allocation_size::conservative_heap_bytes as heap;
+    let node = heap(4 * size_of::<(String, serde_json::Value)>()) + heap(1);
+    assert!(
+        bytes < nodes * node,
+        "{bytes} vs {} for all images",
+        nodes * node
+    );
+    assert!(bytes > nodes / parts.len() * node);
+    conn.execute(
+        "UPDATE semantic_ir_procedures SET body=jsonb('[42]') WHERE blob_id=?1 AND procedure=4",
+        [blob],
     )
     .unwrap();
-    assert_eq!(usize::try_from(recorded).unwrap(), expected);
-    assert_eq!(
-        super::decode::read_construction_metadata(&conn, blob_id)
-            .unwrap()
-            .1,
-        expected
+    assert!(
+        super::decode::read_and_decode(&conn, blob, &fixture.scope)
+            .unwrap_err()
+            .is_corrupt()
     );
+}
+
+#[test]
+fn empty_publication_still_admits_the_identity_phase() {
+    use row_fixture::{fixture, insert, prepare};
+    let store = AnalyzerStore::open_ephemeral().unwrap();
+    let mut fixture = fixture();
+    fixture.parts.clear();
+    fixture.flows.clear();
+    let (_, blob) = insert(&store, "empty stream", &prepare(&fixture));
+    assert!(
+        store
+            .read_semantic_ir(blob, &fixture.scope)
+            .unwrap()
+            .is_empty()
+    );
+    let conn = store.conn.lock().unwrap();
+    assert!(
+        super::decode::read_construction_metadata(&conn, blob)
+            .unwrap()
+            .1
+            > 0
+    );
+}
+
+#[test]
+fn remounted_declarations_share_backing_without_changing_foreign_locators() {
+    use crate::analyzer::semantic::{
+        DeclarationLocator, DeclarationSegment, DeclarationSegmentKind, SemanticLocator,
+        SemanticRole, WorkspaceRelativePath,
+    };
+    use row_fixture::{fixture, insert, prepare};
+    for foreign_first in [false, true] {
+        let store = AnalyzerStore::open_ephemeral().unwrap();
+        let mut fixture = fixture();
+        let mappings = &mut fixture.parts[0].source_mappings;
+        let anchor = mappings[0].locator.anchor();
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::File, "lib.rs", anchor, 51).unwrap(),
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "tail", anchor, 0).unwrap(),
+        ])
+        .unwrap();
+        let foreign = usize::from(!foreign_first) * 2;
+        for (i, mapping) in mappings[..3].iter_mut().enumerate() {
+            let path = if i == foreign {
+                WorkspaceRelativePath::new("src/foreign.rs").unwrap()
+            } else {
+                fixture.scope.path.clone()
+            };
+            mapping.locator = SemanticLocator::new(
+                fixture.scope.mount,
+                path,
+                fixture.scope.language,
+                declaration.clone(),
+                if i == 1 {
+                    SemanticRole::ProgramPoint
+                } else {
+                    SemanticRole::Procedure
+                },
+                mapping.locator.anchor(),
+            );
+        }
+        let (_, blob) = insert(&store, "shared declaration", &prepare(&fixture));
+        let base = super::decode::read_construction_metadata(&store.conn.lock().unwrap(), blob)
+            .unwrap()
+            .1;
+        for name in ["lib.rs", "renamed.rs", &"x".repeat(300)] {
+            fixture.scope.path = WorkspaceRelativePath::new(format!("other/{name}")).unwrap();
+            let mounted = super::decode::mounted_bytes(base, &fixture.scope.path).unwrap();
+            if name.len() > 256 {
+                use brokk_bifrost_core::allocation_size::conservative_heap_bytes as heap;
+                assert!(mounted > base + 2 * heap(fixture.scope.path.as_str().len()));
+            }
+            let decoded = store.read_semantic_ir(blob, &fixture.scope).unwrap();
+            let mappings = &decoded[0].source_mappings;
+            let segments = |i: usize| mappings[i].locator.declaration().segments();
+            assert_eq!(segments(1)[0].name(), Some(name));
+            assert_eq!(segments(foreign)[0].name(), Some("lib.rs"));
+            assert_eq!(segments(1).as_ptr(), segments(2 - foreign).as_ptr());
+            assert_eq!(
+                segments(1).as_ptr() == segments(foreign).as_ptr(),
+                name == "lib.rs"
+            );
+            assert_eq!(segments(1)[1].name(), Some("tail"));
+        }
+    }
 }
 
 #[test]
@@ -4115,10 +4206,6 @@ fn semantic_ir_publication_round_trips_every_head_only_outcome() {
         (
             SemanticIrLoweringOutcome::Error("lowering failed: caf\u{e9}".to_owned()),
             SemanticIrPublicationOutcome::Error("lowering failed: caf\u{e9}".to_owned()),
-        ),
-        (
-            SemanticIrLoweringOutcome::Panicked("index out of bounds".to_owned()),
-            SemanticIrPublicationOutcome::Panicked("index out of bounds".to_owned()),
         ),
     ];
     let store = AnalyzerStore::open_ephemeral().unwrap();
@@ -9354,6 +9441,17 @@ fn go_predeclared_builtins_round_trip_per_procedure() {
     let conn = store.conn.lock().unwrap();
     let count: i64 = conn.query_row("SELECT count(*) FROM semantic_ir_procedures WHERE blob_id=?1 AND go_predeclared_builtins IS NOT NULL", [rust_blob], |r| r.get(0)).unwrap();
     assert_eq!(count, 0);
+    conn.execute(
+        "UPDATE semantic_ir_procedures SET go_predeclared_builtins=NULL
+         WHERE blob_id=?1 AND procedure=1",
+        [blob],
+    )
+    .unwrap();
+    let error = super::decode::read_and_decode(&conn, blob, &fixture.scope).unwrap_err();
+    assert!(
+        error.to_string().contains("builtin union differs"),
+        "{error}"
+    );
     conn.execute("UPDATE semantic_ir_procedures SET go_predeclared_builtins=jsonb('[\"not-a-builtin\"]') WHERE blob_id=?1 AND procedure=1", [blob]).unwrap();
     assert!(
         super::decode::read_one_procedure(&conn, blob, &fixture.scope, 1)

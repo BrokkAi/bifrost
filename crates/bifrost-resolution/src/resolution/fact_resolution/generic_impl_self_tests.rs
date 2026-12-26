@@ -117,7 +117,7 @@ fn singleton_type_identity(answer: &FactResolutionAnswer) -> Option<SemanticId> 
     let [ResolutionSlotValue::Runtime { ty, .. }] = frontier.possible_values() else {
         return None;
     };
-    (ty.indirection() == 0 && ty.reference_indirection() == 0).then_some(ty.identity())
+    (ty.layers().is_empty()).then_some(ty.identity())
 }
 
 #[test]

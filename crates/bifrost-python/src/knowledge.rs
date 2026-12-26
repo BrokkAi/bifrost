@@ -31,6 +31,18 @@ impl LanguageKnowledge for PythonKnowledge {
         false
     }
 
+    fn text_values_are_immutable(&self) -> bool {
+        true
+    }
+
+    fn conditions_without_comparison(&self) -> &'static [&'static str] {
+        &["in", "not in", "is", "is not"]
+    }
+
+    fn opaque_call_condition(&self) -> Option<&'static str> {
+        Some("call")
+    }
+
     // Applicability decides whether a Python call returns or raises, not which
     // declaration its callee reference names.
     fn call_applicability_may_select_callee(&self) -> bool {

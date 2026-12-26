@@ -612,13 +612,16 @@ fn refuses_dirty_file_in_plain_mode() {
 
 #[test]
 #[hardwon(
-    "#21120: a tracked snapshot blob that is not in Git must keep lazy resolution failing closed"
+    "#21120: lazy resolution preparation must read the snapshot's selected blob, not HEAD's blob for the path or the dirty working tree"
 )]
-fn dirty_uncommitted_snapshot_source_still_refuses_resolution() {
+fn dirty_uncommitted_snapshot_source_prepares_from_selected_blob() {
     // `src/edited.rs` is tracked by commit 1, but the service builds while it
     // carries uncommitted content, so the snapshot blob is in no Git object.
-    // HEAD still has a different blob for this path: a path-based lookup would
-    // quietly prepare HEAD's content and answer, which this test rejects.
+    // HEAD still has a different blob for this path and the working tree is
+    // edited again after the snapshot. The generation retains and
+    // hash-verifies its own bytes, so resolution must prepare
+    // `probe_dirty_snapshot_before`, never HEAD's `probe_alpha_before` or the
+    // live `probe_dirty_snapshot_after`.
     let (_temp, root, _repo, service) = init_workspace_with_extra_files(&[(
         "src/edited.rs",
         "pub fn probe_dirty_snapshot_before() {}\n",
@@ -628,13 +631,29 @@ fn dirty_uncommitted_snapshot_source_still_refuses_resolution() {
         "src/edited.rs",
         "pub fn probe_dirty_snapshot_after() {}\n",
     );
-    assert_refused(
-        service.call_tool_value(
-            "search_symbols",
-            json!({"patterns": ["probe_dirty_snapshot_before"], "include_tests": true, "limit": 100}),
-        ),
-        "resolution_not_prepared",
-        false,
+    let found = search_symbols(&service, "probe_dirty_snapshot_before");
+    assert_eq!(
+        found["total_files"], 1,
+        "the snapshot's uncommitted blob must resolve: {found}"
+    );
+    assert_eq!(
+        found["files"][0]["path"], "src/edited.rs",
+        "unexpected file: {found}"
+    );
+    assert_eq!(
+        found["files"][0]["functions"][0]["symbol"],
+        "utr_fixture.edited.probe_dirty_snapshot_before",
+        "unexpected symbol: {found}"
+    );
+    let head_blob = search_symbols(&service, "probe_alpha_before");
+    assert_eq!(
+        head_blob["total_files"], 0,
+        "resolution must not prepare HEAD's blob by path: {head_blob}"
+    );
+    let live = search_symbols(&service, "probe_dirty_snapshot_after");
+    assert_eq!(
+        live["total_files"], 0,
+        "resolution must not prepare the edited working tree: {live}"
     );
 }
 

@@ -190,7 +190,17 @@ fn jvm_selected_inverse_detailed_for_snapshots(
     });
     match result {
         Some(Ok(outcome)) => outcome,
-        Some(Err(error)) => JvmSelectedReverseOutcome::StoreError(error.to_string()),
+        Some(Err(error)) => {
+            use brokk_bifrost_analysis::analyzer::structural::selected_inverse::{
+                SelectedReverseStoreFailure, record_selected_reverse_store_error,
+            };
+            match record_selected_reverse_store_error(&error, cancellation) {
+                SelectedReverseStoreFailure::Cancelled => JvmSelectedReverseOutcome::Cancelled,
+                SelectedReverseStoreFailure::StoreError(detail) => {
+                    JvmSelectedReverseOutcome::StoreError(detail)
+                }
+            }
+        }
         None => JvmSelectedReverseOutcome::Unavailable(
             "selected JVM target analyzer is unavailable".into(),
         ),
@@ -847,7 +857,12 @@ impl<H: JvmReverseLanguageHooks + Default> SelectedInverseAdapter for JvmInverse
         // and every subsequent inverse_for query agree on one snapshot map.
         let recipe = match crate::analyzer::jvm::selected_operation::SelectedJvmRecipe::new(inner) {
             Ok(recipe) => recipe,
-            Err(error) => return Err(SelectedInverseFailure::StoreError(error.to_string())),
+            Err(error) => {
+                return Err(SelectedInverseFailure::from_store_error(
+                    &error,
+                    cancellation,
+                ));
+            }
         };
         if !recipe.has_language(hooks.storage_label()) {
             return Err(SelectedInverseFailure::Unavailable(format!(

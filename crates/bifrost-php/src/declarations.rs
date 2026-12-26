@@ -692,6 +692,9 @@ impl<'a> PhpVisitor<'a> {
                 continue;
             }
             let stripped_name = raw_name.trim_start_matches('$');
+            if stripped_name.is_empty() {
+                continue;
+            }
             let code_unit = CodeUnit::new_fq(
                 self.file.clone(),
                 CodeUnitType::Field,
@@ -840,6 +843,9 @@ impl<'a> PhpVisitor<'a> {
                 continue;
             }
             let stripped_name = raw_name.trim_start_matches('$');
+            if stripped_name.is_empty() {
+                continue;
+            }
             let code_unit = CodeUnit::new_fq(
                 self.file.clone(),
                 CodeUnitType::Field,
@@ -1318,10 +1324,12 @@ fn php_find_named_descendant<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>>
     brokk_bifrost_core::analyzer::tree_walk::first_named_descendant_of_kind_inclusive(node, kind)
 }
 
+/// Trim every line and drop the empty ones. Only ASCII whitespace goes: PHP
+/// admits Unicode whitespace in a name.
 fn normalize_php_snippet(snippet: &str) -> String {
     snippet
         .lines()
-        .map(str::trim)
+        .map(str::trim_ascii)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
@@ -1393,6 +1401,31 @@ mod callable_modifier_tests {
         assert_eq!(modifiers("App.Widget.measure"), (false, false, 1));
         assert_eq!(modifiers("App.Widget.reset"), (true, false, 0));
         assert_eq!(modifiers("App.Renders.paint"), (false, false, 1));
+    }
+
+    #[test]
+    #[hardwon("#22745: a parameter name that ends in Unicode white space panicked the parse")]
+    fn parameter_labels_keep_unicode_white_space() {
+        let source = "<?php function sink($name\u{2028}, $\u{2028}) {}";
+        let file = ProjectFile::new(std::env::temp_dir(), "sink.php");
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_php::LANGUAGE_PHP.into())
+            .expect("PHP parser language");
+        let tree = parser.parse(source, None).expect("parse PHP fixture");
+        let parsed = parse_php_file(&file, source, &tree);
+        let metadata = parsed
+            .signature_metadata
+            .values()
+            .flatten()
+            .next()
+            .expect("sink signature");
+        let labels = metadata
+            .parameters()
+            .iter()
+            .map(|parameter| parameter.label())
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["$name\u{2028}", "$\u{2028}"]);
     }
 }
 

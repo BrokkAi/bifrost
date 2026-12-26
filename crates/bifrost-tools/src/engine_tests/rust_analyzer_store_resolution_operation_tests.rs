@@ -2937,46 +2937,6 @@ pub mod rust_departing_root_tests {
         );
     }
 
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
-    )]
-    pub(crate) fn named_and_glob_imports_share_executable_routes_without_losing_import_identity() {
-        let mut fixture = RustRootResolutionOperationFixture::new();
-        fixture.replace_persisted_consumer_source(concat!(
-            "use engine::model::target;\n",
-            "use engine::model::*;\n",
-            "pub fn caller() -> usize { target() }\n",
-        ));
-        let cancellation = CancellationToken::new();
-        let operation = fixture.open_ready(&cancellation);
-        let SelectedRustContextOutcome::Ready(context) = operation
-            .rust_context_for_all_crates(&cancellation)
-            .expect("named and glob imports must compose without duplicate path errors")
-        else {
-            panic!("uncancelled crate-key context must be ready");
-        };
-        let source_imports = operation.ready.inventory.connection()
-        .prepare_cached("SELECT i.import_id FROM rust_resolution_unit_summary_import_routes i JOIN resolution_unit_summary_members member USING(summary_id,member_ordinal) JOIN temp.selected_resolution_mounts m ON m.blob_id=member.blob_id WHERE m.persisted_relative_path=?1 AND i.bound_name='target' UNION SELECT i.source_import_id FROM rust_resolution_unit_summary_glob_imports i JOIN resolution_unit_summary_members member USING(summary_id,member_ordinal) JOIN temp.selected_resolution_mounts m ON m.blob_id=member.blob_id WHERE m.persisted_relative_path=?1")
-        .unwrap().query_map([RUST_ROOT_CONSUMER_PATH], |row| row.get::<_, u32>(0))
-        .unwrap().collect::<std::result::Result<BTreeSet<_>, _>>().unwrap();
-        assert_eq!(source_imports, BTreeSet::from([0, 1]));
-        let SelectedResolutionContextValidationOutcome::Ready(inputs) = operation
-            .prepare_context(context, &cancellation, &SelectedResolutionContextMetrics)
-            .expect("validate exact named and glob import mounts")
-        else {
-            panic!("uncancelled mount validation must be ready");
-        };
-        assert!(matches!(
-            operation
-                .ready
-                .collect_blueprint(inputs, &cancellation)
-                .expect("canonical relation union must pass the downstream unique-path guard"),
-            brokk_bifrost_store::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(_)
-        ));
-    }
-
     pub(crate) fn sync_rust_operation_inputs(
         store: &ConcreteAnalyzerStore,
         workspace_id: &WorkspaceId,
@@ -3785,13 +3745,7 @@ pub mod rust_departing_root_tests {
     /// from 41 to 401 rows and the context request from 149 to 151 statements and
     /// 221 to 1,121 rows.
     ///
-    /// What this does not pin: growth in the request's *own* crate, and the
-    /// context build that follows the inventory read. On the merged interior
-    /// design that build still opens every selected mount's interior, because
-    /// `lazy_candidate_completion` visits the whole selection for any request that
-    /// is not one of the two scoped root readers, and the crate context's
-    /// qualified-prefix pass issues ordinary forward demands. That term is LI-3's;
-    /// both are recorded as open in the lane document.
+    /// What this does not pin: growth in the request's *own* crate.
     #[test]
     pub(crate) fn rust_crate_point_context_work_is_bounded_by_its_endpoint() {
         let measurements = [4_usize, 64].map(|unrelated_crate_sources| {
@@ -4802,13 +4756,11 @@ pub mod rust_departing_root_tests {
             // #19304 retains a parallel copy of each busy resolution
             // selection; every copy revalidates its own freshness, so the
             // point's finish path now carries one group per retained copy.
-            // #21098 marks the per-crate `RustImplicitPreludeInputs` read
-            // selection-stable. This fixture answers ten prelude keys per
-            // point search, and each selection-stable execution reads one
-            // freshness triple before its memo lookup, adding ten groups.
+            // #13876 removes the eager crate bridges, whose reads made the
+            // other thirty groups.
             assert_eq!(
                 point_read_freshness_groups(search),
-                32,
+                2,
                 "selected crate-context read groups changed"
             );
             // The rows-era tables that no writer produces any more. This list is
@@ -5149,10 +5101,21 @@ pub mod rust_departing_root_tests {
             // statement and +597 decoded rows. The schema lease caches the result
             // for unchanged TEMP rows and main schema, so warm captures run
             // neither scan and the warm/repeat pins below stay unchanged.
+            // #21856 migration 0609 adds the table
+            // `source_structural_recovered_words`, so the MAIN name scan decodes
+            // one more row: +1 decoded row on cold capture only.
+            // #21881 migration 0611 adds the table
+            // `workspace_unavailable_configuration_inputs`, so the MAIN name scan
+            // decodes one more row: +1 decoded row on cold capture only.
+            // #13876 removes the eager crate bridges, so the search reads only
+            // what this one reference demands: 460/1195 -> 175/149. The search
+            // items above that belong to the eager build no longer apply, and
+            // the search no longer takes the schema lease that decoded the TEMP
+            // and MAIN names.
             if cfg!(debug_assertions) {
-                (331, 274, 460, 1193)
+                (331, 274, 175, 149)
             } else {
-                (328, 271, 460, 1193)
+                (328, 271, 175, 149)
             },
             "production Rust cold point SQL changed; the crate-key open and row-backed point search have exact statement and decoded-row counts"
         );
@@ -5163,73 +5126,9 @@ pub mod rust_departing_root_tests {
                 first_warm.1.statement_count(),
                 first_warm.1.decoded_rows,
             ),
-            // Against the archived B1 warm search: context tokens add 39
-            // statements/18 rows; combined stage authority and cleanup add 133/2;
-            // publication transactions add six statements; ordinary requested
-            // authority removes six statements/one row. The net is +172/+19.
-            // Retained open removes one obsolete metadata statement and row.
-            // Selected export authority then removes one export-source seek and
-            // row. The two joined seed reads remove another four statements/rows.
-            // Request-scoped published-row reuse removes 120 additional statement
-            // executions and 122 decoded rows from the earlier pinned search.
-            // Shared prefix classification removes two more executions and one
-            // decoded row.
-            // Rust reason ownership probes the five mounted blobs in this fixture
-            // once each: +5 indexed statements and no decoded rows.
-            // The callee signature read for call results adds +4/+3, as cold.
-            // The macro-declared module lookup for a bare prefix adds +1/0, as
-            // cold. The published root reader on unanswered walk steps adds
-            // +10/0, as cold. The eager start path uses one published reader for
-            // crate roots and module prefixes, replacing the separate ROOT_REEXPORT
-            // and MODULE_PREFIX_ROUTE statements: one fewer search statement,
-            // with open statements and every row count unchanged.
-            // The same eight original-external-binding seeks add +8/0, as cold.
-            // On the merged line the reductions above (315 warm) carry the probes
-            // too: 320.
-            // Full forward-answer authority adds the same two identity reads and
-            // decoded rows as the cold search.
-            // Includes the #5243 type-production read; migration 0181 adds cold schema statements.
-            // The same four conditional-import inventory seeks as the cold search.
-            // As in the cold search, #5785 removes the redundant second hydration
-            // for -2/-2, while the retained open stays at 5/4.
-            // The shared closer's candidate classification adds the same +2/+1 as
-            // the cold search.
-            // #5780 binding-inventory and intermediate-step evidence reads add
-            // the same 57 statements/four rows to this warm search.
-            // Skipping the spelled-route walk for an import its routes answered
-            // (#6102) removes the same 19 statements/four rows as the cold search.
-            // The same three gap reads and one context hydration as the cold search.
-            // #6291: the same two constant emptiness proof rows as cold.
-            // #6594 removes the same four request-buffer writes per search.
-            // #6594: independently measured warm/repeated searches also skip 31 empty reads.
-            // The same three cached recipe reads as the cold search: -3/-3.
-            // #8166: the same candidate-path hydration as the cold search: -2/-3.
-            // #9231: the same two sole-producer reads as the cold search: +2/0
-            // in both debug and measure builds after the merge.
-            // #9755: the same site-row read outside a stage read as the cold
-            // search: +1/+1.
-            // #12365's selected declaration read adds the same +1/+1.
-            // #12495's binary-operation pages add the same +3/0 as the cold
-            // search. #12370's two macro type candidate pages (+2/0) and the
-            // finish freshness boundary (+3/+3) add +5/+3; the cold-only
-            // interior-validation COUNT is absent here.
-            // #11187's live foreign-blocker count checks share the inventory
-            // read, as in the cold search above.
-            // #13941's per-blob import-provenance build adds the same +2
-            // decoded rows to this warm search as the cold search.
-            // #14873 retains same-scope `same_name_glob` demands alongside
-            // ordinary `use` leaves: +7 decoded rows and 0 SQL statements.
-            // The same single indexed Rust placement read as the cold search.
-            // #14999 adds the same two request-memoized
-            // `SUMMARY_HAS_UNRESOLVED_IMPORT_GAPS` seeks (+2/0) as cold.
-            // #16489 batches selected candidate-path staging per publication,
-            // removing 5 statements and 9 decoded rows from this warm search as
-            // in the cold search.
-            // P3 removes the same four obsolete `temp.sqlite_schema` topology
-            // selection objects from the readonly schema-lease scan (568 -> 564).
-            // #21098's selection-stable prelude freshness triple adds the same
-            // +30 statements and +30 decoded rows as the cold search.
-            (6, 5, 457, 594),
+            // The search is the cold search without its interior-validation COUNT
+            // (-1/-1).
+            (6, 5, 174, 148),
             "production Rust warm point SQL changed; exact relational selection verification and requested opening metadata keep the open at six statements while the row-backed search has exact statement and decoded-row counts"
         );
         assert_eq!(
@@ -5239,43 +5138,7 @@ pub mod rust_departing_root_tests {
                 second_warm.1.statement_count(),
                 second_warm.1.decoded_rows,
             ),
-            // Includes the #5243 type-production read; migration 0181 adds cold schema statements.
-            // #5780 binding-inventory and intermediate-step evidence reads add
-            // the same 57 statements/four rows to this warm search. The shared
-            // published eager-start reader removes one search statement, as above;
-            // open statements and all row counts stay unchanged.
-            // #6102's skipped spelled-route walk removes 19 statements/four rows,
-            // as above.
-            // The same three gap reads and one context hydration as the cold search.
-            // #6291: the same two constant emptiness proof rows as cold.
-            // #6594 removes the same four request-buffer writes per search.
-            // #6594: independently measured warm/repeated searches also skip 31 empty reads.
-            // The same three cached recipe reads as the cold search: -3/-3.
-            // #8166: the same candidate-path hydration as the cold search: -2/-3.
-            // #9231: the same two sole-producer reads as the cold search: +2/0
-            // in both debug and measure builds after the merge.
-            // #9755: the same site-row read outside a stage read: +1/+1.
-            // #12365's selected declaration read adds the same +1/+1.
-            // #12495's binary-operation pages (+3/0), #12370's two macro type
-            // candidate pages (+2/0) and the finish freshness boundary (+3/+3)
-            // add the same +8/+3 as the first warm search.
-            // #11187's live foreign-blocker count checks share the inventory
-            // read, as in the cold search above.
-            // #13941's per-blob import-provenance build adds the same +2
-            // decoded rows to the repeated warm search.
-            // #14873 retains same-scope `same_name_glob` demands alongside
-            // ordinary `use` leaves: +7 decoded rows and 0 SQL statements.
-            // The same single indexed Rust placement read as the cold search.
-            // #14999 adds the same two request-memoized
-            // `SUMMARY_HAS_UNRESOLVED_IMPORT_GAPS` seeks (+2/0) as cold.
-            // #16489 batches selected candidate-path staging per publication,
-            // removing the same 5 statements and 9 decoded rows from the repeated
-            // warm search.
-            // P3 removes the same four obsolete `temp.sqlite_schema` topology
-            // selection objects from the readonly schema-lease scan (568 -> 564).
-            // #21098's selection-stable prelude freshness triple adds the same
-            // +30 statements and +30 decoded rows as the cold search.
-            (6, 5, 457, 594),
+            (6, 5, 174, 148),
             "repeated production Rust warm point SQL changed; the repeated retained selection and row-backed search have identical measured counts"
         );
         assert_eq!(cold.2, first_warm.2);
@@ -11007,38 +10870,71 @@ pub fn caller(t: &Tensor) {
         let fixture = RustRootResolutionOperationFixture::new();
         let live = CancellationToken::new();
         let operation = fixture.open_ready(&live);
-        let SelectedRustContextOutcome::Ready(context) =
-            operation.rust_context_for_all_crates(&live).unwrap()
-        else {
-            panic!("live Rust fixture context must be ready")
+        // `use engine::target as alias;` in the consumer reaches the provider's
+        // `target`. Both halves are the ones a store read publishes.
+        let recipe = |namespace, spelling| {
+            ResolutionLookupSemanticRecipe::new(Language::Rust, namespace, spelling)
         };
-        let SelectedResolutionContextValidationOutcome::Ready(inputs) = operation
-            .prepare_context(context, &live, &SelectedResolutionContextMetrics)
+        let source_demand = recipe(ResolutionNamespace::Value, "alias");
+        let target_demand = recipe(ResolutionNamespace::Value, "target");
+        let shared_names = operation.ready.shared_names();
+        let (halves, _) = operation
+            .rust_root_halves(
+                &RustRootHalfScope::new(
+                    operation.mounts().unwrap().iter(),
+                    operation.mounts().unwrap().iter(),
+                ),
+                &live,
+                None,
+            )
             .unwrap()
-        else {
-            panic!("live Rust fixture context must validate")
-        };
-        let (bridges, _, _, _, _, packages, imports, _) = inputs.into_parts();
-        assert!(packages.is_empty() && imports.is_empty());
-        let template = bridges
+            .expect("live Rust root halves must exhaust");
+        let (source, source_token, anchor, anchor_semantic) = halves
             .iter()
-            .find(|bridge| bridge.prefix_reference().is_none())
-            .expect("fixture has a structured root bridge");
+            .find_map(|half| match half {
+                SelectedRootPathHalf::Import {
+                    identity,
+                    token,
+                    demand,
+                    anchor,
+                    anchor_semantic,
+                    ..
+                } if *demand == source_demand.semantic(&shared_names) => {
+                    Some((identity.fragment(), *token, *anchor, *anchor_semantic))
+                }
+                _ => None,
+            })
+            .expect("the fixture imports `alias`");
+        let (target, target_token) = halves
+            .iter()
+            .find_map(|half| match half {
+                SelectedRootPathHalf::Export {
+                    identity,
+                    token,
+                    demand,
+                    ..
+                } if *demand == target_demand.semantic(&shared_names) => {
+                    Some((identity.fragment(), *token))
+                }
+                _ => None,
+            })
+            .expect("the fixture exports `target`");
         let build = |completion| {
-            brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedRootBridgeDescriptor::from_selected_path_tokens(
-            template.source_fragment(),
-            template.source_language(),
-            template.source_import_token(),
-            template.anchor(),
-            template.source_import_anchor(),
-            template.target_fragment(),
-            template.target_language(),
-            template.target_export_token(),
-            template.route().to_vec(),
-            template.source_demand().clone(),
-            template.target_demand().clone(),
-            completion,
-        )
+            brokk_bifrost_analysis::analyzer::resolution::selected_context::SelectedRootBridgeDescriptor::from_selected_route_tokens(
+                source,
+                Language::Rust,
+                source_token,
+                anchor,
+                anchor_semantic,
+                target,
+                Language::Rust,
+                target_token,
+                None,
+                vec![recipe(ResolutionNamespace::Type, "engine")],
+                source_demand.clone(),
+                target_demand.clone(),
+                completion,
+            )
         };
         let first = build(ResolutionCompletion::Complete);
         let conflict = build(ResolutionCompletion::incomplete([

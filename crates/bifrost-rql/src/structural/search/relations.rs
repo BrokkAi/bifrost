@@ -554,13 +554,22 @@ pub(super) fn source_call_site_expansions(
                 continue;
             }
         }
+        let go_reachability =
+            metered && crate::analyzer::common::language_for_file(file) == Language::Go;
+        // Go: a `go` statement has a call fact of its own next to the fact of
+        // the call it starts. A sink can select either one, so both stay in the
+        // inventory, and the started call's shape and dispatch describe both.
+        let started_call = go_reachability
+            .then(|| super::call_reachability::go_started_call(facts, node_index))
+            .flatten();
+        let call_index = started_call.unwrap_or(node_index);
         let is_rust_macro_invocation = node.construct.as_deref() == Some("rust_macro_invocation");
         // The refusal for a macro invocation is decided once its dispatch
         // answer is known: only a proven standard macro with literal-only
         // operands skips it. Every other macro
         // keeps the refusal, exactly as before.
         let Some(shape) =
-            crate::analyzer::usages::call_shape::call_shape_for_call(facts, file, node_index, None)
+            crate::analyzer::usages::call_shape::call_shape_for_call(facts, file, call_index, None)
         else {
             if is_rust_macro_invocation {
                 push_rust_macro_refusal(diagnostics, file, node.range.start_byte);
@@ -570,7 +579,12 @@ pub(super) fn source_call_site_expansions(
             }
             continue;
         };
-        let range = shape.outcome.range;
+        let dispatch_range = shape.outcome.range;
+        let range = if started_call.is_some() {
+            node.range
+        } else {
+            dispatch_range
+        };
         if !seen.insert((range.start_byte, range.end_byte)) {
             if is_rust_macro_invocation
                 && !macro_leaf_sites.contains(&(node.range.start_byte, node.range.end_byte))
@@ -579,7 +593,32 @@ pub(super) fn source_call_site_expansions(
             }
             continue;
         }
-        let (mut answer, cause) = semantic.dispatch_at_source_with_cause_and_binding(file, range);
+        // Go lowering omits predeclared functions and conversions, so
+        // dispatch cannot answer for one. Ask the callee-token resolver first.
+        // The spelling only selects which calls to ask about.
+        let go_predeclared = (go_reachability
+            && shape.outcome.coverage.is_exact()
+            && shape.outcome.receiver_range.is_none())
+        .then_some(shape.outcome.callee_name.as_deref())
+        .flatten()
+        .and_then(crate::analyzer::semantic::GoPredeclaredBuiltin::from_name)
+        .filter(|_| {
+            shape.outcome.callee_range.is_some_and(|callee| {
+                cache
+                    .bindings
+                    .read_mut(&memo_attribution(analyzer), |bindings| {
+                        bindings.resolved_call_target(analyzer, file, callee, cancellation)
+                    })
+                    .is_some_and(|lookup| super::call_reachability::go_binds_predeclared(&lookup))
+            })
+        });
+        let (mut answer, cause) = match go_predeclared {
+            Some(function) => (
+                super::call_reachability::go_predeclared_dispatch(function),
+                Incompleteness::Content,
+            ),
+            None => semantic.dispatch_at_source_with_cause_and_binding(file, dispatch_range),
+        };
         if answer.has_unnamed_external_import_boundary {
             semantic.push_unnamed_external_boundary_diagnostic(file);
         }
@@ -624,6 +663,37 @@ pub(super) fn source_call_site_expansions(
         // vouch for it. It is taken here so every path disposes of the carrier
         // exactly once; its receipt was published when the lookup ran.
         let callee_binding = answer.callee_binding.take();
+        let conversion_candidate = go_reachability
+            && shape.outcome.coverage.is_exact()
+            && execution_cause.is_none()
+            && (answer.arms.is_empty()
+                || (shape.outcome.receiver_range.is_some()
+                    && matches!(answer.arms.as_slice(), [arm] if arm.target_unit.as_ref().is_some_and(|unit| {
+                        unit.is_class()
+                            || analyzer
+                                .type_alias_provider()
+                                .is_some_and(|provider| provider.is_type_alias(unit))
+                    }))));
+        let conversion = if conversion_candidate
+            && !cancellation.is_some_and(CancellationToken::is_cancelled)
+            && let Some(callee) = shape.outcome.callee_range
+        {
+            cache
+                .bindings
+                .read_mut(&memo_attribution(analyzer), |bindings| {
+                    bindings.resolved_call_target(analyzer, file, callee, cancellation)
+                })
+                .and_then(|lookup| {
+                    super::call_reachability::go_conversion_dispatch(
+                        analyzer,
+                        &lookup,
+                        shape.outcome.receiver_range.is_none(),
+                        &answer,
+                    )
+                })
+        } else {
+            None
+        };
         let (semantic_identity, lookup) = if execution_cause
             == Some(DiagnosticExecutionCause::Budget)
         {
@@ -631,8 +701,19 @@ pub(super) fn source_call_site_expansions(
             // semantic or binding work after dispatch exhausted its budget.
             drop(callee_binding);
             (None, None)
+        } else if let Some(conversion) = conversion {
+            answer = conversion;
+            (
+                None,
+                Some(super::call_reachability::CalleeEvidence::GoTypeConversion),
+            )
+        } else if go_predeclared.is_some() {
+            (
+                None,
+                Some(super::call_reachability::CalleeEvidence::GoPredeclared),
+            )
         } else {
-            let semantic_identity = semantic.call_site_identity_at_source(file, range);
+            let semantic_identity = semantic.call_site_identity_at_source(file, dispatch_range);
             // static_call_proof consumes the callee-token lookup only for a
             // non-macro site with a Proven arm, so no other site pays for it.
             let lookup = if is_rust_macro_invocation
@@ -719,7 +800,38 @@ pub(super) fn source_call_site_expansions(
                     }
                 }
             };
-            (semantic_identity, lookup)
+            let callee = if go_reachability
+                && shape.outcome.callee_range.is_none()
+                && shape.outcome.coverage.is_exact()
+                && super::call_reachability::go_invokes_literal(facts, call_index, &answer)
+            {
+                Some(super::call_reachability::CalleeEvidence::GoInvokedLiteral)
+            } else {
+                lookup
+                    .map(|lookup| super::call_reachability::CalleeEvidence::Token(Box::new(lookup)))
+            };
+            (semantic_identity, callee)
+        };
+        // Cancellation can arrive after dispatch or during the conversion
+        // lookup, even at the last site where no further poll is guaranteed.
+        let lookup = match lookup {
+            _ if (conversion_candidate
+                || matches!(
+                    lookup,
+                    Some(
+                        super::call_reachability::CalleeEvidence::GoPredeclared
+                            | super::call_reachability::CalleeEvidence::GoInvokedLiteral
+                    )
+                ))
+                && cancellation.is_some_and(CancellationToken::is_cancelled) =>
+            {
+                push_cancelled_diagnostic(diagnostics);
+                if !causes.contains(&DiagnosticExecutionCause::Cancelled) {
+                    causes.push(DiagnosticExecutionCause::Cancelled);
+                }
+                None
+            }
+            lookup => lookup,
         };
         let mut emit =
             |callee: Option<CodeUnit>, target: CallSiteTargetEvidence, proof: UsageProof| {
@@ -4055,6 +4167,30 @@ pub(super) fn enclosing_declaration_value(
             Some(projection_gap.unwrap_or(Incompleteness::Content)),
         ),
     }
+}
+
+/// Whether `seed` is, or lies in, a type declaration strictly inside `owner`,
+/// the smallest indexed declaration around it. Such a type has no indexed
+/// declaration, so `owner` cannot answer a question about it (#8315).
+pub(super) fn unindexed_type_inside_owner(seed: &SeedMatch, owner: Range) -> bool {
+    // An attribute precedes the item it belongs to, so start from that item.
+    let attributed = decorator_owner_range(seed).and_then(|range| {
+        seed.facts.nodes().iter().position(|fact| {
+            fact.range == range && fact.satisfies_kind(NormalizedKind::Declaration)
+        })
+    });
+    let mut current = Some(attributed.map_or(seed.fact_match.node, |index| index as u32));
+    while let Some(index) = current {
+        let fact = seed.facts.node(index);
+        if fact.range.start_byte <= owner.start_byte && fact.range.end_byte >= owner.end_byte {
+            return false;
+        }
+        if fact.satisfies_kind(NormalizedKind::Class) {
+            return true;
+        }
+        current = fact.parent;
+    }
+    false
 }
 
 // Rust outer attributes precede their owner's indexed range. The structural

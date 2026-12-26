@@ -206,6 +206,7 @@ impl ProgramSemanticsLowerer for KotlinSemanticLowerer {
                         receiver_capture_destination: spec
                             .captures_receiver
                             .then_some(RECEIVER_CAPTURE_DESTINATION),
+                        writes_unmodeled_mutable_local: spec.writes_unmodeled_mutable_local,
                         captures: spec
                             .captures
                             .iter()
@@ -530,6 +531,9 @@ struct LoweringContext<'tree, 'targets> {
     /// Whether this procedure is a lambda, whose bare `return` is a non-local
     /// return through an inline caller rather than a return from the lambda.
     is_lambda: bool,
+    /// Only file-level static declarations without implicit lambda parameters
+    /// or contextual receivers may fall back to file-level constants.
+    allow_top_level_constant_fallback: bool,
     procedure_targets: &'targets HashMap<usize, NestedProcedureTarget>,
     cleanups: Vec<CleanupRegion<'tree>>,
 }

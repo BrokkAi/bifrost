@@ -63,6 +63,7 @@ pub(crate) struct CppArena {
     using_namespaces: Vec<(SourceOccurrenceId, String)>,
     namespace_aliases: Vec<CppNamespaceAliasFact>,
     declarations: HashMap<u32, ArenaDeclaration>,
+    object_macro_probes: Vec<String>,
 }
 
 /// The parts of one declaration that the arena holds.
@@ -345,8 +346,19 @@ fn decode_declaration(value: &Value) -> Result<(u32, ArenaDeclaration)> {
 
 /// Decode the arena written by `source_publication::encode_arena`.
 pub(crate) fn decode_arena(payload: &Value) -> Result<CppArena> {
-    let [includes, using_namespaces, namespace_aliases, declarations] =
-        tuple::<4>(payload, "C++ source arena")?;
+    let [
+        includes,
+        using_namespaces,
+        namespace_aliases,
+        declarations,
+        probes,
+    ] = tuple::<5>(payload, "C++ source arena")?;
+    let object_macro_probes = strings(probes, "C++ object macro probes")?;
+    if !object_macro_probes.windows(2).all(|pair| pair[0] < pair[1]) {
+        return Err(StoreError::corrupt(
+            "C++ object macro probes are not sorted and unique",
+        ));
+    }
     let includes = list(includes, "C++ includes", |include| {
         let [declaration, target, path, quoted] = tuple::<4>(include, "C++ include")?;
         Ok(CppIncludeFact {
@@ -408,6 +420,7 @@ pub(crate) fn decode_arena(payload: &Value) -> Result<CppArena> {
         using_namespaces,
         namespace_aliases,
         declarations: by_declaration,
+        object_macro_probes,
     })
 }
 
@@ -492,6 +505,7 @@ impl CppSourceStorage for AnalyzerStore {
                 using_namespaces,
                 namespace_aliases,
                 mut declarations,
+                object_macro_probes,
             } = arena;
 
             let mut paths: HashMap<(u32, i64), Vec<String>> = HashMap::default();
@@ -512,6 +526,7 @@ impl CppSourceStorage for AnalyzerStore {
             );
 
             let mut facts = CppSourceFacts {
+                object_macro_probes: Some(object_macro_probes),
                 includes,
                 declarations: Vec::new(),
                 using_namespaces,
@@ -846,6 +861,7 @@ mod tests {
         });
         empty.callable_comparable_shapes = Some(Vec::new());
         CppSourceFacts {
+            object_macro_probes: Some(vec!["ALPHA".into(), "OMEGA".into()]),
             includes: vec![CppIncludeFact {
                 declaration: SourceOccurrenceId::new(0),
                 target: SourceOccurrenceId::new(1),
@@ -915,8 +931,10 @@ mod tests {
             using_namespaces,
             namespace_aliases,
             mut declarations,
+            object_macro_probes,
         } = decode_arena(payload)?;
         let mut rebuilt = CppSourceFacts {
+            object_macro_probes: Some(object_macro_probes),
             includes,
             using_namespaces,
             namespace_aliases,
@@ -938,7 +956,10 @@ mod tests {
     fn arena_round_trips_every_family_and_keeps_empty_distinct_from_absent() {
         let facts = sample();
         assert_eq!(rebuild(&facts, &encoded(&facts)).unwrap(), facts);
-        let empty = CppSourceFacts::default();
+        let empty = CppSourceFacts {
+            object_macro_probes: Some(Vec::new()),
+            ..Default::default()
+        };
         assert_eq!(rebuild(&empty, &encoded(&empty)).unwrap(), empty);
     }
 
@@ -947,7 +968,10 @@ mod tests {
         let facts = sample();
         let good = encoded(&facts);
         let mut cases: Vec<(&str, &str, Value)> = vec![
-            ("top-level arity", "", json!([[], [], []])),
+            ("top-level arity", "", json!([[], [], [], []])),
+            ("probe element type", "/4/0", json!(1)),
+            ("probes unsorted", "/4", json!(["Z", "A"])),
+            ("probes duplicate", "/4", json!(["A", "A"])),
             ("include arity", "/0/0", json!([0, 1, "a.h"])),
             ("include quoting is not a boolean", "/0/0/3", json!(1)),
             ("negative occurrence", "/1/0/0", json!(-1)),

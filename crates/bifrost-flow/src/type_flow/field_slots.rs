@@ -36,6 +36,14 @@ use super::dynamic_stores::{DynamicWriteEvidence, PendingDynamicWrite, ScopedDyn
 use super::plan::TypeFlowPlanError;
 use crate::analyzer::semantic::{SourceSite, SourceSiteKind};
 
+#[cfg(test)]
+type ReceiptHook = Box<dyn FnOnce(&mut SemanticBudget)>;
+#[cfg(test)]
+thread_local! {
+    static SURVEY_RECEIPT_HOOK: std::cell::RefCell<Option<ReceiptHook>> = std::cell::RefCell::new(None);
+    static WINNER_RECEIPT_HOOK: std::cell::RefCell<Option<ReceiptHook>> = std::cell::RefCell::new(None);
+}
+
 type FieldSlotKey = (ClassIdentity, Box<str>);
 type FieldSlotAtom = (ClassAtom, SourceSite, bool);
 // These answers depend on workspace inputs, not the fixed-point effects. The
@@ -245,6 +253,8 @@ pub struct FieldSlotIndex {
     transient_resolver_budget: bool,
     persistent_artifacts: Vec<ClassSetFieldSlotArtifactRow>,
     mounted_artifacts: Vec<MountedArtifactReplay>,
+    construction_receipt:
+        Arc<brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceipt>,
     /// Content eligibility restricted by this construction's owned completion.
     admission: FieldSlotAdmission,
     source_refusals: Vec<crate::analyzer::semantic::SemanticProviderError>,
@@ -273,6 +283,8 @@ pub struct FieldSlotIndexAcquisition {
 
 #[derive(Debug, Clone)]
 struct MountedArtifactReplay {
+    construction_peak: u64,
+    construction_peak_key: StableDigest,
     fingerprint: StableDigest,
     work: crate::analyzer::semantic::SemanticWork,
 }
@@ -307,6 +319,7 @@ struct CollectedSlots {
         StableDigest,
         StableDigest,
         crate::analyzer::semantic::SemanticWork,
+        u64,
     )>,
 }
 
@@ -465,7 +478,7 @@ impl FieldSlotIndex {
     // #14120: retire indexes without owned construction-health authority.
     const ALGORITHM_VERSION: u32 = 34;
     // Bump only when the persisted row encoding changes.
-    const REPRESENTATION_VERSION: u32 = 2;
+    const REPRESENTATION_VERSION: u32 = 3;
 
     /// Load one exact complete index when possible, otherwise build it.
     ///
@@ -593,8 +606,10 @@ impl FieldSlotIndex {
                                     if cancellation.is_cancelled() {
                                         return Err(TypeFlowPlanError::Cancelled);
                                     }
+                                    let receipt = Arc::clone(index.construction_receipt());
                                     let index = Arc::new(CachedFieldSlotIndex::new(index));
                                     *semantic_budget = staged_budget;
+                                    semantic_budget.record_construction_receipt(&receipt);
                                     if index.is_shareable() {
                                         permit.publish_complete(Arc::clone(&index));
                                     }
@@ -663,6 +678,13 @@ impl FieldSlotIndex {
                         return Err(TypeFlowPlanError::Cancelled);
                     }
                     *semantic_budget = winner_budget;
+                    #[cfg(test)]
+                    WINNER_RECEIPT_HOOK.with(|hook| {
+                        if let Some(hook) = hook.borrow_mut().take() {
+                            hook(semantic_budget);
+                        }
+                    });
+                    semantic_budget.record_construction_receipt(winner.construction_receipt());
                     let winner = Arc::new(CachedFieldSlotIndex::new(winner));
                     if winner.is_shareable() {
                         permit.publish_complete(Arc::clone(&winner));
@@ -875,9 +897,10 @@ impl FieldSlotIndex {
             debug_assert!(semantic_budget.has_charged_artifact(fingerprint));
             collected.persistent_artifacts.insert((
                 artifact.key().path().as_str().to_string(),
-                artifact.key().public_fingerprint(),
+                artifact.construction_peak_key(),
                 fingerprint,
                 artifact.work(),
+                artifact.construction_peak(),
             ));
             for procedure in artifact.procedures() {
                 if cancellation.is_cancelled() {
@@ -929,6 +952,12 @@ impl FieldSlotIndex {
                         })
                         .collect(),
                 );
+                #[cfg(test)]
+                SURVEY_RECEIPT_HOOK.with(|hook| {
+                    if let Some(hook) = hook.borrow_mut().take() {
+                        hook(semantic_budget);
+                    }
+                });
                 let mut effects = super::dynamic_stores::survey_references(
                     workspace,
                     adapter,
@@ -1017,6 +1046,7 @@ impl FieldSlotIndex {
         semantic_budget: &mut SemanticBudget,
         cancellation: &crate::analyzer::semantic::CancellationToken,
     ) -> Result<Self, TypeFlowPlanError> {
+        let receipt = semantic_budget.replay_snapshot();
         let (index, reads) = crate::analyzer::capture_query_reads(workspace.analyzer(), || {
             Self::build_with_value_flow_cache(
                 workspace,
@@ -1028,8 +1058,20 @@ impl FieldSlotIndex {
             )
         });
         let mut index = index?;
-        if reads.channels().has_execution_evidence() {
+        let captured = semantic_budget.construction_receipt_since(&receipt);
+        let mut builder = brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceiptBuilder::default();
+        builder.merge(&captured, 0);
+        builder.merge(
+            &Self::receipt_for_mounted(&index.mounted_artifacts, false),
+            0,
+        );
+        index.construction_receipt = builder.finish();
+        if reads.channels().has_execution_evidence() || index.construction_receipt.unproven {
             index.admission = FieldSlotAdmission::RequestOnly;
+        } else if index.admission == FieldSlotAdmission::Durable
+            && !Self::receipt_matches_mounted(&index.construction_receipt, &index.mounted_artifacts)
+        {
+            index.admission = FieldSlotAdmission::MemoryOnly;
         }
         if cancellation.is_cancelled() {
             return Err(TypeFlowPlanError::Cancelled);
@@ -1071,19 +1113,29 @@ impl FieldSlotIndex {
         let mut artifacts = collected
             .persistent_artifacts
             .into_iter()
-            .map(|(rel_path, public_digest, fingerprint, work)| {
-                (
-                    ClassSetFieldSlotArtifactRow {
-                        rel_path,
-                        public_digest: *public_digest.as_bytes(),
-                        work,
-                    },
-                    MountedArtifactReplay { fingerprint, work },
-                )
-            })
+            .map(
+                |(rel_path, public_digest, fingerprint, work, construction_peak)| {
+                    (
+                        ClassSetFieldSlotArtifactRow {
+                            rel_path,
+                            public_digest: *public_digest.as_bytes(),
+                            work,
+                            construction_peak,
+                        },
+                        MountedArtifactReplay {
+                            fingerprint,
+                            construction_peak_key: public_digest,
+                            work,
+                            construction_peak,
+                        },
+                    )
+                },
+            )
             .collect::<Vec<_>>();
         artifacts.sort_unstable_by(|(left, _), (right, _)| left.rel_path.cmp(&right.rel_path));
-        let (persistent_artifacts, mounted_artifacts) = artifacts.into_iter().unzip();
+        let (persistent_artifacts, mounted_artifacts): (Vec<_>, Vec<_>) =
+            artifacts.into_iter().unzip();
+        let construction_receipt = Self::receipt_for_mounted(&mounted_artifacts, false);
         let mut requested = collected.loads.keys().cloned().collect::<Vec<_>>();
         requested.sort_by(|(left_class, left_member), (right_class, right_member)| {
             class_order(left_class, right_class).then_with(|| left_member.cmp(right_member))
@@ -1251,6 +1303,7 @@ impl FieldSlotIndex {
             transient_resolver_budget: collected.transient_resolver_budget,
             persistent_artifacts,
             mounted_artifacts,
+            construction_receipt,
             admission: if persistable {
                 FieldSlotAdmission::Durable
             } else if memory_shareable {
@@ -1477,6 +1530,7 @@ impl FieldSlotIndex {
                 return Err(PersistedHydrationRejection::Hydration);
             }
         }
+        let construction_receipt = Self::receipt_for_mounted(&replay.mounted, false);
         let mut index = Self {
             slots,
             lookup,
@@ -1487,6 +1541,7 @@ impl FieldSlotIndex {
             transient_resolver_budget: false,
             persistent_artifacts,
             mounted_artifacts: replay.mounted,
+            construction_receipt,
             admission: FieldSlotAdmission::Durable,
             source_refusals: Vec::new(),
         };
@@ -1773,6 +1828,61 @@ impl FieldSlotIndex {
         &self.slots
     }
 
+    fn receipt_for_mounted(
+        mounted: &[MountedArtifactReplay],
+        unproven: bool,
+    ) -> Arc<brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceipt> {
+        use brokk_bifrost_core::execution_memory_budget::{
+            ArtifactConstructionReceiptBuilder, ArtifactReceiptEntry,
+        };
+        let mut builder = ArtifactConstructionReceiptBuilder::default();
+        builder.unproven = unproven;
+        for artifact in mounted {
+            builder.record(ArtifactReceiptEntry {
+                key_fingerprint: *artifact.construction_peak_key.as_bytes(),
+                construction_peak: artifact.construction_peak,
+                live_offset_bytes: 0,
+            });
+        }
+        builder.finish()
+    }
+
+    fn receipt_matches_mounted(
+        receipt: &brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceipt,
+        mounted: &[MountedArtifactReplay],
+    ) -> bool {
+        if receipt.unproven
+            || !receipt.self_entries.is_empty()
+            || receipt
+                .entries
+                .iter()
+                .any(|entry| entry.live_offset_bytes != 0)
+        {
+            return false;
+        }
+        let expected: HashSet<_> = mounted
+            .iter()
+            .map(|artifact| {
+                (
+                    *artifact.construction_peak_key.as_bytes(),
+                    artifact.construction_peak,
+                )
+            })
+            .collect();
+        let actual: HashSet<_> = receipt
+            .entries
+            .iter()
+            .map(|entry| (entry.key_fingerprint, entry.construction_peak))
+            .collect();
+        actual == expected
+    }
+
+    pub fn construction_receipt(
+        &self,
+    ) -> &Arc<brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceipt> {
+        &self.construction_receipt
+    }
+
     fn replay_mounted_artifacts(
         &self,
         semantic_budget: &mut SemanticBudget,
@@ -1792,6 +1902,7 @@ impl FieldSlotIndex {
             return false;
         }
         *semantic_budget = staged;
+        semantic_budget.record_construction_receipt(self.construction_receipt());
         true
     }
 
@@ -1853,6 +1964,7 @@ impl FieldSlotIndex {
             |total, artifact| total.saturating_add(artifact.rel_path.len()),
         );
         std::mem::size_of::<Self>()
+            .saturating_add(self.construction_receipt.heap_bytes())
             .saturating_add(self.store_survey.retained_bytes())
             .saturating_add(slot_bytes)
             .saturating_add(lookup_bytes)
@@ -2091,6 +2203,8 @@ fn replay_artifact_charges(
             .replay_released_artifact_census(fingerprint, artifact.work)
             .map_err(|_| PersistedHydrationRejection::ReplayBudget)?;
         mounted.push(MountedArtifactReplay {
+            construction_peak: artifact.construction_peak,
+            construction_peak_key: StableDigest::from_array(artifact.public_digest),
             fingerprint,
             work: artifact.work,
         });
@@ -4599,8 +4713,16 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#21670: concurrent persisted field-slot winners lost their construction peak")]
     fn field_slot_winner_published_during_incomplete_acquisition_is_recovered() {
-        let project = field_slot_project();
+        let project = InlineTestProject::with_language(Language::Python)
+            .with_git()
+            .file("app.py", "class Stored:\n    pass\nclass Box:\n    def update(self):\n        self.value = Stored()\n        return self.value\n")
+            .file(
+                "other.py",
+                "class Second:\n    def set(self):\n        self.y = 2\n",
+            )
+            .build();
         let workspace =
             WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
                 .expect("persisted workspace builds");
@@ -4619,10 +4741,24 @@ mod tests {
         let winner =
             FieldSlotIndex::build(&workspace, adapter, &mut winner_build_budget, &cancellation)
                 .expect("complete winner builds");
-        let winner_row = winner
+        let mut winner_row = winner
             .to_persisted(key.clone())
             .expect("winner encodes")
             .expect("winner is persistable");
+        winner_row
+            .artifacts
+            .sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        assert_eq!(winner_row.artifacts.len(), 2);
+        winner_row.artifacts[0].construction_peak = 100;
+        winner_row.artifacts[1].construction_peak = 90;
+        let first = winner_row.artifacts[0].public_digest;
+        let winner_row = ClassSetFieldSlotIndexRow::try_new(
+            winner_row.key,
+            winner_row.slots,
+            winner_row.artifacts,
+            winner_row.store_survey,
+        )
+        .unwrap();
         let store = workspace.store().expect("persisted workspace has a store");
         assert!(
             store
@@ -4650,7 +4786,21 @@ mod tests {
         let cache = FieldSlotIndexCache::default();
         thread::scope(|scope| {
             let builder = scope.spawn(|| {
-                let mut local_budget = SemanticBudget::default();
+                let memory =
+                    brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+                let peak = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let capture = std::rc::Rc::clone(&peak);
+                let live = std::rc::Rc::new(std::cell::RefCell::new(None));
+                let live_capture = std::rc::Rc::clone(&live);
+                WINNER_RECEIPT_HOOK.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move |budget| {
+                        let memory = budget.execution_memory().unwrap();
+                        *capture.borrow_mut() = Some(memory.begin_scope_peak());
+                        memory.record_scoped_artifact_peak(first, 100);
+                        *live_capture.borrow_mut() = Some(memory.try_reserve(20).unwrap());
+                    }));
+                });
+                let mut local_budget = SemanticBudget::default().with_execution_memory(memory);
                 let recovered = FieldSlotIndex::acquire(
                     &workspace,
                     &blocking,
@@ -4662,7 +4812,12 @@ mod tests {
                     &cancellation,
                 )
                 .expect("post-build recovery succeeds");
-                (recovered, local_budget)
+                let recovered_peak = peak
+                    .borrow_mut()
+                    .take()
+                    .expect("winner recovery must run")
+                    .additional_bytes();
+                (recovered, local_budget, recovered_peak)
             });
 
             blocking.wait_until_blocked();
@@ -4673,7 +4828,9 @@ mod tests {
             );
             blocking.release();
 
-            let (recovered, recovered_budget) = builder.join().expect("local builder thread");
+            let (recovered, recovered_budget, recovered_peak) =
+                builder.join().expect("local builder thread");
+            assert_eq!(recovered_peak, 110);
             assert_eq!(recovered.kind, FieldSlotIndexAcquisitionKind::Built);
             assert_eq!(
                 recovered.miss_reason,
@@ -4718,6 +4875,87 @@ mod tests {
     }
 
     #[test]
+    #[hardwon(
+        "#21670: field-slot memory and SQLite hits flattened overlapping construction receipts"
+    )]
+    fn field_slot_partial_overlap_survives_persistent_and_memory_hits() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+
+        let project = InlineTestProject::with_language(Language::Python)
+            .with_git()
+            .file(
+                "app.py",
+                "class First:\n    def set(self):\n        self.x = 1\n",
+            )
+            .file(
+                "other.py",
+                "class Second:\n    def set(self):\n        self.y = 2\n",
+            )
+            .build();
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+                .expect("workspace builds");
+        crate::test_support::ensure_test_semantic_ir(&workspace);
+        let adapter = type_flow_adapter(Language::Python).unwrap();
+        let behavior = WorkspaceIcfgProvider::new(&workspace).behavior_identity();
+        let cancellation = crate::analyzer::semantic::CancellationToken::new();
+        let key = field_slot_persistence_key(
+            &workspace,
+            adapter,
+            behavior,
+            &SemanticModelInput::ModelFree,
+        )
+        .unwrap();
+        let index = FieldSlotIndex::build(
+            &workspace,
+            adapter,
+            &mut SemanticBudget::default(),
+            &cancellation,
+        )
+        .unwrap();
+        let mut row = index.to_persisted(key).unwrap().unwrap();
+        row.artifacts.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        assert_eq!(row.artifacts.len(), 2);
+        row.artifacts[0].construction_peak = 100;
+        row.artifacts[1].construction_peak = 90;
+        let first = row.artifacts[0].public_digest;
+        let second = row.artifacts[1].public_digest;
+        let row =
+            ClassSetFieldSlotIndexRow::try_new(row.key, row.slots, row.artifacts, row.store_survey)
+                .unwrap();
+        assert!(
+            workspace
+                .store()
+                .unwrap()
+                .publish_class_set_field_slot_index(row, &cancellation)
+                .unwrap()
+        );
+
+        let cold = ExecutionMemoryBudget::unlimited();
+        let cold_peak = cold.begin_scope_peak();
+        cold.record_scoped_artifact_peak(first, 100);
+        let _cold_live = cold.try_reserve(20).unwrap();
+        cold.record_scoped_artifact_peak(second, 90);
+        assert_eq!(cold_peak.additional_bytes(), 110);
+
+        let cache = FieldSlotIndexCache::default();
+        for expected in [
+            FieldSlotIndexAcquisitionKind::PersistentHit,
+            FieldSlotIndexAcquisitionKind::MemoryHit,
+        ] {
+            let memory = ExecutionMemoryBudget::unlimited();
+            let peak = memory.begin_scope_peak();
+            memory.record_scoped_artifact_peak(first, 100);
+            let _live = memory.try_reserve(20).unwrap();
+            let mut budget = SemanticBudget::default().with_execution_memory(memory);
+            let hit = acquire(&workspace, adapter, &cache, &mut budget, &cancellation).unwrap();
+            assert_eq!(hit.kind, expected);
+            assert_eq!(peak.additional_bytes(), cold_peak.additional_bytes());
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: persisted field-slot hydration zeroed artifact construction peaks")]
     fn complete_field_slots_reuse_across_persisted_workspace_instances() {
         let project = field_slot_project();
         let adapter = type_flow_adapter(Language::Python).expect("Python has a type-flow adapter");
@@ -4729,7 +4967,10 @@ mod tests {
                 .expect("cold persisted workspace builds");
         crate::test_support::ensure_test_semantic_ir(&cold_workspace);
         let cold_behavior = WorkspaceIcfgProvider::new(&cold_workspace).behavior_identity();
-        let mut cold_budget = SemanticBudget::default();
+        let cold_memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let cold_peak = cold_memory.begin_scope_peak();
+        let mut cold_budget = SemanticBudget::default().with_execution_memory(cold_memory);
         let cold = FieldSlotIndex::acquire(
             &cold_workspace,
             adapter,
@@ -4745,6 +4986,17 @@ mod tests {
         assert_eq!(cold.miss_reason, Some(FieldSlotIndexMissReason::KeyMiss));
         assert!(cold.published);
         assert!(!cold.index.slots().is_empty());
+        let mounted = &cold.index.mounted_artifacts;
+        let matching = FieldSlotIndex::receipt_for_mounted(mounted, false);
+        assert!(FieldSlotIndex::receipt_matches_mounted(&matching, mounted));
+        let mut conflicting = mounted.clone();
+        let mut duplicate = conflicting[0].clone();
+        duplicate.construction_peak += 1;
+        conflicting.push(duplicate);
+        assert!(!FieldSlotIndex::receipt_matches_mounted(
+            &matching,
+            &conflicting
+        ));
         drop(cold_workspace);
 
         let warm_workspace =
@@ -4753,7 +5005,10 @@ mod tests {
         crate::test_support::ensure_test_semantic_ir(&warm_workspace);
         let warm_behavior = WorkspaceIcfgProvider::new(&warm_workspace).behavior_identity();
         assert_eq!(cold_behavior, warm_behavior);
-        let mut warm_budget = SemanticBudget::default();
+        let warm_memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let warm_peak = warm_memory.begin_scope_peak();
+        let mut warm_budget = SemanticBudget::default().with_execution_memory(warm_memory);
         let warm_cache = FieldSlotIndexCache::default();
         let warm = FieldSlotIndex::acquire(
             &warm_workspace,
@@ -4771,6 +5026,25 @@ mod tests {
         assert!(!warm.published);
         assert_eq!(warm.index.slots(), cold.index.slots());
         assert_eq!(warm.index.digest(), cold.index.digest());
+        assert!(cold_peak.additional_bytes() > 0);
+        assert_eq!(warm_peak.additional_bytes(), cold_peak.additional_bytes());
+        let hit_memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let hit_peak = hit_memory.begin_scope_peak();
+        let mut hit_budget = SemanticBudget::default().with_execution_memory(hit_memory);
+        let hit = FieldSlotIndex::acquire(
+            &warm_workspace,
+            adapter,
+            warm_behavior,
+            SemanticModelInput::ModelFree,
+            &warm_cache,
+            ValueFlowCache::default(),
+            &mut hit_budget,
+            &cancellation,
+        )
+        .expect("the persisted index reuses memory");
+        assert_eq!(hit.kind, FieldSlotIndexAcquisitionKind::MemoryHit);
+        assert_eq!(hit_peak.additional_bytes(), cold_peak.additional_bytes());
         let mut replayed = artifact_census(&cold.index);
         replayed.nested_entries += warm.index.mounted_artifacts.len();
         assert_eq!(
@@ -6271,6 +6545,165 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#21670: field-slot indexes built under resident refusal were shared")]
+    fn field_slots_retention_refusal_is_request_only() {
+        let project = field_slot_project();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            project.project_dyn(),
+            AnalyzerConfig::default(),
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1),
+        )
+        .unwrap();
+        let adapter = type_flow_adapter(Language::Python).unwrap();
+        let cache = FieldSlotIndexCache::default();
+        let cancellation = crate::analyzer::semantic::CancellationToken::new();
+        for _ in 0..2 {
+            let memory =
+                brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+            let peak = memory.begin_scope_peak();
+            let mut budget = SemanticBudget::default().with_execution_memory(memory);
+            let acquired =
+                acquire(&workspace, adapter, &cache, &mut budget, &cancellation).unwrap();
+            assert_eq!(acquired.kind, FieldSlotIndexAcquisitionKind::Built);
+            assert_eq!(acquired.index.admission, FieldSlotAdmission::RequestOnly);
+            assert!(!acquired.published);
+            assert!(peak.replay_unproven());
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: dynamic survey construction peaks disappeared from field-slot cache hits")]
+    fn field_slots_dynamic_survey_receipt_is_memory_only_and_replayed() {
+        use brokk_bifrost_core::execution_memory_budget::{
+            ArtifactConstructionReceiptBuilder, ArtifactReceiptEntry, ExecutionMemoryBudget,
+        };
+        let project = InlineTestProject::with_language(Language::Python).with_git().file(
+            "app.py", "class Value:\n    pass\ndef write(target, name):\n    setattr(target, name, 1)\ndef caller():\n    write(Value(), 'extra')\n",
+        ).build();
+        let workspace =
+            WorkspaceAnalyzer::build_persisted(project.project_dyn(), AnalyzerConfig::default())
+                .unwrap();
+        let adapter = type_flow_adapter(Language::Python).unwrap();
+        let cancellation = crate::analyzer::semantic::CancellationToken::new();
+        let cache = FieldSlotIndexCache::default();
+        let memory = ExecutionMemoryBudget::unlimited();
+        let cold_peak = memory.begin_scope_peak();
+        let mut budget = SemanticBudget::default().with_execution_memory(memory.clone());
+        SURVEY_RECEIPT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|budget| {
+                let mut builder = ArtifactConstructionReceiptBuilder::default();
+                builder.record(ArtifactReceiptEntry {
+                    key_fingerprint: [42; 32],
+                    construction_peak: 1_000_000_000,
+                    live_offset_bytes: 17,
+                });
+                builder.record_self(
+                    brokk_bifrost_core::execution_memory_budget::SelfPeakReceiptEntry {
+                        origin_id: 999,
+                        construction_peak: 10,
+                        live_offset_bytes: 0,
+                    },
+                );
+                budget.record_construction_receipt(&builder.finish());
+            }));
+        });
+        let cold = acquire(&workspace, adapter, &cache, &mut budget, &cancellation).unwrap();
+        assert_eq!(cold.index.admission, FieldSlotAdmission::MemoryOnly);
+        let entry = cold
+            .index
+            .construction_receipt
+            .entries
+            .iter()
+            .find(|entry| entry.key_fingerprint == [42; 32])
+            .expect("survey entry is preserved");
+        assert_eq!(entry.construction_peak, 1_000_000_000);
+        assert!(entry.live_offset_bytes >= 17);
+        assert!(
+            cold.index
+                .construction_receipt
+                .self_entries
+                .iter()
+                .any(|entry| entry.construction_peak >= 10)
+        );
+        let peak_before_replay = cold_peak.additional_bytes();
+        let _intervening = memory.try_reserve(40).unwrap();
+        assert!(
+            cold.index
+                .replay_mounted_artifacts(&mut budget, &cancellation)
+        );
+        assert_eq!(cold_peak.additional_bytes(), peak_before_replay);
+        let key = field_slot_persistence_key(
+            &workspace,
+            adapter,
+            WorkspaceIcfgProvider::new(&workspace).behavior_identity(),
+            &SemanticModelInput::ModelFree,
+        )
+        .unwrap();
+        assert!(
+            workspace
+                .store()
+                .unwrap()
+                .class_set_field_slot_index(&key, &cancellation)
+                .unwrap()
+                .is_none()
+        );
+        let memory = ExecutionMemoryBudget::unlimited();
+        let warm_peak = memory.begin_scope_peak();
+        let mut warm_budget = SemanticBudget::default().with_execution_memory(memory);
+        let warm = acquire(&workspace, adapter, &cache, &mut warm_budget, &cancellation).unwrap();
+        assert_eq!(warm.kind, FieldSlotIndexAcquisitionKind::MemoryHit);
+        assert_eq!(warm_peak.additional_bytes(), cold_peak.additional_bytes());
+    }
+
+    #[test]
+    #[hardwon("#21670: field-slot dynamic survey refusal escaped the build receipt")]
+    fn field_slots_dynamic_survey_retention_refusal_is_request_only() {
+        use std::{cell::RefCell, rc::Rc};
+        let project = InlineTestProject::with_language(Language::Python).with_git().file(
+            "app.py", "class Value:\n    pass\ndef write(target, name):\n    setattr(target, name, 1)\ndef caller():\n    write(Value(), 'extra')\n",
+        ).build();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            project.project_dyn(),
+            AnalyzerConfig::default(),
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(1),
+        )
+        .unwrap();
+        let adapter = type_flow_adapter(Language::Python).unwrap();
+        let cancellation = crate::analyzer::semantic::CancellationToken::new();
+        let memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let peak = memory.begin_scope_peak();
+        let mut budget = SemanticBudget::default().with_execution_memory(memory);
+        let survey_receipt = Rc::new(RefCell::new(None));
+        let capture = Rc::clone(&survey_receipt);
+        SURVEY_RECEIPT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |budget| {
+                *capture.borrow_mut() = Some(budget.replay_snapshot());
+            }))
+        });
+        let index = acquire(
+            &workspace,
+            adapter,
+            &FieldSlotIndexCache::default(),
+            &mut budget,
+            &cancellation,
+        )
+        .unwrap();
+        let snapshot = survey_receipt
+            .borrow_mut()
+            .take()
+            .expect("dynamic survey must run");
+        assert!(
+            budget.construction_receipt_since(&snapshot).unproven,
+            "the survey itself must consume an H3 artifact"
+        );
+        assert_eq!(index.index.admission, FieldSlotAdmission::RequestOnly);
+        assert!(!index.published);
+        assert!(peak.replay_unproven());
+    }
+
+    #[test]
+    #[hardwon("#21670: field-slot memory hits omitted artifact construction peaks")]
     fn ephemeral_field_slots_reuse_memory_without_durable_store() {
         let project = field_slot_project();
         let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
@@ -6282,7 +6715,10 @@ mod tests {
         let cache = FieldSlotIndexCache::default();
         let cancellation = crate::analyzer::semantic::CancellationToken::new();
 
-        let mut cold_budget = SemanticBudget::default();
+        let cold_memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let cold_peak = cold_memory.begin_scope_peak();
+        let mut cold_budget = SemanticBudget::default().with_execution_memory(cold_memory);
         let cold = acquire(&workspace, adapter, &cache, &mut cold_budget, &cancellation)
             .expect("ephemeral index builds");
         assert_eq!(cold.kind, FieldSlotIndexAcquisitionKind::Built);
@@ -6292,7 +6728,10 @@ mod tests {
         );
         assert!(!cold.published);
 
-        let mut warm_budget = SemanticBudget::default();
+        let warm_memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let warm_peak = warm_memory.begin_scope_peak();
+        let mut warm_budget = SemanticBudget::default().with_execution_memory(warm_memory);
         let warm = acquire(&workspace, adapter, &cache, &mut warm_budget, &cancellation)
             .expect("ephemeral index reuses memory");
         assert_eq!(warm.kind, FieldSlotIndexAcquisitionKind::MemoryHit);
@@ -6300,6 +6739,16 @@ mod tests {
         assert!(!warm.published);
         assert!(Arc::ptr_eq(&cold.index, &warm.index));
         assert_eq!(cold.index.digest(), warm.index.digest());
+        let construction_peak = warm
+            .index
+            .mounted_artifacts
+            .iter()
+            .map(|artifact| artifact.construction_peak)
+            .max()
+            .unwrap();
+        assert!(construction_peak > 0);
+        assert_eq!(warm_peak.additional_bytes(), construction_peak as usize);
+        assert_eq!(cold_peak.additional_bytes(), warm_peak.additional_bytes());
         let mut replayed = artifact_census(&warm.index);
         replayed.nested_entries += warm.index.mounted_artifacts.len();
         assert_eq!(warm_budget.used(), replayed);

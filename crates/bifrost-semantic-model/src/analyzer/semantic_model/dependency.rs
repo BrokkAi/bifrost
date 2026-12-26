@@ -1640,6 +1640,20 @@ pub enum AcquisitionRequest<'a> {
 }
 
 pub trait DependencyPackAdapter {
+    /// Confirm discovery identities still match before using a read-free alias.
+    fn revalidate_source_identity(&self, _dependency: &ResolvedDependency) -> bool {
+        true
+    }
+
+    /// Confirm that an exact read still corresponds to the discovery identity.
+    fn confirm_exact_source_identity(
+        &self,
+        _dependency: &ResolvedDependency,
+        _exact_artifacts: &[ExactDependencyArtifact],
+    ) -> bool {
+        true
+    }
+
     fn adapter_name(&self) -> &str;
     fn adapter_version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
@@ -2744,6 +2758,21 @@ pub enum ExternalDiscoveryRead {
         /// retained after the racy check.
         identity: Option<brokk_bifrost_core::content_digest::FileIdentity>,
     },
+    /// A contained absence; nofollow retains leaf symlink observations such as legacy pins.
+    ContainedAbsentFile {
+        root: PathBuf,
+        rel_path: PathBuf,
+        absolute_path: PathBuf,
+        nofollow: bool,
+    },
+    /// A file whose replay remains inside its workspace root.
+    ContainedFile {
+        root: PathBuf,
+        rel_path: PathBuf,
+        absolute_path: PathBuf,
+        content: brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest,
+        size: u64,
+    },
     /// An observation of one path: its kind, its canonical form or its sorted
     /// directory listing, summarized by `digest`.
     PathObservation {
@@ -2802,6 +2831,36 @@ impl PartialEq for ExternalDiscoveryRead {
                 left_path == right_path && left_content == right_content && left_size == right_size
             }
             (
+                Self::ContainedAbsentFile {
+                    root: a,
+                    rel_path: b,
+                    absolute_path: c,
+                    nofollow: d,
+                },
+                Self::ContainedAbsentFile {
+                    root: x,
+                    rel_path: y,
+                    absolute_path: z,
+                    nofollow: w,
+                },
+            ) => (a, b, c, d) == (x, y, z, w),
+            (
+                Self::ContainedFile {
+                    root: a,
+                    rel_path: b,
+                    absolute_path: c,
+                    content: d,
+                    size: e,
+                },
+                Self::ContainedFile {
+                    root: v,
+                    rel_path: w,
+                    absolute_path: x,
+                    content: y,
+                    size: z,
+                },
+            ) => (a, b, c, d, e) == (v, w, x, y, z),
+            (
                 Self::PathObservation {
                     absolute_path: left_path,
                     op: left_op,
@@ -2849,6 +2908,8 @@ impl PartialEq for ExternalDiscoveryRead {
             (
                 Self::AbsentFile { .. }
                 | Self::File { .. }
+                | Self::ContainedAbsentFile { .. }
+                | Self::ContainedFile { .. }
                 | Self::PathObservation { .. }
                 | Self::Observed { .. }
                 | Self::OverBudgetFile { .. }
@@ -3353,6 +3414,29 @@ impl PartialEq for ExternalVerifier {
 impl Eq for ExternalVerifier {}
 
 impl ExternalDiscoveryRead {
+    pub fn contained_file(root: &Path, rel_path: &Path, bytes: &[u8]) -> Self {
+        assert!(root.is_absolute() && !rel_path.is_absolute());
+        Self::ContainedFile {
+            root: root.to_path_buf(),
+            rel_path: rel_path.to_path_buf(),
+            absolute_path: root.join(rel_path),
+            content: brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::sha256(
+                bytes,
+            ),
+            size: bytes.len() as u64,
+        }
+    }
+
+    pub fn contained_absent_file(root: &Path, rel_path: &Path, nofollow: bool) -> Self {
+        assert!(root.is_absolute() && !rel_path.is_absolute());
+        Self::ContainedAbsentFile {
+            root: root.to_path_buf(),
+            rel_path: rel_path.to_path_buf(),
+            absolute_path: root.join(rel_path),
+            nofollow,
+        }
+    }
+
     pub fn file(path: &std::path::Path, bytes: &[u8]) -> Self {
         assert!(
             path.is_absolute(),
@@ -3403,6 +3487,55 @@ impl ExternalDiscoveryRead {
     /// Check a file key without reading beyond the original byte budget.
     pub fn still_matches(&self) -> bool {
         match self {
+            Self::ContainedAbsentFile {
+                root,
+                rel_path,
+                nofollow,
+                ..
+            } => {
+                let Ok(root) = brokk_bifrost_core::contained_read::ContainedRoot::open(root) else {
+                    return false;
+                };
+                let result = if *nofollow {
+                    root.symlink_metadata(rel_path)
+                } else {
+                    root.metadata(rel_path)
+                };
+                result.is_err_and(|e| {
+                    e.kind() == std::io::ErrorKind::NotFound
+                        && brokk_bifrost_core::contained_read::refusal(&e).is_none()
+                        && !brokk_bifrost_core::contained_read::NonRegularFile::is(&e)
+                })
+            }
+            Self::ContainedFile {
+                root,
+                rel_path,
+                content,
+                size,
+                ..
+            } => {
+                use std::io::Read;
+                let Ok(root) = brokk_bifrost_core::contained_read::ContainedRoot::open(root) else {
+                    return false;
+                };
+                let Ok(file) = root.open_file(rel_path) else {
+                    return false;
+                };
+                if !file
+                    .metadata()
+                    .is_ok_and(|metadata| metadata.len() <= *size)
+                {
+                    return false;
+                }
+                let mut bytes = Vec::new();
+                file.take(size.saturating_add(1))
+                    .read_to_end(&mut bytes)
+                    .is_ok()
+                    && bytes.len() as u64 == *size
+                    && brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::sha256(
+                        &bytes,
+                    ) == *content
+            }
             Self::AbsentFile { absolute_path } => std::fs::metadata(absolute_path)
                 .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
             Self::File {
@@ -3856,6 +3989,97 @@ pub fn preparation_input_bindings(
         .collect()
 }
 
+/// The identity of a sequence of external reads: what was observed, not the
+/// metadata that makes a later check cheap.
+pub fn external_reads_identity(
+    reads: &[ExternalDiscoveryRead],
+) -> brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest {
+    let mut hash = CanonicalHasher::new(b"bifrost.external-discovery-reads.v1");
+    hash.sequence("reads", reads, |hash, key| {
+        let path =
+            |path: &Path| brokk_bifrost_core::path_utils::workspace_relative_slash_path(path);
+        match key {
+            ExternalDiscoveryRead::AbsentFile { absolute_path }
+            | ExternalDiscoveryRead::ContainedAbsentFile { absolute_path, .. } => {
+                hash.field("kind", b"absent-file");
+                hash.field("path", path(absolute_path).as_bytes());
+            }
+            ExternalDiscoveryRead::File {
+                absolute_path,
+                content,
+                size,
+                identity: _,
+            }
+            | ExternalDiscoveryRead::ContainedFile {
+                absolute_path,
+                content,
+                size,
+                ..
+            } => {
+                hash.field("kind", b"file");
+                hash.field("path", path(absolute_path).as_bytes());
+                hash.field("content", content.as_bytes());
+                hash.field("size", &size.to_be_bytes());
+            }
+            ExternalDiscoveryRead::PathObservation {
+                absolute_path,
+                op,
+                digest,
+            } => {
+                hash.field("kind", b"path-observation");
+                hash.field("path", path(absolute_path).as_bytes());
+                hash.field(
+                    "op",
+                    match op {
+                        PathObservationOp::Stat => b"stat",
+                        PathObservationOp::Canonicalize => b"canonicalize",
+                        PathObservationOp::ListNames => b"list-names",
+                    },
+                );
+                hash.field("digest", digest.as_bytes());
+            }
+            ExternalDiscoveryRead::Observed { identity, .. } => {
+                hash.field("kind", b"observed");
+                hash.field("identity", identity.as_bytes());
+            }
+            ExternalDiscoveryRead::OverBudgetFile {
+                absolute_path,
+                size,
+            } => {
+                hash.field("kind", b"over-budget-file");
+                hash.field("path", path(absolute_path).as_bytes());
+                hash.field("size", &size.to_be_bytes());
+            }
+            ExternalDiscoveryRead::Environment {
+                name,
+                value,
+                working_directory,
+            } => {
+                hash.field("kind", b"environment");
+                hash.field("name", name.as_bytes());
+                hash.field("present", &[value.is_some() as u8]);
+                if let Some(value) = value {
+                    hash.field("value", value.to_string_lossy().as_bytes());
+                }
+                if let Some(directory) = working_directory {
+                    hash.field("working-directory", path(directory).as_bytes());
+                }
+            }
+            ExternalDiscoveryRead::Unverifiable(reason) => {
+                hash.field("kind", b"unverifiable");
+                hash.field(
+                    "reason",
+                    match reason {
+                        UnverifiableDiscoveryRead::ProcessOutput => b"process-output",
+                        UnverifiableDiscoveryRead::ExternalCacheWalk => b"external-cache-walk",
+                    },
+                );
+            }
+        }
+    });
+    brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::from_array(hash.finish())
+}
+
 impl DependencyDiscoveryEvidence {
     /// Record every explicit terminal outcome with its dependency identity and
     /// closed cause. A failure whose inputs can be bound keeps them, so
@@ -3942,7 +4166,9 @@ impl DependencyDiscoveryEvidence {
             && external_reads.iter().all(|read| {
                 matches!(
                     read,
-                    ExternalDiscoveryRead::File { .. }
+                    ExternalDiscoveryRead::ContainedFile { .. }
+                        | ExternalDiscoveryRead::ContainedAbsentFile { .. }
+                        | ExternalDiscoveryRead::File { .. }
                         | ExternalDiscoveryRead::PathObservation { .. }
                         | ExternalDiscoveryRead::Observed { .. }
                         | ExternalDiscoveryRead::AbsentFile { .. }
@@ -3983,86 +4209,7 @@ impl DependencyDiscoveryEvidence {
     }
 
     pub fn with_external_reads(mut self, keys: Vec<ExternalDiscoveryRead>, complete: bool) -> Self {
-        let mut hash = CanonicalHasher::new(b"bifrost.external-discovery-reads.v1");
-        hash.sequence("reads", &keys, |hash, key| {
-            let path =
-                |path: &Path| brokk_bifrost_core::path_utils::workspace_relative_slash_path(path);
-            match key {
-                ExternalDiscoveryRead::AbsentFile { absolute_path } => {
-                    hash.field("kind", b"absent-file");
-                    hash.field("path", path(absolute_path).as_bytes());
-                }
-                ExternalDiscoveryRead::File {
-                    absolute_path,
-                    content,
-                    size,
-                    identity: _,
-                } => {
-                    hash.field("kind", b"file");
-                    hash.field("path", path(absolute_path).as_bytes());
-                    hash.field("content", content.as_bytes());
-                    hash.field("size", &size.to_be_bytes());
-                }
-                ExternalDiscoveryRead::PathObservation {
-                    absolute_path,
-                    op,
-                    digest,
-                } => {
-                    hash.field("kind", b"path-observation");
-                    hash.field("path", path(absolute_path).as_bytes());
-                    hash.field(
-                        "op",
-                        match op {
-                            PathObservationOp::Stat => b"stat",
-                            PathObservationOp::Canonicalize => b"canonicalize",
-                            PathObservationOp::ListNames => b"list-names",
-                        },
-                    );
-                    hash.field("digest", digest.as_bytes());
-                }
-                ExternalDiscoveryRead::Observed { identity, .. } => {
-                    hash.field("kind", b"observed");
-                    hash.field("identity", identity.as_bytes());
-                }
-                ExternalDiscoveryRead::OverBudgetFile {
-                    absolute_path,
-                    size,
-                } => {
-                    hash.field("kind", b"over-budget-file");
-                    hash.field("path", path(absolute_path).as_bytes());
-                    hash.field("size", &size.to_be_bytes());
-                }
-                ExternalDiscoveryRead::Environment {
-                    name,
-                    value,
-                    working_directory,
-                } => {
-                    hash.field("kind", b"environment");
-                    hash.field("name", name.as_bytes());
-                    hash.field("present", &[value.is_some() as u8]);
-                    if let Some(value) = value {
-                        hash.field("value", value.to_string_lossy().as_bytes());
-                    }
-                    if let Some(directory) = working_directory {
-                        hash.field("working-directory", path(directory).as_bytes());
-                    }
-                }
-                ExternalDiscoveryRead::Unverifiable(reason) => {
-                    hash.field("kind", b"unverifiable");
-                    hash.field(
-                        "reason",
-                        match reason {
-                            UnverifiableDiscoveryRead::ProcessOutput => b"process-output",
-                            UnverifiableDiscoveryRead::ExternalCacheWalk => b"external-cache-walk",
-                        },
-                    );
-                }
-            }
-        });
-        self.external_read_identity =
-            brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::from_array(
-                hash.finish(),
-            );
+        self.external_read_identity = external_reads_identity(&keys);
         self.external_reads = keys;
         self.external_reads_complete = complete;
         self
@@ -5277,5 +5424,88 @@ mod generated_shard_retry_tests {
             result.compiled,
             compile_generated_pack(&direct, &limits.compiler).unwrap()
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod contained_discovery_regression {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22318: contained discovery receipts preserve identity and refuse escaped replay"
+    )]
+    fn contained_receipt_identity_and_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let rel = Path::new("pin");
+        let path = root.join(rel);
+        std::fs::write(&path, b"same").unwrap();
+        let external = outside.path().join("external");
+        std::fs::write(&external, b"same").unwrap();
+        let contained = ExternalDiscoveryRead::ContainedFile {
+            root: root.clone(),
+            rel_path: rel.into(),
+            absolute_path: path.clone(),
+            content: brokk_bifrost_semantic_api::analyzer::semantic::ids::StableDigest::sha256(
+                b"same",
+            ),
+            size: 4,
+        };
+        let legacy = ExternalDiscoveryRead::file(&path, b"same");
+        let identity = |read| {
+            DependencyDiscoveryEvidence::from_outcome(&DependencyDiscoveryOutcome::complete(
+                Vec::new(),
+            ))
+            .with_external_reads(vec![read], true)
+            .external_read_identity
+        };
+        assert_eq!(identity(contained.clone()), identity(legacy));
+        assert!(contained.still_matches());
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&external, &path).unwrap();
+        assert!(!contained.still_matches());
+        let absent = ExternalDiscoveryRead::ContainedAbsentFile {
+            root: root.clone(),
+            rel_path: "missing".into(),
+            absolute_path: root.join("missing"),
+            nofollow: false,
+        };
+        assert_eq!(
+            identity(absent.clone()),
+            identity(ExternalDiscoveryRead::AbsentFile {
+                absolute_path: root.join("missing")
+            })
+        );
+        assert!(absent.still_matches());
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22318: absent receipt replay preserves link semantics")]
+    fn contained_absent_receipts_refuse_new_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let legacy = ExternalDiscoveryRead::contained_absent_file(&root, Path::new("legacy"), true);
+        let pin = ExternalDiscoveryRead::contained_absent_file(&root, Path::new("pin"), false);
+        assert!(legacy.still_matches());
+        assert!(pin.still_matches());
+        std::os::unix::fs::symlink("missing", root.join("legacy")).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("missing"), root.join("pin")).unwrap();
+        assert!(!legacy.still_matches());
+        assert!(!pin.still_matches());
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22318: contained replay accepts underreported metadata length"
+    )]
+    fn contained_file_replay_accepts_underreported_size() {
+        let root = Path::new("/proc");
+        let rel = Path::new("version");
+        let bytes = std::fs::read(root.join(rel)).unwrap();
+        assert_eq!(std::fs::metadata(root.join(rel)).unwrap().len(), 0);
+        assert!(!bytes.is_empty());
+        assert!(ExternalDiscoveryRead::contained_file(root, rel, &bytes).still_matches());
     }
 }

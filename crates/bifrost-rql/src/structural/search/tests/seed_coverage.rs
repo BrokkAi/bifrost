@@ -2430,10 +2430,10 @@ fn assert_except_seed_content_parity(language: Language) {
             "Keep.java",
             "class Keep { int g; void test() { g = g; } }",
             "Assignments.java",
-            "class Assignments { int f; void test() { f = f; } }",
+            "class Assignments { int[] f = { 1 }; }",
             "(assignment)",
-            r#"(assignment :left (identifier :name "f") :not (assignment :initializer_of (call)))"#,
-            "structural role absence is incomplete",
+            r#"(assignment :left (identifier :name "f") :right (collection_literal :elements [(call)]))"#,
+            "elements role coverage is unknown; ordered role matching is incomplete",
         ),
         Language::Kotlin => (
             "keep.kt",
@@ -5926,7 +5926,7 @@ fn certified_directory_link_configuration_coverage() {
             "go",
             "src/main.go",
             "package main\nfunc main() {}\n",
-            &["go.mod", "assets/data.bin"],
+            &["go.mod"],
         ),
     ];
     for &(language, main, contents, paths) in cases {
@@ -5958,7 +5958,7 @@ fn certified_directory_link_configuration_coverage() {
                 CodeQuery::from_json(&json!({"languages":[language], "match":{"kind":"function"}}))
                     .unwrap();
             let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
-            let expected = path != "README.md" || matches!(language, "cpp" | "php" | "go");
+            let expected = path != "README.md" || matches!(language, "cpp" | "php");
             assert_eq!(
                 gaps.paths.iter().any(|p| p.starts_with("link/")),
                 expected,
@@ -6383,5 +6383,293 @@ fn directory_link_targets_reobserve_host_preset_across_requests() {
             epoch
         );
         assert_eq!(observer.count(), i + 1);
+    }
+}
+
+/// A workspace whose committed `link` directory symlink points at `data`.
+#[cfg(unix)]
+fn directory_link_workspace(files: &[(&str, &str)]) -> (impl Sized + use<>, WorkspaceAnalyzer) {
+    let project = files
+        .iter()
+        .fold(InlineTestProject::new(), |project, &(path, source)| {
+            project.file(path, source)
+        })
+        .with_git()
+        .build();
+    std::os::unix::fs::symlink("data", project.root().join("link")).unwrap();
+    project.commit("add link");
+    // The generation keeps its path evidence only when the ignore rules are
+    // older than the two seconds in which their timestamps are ambiguous.
+    std::thread::sleep(std::time::Duration::from_millis(2100));
+    let live = project.certified_project_dyn();
+    assert!(
+        live.all_files_with_omissions()
+            .unwrap()
+            .omissions()
+            .iter()
+            .any(|o| o.path == std::path::Path::new("link") && o.directory_entries.is_some())
+    );
+    let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+        live,
+        brokk_bifrost_analysis::test_support::no_host_jdk_config(),
+    )
+    .unwrap();
+    (project, workspace)
+}
+
+/// Whether a query over all functions of `language` reports `link/<hidden>`.
+#[cfg(unix)]
+fn reports_linked_path(workspace: &WorkspaceAnalyzer, language: &str, hidden: &str) -> bool {
+    let query = CodeQuery::from_json(&json!({"languages":[language], "match":{"kind":"function"}}))
+        .unwrap();
+    let gaps = plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None);
+    assert!(!gaps.cancelled);
+    gaps.paths.contains(&format!("link/{hidden}"))
+}
+
+#[cfg(unix)]
+#[test]
+#[hardwon("#22680: any data file behind a directory link made every Go query incomplete")]
+fn go_directory_link_covers_only_go_inputs() {
+    let embed =
+        "package app\n\nimport \"embed\"\n\n//go:embed link/a.txt link\nvar data embed.FS\n";
+    for source in ["package app\n", embed] {
+        let (_project, workspace) = directory_link_workspace(&[
+            ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+            ("app.go", source),
+            ("data/a.txt", "\n"),
+        ]);
+        assert!(!reports_linked_path(&workspace, "go", "a.txt"), "{source}");
+    }
+    let (_project, workspace) = directory_link_workspace(&[
+        ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+        ("app.go", "package app\n"),
+        ("data/a.txt", "\n"),
+        ("data/x.go", "package hidden\n"),
+    ]);
+    assert!(reports_linked_path(&workspace, "go", "x.go"));
+}
+
+#[test]
+fn go_directory_link_requires_every_file_the_go_command_reads() {
+    let support = brokk_bifrost_analysis::analyzer::languages::language_support(Language::Go)
+        .expect("language support registered");
+    let root = brokk_bifrost_core::test_support::absolute_test_root("project");
+    for (path, expected) in [
+        ("link/x.go", true),
+        ("link/go.mod", true),
+        ("link/go.work.sum", true),
+        ("link/vendor/modules.txt", true),
+        ("link/vendor/dep/data.txt", true),
+        ("link/asm.s", true),
+        ("link/bridge.syso", true),
+        ("link/bridge.hxx", true),
+        ("link/bridge.swigcxx", true),
+        ("link/1.log.gz", false),
+        ("link/README.md", false),
+    ] {
+        assert_eq!(
+            support.directory_link_entry_requires_coverage(&ProjectFile::new(&root, path)),
+            expected,
+            "{path}"
+        );
+    }
+}
+
+/// A plan for the callers of every function that `paths` selects, naming no
+/// language.
+fn callers_in(paths: serde_json::Value) -> serde_json::Value {
+    json!({
+        "match":{"kind":"function"},
+        "where":paths,
+        "steps":[{"op":"enclosing_decl"},{"op":"callers"}]
+    })
+}
+
+#[test]
+#[hardwon("#22680: a path-scoped callers query reported refused files of unrelated languages")]
+fn path_scope_bounds_reverse_discovery_to_the_families_it_selects() {
+    let long = "x".repeat(20_000);
+    let project = InlineTestProject::new()
+        .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+        .file(
+            "foo.go",
+            "package app\n\nfunc helper() {}\n\nfunc use() { helper() }\n",
+        )
+        .file("other.go", format!("package app\n\nfunc {long}() {{}}\n"))
+        .file("web/foo.ts", "export function helper() {}\n")
+        .file("web/other.js", format!("export function {long}() {{}}\n"))
+        .file("native/main.cc", "#include \"parts.inc\"\n")
+        .file("native/parts.inc", "int part() { return 1; }\n")
+        .file("native/other.cc", format!("int {long}() {{ return 1; }}\n"))
+        .file("README.md", "# App\n")
+        .build();
+    let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+    let analyzer = workspace.analyzer();
+    let gaps = |query: &serde_json::Value| {
+        let query = CodeQuery::from_json(query).unwrap();
+        let gaps = plan_refused_source_gaps(analyzer, &query.plan, |_| true, None);
+        assert!(!gaps.cancelled);
+        gaps
+    };
+    const CPP: &str = "native/other.cc";
+    const GO: &str = "other.go";
+    const JS: &str = "web/other.js";
+    for (paths, expected) in [
+        (json!(["foo.go"]), vec![GO]),
+        // JavaScript and TypeScript are one family.
+        (json!(["web/foo.ts"]), vec![JS]),
+        (json!(["native/main.cc"]), vec![CPP]),
+        // No extension names the language of an adopted include fragment.
+        (json!(["native/parts.inc"]), vec![CPP, GO, JS]),
+        // A directory or a glob can select a file of any language.
+        (json!(["web"]), vec![CPP, GO, JS]),
+        (json!(["*.go"]), vec![CPP, GO, JS]),
+        (json!(["foo.go", "web/*"]), vec![CPP, GO, JS]),
+        (json!(["foo.go", "web/foo.ts"]), vec![GO, JS]),
+        // The scope selects a refused file, so its language counts too.
+        (json!(["foo.go", "web/other.js"]), vec![GO, JS]),
+        (json!(["web/other.js"]), vec![JS]),
+        (json!(["*"]), vec![CPP, GO, JS]),
+        // Nothing owns the selected file, so no language can be ruled out.
+        (json!(["README.md"]), vec![CPP, GO, JS]),
+        (json!(["absent.go"]), vec![CPP, GO, JS]),
+    ] {
+        assert_eq!(gaps(&callers_in(paths.clone())).paths, expected, "{paths}");
+    }
+    let unscoped = json!({
+        "match":{"kind":"function"},
+        "steps":[{"op":"enclosing_decl"},{"op":"callers"}]
+    });
+    assert_eq!(gaps(&unscoped).paths, [CPP, GO, JS]);
+
+    // Each seed has its own bound, with the step inside or above the branches.
+    let (go, ts) = (json!(["foo.go"]), json!(["web/foo.ts"]));
+    let seed = |paths: &serde_json::Value| json!({"match":{"kind":"function"},"where":paths});
+    for union in [
+        json!({"union":[callers_in(go.clone()), callers_in(ts.clone())]}),
+        json!({
+            "union":[seed(&go), seed(&ts)],
+            "steps":[{"op":"enclosing_decl"},{"op":"callers"}]
+        }),
+    ] {
+        assert_eq!(gaps(&union).paths, [GO, JS], "{union}");
+    }
+
+    // The bound also decides which refusals can hide rows of an exclusion.
+    let except = json!({"except":[callers_in(go.clone()), callers_in(go)]});
+    let query = CodeQuery::from_json(&except).unwrap();
+    for admit_go in [false, true] {
+        let gaps = plan_refused_source_gaps(
+            analyzer,
+            &query.plan,
+            |path| admit_go || !path.ends_with(".go"),
+            None,
+        );
+        assert_eq!(gaps.withholds_all_difference_rows, admit_go, "{gaps:#?}");
+        assert_eq!(!gaps.paths.is_empty(), admit_go, "{gaps:#?}");
+    }
+}
+
+#[test]
+#[hardwon("#22680: a refused JavaScript bundle made a Go callers query incomplete")]
+fn path_scoped_go_callers_complete_beside_refused_javascript() {
+    let run = |refused: &str, source: String| {
+        let project = InlineTestProject::new()
+            .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+            .file(
+                "foo.go",
+                "package app\n\nfunc helper() {}\n\nfunc use() { helper() }\n",
+            )
+            .file("docs/app.js", "export function main() {}\n")
+            .file(refused, source)
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        let query = CodeQuery::from_json(&json!({
+            "match":{"kind":"function","name":"helper"},
+            "where":["foo.go"],
+            "steps":[{"op":"enclosing_decl"},{"op":"callers"}]
+        }))
+        .unwrap();
+        execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        )
+    };
+    let long = "x".repeat(20_000);
+    let result = run("docs/d3.min.js", format!("function {long}() {{}}\n"));
+    assert_eq!(result.results.len(), 1, "{result:#?}");
+    assert!(
+        matches!(result.completion(), CodeQueryCompletion::Complete),
+        "{result:#?}"
+    );
+    let result = run("other.go", format!("package app\n\nfunc {long}() {{}}\n"));
+    assert!(
+        matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+        "{result:#?}"
+    );
+}
+
+/// Ruling a language out must not make the answer depend on that language's
+/// files (#14646), even beside a directory link.
+#[cfg(unix)]
+#[test]
+fn path_scope_bounds_discovery_without_reading_the_workspace() {
+    let refused = format!("function {}() {{}}\n", "x".repeat(20_000));
+    let (_project, workspace) = directory_link_workspace(&[
+        ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+        ("foo.go", "package app\n\nfunc helper() {}\n"),
+        ("docs/app.js", "export function main() {}\n"),
+        ("docs/d3.min.js", &refused),
+        ("data/1.log.gz", "\n"),
+    ]);
+    let analyzer = workspace.analyzer();
+    let plan_gaps = |paths| {
+        let query = CodeQuery::from_json(&callers_in(paths)).unwrap();
+        plan_refused_source_gaps(analyzer, &query.plan, |_| true, None).paths
+    };
+    assert_eq!(plan_gaps(json!(["*"])), ["docs/d3.min.js"]);
+    let (paths, reads) =
+        brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(analyzer, || {
+            plan_gaps(json!(["foo.go"]))
+        });
+    assert!(paths.is_empty(), "{paths:?}");
+    assert!(reads.is_empty(), "{:?}", reads.keys());
+    assert_eq!(reads.unattributed_reads(), 0);
+}
+
+/// An entry that looks like a Go file can still select files of other
+/// languages: below a directory of that name or, on Unix, through a file name
+/// whose backslash is displayed as `/`.
+#[test]
+fn path_scope_with_paths_below_its_file_name_does_not_bound_discovery() {
+    let refused = format!("function {}() {{}}\n", "x".repeat(20_000));
+    let gaps = |files: &[(&str, &str)]| {
+        let workspace = files
+            .iter()
+            .fold(InlineTestProject::new(), |project, &(path, source)| {
+                project.file(path, source)
+            })
+            .file("go.mod", "module example.com/app\n\ngo 1.22\n")
+            .file("main.go", "package app\n")
+            .file("docs/d3.min.js", refused.as_str())
+            .build()
+            .certified_workspace_analyzer(AnalyzerConfig::default());
+        let query = CodeQuery::from_json(&callers_in(json!(["foo.go"]))).unwrap();
+        plan_refused_source_gaps(workspace.analyzer(), &query.plan, |_| true, None).paths
+    };
+    let go = ("foo.go", "package app\n\nfunc helper() {}\n");
+    let js = "export function helper() {}\n";
+    assert!(gaps(&[go]).is_empty());
+    assert_eq!(gaps(&[("foo.go/entry.js", js)]), ["docs/d3.min.js"]);
+    // The extra file is a gap itself. Admitted or refused, it also keeps every
+    // language, so the refused bundle is reported too.
+    #[cfg(unix)]
+    for extra in [js, &refused] {
+        assert_eq!(
+            gaps(&[go, (r"foo.go\extra.js", extra)]),
+            ["docs/d3.min.js", r"foo.go\extra.js"]
+        );
     }
 }

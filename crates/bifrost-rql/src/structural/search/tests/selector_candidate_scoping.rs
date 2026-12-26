@@ -1128,3 +1128,558 @@ fn large_limit_call_bindings_reuses_full_batch() {
         assert_eq!(probe.target_lookup_count(), expected);
     }
 }
+
+mod scalar_window {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadReceipt;
+    use brokk_bifrost_analysis::analyzer::usages::call_relations::{
+        CallBindingCache, CallTargetOutcomeCache, CallTargetScalarSession,
+    };
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        CallTargetLookupOutcome, DefinitionLookupStatus, test_support as def_test,
+    };
+    use brokk_bifrost_analysis::analyzer::{IAnalyzer, ProjectFile, Range};
+    use brokk_bifrost_test_macros::hardwon;
+    use std::collections::BTreeSet;
+
+    const SOURCE: &str = concat!(
+        "use crate::targets::{A, B, C};\n",
+        "pub fn run() {\n",
+        "    let mut a = A; a = A; a.alpha();\n",
+        "    let mut b = B; b = B; b.beta();\n",
+        "    let mut c = C; c = C; c.gamma();\n",
+        "}\n",
+    );
+
+    const NAMES: [&str; 3] = ["alpha", "beta", "gamma"];
+
+    fn fixture() -> (inline_project::BuiltInlineTestProject, WorkspaceAnalyzer) {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"window\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "pub mod a; pub mod b; pub mod targets;\n")
+            .file(
+                "src/targets.rs",
+                concat!(
+                    "pub struct A; impl A { pub fn alpha(&self) {} }\n",
+                    "pub struct B; impl B { pub fn beta(&self) {} }\n",
+                    "pub struct C; impl C { pub fn gamma(&self) {} }\n",
+                ),
+            )
+            .file("src/a.rs", SOURCE)
+            .file("src/b.rs", SOURCE)
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_resolution_for_test(&workspace);
+        (project, workspace)
+    }
+
+    fn site(index: usize) -> Range {
+        let name = NAMES[index];
+        let needle = format!("{name}()");
+        let start_byte = SOURCE.find(&needle).unwrap();
+        Range {
+            start_byte,
+            end_byte: start_byte + name.len(),
+            start_line: 1,
+            end_line: 1,
+        }
+    }
+
+    fn lookup(
+        analyzer: &dyn IAnalyzer,
+        cache: &mut CallBindingCache,
+        session: &mut CallTargetScalarSession<'_>,
+        file: &ProjectFile,
+        index: usize,
+    ) -> CallTargetLookupOutcome {
+        let value = cache
+            .resolved_call_target_with_exact_shared_batch_in_session(
+                analyzer,
+                file,
+                site(index),
+                None,
+                Some(session),
+            )
+            .unwrap();
+        assert_eq!(
+            value.outcome.status,
+            DefinitionLookupStatus::Resolved,
+            "{value:?}"
+        );
+        value
+    }
+
+    fn assert_cold(
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        index: usize,
+        actual: (CallTargetLookupOutcome, QueryReadReceipt),
+    ) {
+        let (value, receipt) = QueryReadReceipt::capture(analyzer, || {
+            CallBindingCache::default()
+                .resolved_call_target(analyzer, file, site(index), None)
+                .unwrap()
+        });
+        assert_eq!(format!("{:?}", actual.0), format!("{value:?}"));
+        let cold_keys: BTreeSet<_> = receipt.captured_keys_for_test().into_iter().collect();
+        let actual_keys: BTreeSet<_> = actual.1.captured_keys_for_test().into_iter().collect();
+        assert!(!cold_keys.is_empty());
+        assert_eq!(actual_keys, cold_keys);
+        assert_eq!(actual.1.digest(), receipt.digest());
+        assert_eq!(actual.1.channels(), receipt.channels());
+        assert_eq!(actual.1.incomplete_reasons(), receipt.incomplete_reasons());
+        assert_eq!(actual.1.reuse_verdict(), receipt.reuse_verdict());
+    }
+
+    #[test]
+    #[hardwon("#22647: a rollback must retire the file preparation window and drop failed sites")]
+    fn call_binding_rollback_at_open_and_reuse_retires_the_file_window() {
+        use brokk_bifrost_analysis::analyzer::QueryReadIncomplete;
+        use brokk_bifrost_analysis::analyzer::usages::common::{
+            QueryMemoOwner, with_memo_fill_reason_for_test,
+        };
+        use brokk_bifrost_core::analyzer::store_error::StoreError;
+
+        let (project, workspace) = fixture();
+        let analyzer = workspace.analyzer();
+        let a = project.file("src/a.rs");
+        let b = project.file("src/b.rs");
+
+        // Rollback during window open AND during window reuse after a fresh resolution.
+        for fail_on_open in [true, false] {
+            let shared = CallTargetOutcomeCache::for_policy_compilation(
+                analyzer,
+                ExecutionMemoryBudget::new(16 * 1024 * 1024, None),
+            )
+            .unwrap();
+            let mut session = CallTargetScalarSession::new(analyzer);
+            let mut cache =
+                CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+            let (_, failed) = QueryReadReceipt::capture(analyzer, || {
+                if !fail_on_open {
+                    lookup(analyzer, &mut cache, &mut session, &a, 0);
+                    assert!(session.has_active_window_for_test());
+                    assert!(!session.is_retired_for_test());
+                }
+                let target_index = usize::from(!fail_on_open);
+                let reason = QueryReadIncomplete::StoreFailure(StoreError::new("rollback"));
+                with_memo_fill_reason_for_test(QueryMemoOwner::CallBinding, reason, || {
+                    lookup(analyzer, &mut cache, &mut session, &a, target_index)
+                });
+                assert!(session.is_retired_for_test());
+                assert!(!session.has_active_window_for_test());
+                assert!(!cache.has_completed_call_target(&a, site(target_index)));
+                session.close_file_window();
+                lookup(analyzer, &mut cache, &mut session, &b, 0);
+                assert!(session.is_retired_for_test());
+                assert!(!session.has_active_window_for_test());
+            });
+            assert!(
+                failed
+                    .incomplete_reasons()
+                    .iter()
+                    .any(|reason| matches!(reason, QueryReadIncomplete::StoreFailure(_)))
+            );
+            let actual = QueryReadReceipt::capture(analyzer, || {
+                lookup(analyzer, &mut cache, &mut session, &a, 2)
+            });
+            assert!(session.is_retired_for_test());
+            assert!(!session.has_active_window_for_test());
+            assert_cold(analyzer, &a, 2, actual);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22647: every reached Rust site in a preparation window must preserve warm shared reuse"
+    )]
+    fn all_reached_sites_publish_and_preserve_warm_shared_reuse() {
+        let (project, workspace) = fixture();
+        let analyzer = workspace.analyzer();
+        let a = project.file("src/a.rs");
+        let b = project.file("src/b.rs");
+        let shared = CallTargetOutcomeCache::for_policy_compilation(
+            analyzer,
+            ExecutionMemoryBudget::new(16 * 1024 * 1024, None),
+        )
+        .unwrap();
+
+        // Pass 1: broad traversal across three distinct targets in one file.
+        let probe1 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut cache1 =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        cache1.set_target_lookup_probe_for_test(Some(Arc::clone(&probe1)));
+        let mut session1 = CallTargetScalarSession::new(analyzer);
+        CallTargetScalarSession::take_window_reuses_for_test();
+        let parses_before = def_test::preparation_work().0;
+        QueryReadReceipt::capture(analyzer, || {
+            for index in 0..3 {
+                lookup(analyzer, &mut cache1, &mut session1, &a, index);
+                assert!(cache1.has_completed_call_target(&a, site(index)));
+            }
+            assert!(session1.has_active_window_for_test());
+            session1.close_file_window();
+            assert!(!session1.has_active_window_for_test());
+            lookup(analyzer, &mut cache1, &mut session1, &b, 0);
+            assert!(cache1.has_completed_call_target(&b, site(0)));
+        });
+        assert_eq!(probe1.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert_eq!(CallTargetScalarSession::take_window_reuses_for_test(), 2);
+        assert_eq!(def_test::preparation_work().0 - parses_before, 2);
+
+        // Warm passes (identical, reversed, and site-2-alone) with fresh local
+        // caches and the same shared cache must do zero lookups and zero parses,
+        // and each site's replayed receipt must match an independent cold lookup.
+        for order in [vec![0, 1, 2], vec![2, 1, 0], vec![1]] {
+            let probe = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let mut warm =
+                CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+            warm.set_target_lookup_probe_for_test(Some(Arc::clone(&probe)));
+            let mut warm_session = CallTargetScalarSession::new(analyzer);
+            let parses_start = def_test::preparation_work().0;
+            let mut actuals = Vec::with_capacity(order.len());
+            for index in order {
+                let actual = QueryReadReceipt::capture(analyzer, || {
+                    lookup(analyzer, &mut warm, &mut warm_session, &a, index)
+                });
+                actuals.push((index, actual));
+            }
+            assert_eq!(probe.load(std::sync::atomic::Ordering::Relaxed), 0);
+            assert_eq!(def_test::preparation_work().0 - parses_start, 0);
+            assert!(!warm_session.has_active_window_for_test());
+            for (index, actual) in actuals {
+                assert_cold(analyzer, &a, index, actual);
+            }
+        }
+
+        // Tiny optional budget refuses shared publication without breaking
+        // single-parse window reuse or local duplicate hits.
+        let tiny_budget = ExecutionMemoryBudget::new(1, None);
+        let tiny_shared =
+            CallTargetOutcomeCache::for_policy_compilation(analyzer, Arc::clone(&tiny_budget))
+                .unwrap();
+        let tiny_probe = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut tiny_cache =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(tiny_shared));
+        tiny_cache.set_target_lookup_probe_for_test(Some(Arc::clone(&tiny_probe)));
+        let mut tiny_session = CallTargetScalarSession::new(analyzer);
+        let parses_tiny = def_test::preparation_work().0;
+        QueryReadReceipt::capture(analyzer, || {
+            for index in 0..3 {
+                lookup(analyzer, &mut tiny_cache, &mut tiny_session, &a, index);
+            }
+            for index in 0..3 {
+                lookup(analyzer, &mut tiny_cache, &mut tiny_session, &a, index);
+            }
+        });
+        assert_eq!(tiny_probe.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(def_test::preparation_work().0 - parses_tiny, 1);
+        assert_eq!(tiny_budget.local_live_bytes(), 0);
+    }
+
+    #[test]
+    #[hardwon("#22647: a refused call-binding fill must not publish to shared cache")]
+    fn refused_window_fill_publishes_no_shared_site() {
+        use brokk_bifrost_analysis::analyzer::usages::common::{
+            QueryMemoOwner, with_memo_fill_refusal_for_test,
+        };
+
+        let (project, workspace) = fixture();
+        let analyzer = workspace.analyzer();
+        let a = project.file("src/a.rs");
+        let budget = ExecutionMemoryBudget::new(16 * 1024 * 1024, None);
+        let shared =
+            CallTargetOutcomeCache::for_policy_compilation(analyzer, Arc::clone(&budget)).unwrap();
+        let mut cache = CallBindingCache::default().with_shared_call_target_outcomes(Some(shared));
+        let mut session = CallTargetScalarSession::new(analyzer);
+        QueryReadReceipt::capture(analyzer, || {
+            with_memo_fill_refusal_for_test(QueryMemoOwner::CallBinding, || {
+                lookup(analyzer, &mut cache, &mut session, &a, 0);
+            });
+        });
+        assert_eq!(budget.local_live_bytes(), 0);
+        assert!(cache.has_completed_call_target(&a, site(0)));
+    }
+
+    #[test]
+    #[hardwon("#22647: request and capture changes reopen with cold-equivalent receipts")]
+    fn request_and_capture_changes_reopen_with_cold_receipts() {
+        use brokk_bifrost_analysis::analyzer::AnalyzerQueryScope;
+
+        let (project, workspace) = fixture();
+        let analyzer = workspace.analyzer();
+        let file = project.file("src/a.rs");
+        let mut session = CallTargetScalarSession::new(analyzer);
+        let mut cache = CallBindingCache::default();
+        {
+            let _request = AnalyzerQueryScope::new(analyzer);
+            assert!(analyzer.current_thread_read_ledger().is_none());
+            lookup(analyzer, &mut cache, &mut session, &file, 0);
+            assert!(session.has_active_window_for_test());
+            for index in [1, 2] {
+                let actual = QueryReadReceipt::capture(analyzer, || {
+                    lookup(analyzer, &mut cache, &mut session, &file, index)
+                });
+                assert!(cache.has_completed_call_target(&file, site(index)));
+                assert!(session.has_active_window_for_test());
+                assert_cold(analyzer, &file, index, actual);
+            }
+            cache = CallBindingCache::default();
+            lookup(analyzer, &mut cache, &mut session, &file, 0);
+            assert!(cache.has_completed_call_target(&file, site(0)));
+        }
+        // Bare lookups each open a fresh outer request, even without a ledger.
+        for index in [1, 2] {
+            lookup(analyzer, &mut cache, &mut session, &file, index);
+            assert!(cache.has_completed_call_target(&file, site(index)));
+        }
+    }
+
+    #[test]
+    #[hardwon("#22647: split Rust refinement must preserve reached rows and stop boundaries")]
+    fn call_shape_and_bindings_match_with_split_and_isolated_receipts() {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                concat!(
+                    "pub struct S; impl S { pub fn m(&self, _: i32) {} ",
+                    "pub fn n(&self, _: i32) {} }\n",
+                    "pub fn run() { let mut x = S; x = S; x.m(1); x.m(2); x.m(3); x.n(4); }\n",
+                ),
+            )
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_resolution_for_test(&workspace);
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        // The isolated scope requires exactly one syntax candidate.
+        for (name, sites) in [("m", 3), ("n", 1)] {
+            let shape = format!("(call-shape (call :callee (name \"{name}\")))");
+            for bindings in [false, true] {
+                let step = if bindings {
+                    format!("(call-bindings {shape})")
+                } else {
+                    shape.clone()
+                };
+                let source = format!("(language rust {step})");
+                for (query, cap, token) in [
+                    (source.clone(), usize::MAX, None),
+                    (format!("(limit 1 {source})"), usize::MAX, None),
+                    (source.clone(), sites, None),
+                    (source.clone(), usize::MAX, Some(&cancelled)),
+                ] {
+                    let query = CodeQuery::from_sexp(&query).unwrap();
+                    let run = |scope| {
+                        let result = {
+                            execute_code_query_detailed_eager_index_workspace_in_scope(
+                                &workspace,
+                                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                                &query,
+                                CodeQueryExecutionLimits {
+                                    max_pipeline_rows: cap,
+                                    ..CodeQueryExecutionLimits::default()
+                                },
+                                token,
+                                scope,
+                            )
+                            .result
+                        };
+                        if token.is_some() {
+                            assert!(result.results.is_empty() && !result.diagnostics.is_empty());
+                        } else if cap == sites {
+                            assert!(result.truncated, "{result:?}");
+                        } else {
+                            assert!(!result.results.is_empty(), "{result:?}");
+                        }
+                        (
+                            format!("{:?}", result.results),
+                            format!("{:?}", result.diagnostics),
+                            format!("{:?}", result.completion()),
+                            result.truncated,
+                        )
+                    };
+                    let scope = CodeQueryExecutionScope::whole_workspace;
+                    let baseline = run(scope());
+                    let unsplit_reuses = CallTargetScalarSession::take_window_reuses_for_test();
+                    if token.is_none() && cap != sites && query.limit != 1 {
+                        assert_eq!(unsplit_reuses, sites - 1);
+                    }
+                    let split = CallBindingReadReceipts::default();
+                    assert_eq!(
+                        run(scope().with_call_binding_receipts(split.clone())),
+                        baseline
+                    );
+                    let reuses = CallTargetScalarSession::take_window_reuses_for_test();
+                    if token.is_none() && cap != sites && query.limit != 1 {
+                        assert_eq!(reuses, sites - 1);
+                    }
+                    if bindings && token.is_none() && cap != sites {
+                        assert!(split.take().is_some());
+                    }
+                    if sites == 1 {
+                        let isolated = CallBindingReadReceipts::default();
+                        let result =
+                            run(scope().with_isolated_call_binding_receipts(isolated.clone()));
+                        assert_eq!(result, baseline);
+                        if bindings && token.is_none() && cap != sites {
+                            assert!(isolated.take_isolated().is_some());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pipeline_unsplit_rust_methods_parse_once_and_reuse_shared_cache() {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"pipe_warm\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file("src/lib.rs", "pub mod a; pub mod targets;\n")
+            .file(
+                "src/targets.rs",
+                concat!(
+                    "pub struct A; impl A { pub fn alpha(&self) {} }\n",
+                    "pub struct B; impl B { pub fn beta(&self) {} }\n",
+                    "pub struct C; impl C { pub fn gamma(&self) {} }\n",
+                ),
+            )
+            .file("src/a.rs", SOURCE)
+            .build();
+        let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+        prepare_rust_resolution_for_test(&workspace);
+        let shared = CallTargetOutcomeCache::for_policy_compilation(
+            workspace.analyzer(),
+            ExecutionMemoryBudget::new(16 * 1024 * 1024, None),
+        )
+        .unwrap();
+
+        let run_query = |shared: &CallTargetOutcomeCache, sexp: &str| {
+            let query = CodeQuery::from_sexp(sexp).unwrap();
+            let probe = CallBindingCandidateProbe::default();
+            CallTargetScalarSession::take_window_reuses_for_test();
+            let work_before = def_test::preparation_work();
+            let result = execute_code_query_detailed_eager_index_workspace_in_scope(
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::default(),
+                &query,
+                CodeQueryExecutionLimits::default(),
+                None,
+                CodeQueryExecutionScope::whole_workspace()
+                    .with_optional_shared_call_target_outcomes(Some(shared))
+                    .with_binding_candidate_probe(probe.clone()),
+            )
+            .result;
+            let work_after = def_test::preparation_work();
+            (
+                result,
+                probe.target_lookup_count(),
+                work_after.0 - work_before.0,
+                work_after.2 - work_before.2,
+                CallTargetScalarSession::take_window_reuses_for_test(),
+            )
+        };
+
+        // CallShape alone parses the file once across three reached Rust method
+        // sites; repeat and subset queries hit the shared cache with zero parses.
+        let shape_broad = "(language rust (call-shape (call)))";
+        let (first, lookups, parses, preps, reuses) = run_query(&shared, shape_broad);
+        assert_eq!(first.results.len(), 3, "{first:?}");
+        assert_eq!(lookups, 3);
+        assert_eq!(
+            parses, 1,
+            "one parse across three reached Rust method sites"
+        );
+        assert_eq!(preps, 1);
+        assert_eq!(reuses, 2);
+
+        let (repeat, lookups, parses, preps, reuses) = run_query(&shared, shape_broad);
+        assert_eq!(repeat.results.len(), 3, "{repeat:?}");
+        assert_eq!(lookups, 0);
+        assert_eq!(parses, 0);
+        assert_eq!(preps, 0);
+        assert_eq!(reuses, 0);
+
+        let shape_subset = "(language rust (call-shape (call :callee (name \"beta\"))))";
+        let (sub, lookups, parses, preps, reuses) = run_query(&shared, shape_subset);
+        assert_eq!(sub.results.len(), 1, "{sub:?}");
+        assert_eq!(lookups, 0);
+        assert_eq!(parses, 0);
+        assert_eq!(preps, 0);
+        assert_eq!(reuses, 0);
+
+        // CallBindings over CallShape prepares once in CallShape, resolves each
+        // reached site once, and reuses every published site on repeat and
+        // subset queries.
+        let shared_bindings = CallTargetOutcomeCache::for_policy_compilation(
+            workspace.analyzer(),
+            ExecutionMemoryBudget::new(16 * 1024 * 1024, None),
+        )
+        .unwrap();
+        let broad = "(language rust (call-bindings (call-shape (call))))";
+        let (first, lookups, _, preps_first, reuses) = run_query(&shared_bindings, broad);
+        assert_eq!(first.results.len(), 3, "{first:?}");
+        assert_eq!(lookups, 3);
+        assert_eq!(reuses, 2);
+
+        let (repeat, lookups, _, preps_repeat, reuses) = run_query(&shared_bindings, broad);
+        assert_eq!(repeat.results.len(), 3, "{repeat:?}");
+        assert_eq!(lookups, 0);
+        assert_eq!(preps_first - preps_repeat, 1);
+        assert_eq!(reuses, 0);
+
+        let subset = "(language rust (call-bindings (call-shape (call :callee (name \"beta\")))))";
+        let (sub, lookups, _, _, reuses) = run_query(&shared_bindings, subset);
+        assert_eq!(sub.results.len(), 1, "{sub:?}");
+        assert_eq!(lookups, 0);
+        assert_eq!(reuses, 0);
+    }
+}
+
+#[test]
+fn unsplit_call_shape_window_and_missing_bindings_resolve_each_site_once() {
+    use brokk_bifrost_analysis::analyzer::usages::call_relations::CallTargetScalarSession;
+
+    let project = InlineTestProject::with_language(Language::Rust)
+        .file(
+            "Cargo.toml",
+            "[package]\nname = \"mixed_window\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .file(
+            "src/lib.rs",
+            "pub struct S; impl S { pub fn m(&self) {} } pub fn f(_: i32) {}\n\
+             pub fn run() { let mut x = S; x = S; x.m(); x.m(); f(1); f(2); }\n",
+        )
+        .build();
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let probe = CallBindingCandidateProbe::default();
+    let query =
+        CodeQuery::from_sexp("(language rust (call-bindings (call-shape (call))))").unwrap();
+    CallTargetScalarSession::take_window_reuses_for_test();
+    let result = execute_code_query_detailed_eager_index_workspace_in_scope(
+        &workspace,
+        &brokk_bifrost_flow::FlowWorkspaceState::default(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        None,
+        CodeQueryExecutionScope::whole_workspace().with_binding_candidate_probe(probe.clone()),
+    )
+    .result;
+    assert_eq!(result.results.len(), 4, "{result:?}");
+    assert_eq!(probe.count(), 4);
+    assert_eq!(
+        probe.target_lookup_count(),
+        4,
+        "two CallShape method sites plus two CallBindings remainder sites: {result:?}"
+    );
+    assert_eq!(CallTargetScalarSession::take_window_reuses_for_test(), 1);
+}

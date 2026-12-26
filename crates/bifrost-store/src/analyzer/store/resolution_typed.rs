@@ -12,6 +12,7 @@ pub(super) use conditional_seeds::ResolvedReceiverProofQuestion;
 pub(super) mod external_owners;
 pub(super) mod go_members;
 mod go_model;
+pub(in crate::analyzer::store) use go_model::GoPackageDeclaration;
 pub(super) mod java_access;
 pub(super) mod java_inheritance;
 #[cfg(test)]
@@ -298,7 +299,46 @@ pub const FRONTIER_SOURCE_READY_SQL: &str =
     "SELECT 1 FROM main.source_fact_readiness WHERE blob_id=?1 AND available=1";
 
 pub(super) trait GoDefinitionContextBinder {
+    fn world_package_members(
+        &self,
+        package_id: i64,
+        cancellation: &CancellationToken,
+    ) -> Option<Vec<SemanticId>>;
     fn active_package(&self) -> Option<(i64, Option<&'static str>)>;
+    fn active_world(
+        &self,
+    ) -> Option<(
+        i64,
+        crate::analyzer::resolution::go_external_authority::GoBuildWorld,
+    )>;
+    fn selected_placement(
+        &self,
+        ordinal: SelectedResolutionMountOrdinal,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        Option<crate::analyzer::resolution::go_external_authority::GoWorldPlacement>,
+        super::resolution_operation::go_world::GoReadError,
+    >;
+    fn declaring_package(
+        &self,
+        ordinal: SelectedResolutionMountOrdinal,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        crate::analyzer::resolution::go_external_authority::GoDeclaringPackage,
+        super::resolution_operation::go_world::GoReadError,
+    >;
+    fn production_placement(
+        &self,
+        context_id: i64,
+        ordinal: SelectedResolutionMountOrdinal,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<
+        (
+            crate::analyzer::resolution::go_external_authority::GoDeclaringPackage,
+            Option<crate::analyzer::resolution::go_external_authority::GoWorldPlacement>,
+        ),
+        super::resolution_operation::go_world::GoReadError,
+    >;
 
     fn bind_context(
         &self,
@@ -508,6 +548,7 @@ mod implicit_inputs_memo_tests {
                     root_object: None,
                     authority: ImplicitBaseAuthority::Intrinsic { descriptor: owner },
                     completion: ResolutionCompletion::Complete,
+                    decorators: ResolutionCompletion::Complete,
                 }))
             }
         }
@@ -584,7 +625,7 @@ mod implicit_inputs_memo_tests {
             SemanticId::for_test("implicit-c"),
         ];
         for (index, owner) in owners.into_iter().enumerate() {
-            let completion = if index == 1 {
+            let decorators = if index == 1 {
                 ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
                     SemanticId::for_test("python_class_decorator_unproven"),
                 )])
@@ -598,7 +639,8 @@ mod implicit_inputs_memo_tests {
                 creation: ClassCreationKind::Ordinary,
                 root_object: None,
                 authority: ImplicitBaseAuthority::Intrinsic { descriptor: owner },
-                completion,
+                completion: ResolutionCompletion::Complete,
+                decorators,
             };
             let cold = memo
                 .read(owner, &cancellation, || {
@@ -629,6 +671,7 @@ mod implicit_inputs_memo_tests {
             completion: ResolutionCompletion::incomplete([
                 ResolutionIncompleteReason::TimeBudgetExceeded(stopped_owner),
             ]),
+            decorators: ResolutionCompletion::Complete,
         };
         memo.read(stopped_owner, &cancellation, || {
             reads.fetch_add(1, Ordering::Relaxed);
@@ -1205,7 +1248,8 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
                  JOIN main.resolution_call_obligations AS obligation \
                    ON obligation.blob_id=call_identity.blob_id \
                   AND obligation.call=call_identity.local_key \
-                 WHERE call_identity.blob_id=?1 AND call_identity.identity_digest=?2 \
+                 WHERE call_identity.blob_id=?1 \
+                   AND likelihood(call_identity.identity_digest=?2,0.000001) \
                  ORDER BY obligation.callee_reference LIMIT 2",
             )?;
             let mut rows =
@@ -2047,7 +2091,9 @@ pub(super) fn shared_membership_sql(relation: TypedFactRelation) -> String {
     // contain a child even when it is outside the root's dependency closure.
     let scope = if matches!(
         relation,
-        TypedFactRelation::SupertypeNameLookup | TypedFactRelation::AliasTargetLookup
+        TypedFactRelation::SupertypeNameLookup
+            | TypedFactRelation::AliasTargetLookup
+            | TypedFactRelation::UnderlyingTypeNameLookup
     ) {
         ""
     } else {
@@ -4184,6 +4230,16 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
         go_members::package_member_sources(self, definitions, cancellation)
     }
 
+    fn go_declaring_packages(
+        &self,
+        definitions: &[SemanticId],
+        cancellation: &CancellationToken,
+    ) -> StoreResult<
+        Option<Vec<crate::analyzer::resolution::go_external_authority::GoDeclaringPackage>>,
+    > {
+        go_members::declaring_packages(self, definitions, cancellation)
+    }
+
     fn go_source_placement_proofs(
         &self,
         sources: &[SemanticId],
@@ -5014,7 +5070,6 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                     output: context.semantic(row.get(0)?),
                     left: context.semantic(row.get(1)?),
                     right: context.semantic(row.get(2)?),
-                    right_reference: super::resolution_prepare::resolution_rows::from_code(brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_REFERENCES, row.get(4)?, "binary RHS reference")?,
                     operator: super::resolution_prepare::resolution_rows::from_code(brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_OPERATORS, row.get(3)?, "binary operator")?,
                 }))
             })
@@ -5162,7 +5217,8 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                                 row.get(2)?,
                                 row.get(3)?,
                                 row.get(4)?,
-                            ),
+                                row.get(5)?,
+                            )?,
                         ))
                     },
                 )
@@ -5212,7 +5268,8 @@ impl SelectedTypedFactSource for SelectedResolutionTypedSource<'_, '_> {
                                 row.get(3)?,
                                 row.get(4)?,
                                 row.get(5)?,
-                            ),
+                                row.get(6)?,
+                            )?,
                         ))
                     },
                 )
@@ -6746,7 +6803,7 @@ fn decode_transfer(
     context: TypedRowContext,
     row: &Row<'_>,
 ) -> StoreResult<SelectedTypedRow<LoweredTypeTransfer>> {
-    let completion: Option<String> = super::stored_json_column(row, 7)?;
+    let completion: Option<String> = super::stored_json_column(row, 8)?;
     Ok(SelectedTypedRow::new(
         context.fragment,
         typed_rows::decode_type_transfer(
@@ -6758,6 +6815,7 @@ fn decode_transfer(
             row.get(4)?,
             row.get(5)?,
             row.get(6)?,
+            row.get(7)?,
             completion.as_deref(),
         )?,
     ))
@@ -7047,12 +7105,14 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         &self,
         names: &[SemanticId],
         cancellation: &CancellationToken,
+        session: &ResolutionSession,
         visitor: &mut TypedFactPageVisitor<'_, GoLookupCandidate>,
     ) -> StoreResult<TypedFactReadOutcome> {
         self.visit_go_lookup_candidate_pages(
             names,
             TypedFactRelation::EmbeddedTypeLookup,
             cancellation,
+            Some(session),
             visitor,
         )
     }
@@ -7062,12 +7122,31 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         &self,
         names: &[SemanticId],
         cancellation: &CancellationToken,
+        session: &ResolutionSession,
         visitor: &mut TypedFactPageVisitor<'_, GoLookupCandidate>,
     ) -> StoreResult<TypedFactReadOutcome> {
         self.visit_go_lookup_candidate_pages(
             names,
             TypedFactRelation::AliasTargetLookup,
             cancellation,
+            Some(session),
+            visitor,
+        )
+    }
+
+    /// Nominate selected blobs naming a defined type's underlying type.
+    pub fn visit_go_underlying_type_name_candidate_pages(
+        &self,
+        names: &[SemanticId],
+        cancellation: &CancellationToken,
+        session: &ResolutionSession,
+        visitor: &mut TypedFactPageVisitor<'_, GoLookupCandidate>,
+    ) -> StoreResult<TypedFactReadOutcome> {
+        self.visit_go_lookup_candidate_pages(
+            names,
+            TypedFactRelation::UnderlyingTypeNameLookup,
+            cancellation,
+            Some(session),
             visitor,
         )
     }
@@ -7083,6 +7162,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
             names,
             TypedFactRelation::InterfaceMethodLookup,
             cancellation,
+            None,
             visitor,
         )
     }
@@ -7092,10 +7172,16 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
         names: &[SemanticId],
         relation: TypedFactRelation,
         cancellation: &CancellationToken,
+        session: Option<&ResolutionSession>,
         visitor: &mut TypedFactPageVisitor<'_, GoLookupCandidate>,
     ) -> StoreResult<TypedFactReadOutcome> {
         assert!(names.iter().all(|name| name.shared_name_id().is_some()));
-        let Some(coordinates) = self.semantic_coordinates(names, relation, cancellation)? else {
+        if cancellation.is_cancelled() || session.is_some_and(ResolutionSession::is_stopped) {
+            return cancelled();
+        }
+        let Some(coordinates) =
+            self.semantic_coordinates_in_session(names, relation, cancellation, session)?
+        else {
             return cancelled();
         };
         for chunk in coordinates.chunks(visitor.maximum_rows()) {
@@ -7148,6 +7234,7 @@ impl<'selection, 'store> SelectedResolutionTypedSource<'selection, 'store> {
             TypedFactRelation::EmbeddedTypeLookup
                 | TypedFactRelation::InterfaceMethodLookup
                 | TypedFactRelation::AliasTargetLookup
+                | TypedFactRelation::UnderlyingTypeNameLookup
         ));
         let names_table = self
             .selection

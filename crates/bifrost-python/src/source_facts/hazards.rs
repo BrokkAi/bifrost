@@ -3,6 +3,7 @@
 //! to #12522; unresolved frame libraries and self-import identities stay open.
 use super::*;
 use crate::bindings::{PythonLexicalNameResolution, python_binding_targets_bounded};
+use brokk_bifrost_core::text_utils::nfkc_normalize;
 use std::collections::VecDeque;
 
 const EXEC: u32 = 1;
@@ -287,31 +288,60 @@ impl Transfer<'_> {
     }
 }
 
-/// One completed source-local collection, shared by all hazard consumers.
-/// Retain only module-origin node IDs; scope inventories are discarded.
-pub(crate) struct PythonDynamicHazards {
-    sites: HashSet<usize>,
-    modules: HashSet<usize>,
-    namespace_reached: bool,
+struct CallArguments<'tree> {
+    first: Option<Node<'tree>>,
+    import_name: Option<Node<'tree>>,
+    /// The first argument when it is a plain expression, not a keyword or an
+    /// unpacking that may be empty, in a list without a parse error. `vars`
+    /// and `dir` receive it as their object.
+    object: Option<Node<'tree>>,
 }
 
-impl PythonDynamicHazards {
-    pub(crate) fn contains(&self, node: Node<'_>) -> bool {
-        self.sites.contains(&node.id())
-    }
+/// One name bound by an import statement, with the slot that receives it.
+struct ImportedName<'tree> {
+    /// The module of a `from` import.
+    module: Option<Node<'tree>>,
+    name: Node<'tree>,
+    slot: usize,
+}
 
-    pub(crate) fn may_be_module(&self, node: Node<'_>) -> bool {
-        self.modules.contains(&node.id())
+impl<'tree> ImportedName<'tree> {
+    /// `builtins` in `import six.moves.builtins as b`. Without an alias the
+    /// statement binds the first component, so the whole path is the name.
+    fn last_name(&self) -> Node<'tree> {
+        let aliased = self
+            .name
+            .parent()
+            .is_some_and(|parent| parent.kind() == "aliased_import");
+        let last = self.name.named_child_count().checked_sub(1);
+        last.filter(|_| aliased)
+            .and_then(|last| self.name.named_child(last as _))
+            .unwrap_or(self.name)
     }
+}
 
-    /// Whether any expression may evaluate to a namespace mapping.
-    pub(crate) fn namespace_reached(&self) -> bool {
-        self.namespace_reached
-    }
+/// The completed file-local origin graph. Every projection reads the same
+/// scopes, slots and value edges. Vertices are syntax nodes, then name slots,
+/// then the aggregate of all module slots.
+pub(crate) struct OriginGraph<'tree, 'source> {
+    source: &'source str,
+    scopes: Vec<Scope<'tree>>,
+    nodes: Vec<Node<'tree>>,
+    scope_at: HashMap<usize, usize>,
+    by_id: HashMap<usize, usize>,
+    slots: HashMap<(usize, String), usize>,
+    imports: Vec<ImportedName<'tree>>,
+    call_arguments: HashMap<usize, CallArguments<'tree>>,
+    values: Vec<u32>,
+    edges: Vec<Vec<(usize, Transfer<'tree>)>>,
+    all_slots: usize,
+}
 
-    pub(crate) fn collect_bounded(
-        root: Node<'_>,
-        source: &str,
+impl<'tree, 'source> OriginGraph<'tree, 'source> {
+    /// Build the graph and run its module-origin bits to their fixed point.
+    pub(crate) fn build(
+        root: Node<'tree>,
+        source: &'source str,
         mut step: impl FnMut() -> bool,
     ) -> Option<Self> {
         let mut scopes = Vec::new();
@@ -376,6 +406,7 @@ impl PythonDynamicHazards {
         let mut values = vec![0u32; nodes.len()];
         let mut edges: Vec<Vec<(usize, Transfer<'_>)>> = vec![Vec::new(); nodes.len()];
         let mut slots = HashMap::new();
+        let mut imports = Vec::new();
         let mut slot_for =
             |scope: usize,
              name: &str,
@@ -402,10 +433,6 @@ impl PythonDynamicHazards {
                 0
             }
         };
-        struct CallArguments<'tree> {
-            first: Option<Node<'tree>>,
-            import_name: Option<Node<'tree>>,
-        }
         let mut call_arguments = HashMap::new();
         for &node in &nodes {
             if !step() {
@@ -439,11 +466,21 @@ impl PythonDynamicHazards {
                     positional = Some(argument);
                 }
             }
+            let object = first.filter(|argument| {
+                !node.has_error()
+                    && !argument.is_error()
+                    && !argument.is_missing()
+                    && !matches!(
+                        argument.kind(),
+                        "keyword_argument" | "list_splat" | "dictionary_splat"
+                    )
+            });
             call_arguments.insert(
                 node.id(),
                 CallArguments {
                     first,
                     import_name: keyword_name.or(positional),
+                    object,
                 },
             );
         }
@@ -708,6 +745,11 @@ impl PythonDynamicHazards {
                                 .unwrap_or(scope);
                         let slot = slot_for(owner, text(binding), &mut values, &mut edges);
                         values[slot] |= origin;
+                        imports.push(ImportedName {
+                            module: node.child_by_field_name("module_name"),
+                            name,
+                            slot,
+                        });
                     }
                 }
                 _ => {}
@@ -942,12 +984,91 @@ impl PythonDynamicHazards {
                 }
             }
         }
+        Some(Self {
+            source,
+            scopes,
+            nodes,
+            scope_at,
+            by_id,
+            slots,
+            imports,
+            call_arguments,
+            values,
+            edges,
+            all_slots,
+        })
+    }
+}
+
+/// One completed source-local collection, shared by all hazard consumers.
+/// Retain only module-origin node IDs; scope inventories are discarded.
+pub(crate) struct PythonDynamicHazards {
+    sites: HashSet<usize>,
+    modules: HashSet<usize>,
+    executors: HashSet<usize>,
+    namespaces: HashSet<usize>,
+    namespace_reached: bool,
+}
+
+impl PythonDynamicHazards {
+    pub(crate) fn contains(&self, node: Node<'_>) -> bool {
+        self.sites.contains(&node.id())
+    }
+
+    /// Whether a call may run `exec` or `eval`, which can bind names in the
+    /// calling scope. Other sites write only a module.
+    pub(crate) fn may_execute_code(&self, node: Node<'_>) -> bool {
+        self.executors.contains(&node.id())
+    }
+
+    /// Whether a call may invoke `locals` or `vars`. Arguments are not checked.
+    pub(crate) fn may_read_namespace(&self, node: Node<'_>) -> bool {
+        self.namespaces.contains(&node.id())
+    }
+
+    pub(crate) fn may_be_module(&self, node: Node<'_>) -> bool {
+        self.modules.contains(&node.id())
+    }
+
+    /// Whether any expression may evaluate to a namespace mapping.
+    pub(crate) fn namespace_reached(&self) -> bool {
+        self.namespace_reached
+    }
+
+    pub(crate) fn collect_bounded(
+        root: Node<'_>,
+        source: &str,
+        mut step: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let graph = OriginGraph::build(root, source, &mut step)?;
+        Self::project(&graph, step)
+    }
+
+    /// Module-namespace mutations and escapes found on a completed graph.
+    pub(crate) fn project(
+        graph: &OriginGraph<'_, '_>,
+        mut step: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let OriginGraph {
+            source,
+            scopes,
+            nodes,
+            scope_at,
+            by_id,
+            slots,
+            call_arguments,
+            values,
+            all_slots,
+            ..
+        } = graph;
+        let all_slots = *all_slots;
+        let text = |node: Node<'_>| node.utf8_text(source.as_bytes()).expect("UTF-8 source");
         let mut identity_comparisons = HashSet::new();
         // `key in mapping` hands user hooks only the key, never the mapping.
         // Only the final comparand qualifies; an earlier one is also the left
         // operand of the next rich comparison.
         let mut membership_containers = HashSet::new();
-        for &node in &nodes {
+        for &node in nodes {
             if !step() {
                 return None;
             }
@@ -983,7 +1104,7 @@ impl PythonDynamicHazards {
             }
         }
         let mut binding_nodes = HashSet::new();
-        for scope in &scopes {
+        for scope in scopes {
             for binding in scope.inventory.binding_nodes() {
                 if !step() {
                     return None;
@@ -993,6 +1114,8 @@ impl PythonDynamicHazards {
         }
         let mut sites = HashSet::new();
         let mut modules = HashSet::new();
+        let mut executors = HashSet::new();
+        let mut namespaces = HashSet::new();
         // The aggregate's implicit __builtins__ seed is not an expression; it
         // reaches code only through a namespace receiver, which counts itself.
         let namespace_reached = values
@@ -1011,6 +1134,12 @@ impl PythonDynamicHazards {
                 && let Some(function) = node.child_by_field_name("function")
             {
                 let callee = origin(function);
+                if callee & EXEC != 0 {
+                    executors.insert(node.id());
+                }
+                if callee & (LOCALS | VARS) != 0 {
+                    namespaces.insert(node.id());
+                }
                 // A view that escapes direct iteration can expose namespace
                 // values later, outside the modeled unpacking operation.
                 let view_function =
@@ -1047,7 +1176,7 @@ impl PythonDynamicHazards {
                             return false;
                         }
                         let scope = scope_at[&target.id()];
-                        let owner = binding_scope(scope, target, text(target), &scopes, &mut step);
+                        let owner = binding_scope(scope, target, text(target), scopes, &mut step);
                         exhausted = owner.is_none();
                         owner.flatten().is_some_and(|owner| {
                             slots.contains_key(&(owner, text(target).to_owned()))
@@ -1246,7 +1375,747 @@ impl PythonDynamicHazards {
         step().then_some(Self {
             sites,
             modules,
+            executors,
+            namespaces,
             namespace_reached,
         })
+    }
+}
+
+/// `locals`, `vars`, `eval` and `exec`: a call reads the caller's locals.
+const READER: u16 = 1;
+/// `breakpoint`, or a function that returns a frame reaching its caller.
+const LIVE: u16 = 2;
+const GETATTR: u16 = 4;
+const BUILTINS_MODULE: u16 = 8;
+const INSPECT_MODULE: u16 = 16;
+const SYS_MODULE: u16 = 32;
+/// The namespace mapping of the modules named by the module bits beside it.
+const NAMESPACE: u16 = 64;
+/// `sys.modules`.
+const REGISTRY: u16 = 128;
+/// A bound lookup method of the mapping named by the bits beside it.
+const NAME_LOOKUP: u16 = 256;
+/// `dir`. A call reads the caller's names but no value, so unlike an
+/// [`OBSERVERS`] value it is harmless where the graph cannot follow it.
+const NAME_READER: u16 = 512;
+const IMPORTER: u16 = 1024;
+/// `vars`. Like `dir`, a call reads the caller only when it receives no
+/// positional argument; `vars(obj)` reads `obj.__dict__` and `dir(obj)` the
+/// names of `obj`. In a module body any object may be the current module,
+/// whose namespace is the caller's locals.
+const VARS_READER: u16 = 2048;
+const OBSERVERS: u16 = READER | LIVE | VARS_READER;
+const FUNCTIONS: u16 = OBSERVERS | GETATTR | NAME_READER | IMPORTER;
+const FRAME_MODULES: u16 = BUILTINS_MODULE | INSPECT_MODULE | SYS_MODULE;
+const MAPPINGS: u16 = NAMESPACE | REGISTRY;
+
+fn frame_builtin(name: &str) -> u16 {
+    match name {
+        "locals" | "eval" | "exec" => READER,
+        "vars" => VARS_READER,
+        "dir" => NAME_READER,
+        "breakpoint" => LIVE,
+        "getattr" => GETATTR,
+        "__import__" => IMPORTER,
+        "__builtins__" => BUILTINS_MODULE | NAMESPACE,
+        _ => 0,
+    }
+}
+
+fn frame_module(name: &str) -> u16 {
+    match name {
+        "builtins" | "__builtin__" => BUILTINS_MODULE,
+        "inspect" => INSPECT_MODULE,
+        "sys" => SYS_MODULE,
+        _ => 0,
+    }
+}
+
+/// The member `name` of a receiver; an unreadable name may be any member.
+fn frame_attribute(receiver: u16, name: Option<&str>) -> u16 {
+    let modules = receiver & FRAME_MODULES;
+    let may_be = |known: &[&str]| name.is_none_or(|name| known.contains(&name));
+    let mut result = 0;
+    // `locals.__call__` is `locals` again. No other member of a function is.
+    if may_be(&["__call__"]) {
+        result |= receiver & FUNCTIONS;
+        if receiver & NAME_LOOKUP != 0 {
+            result |= receiver & (NAME_LOOKUP | MAPPINGS | FRAME_MODULES);
+        }
+    }
+    if modules & BUILTINS_MODULE != 0 {
+        result |= name.map_or(FUNCTIONS, frame_builtin);
+    }
+    if modules & INSPECT_MODULE != 0 && may_be(&["stack", "trace"])
+        || modules & SYS_MODULE != 0 && name.is_none()
+    {
+        result |= LIVE;
+    }
+    // These spellings are specific to frame access, so the receiver may be any
+    // module that re-exports them, or its namespace.
+    if matches!(name, Some("_getframe" | "currentframe")) {
+        result |= LIVE;
+    }
+    if modules & SYS_MODULE != 0 && may_be(&["modules"]) {
+        result |= REGISTRY;
+    }
+    if modules != 0 && may_be(&["__dict__"]) {
+        result |= NAMESPACE | modules;
+    }
+    if receiver & MAPPINGS != 0 {
+        let mapping = receiver & (MAPPINGS | FRAME_MODULES);
+        if may_be(&["get", "__getitem__", "pop", "setdefault"]) {
+            result |= NAME_LOOKUP | mapping;
+        }
+        if may_be(&["copy"]) {
+            result |= mapping;
+        }
+    }
+    result
+}
+
+/// The entry `key` of a module namespace or of `sys.modules`. An unreadable
+/// name may be any member of an identified module, but a module chosen by a
+/// computed name is not identified.
+fn mapping_member(mapping: u16, key: Option<&str>) -> u16 {
+    let mut result = 0;
+    if mapping & NAMESPACE != 0 {
+        result |= frame_attribute(mapping & FRAME_MODULES, key);
+    }
+    if mapping & REGISTRY != 0 {
+        result |= key.map_or(0, frame_module);
+    }
+    result
+}
+
+/// The interpreter adds `__builtins__` to every module namespace.
+fn current_namespace_member(key: Option<&str>) -> u16 {
+    if key == Some("__builtins__") {
+        frame_builtin("__builtins__")
+    } else {
+        0
+    }
+}
+
+/// Whether `name` spells a function or attribute that exposes a frame's locals.
+pub fn is_python_frame_spelling(name: &str) -> bool {
+    frame_builtin(name) & (OBSERVERS | NAME_READER) != 0
+        || matches!(name, "_getframe" | "currentframe")
+        || is_frame_locals_attribute(name)
+}
+
+/// The wider spelling test that withholds local proofs. It adds the builtins
+/// module and the members that lead from one frame to another.
+fn withholds_local_proofs(name: &str) -> bool {
+    is_python_frame_spelling(name)
+        || matches!(
+            name,
+            "builtins" | "__builtins__" | "stack" | "f_back" | "f_globals"
+        )
+}
+
+impl OriginGraph<'_, '_> {
+    /// The literal key of a subscript or of a lookup call such as `x.get(key)`.
+    fn lookup_key(&self, node: Node<'_>) -> Option<String> {
+        let key = match node.kind() {
+            "subscript" => node.child_by_field_name("subscript"),
+            "call" => node
+                .child_by_field_name("arguments")
+                .and_then(|arguments| self.call_arguments.get(&arguments.id()))
+                .and_then(|arguments| arguments.first),
+            _ => None,
+        }?;
+        literal_name(key, self.source)
+    }
+}
+
+/// Whether `name` spells a frame-reading builtin or the builtins module.
+fn carries_builtin(name: &str) -> bool {
+    frame_builtin(name) & (OBSERVERS | BUILTINS_MODULE) != 0 || name == "builtins"
+}
+
+fn is_callee(node: Node<'_>) -> bool {
+    node.parent().is_some_and(|parent| {
+        parent.kind() == "call" && parent.child_by_field_name("function") == Some(node)
+    })
+}
+
+/// Whether an identifier may hand a frame-reading builtin, or the builtins
+/// module, to code that does not spell its name. A direct call does not, nor
+/// does reading an unrelated member of the module.
+fn may_carry_builtin(node: Node<'_>, source: &str) -> bool {
+    let text = |node: Node<'_>| node.utf8_text(source.as_bytes()).expect("UTF-8 source");
+    if !carries_builtin(text(node)) || is_callee(node) || crate::syntax::is_import_identifier(node)
+    {
+        return false;
+    }
+    let Some(parent) = node.parent().filter(|parent| parent.kind() == "attribute") else {
+        return true;
+    };
+    let Some(member) = parent.child_by_field_name("attribute") else {
+        return true;
+    };
+    if member == node {
+        !is_callee(parent)
+    } else {
+        frame_builtin(text(node)) & OBSERVERS != 0 || carries_builtin(text(member))
+    }
+}
+
+fn is_frame_name(name: &str) -> bool {
+    frame_builtin(name) | frame_module(name) | frame_attribute(INSPECT_MODULE, Some(name)) != 0
+        || is_frame_locals_attribute(name)
+}
+
+fn is_frame_locals_attribute(name: &str) -> bool {
+    matches!(name, "f_locals" | "tb_frame")
+}
+
+/// Where Python code may observe the locals of its own frame without naming
+/// them. Node IDs belong to the prepared tree the facts were collected from.
+///
+/// The facts answer two questions that err in opposite directions.
+///
+/// Which procedures owe a local-flow gap ([`Self::reads_in`],
+/// [`Self::may_expose_frame`])? Only a frame API that this file identifies
+/// counts, so that `model.eval()` owes none. Identified objects are the
+/// builtins by name, imports of `builtins`, `sys` or `inspect` or of a frame
+/// API by its own name, and what plain names, attributes, literal `getattr`,
+/// and literal lookups in `sys.modules` or a module namespace reach from
+/// them. An unreadable member of an identified module may be any member. A
+/// frame-reading function that reaches any other use sets `escaped`, because
+/// any procedure of the file may then call it. The exception is `dir`, which
+/// returns names and no values. Outside functions, a name that the file binds
+/// keeps its builtin meaning too, because the binding can be missing when the
+/// name is read. A module-level `def eval` used as a value therefore escapes.
+///
+/// An object selected at run time is not identified and owes no gap:
+/// - a parameter, the result or default of an ordinary call or lookup, or a
+///   module kept in a container or attribute or passed to a call, such as
+///   `patch.object(builtins, "open")`;
+/// - a module chosen by a computed name, as in `sys.modules[name]` or
+///   `importlib.import_module(name)`;
+/// - an entry read back out of a `locals()` or `vars()` snapshot, or through
+///   a saved method of `globals()` or a `globals` that `getattr` found;
+/// - a member of a function object other than `__call__`, such as
+///   `f.__self__`;
+/// - whatever code built at run time obtains, or another file exports under a
+///   name that hides it.
+///
+/// Reads through another procedure's frame are not covered either, including
+/// a debugger entered other than by `breakpoint()`. A frame obtained by any
+/// other API counts where the procedure reads `f_locals` or `tb_frame`.
+///
+/// Which procedures may prove that every use of a local is visible
+/// ([`Self::refuses_local_proofs`])? A missing origin is not evidence, so a
+/// frame spelling anywhere in the procedure refuses the proof whatever its
+/// receiver is, and so does every gap above. A spelling is an identifier or
+/// the literal name given to `getattr`.
+#[derive(Debug, Default)]
+pub struct PythonFrameAccess {
+    /// Calls that may read the caller's locals, by the scope they run in.
+    reads: HashMap<usize, HashSet<usize>>,
+    /// Scopes that may obtain their own live frame.
+    live_scopes: HashSet<usize>,
+    escaped: bool,
+    /// Sorted start bytes of the reads, live-frame accesses and frame
+    /// spellings. Each one refuses the proofs of the code around it.
+    sites: Vec<usize>,
+    file_proofs_open: bool,
+}
+
+impl PythonFrameAccess {
+    /// The calls that may read the locals of `scope` itself.
+    pub fn reads_in(&self, scope: Node<'_>) -> Option<&HashSet<usize>> {
+        self.reads.get(&scope.id())
+    }
+
+    /// Whether `scope` may hold its own frame, or call a frame-reading
+    /// function at a place the graph cannot name.
+    pub fn may_expose_frame(&self, scope: Node<'_>) -> bool {
+        self.escaped || self.live_scopes.contains(&scope.id())
+    }
+
+    /// Whether any code of the file may hold a frame-reading function under
+    /// a name that does not show it.
+    pub fn refuses_file_proofs(&self) -> bool {
+        self.file_proofs_open
+    }
+
+    /// Whether a proof that every use of a local inside `callable` is visible
+    /// must be withheld. Nested code counts, because it can share its cells.
+    pub fn refuses_local_proofs(&self, callable: Node<'_>) -> bool {
+        let first = self
+            .sites
+            .partition_point(|&start| start < callable.start_byte());
+        self.file_proofs_open
+            || self
+                .sites
+                .get(first)
+                .is_some_and(|&start| start < callable.end_byte())
+    }
+
+    pub(crate) fn project(
+        graph: &OriginGraph<'_, '_>,
+        mut step: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let text = |node: Node<'_>| {
+            node.utf8_text(graph.source.as_bytes())
+                .expect("UTF-8 source")
+        };
+        let values = FrameOrigins::solve(graph, &mut step)?;
+        let mut binding_nodes = HashSet::new();
+        for scope in &graph.scopes {
+            for binding in scope.inventory.binding_nodes() {
+                if !step() {
+                    return None;
+                }
+                binding_nodes.insert(binding.id());
+            }
+        }
+        let mut facts = Self::default();
+        let mut imported_frame_slots = HashSet::new();
+        for import in &graph.imports {
+            if !step() {
+                return None;
+            }
+            if withholds_local_proofs(text(import.last_name())) {
+                imported_frame_slots.insert(import.slot);
+            }
+        }
+        // Imports that rename a frame API, whatever module they name.
+        let mut imported_names = HashSet::new();
+        let mut tracked_names = HashSet::new();
+        for ((scope, name), slot) in &graph.slots {
+            if !step() {
+                return None;
+            }
+            if imported_frame_slots.contains(slot) {
+                imported_names.insert(name.as_str());
+            }
+            let value = values.0[*slot];
+            if value != 0 {
+                tracked_names.insert(nfkc_normalize(name));
+            }
+            if value & OBSERVERS != 0 {
+                // A class attribute is also read through its instances.
+                facts.escaped |= graph.scopes[*scope].owner.kind() == "class_definition";
+                // A class body stores a private name under another spelling.
+                facts.escaped |= name.starts_with("__") && !name.ends_with("__");
+            }
+        }
+        // Comparisons that only use `is`, which runs no operand's code. A node
+        // comes before its operands.
+        let mut identity_tests = HashSet::new();
+        for (id, &node) in graph.nodes.iter().enumerate() {
+            if !step() {
+                return None;
+            }
+            let scope = graph.scopes[graph.scope_at[&node.id()]].owner;
+            let mut read = false;
+            let mut live = false;
+            match node.kind() {
+                "identifier" if !text(node).is_ascii() => {
+                    facts.file_proofs_open = true;
+                    let name = nfkc_normalize(text(node));
+                    // Python compares the normalized spelling, but slots hold
+                    // the written one. Such a name can be a frame API, or
+                    // share its normalized spelling with a slot that holds one.
+                    facts.escaped |= name != text(node)
+                        && (tracked_names.contains(&name) || is_frame_name(&name));
+                }
+                "identifier" => {
+                    let name = text(node);
+                    if withholds_local_proofs(name) || imported_names.contains(name) {
+                        facts.sites.push(node.start_byte());
+                    }
+                    facts.file_proofs_open |= may_carry_builtin(node, graph.source);
+                }
+                "call" => {
+                    if let Some(function) = node.child_by_field_name("function") {
+                        let mut callee = values.of(function);
+                        // A local rebinding of a builtin name does not prove
+                        // that the call is harmless.
+                        if function.kind() == "identifier" {
+                            callee |= frame_builtin(text(function));
+                        }
+                        // `vars(*args)` and `vars(**kwargs)` may pass nothing.
+                        // `vars(y for y in q)` passes the generator.
+                        let arguments = node.child_by_field_name("arguments");
+                        let generator = arguments.is_some_and(|arguments| {
+                            arguments.kind() == "generator_expression" && !arguments.has_error()
+                        });
+                        let object = arguments
+                            .and_then(|arguments| graph.call_arguments.get(&arguments.id()))
+                            .and_then(|arguments| arguments.object);
+                        // A module body's locals are its module's namespace,
+                        // and any object there may be that module.
+                        let object_given =
+                            scope.kind() != "module" && (generator || object.is_some());
+                        read = callee & READER != 0
+                            || (callee & (VARS_READER | NAME_READER) != 0 && !object_given);
+                        live = callee & LIVE != 0;
+                        if callee & GETATTR != 0
+                            && let (_, Some(name)) = getattr_operands(node, graph.source)
+                        {
+                            live |= is_frame_locals_attribute(&name);
+                            // The spelling refuses proofs as `x.name` does.
+                            if withholds_local_proofs(&name) {
+                                facts.sites.push(node.start_byte());
+                            }
+                            facts.file_proofs_open |= carries_builtin(&name) && !is_callee(node);
+                        }
+                    }
+                }
+                "attribute" => {
+                    live = node
+                        .child_by_field_name("attribute")
+                        .is_some_and(|name| is_frame_locals_attribute(text(name)));
+                }
+                "comparison_operator" => {
+                    let mut cursor = node.walk();
+                    let mut only_identity = true;
+                    for child in node.children(&mut cursor) {
+                        if !step() {
+                            return None;
+                        }
+                        only_identity &=
+                            child.is_named() || matches!(child.kind(), "is" | "is not");
+                    }
+                    if only_identity {
+                        identity_tests.insert(node.id());
+                    }
+                }
+                // The Python 2 statement can rebind a local.
+                "exec_statement" => live = true,
+                _ => {}
+            }
+            if read {
+                facts.reads.entry(scope.id()).or_default().insert(node.id());
+            }
+            if live {
+                facts.live_scopes.insert(scope.id());
+            }
+            if read || live {
+                facts.sites.push(node.start_byte());
+            }
+            facts.escaped |= values.0[id] & OBSERVERS != 0
+                && !binding_nodes.contains(&node.id())
+                && observer_escapes(node, &identity_tests);
+        }
+        facts.file_proofs_open |= facts.escaped;
+        facts.sites.sort_unstable();
+        Some(facts)
+    }
+}
+
+/// The receiver and the literal name of a `getattr` call.
+fn getattr_operands<'tree>(
+    call: Node<'tree>,
+    source: &str,
+) -> (Option<Node<'tree>>, Option<String>) {
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return (None, None);
+    };
+    let mut cursor = arguments.walk();
+    let mut operands = arguments
+        .named_children(&mut cursor)
+        .filter(|argument| !argument.is_extra());
+    let receiver = operands.next();
+    let name = operands.next().and_then(|name| literal_name(name, source));
+    (receiver, name)
+}
+
+fn literal_name(node: Node<'_>, source: &str) -> Option<String> {
+    let node = brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression(node);
+    crate::decode_python_string_value(node, source).ok()
+}
+
+/// Whether an evaluated frame-reading function leaves the graph. It does not
+/// when it is called, tested or discarded here, when it is stored in a name
+/// whose reads the graph follows, or when its value moves to an enclosing
+/// expression that is checked itself.
+fn observer_escapes(node: Node<'_>, identity_tests: &HashSet<usize>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let is_field = |field| parent.child_by_field_name(field) == Some(node);
+    let name_role = node.kind() == "identifier"
+        && (crate::syntax::diagnostic_declaration_identifier(node)
+            || crate::syntax::is_import_identifier(node)
+            || crate::syntax::is_attribute_identifier(node)
+            || matches!(
+                parent.kind(),
+                "global_statement" | "nonlocal_statement" | "keyword_pattern" | "typed_parameter"
+            )
+            || (parent.kind() == "keyword_argument" && is_field("name")));
+    if name_role {
+        return false;
+    }
+    match parent.kind() {
+        "call" => !is_field("function"),
+        "attribute"
+        | "parenthesized_expression"
+        | "conditional_expression"
+        | "boolean_operator"
+        | "not_operator"
+        | "expression_statement" => false,
+        "if_statement" | "elif_clause" | "while_statement" => !is_field("condition"),
+        "comparison_operator" => !identity_tests.contains(&parent.id()),
+        // A store target such as `vars(builtins)[name] = value` is not a read.
+        "assignment" if is_field("left") => false,
+        "assignment" | "named_expression" => parent
+            .child_by_field_name("left")
+            .or_else(|| parent.child_by_field_name("name"))
+            .is_none_or(|target| target.kind() != "identifier"),
+        _ => true,
+    }
+}
+
+/// Frame-access origins of every vertex of an [`OriginGraph`]. They have their
+/// own bits and their own propagation so that a caller of
+/// [`PythonDynamicHazards`] never pays steps for them.
+struct FrameOrigins<'graph>(Vec<u16>, &'graph HashMap<usize, usize>);
+
+impl<'graph> FrameOrigins<'graph> {
+    fn of(&self, node: Node<'_>) -> u16 {
+        self.0[self.1[&node.id()]]
+    }
+
+    fn solve(graph: &'graph OriginGraph<'_, '_>, mut step: impl FnMut() -> bool) -> Option<Self> {
+        let mut origins = Self(vec![0; graph.values.len()], &graph.by_id);
+        let text = |node: Node<'_>| {
+            node.utf8_text(graph.source.as_bytes())
+                .expect("UTF-8 source")
+        };
+        let mut inspect_names_open = false;
+        // A `global` statement can bind a module name that no module-level code
+        // binds. The graph has the slot, but no edge from it to the reads.
+        let mut global_names = HashSet::new();
+        // Extra edges from a module slot to the nodes that read it by name.
+        let mut named_edges: HashMap<usize, Vec<usize>> = HashMap::new();
+        for import in &graph.imports {
+            let module = import.module.map_or(0, |module| frame_module(text(module)));
+            let name = text(import.last_name());
+            // Any module may re-export a builtin under its own name.
+            origins.0[import.slot] |= frame_module(name)
+                | if import.module.is_some() {
+                    frame_builtin(name) | frame_attribute(module, Some(name))
+                } else {
+                    0
+                };
+        }
+        for &node in &graph.nodes {
+            if !step() {
+                return None;
+            }
+            if node.kind() == "global_statement" {
+                let mut cursor = node.walk();
+                for name in node.named_children(&mut cursor) {
+                    if !step() {
+                        return None;
+                    }
+                    global_names.insert(text(name));
+                }
+            }
+            inspect_names_open |= node.kind() == "wildcard_import"
+                && node
+                    .parent()
+                    .and_then(|import| import.child_by_field_name("module_name"))
+                    .is_some_and(|module| frame_module(text(module)) & INSPECT_MODULE != 0);
+        }
+        for (id, &node) in graph.nodes.iter().enumerate() {
+            if !step() {
+                return None;
+            }
+            if node.kind() != "identifier" {
+                origins.0[id] |= origins.derive(graph, node);
+                continue;
+            }
+            let name = text(node);
+            let builtin = frame_builtin(name)
+                | if inspect_names_open {
+                    frame_attribute(INSPECT_MODULE, Some(name))
+                } else {
+                    0
+                };
+            // Nothing in this file binds the name, so a wildcard import may.
+            let unbound = frame_module(name) | frame_attribute(0, Some(name));
+            if builtin | unbound == 0 && !global_names.contains(name) {
+                continue;
+            }
+            let scope = graph.scope_at[&node.id()];
+            if graph.scopes[scope]
+                .inventory
+                .comprehension_binds_name_at_bounded(name, node, &mut step)?
+            {
+                continue;
+            }
+            origins.0[id] |= match binding_scope(scope, node, name, &graph.scopes, &mut step)? {
+                None => {
+                    if let Some(&slot) = graph.slots.get(&(0, name.to_owned())) {
+                        named_edges.entry(slot).or_default().push(id);
+                    }
+                    builtin | unbound
+                }
+                // A function local never falls back to the builtin.
+                Some(owner)
+                    if matches!(
+                        graph.scopes[owner].owner.kind(),
+                        "function_definition" | "lambda"
+                    ) =>
+                {
+                    0
+                }
+                // Elsewhere a name can lose its binding, or not have it yet.
+                Some(_) => builtin,
+            };
+        }
+        // The graph joins every module name into each namespace lookup. A
+        // lookup with a literal key takes that name's slot instead.
+        let mut literal_lookups = HashSet::new();
+        for &(output, transfer) in &graph.edges[graph.all_slots] {
+            if !step() {
+                return None;
+            }
+            let Transfer::NamespaceSlot { receiver, .. } = transfer else {
+                continue;
+            };
+            let Some(key) = graph
+                .nodes
+                .get(output)
+                .and_then(|&node| graph.lookup_key(node))
+            else {
+                continue;
+            };
+            literal_lookups.insert(output);
+            if graph.values[receiver] & CURRENT_NAMESPACE != 0
+                && let Some(&slot) = graph.slots.get(&(0, key))
+            {
+                named_edges.entry(slot).or_default().push(output);
+            }
+        }
+        let mut pending: VecDeque<_> = (0..origins.0.len())
+            .filter(|&id| origins.0[id] != 0)
+            .collect();
+        while let Some(input) = pending.pop_front() {
+            for &output in named_edges.get(&input).into_iter().flatten() {
+                if !step() {
+                    return None;
+                }
+                let value = origins.0[input];
+                if origins.0[output] | value != origins.0[output] {
+                    origins.0[output] |= value;
+                    pending.push_back(output);
+                }
+            }
+            for &(output, transfer) in &graph.edges[input] {
+                if !step() {
+                    return None;
+                }
+                let value = match transfer {
+                    Transfer::Identity => origins.0[input],
+                    Transfer::NamespaceSlot { slot, .. }
+                        if slot == graph.all_slots && literal_lookups.contains(&output) =>
+                    {
+                        0
+                    }
+                    Transfer::NamespaceSlot { receiver, slot } => {
+                        if graph.values[receiver] & CURRENT_NAMESPACE != 0 {
+                            origins.0[slot]
+                        } else {
+                            0
+                        }
+                    }
+                    Transfer::Attribute(_)
+                    | Transfer::Call { .. }
+                    | Transfer::Vars { .. }
+                    | Transfer::Subscript { .. } => origins.derive(graph, graph.nodes[output]),
+                };
+                if origins.0[output] | value != origins.0[output] {
+                    origins.0[output] |= value;
+                    pending.push_back(output);
+                }
+            }
+        }
+        Some(origins)
+    }
+
+    /// The value an attribute, subscript or call takes from its operands.
+    fn derive(&self, graph: &OriginGraph<'_, '_>, node: Node<'_>) -> u16 {
+        let source = graph.source;
+        let module_bits = |node: Node<'_>| graph.values[graph.by_id[&node.id()]];
+        let literal = |node: Node<'_>| literal_name(node, source);
+        match node.kind() {
+            "attribute" => {
+                let (Some(object), Some(name)) = (
+                    node.child_by_field_name("object"),
+                    node.child_by_field_name("attribute"),
+                ) else {
+                    return 0;
+                };
+                frame_attribute(
+                    self.of(object),
+                    Some(name.utf8_text(source.as_bytes()).expect("UTF-8 attribute")),
+                )
+            }
+            "subscript" => {
+                let (Some(value), Some(key)) = (
+                    node.child_by_field_name("value"),
+                    node.child_by_field_name("subscript"),
+                ) else {
+                    return 0;
+                };
+                let key = literal(key);
+                let mut result = mapping_member(self.of(value), key.as_deref());
+                if module_bits(value) & CURRENT_NAMESPACE != 0 {
+                    result |= current_namespace_member(key.as_deref());
+                }
+                result
+            }
+            "call" => {
+                let Some(function) = node.child_by_field_name("function") else {
+                    return 0;
+                };
+                let arguments = node
+                    .child_by_field_name("arguments")
+                    .and_then(|arguments| graph.call_arguments.get(&arguments.id()));
+                let first = arguments.and_then(|arguments| arguments.first);
+                let callee = self.of(function);
+                // `vars(builtins).copy()` is still that namespace.
+                let mut result = 0;
+                if callee & MAPPINGS != 0 {
+                    result |= callee & (MAPPINGS | FRAME_MODULES);
+                }
+                if callee & GETATTR != 0 {
+                    let (receiver, name) = getattr_operands(node, source);
+                    result |= frame_attribute(
+                        receiver.map_or(0, |receiver| self.of(receiver)),
+                        name.as_deref(),
+                    );
+                }
+                let key = first.and_then(literal);
+                if callee & NAME_LOOKUP != 0 {
+                    result |= mapping_member(callee, key.as_deref());
+                }
+                // A bound method of `globals()` keeps its receiver's bits.
+                if module_bits(function) & CURRENT_NAMESPACE != 0 {
+                    result |= current_namespace_member(key.as_deref());
+                }
+                let modules = first.map_or(0, |first| self.of(first) & FRAME_MODULES);
+                if callee & (READER | VARS_READER) != 0 && modules != 0 {
+                    result |= NAMESPACE | modules;
+                }
+                if module_bits(function) & IMPORT != 0 || callee & IMPORTER != 0 {
+                    result |= arguments
+                        .and_then(|arguments| arguments.import_name)
+                        .and_then(literal)
+                        .map_or(0, |name| frame_module(&name));
+                }
+                result
+            }
+            _ => 0,
+        }
     }
 }

@@ -48,6 +48,8 @@ use brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledProcedureTar
 use brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledResultContract;
 use brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledResultUseObligation;
 use brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledShard;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledSummaryEffect;
+use brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledSummaryInput;
 use brokk_bifrost_semantic_model::analyzer::semantic_model::DeclarationGuard;
 use brokk_bifrost_semantic_model::analyzer::semantic_model::DeferredYieldsPayload;
 use brokk_bifrost_semantic_model::analyzer::semantic_model::GeneratorRule;
@@ -72,6 +74,89 @@ use std::cmp::Ordering;
 
 use std::sync::Arc;
 
+/// Name prefix of the leading namespace segment that `qualify_call_shape`
+/// adds to the locator of a call that is not written as plain positional
+/// arguments.
+pub const CALL_SHAPE_NAMESPACE_PREFIX: &str = "bifrost.call-shape.v1.";
+
+/// Whether every argument, apart from one trailing literal Ruby block, is
+/// `Direct(Positional)` without a keyword name: the written shapes whose
+/// binding to formals needs no mapping. The block occupies the next positional
+/// slot of the call's arity and binds as it always did, so it does not make a
+/// call non-positional.
+pub fn call_arguments_are_plain_positional(arguments: &[SemanticCallArgument]) -> bool {
+    let (ordinary, _literal_block) = SemanticCallArgument::split_trailing_ruby_block(arguments);
+    SemanticCallArgument::written_positional_prefix(ordinary) == ordinary.len()
+}
+
+/// Two call-shape bindings share one actual locator but disagree on how that
+/// call binds its formals. The locator names the written call shape, so this
+/// is a producer or pack-data defect, not a call-site choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictingCallShapeBindings {
+    pub actual_locator: SemanticLocator,
+    pub first: (Option<Box<[u32]>>, bool),
+    pub second: (Option<Box<[u32]>>, bool),
+}
+
+impl std::fmt::Display for ConflictingCallShapeBindings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "call-shape bindings at {:?} disagree: (actual_to_formal, receiver_binds_first_formal) {:?} versus {:?}",
+            self.actual_locator, self.first, self.second
+        )
+    }
+}
+
+impl std::error::Error for ConflictingCallShapeBindings {}
+
+/// Collapse the bindings of calls that share one actual locator, keeping one
+/// per locator. Calls with equal locators have equal written shapes, so their
+/// bindings must agree on the mapping, the receiver binding and the formal
+/// locator. Differing ones are an error rather than a first-wins choice. When a
+/// possible-runtime-target binding and an exact one collide on a locator, the
+/// possible one is kept, so the weaker evidence wins.
+pub fn dedup_call_shape_bindings<T>(
+    applicable: &mut Vec<(T, UnmaterializedExternalSummaryCallShapeBinding)>,
+) -> Result<(), Box<ConflictingCallShapeBindings>> {
+    applicable.sort_unstable_by(|left, right| {
+        left.1
+            .actual_locator()
+            .cmp(right.1.actual_locator())
+            .then_with(|| {
+                right
+                    .1
+                    .possible_runtime_target
+                    .cmp(&left.1.possible_runtime_target)
+            })
+    });
+    for pair in applicable.windows(2) {
+        let (first, second) = (&pair[0].1, &pair[1].1);
+        if first.actual_locator() == second.actual_locator()
+            && (first.actual_to_formal() != second.actual_to_formal()
+                || first.receiver_binds_first_formal() != second.receiver_binds_first_formal()
+                || first.formal_locator() != second.formal_locator())
+        {
+            let describe = |binding: &UnmaterializedExternalSummaryCallShapeBinding| {
+                (
+                    binding
+                        .actual_to_formal()
+                        .map(|mapping| mapping.to_vec().into_boxed_slice()),
+                    binding.receiver_binds_first_formal(),
+                )
+            };
+            return Err(Box::new(ConflictingCallShapeBindings {
+                actual_locator: first.actual_locator().clone(),
+                first: describe(first),
+                second: describe(second),
+            }));
+        }
+    }
+    applicable.dedup_by(|left, right| left.1.actual_locator() == right.1.actual_locator());
+    Ok(())
+}
+
 impl ActivatedProcedureSummary {
     /// Prove that this activated record applies to the resolver-owned exact
     /// call shape. This is an applicability proof, not a consumer-specific
@@ -91,6 +176,9 @@ impl ActivatedProcedureSummary {
             || self.matched_target_locator.as_ref() != Some(target.locator())
             || self.matched_call_arguments.as_deref() != target.call_arguments()
             || target.locator_for_arity(target.arity()) != *target.locator()
+            // A call-shape qualified locator names a call that no plain
+            // positional binding can read, so it must carry its mapping.
+            || (target.is_call_shape_qualified() && self.actual_to_formal.is_none())
             || authored_procedure_target_identity_for_pack(
                 &self.shard.manifest.language,
                 self.shard.manifest.schema_version,
@@ -3534,6 +3622,36 @@ impl ResolvedActiveSemanticModels {
         })
     }
 
+    /// Whether the member has a summary on the call's receiver side that a
+    /// call writing `actual_counts` arguments does not select. A spread hides
+    /// how many arguments it writes, so such a sibling (a fixed-arity summary
+    /// beside a variadic one) may be the one the call reaches. The probe
+    /// ignores the acceptance filter on purpose: a spread may stand for any
+    /// count, so any unselected row keeps the answer open. It reads the
+    /// member's summaries once, through the lookup both the SQL-row and the
+    /// in-memory catalog answer, and returns the typed cause when that read
+    /// or the owner spellings are open or cancelled.
+    #[doc(hidden)]
+    pub fn member_has_unselected_summary(
+        &self,
+        key: ProcedureSummaryMemberKey<'_>,
+        actual_counts: &[u32],
+    ) -> Result<bool, FamilyOpen> {
+        let owners = self.summary_owner_spellings(key)?;
+        let FamilyRows {
+            rows: records,
+            jvm_open,
+        } = self.summary_member_records(key, &owners);
+        if let Some(open) = jvm_open {
+            return Err(open);
+        }
+        let mut selected = vec![false; records.len()];
+        for index in rows::selected_summary_rows(&records, &owners, actual_counts) {
+            selected[index] = true;
+        }
+        Ok(selected.contains(&false))
+    }
+
     /// Select summaries for an exact unmaterialized external target, applying
     /// Python distribution artifact evidence before evidence ranking and claim
     /// deduplication. The member-only lookup remains available for callers
@@ -3584,6 +3702,7 @@ impl ResolvedActiveSemanticModels {
             parameter_counts.push(formal_count);
         }
         let incomplete = std::cell::Cell::new(false);
+        let best_unsupported_rank = std::cell::Cell::new(None::<(EvidenceRank, u8)>);
         let rejected_artifact = std::cell::Cell::new(false);
         let mut matched =
             self.applicable_member_summaries(key, &parameter_counts, |shard, summary| {
@@ -3621,32 +3740,41 @@ impl ResolvedActiveSemanticModels {
                     }
                 }
                 let artifact_applies = python_artifact_applies_to_target(shard, target);
-                let actual_to_formal = procedure_summary_actual_to_formal(shard, summary, target);
                 if python_shard_requires_distribution_artifact(shard, target) && !artifact_applies {
                     rejected_artifact.set(true);
                 }
-                if artifact_applies
-                    && actual_to_formal.is_none()
-                    && (!summary.target.formals.is_empty()
-                        || target.receiver_is_first_argument()
-                        || python_shard_requires_distribution_artifact(shard, target))
-                {
-                    incomplete.set(true);
-                }
-                if !artifact_applies {
-                    ProcedureSummaryAcceptance::Reject
-                } else if let Some(mapping) = actual_to_formal {
-                    if possible && (!summary.target.formals.is_empty()
-                        || summary.effects.iter().any(|effect| matches!(effect,
+                let binding = if !artifact_applies {
+                    MappedBindingDecision::Inapplicable
+                } else if let Some(mapping) = procedure_summary_actual_to_formal(shard, summary, target) {
+                    let written_count_matches = !target.receiver_is_first_argument()
+                        || mapping.as_deref().is_some_and(|map| target.call_arguments().is_some_and(|args| args.len() == map.len()));
+                    if !written_count_matches || !brokk_bifrost_semantic_model::analyzer::semantic_model::compiled_summary_supports_call_shape_binding(
+                        summary, target.locator(), &target.formal_summary_locator(summary.target.parameter_count), mapping.as_deref(), target.receiver_is_first_argument(),
+                    ) || (possible && (!summary.target.formals.is_empty() || summary.effects.iter().any(|effect| matches!(effect,
                         brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledSummaryEffect::Call { .. }
                         | brokk_bifrost_semantic_model::analyzer::semantic_model::CompiledSummaryEffect::AmbiguousCall { .. }
-                    ))) {
-                        incomplete.set(true);
-                        return ProcedureSummaryAcceptance::Reject;
+                    )))) {
+                        MappedBindingDecision::UnsupportedBinding
+                    } else {
+                        MappedBindingDecision::Accepted(mapping)
                     }
-                    ProcedureSummaryAcceptance::Accept(mapping)
+                } else if !summary.target.formals.is_empty()
+                    || target.receiver_is_first_argument()
+                    || !target.written_shape_is_plain_positional()
+                    || python_shard_requires_distribution_artifact(shard, target)
+                {
+                    MappedBindingDecision::UnsupportedBinding
                 } else {
-                    ProcedureSummaryAcceptance::Reject
+                    MappedBindingDecision::Inapplicable
+                };
+                match binding {
+                    MappedBindingDecision::Inapplicable => ProcedureSummaryAcceptance::Reject,
+                    MappedBindingDecision::UnsupportedBinding => {
+                        let rank = (shard.evidence_rank, shard.source_rank);
+                        best_unsupported_rank.set(std::cmp::max(best_unsupported_rank.get(), Some(rank)));
+                        ProcedureSummaryAcceptance::Reject
+                    }
+                    MappedBindingDecision::Accepted(mapping) => ProcedureSummaryAcceptance::Accept(mapping),
                 }
             });
         for record in &mut matched.records {
@@ -3656,13 +3784,46 @@ impl ResolvedActiveSemanticModels {
                 .call_arguments()
                 .map(|arguments| arguments.to_vec().into_boxed_slice());
         }
+        // A spread writes an unknown number of arguments, so a summary the
+        // written count did not select may be the one the call reaches.
+        let spreads = target.call_arguments().is_some_and(|arguments| {
+            arguments.iter().any(|argument| {
+                matches!(
+                    argument.expansion,
+                    brokk_bifrost_semantic::analyzer::semantic::CallArgumentExpansion::Spread(_)
+                )
+            })
+        });
+        let spread_probe =
+            spreads.then(|| self.member_has_unselected_summary(key, &parameter_counts));
+        let domain_open = match (ruby_open, spread_probe.and_then(Result::err)) {
+            (Some(ruby), Some(spread)) => Some(ruby.merge(spread)),
+            (open, None) | (None, open) => open,
+        };
+        let winning_rank = matched
+            .records
+            .first()
+            .map(|record| (record.shard.evidence_rank, record.shard.source_rank));
+        let blocked_by_unsupported = best_unsupported_rank
+            .get()
+            .is_some_and(|rank| winning_rank.is_none_or(|best| rank >= best));
+        if blocked_by_unsupported {
+            matched.records.clear();
+            if !matches!(matched.disposition, SemanticModelMatchDisposition::Open(_)) {
+                matched.disposition = SemanticModelMatchDisposition::Empty;
+            }
+        }
         finish_ruby_summary_domain_match(
             &mut matched,
-            ruby_open,
+            domain_open,
             ruby_ambiguous.get() || ruby_spellings.get() == 3,
             ruby_unknown.get() && ruby_spellings.get() != 3,
         );
-        if incomplete.get() || (matched.records.is_empty() && rejected_artifact.get()) {
+        if incomplete.get()
+            || blocked_by_unsupported
+            || (matched.records.is_empty() && rejected_artifact.get())
+            || spread_probe == Some(Ok(true))
+        {
             matched.applicability = ProcedureSummaryApplicability::Incomplete;
         }
         matched
@@ -4032,6 +4193,12 @@ pub fn python_shard_requires_distribution_artifact(
         })
 }
 
+enum MappedBindingDecision {
+    Inapplicable,
+    UnsupportedBinding,
+    Accepted(Option<Box<[u32]>>),
+}
+
 pub fn procedure_summary_actual_to_formal(
     shard: &ActiveSemanticModelShard,
     summary: &CompiledProcedureSummary,
@@ -4124,11 +4291,166 @@ pub fn procedure_summary_actual_to_formal(
             || summary_claims_only_transfers(summary);
         mapped_claims_supported.then(|| Some(mapping.to_vec().into_boxed_slice()))
     } else {
-        summary
-            .target
-            .accepts_parameter_count(target.arity())
-            .then_some(None)
+        summary_without_formals_actual_to_formal(summary, target)
     }
+}
+
+/// Bind a call to a summary that names no formals. Such a summary is selected
+/// by written argument count and speaks for every call that writes that many
+/// arguments, so a call can be placed only where its position is known:
+/// - a plain positional call binds positionally (`Some(None)`);
+/// - any other call binds by identity (`Some(Some(0..arity))`) when its
+///   leading positional run covers every formal the summary reads, because
+///   each such argument is written at its formal's position. Identity entries
+///   at or past that run are placeholders that no admitted claim reads;
+/// - otherwise the call is refused (`None`) and the matcher reports it
+///   incomplete (#22098).
+///
+/// A call that writes a `&blk` block pass is refused. A spread has an unknown
+/// width, so it is admitted only when the summary's variadic tail absorbs it:
+/// the summary is variadic and the positional run already covers every fixed
+/// formal. Otherwise the call is refused. Even then the caller reports the
+/// answer incomplete when the member has a summary the written count did not
+/// select (`member_has_unselected_summary`), because the spread may stand for
+/// the arguments of that sibling. A call may write more arguments than
+/// the summary has formals only into a variadic tail, so the identity map can
+/// be longer than the summary's formals; entries past the fixed formals are
+/// placeholders that no admitted claim reads. Whenever this returns
+/// `Some(Some(..))` the call is not plain positional, so its locator is
+/// call-shape qualified and carries the mapping.
+fn summary_without_formals_actual_to_formal(
+    summary: &CompiledProcedureSummary,
+    target: &UnmaterializedExternalTarget,
+) -> Option<Option<Box<[u32]>>> {
+    summary_without_formals_actual_to_formal_with_fact(summary, target, || {
+        // The locator language is the call language for C# externals: only C# calls them.
+        brokk_bifrost_semantic::analyzer::semantic::languages::language_knowledge(
+            target.language().language(),
+        )
+        .is_some_and(|knowledge| knowledge.unclassified_call_argument_is_one_actual())
+    })
+}
+
+fn summary_without_formals_actual_to_formal_with_fact(
+    summary: &CompiledProcedureSummary,
+    target: &UnmaterializedExternalTarget,
+    unclassified_is_one: impl Fn() -> bool,
+) -> Option<Option<Box<[u32]>>> {
+    use brokk_bifrost_semantic::analyzer::semantic::{ArgumentDomain, CallArgumentExpansion};
+    let arity = target.arity();
+    if !summary.target.accepts_parameter_count(arity) {
+        return None;
+    }
+    if target.written_shape_is_plain_positional() {
+        return Some(None);
+    }
+    let (ordinary, literal_block) =
+        SemanticCallArgument::split_trailing_ruby_block(target.call_arguments()?);
+    let placed = SemanticCallArgument::written_positional_prefix(ordinary);
+    // The arity is the written count, with or without a trailing literal
+    // block, which sits past the prefix.
+    let written = ordinary.len() + usize::from(literal_block.is_some());
+    if ordinary.len() != arity as usize && written != arity as usize {
+        return None;
+    }
+    let placed = u32::try_from(placed).ok()?;
+    let fixed = summary.target.minimum_parameter_count();
+    let tail_absorbs = summary.target.variadic && placed >= fixed;
+    let width_known = |argument: &SemanticCallArgument| match &argument.expansion {
+        CallArgumentExpansion::Direct(
+            ArgumentDomain::Positional
+            | ArgumentDomain::Keyword
+            | ArgumentDomain::PositionalOrKeyword,
+        ) => true,
+        CallArgumentExpansion::Spread(
+            ArgumentDomain::Positional | ArgumentDomain::PositionalOrKeyword,
+        ) => tail_absorbs,
+        CallArgumentExpansion::Direct(ArgumentDomain::LanguageDefined(_))
+        | CallArgumentExpansion::Spread(_)
+        | CallArgumentExpansion::LastFormal => false,
+        CallArgumentExpansion::Unclassified => unclassified_is_one(),
+    };
+    // The tail is not a formal a claim may read, so claims past `fixed` do not
+    // count against the positional run.
+    (ordinary[placed as usize..].iter().all(width_known)
+        && !summary_names_formal_from(summary, placed.min(fixed)))
+    .then(|| Some((0..arity).collect()))
+}
+
+/// Whether any claim of `summary` reads a formal at or past ordinal `from`.
+/// Destructures the summary exhaustively, so a new claim kind must say whether
+/// it names a formal. Claims that cannot say which formal they read (a
+/// concurrency effect, an all-inputs partition) name every formal. Result
+/// contracts and obligations, locations, declared effects, receiver-only
+/// effects and decorator identity name no formal.
+fn summary_names_formal_from(summary: &CompiledProcedureSummary, from: u32) -> bool {
+    let CompiledProcedureSummary {
+        id: _,
+        model_id: _,
+        contract_version: _,
+        content_sha256: _,
+        target: _,
+        completeness: _,
+        ordinary_heap_unchanged: _,
+        no_concurrency_effects: _,
+        covers_overrides: _,
+        normal_continuation_absent: _,
+        normal_result_count: _,
+        locations: _,
+        transfers,
+        transfer_partitions,
+        effects,
+        concurrency_effects,
+        returned_callables,
+        declared_effects: _,
+        subject_effects: _,
+        lifecycle_coverage: _,
+        preconditions,
+        result_contracts: _,
+        result_use_obligations: _,
+        conditional_result_refinements,
+        conditional_indirect_writes,
+        normal_return_refinements,
+        normal_return_type_refinements,
+        class_decorator_identity: _,
+    } = summary;
+    let input_names = |input: &CompiledSummaryInput| matches!(input, CompiledSummaryInput::Parameter { ordinal, .. } if *ordinal >= from);
+    transfers.iter().any(|transfer| input_names(&transfer.input))
+        || transfer_partitions.iter().any(|partition| match &partition.source {
+            brokk_bifrost_semantic_model::analyzer::semantic_model::model::TransferPartitionSource::AllInputs => true,
+            brokk_bifrost_semantic_model::analyzer::semantic_model::model::TransferPartitionSource::InputParameter { ordinal } => *ordinal >= from,
+            brokk_bifrost_semantic_model::analyzer::semantic_model::model::TransferPartitionSource::InputReceiver
+            | brokk_bifrost_semantic_model::analyzer::semantic_model::model::TransferPartitionSource::InputCapture { .. } => false,
+        })
+        || effects.iter().any(|effect| match effect {
+            CompiledSummaryEffect::Escape { input, .. }
+            | CompiledSummaryEffect::UnknownCall { input, .. }
+            | CompiledSummaryEffect::AmbiguousCall { input, .. }
+            | CompiledSummaryEffect::Sanitize { input, .. } => input_names(input),
+            CompiledSummaryEffect::Allocation { .. }
+            | CompiledSummaryEffect::Call { .. }
+            | CompiledSummaryEffect::UnknownCallBoundary { .. } => false,
+        })
+        || !concurrency_effects.is_empty()
+        || returned_callables
+            .iter()
+            .any(|callable| !callable.concurrency_effects.is_empty())
+        || preconditions
+            .iter()
+            .flatten()
+            .any(|precondition| input_names(&precondition.input))
+        || conditional_result_refinements
+            .iter()
+            .any(|refinement| refinement.parameter_ordinal >= from)
+        || conditional_indirect_writes
+            .iter()
+            .any(|write| write.parameter_ordinal >= from)
+        || normal_return_refinements
+            .iter()
+            .any(|refinement| refinement.parameter_ordinal >= from)
+        || normal_return_type_refinements.iter().any(|refinement| {
+            refinement.parameter_ordinal >= from || refinement.class_parameter_ordinal >= from
+        })
 }
 
 /// Whether every formal-input claim of `summary` is a transfer. Only summary
@@ -4150,9 +4472,7 @@ fn summary_claims_only_transfers(summary: &CompiledProcedureSummary) -> bool {
 
 /// The formal each written argument of a reduced-form extension call binds.
 /// The receiver binds formal 0, so the written arguments bind the formals
-/// after it, by the same slot matcher a static call uses. Flow reads the
-/// receiver binding for transfers only, so a summary with other claims stays
-/// unbound.
+/// after it, by the same slot matcher a static call uses.
 fn receiver_first_actual_to_formal(
     summary: &CompiledProcedureSummary,
     target: &UnmaterializedExternalTarget,
@@ -5747,6 +6067,19 @@ pub fn resolve_procedure_postings_where<'posting>(
 
 /// Keep rank, duplicate claims and acceptance order identical for both backings.
 #[doc(hidden)]
+pub fn activated_procedure_summary_flow_claims_agree(
+    left: &ActivatedProcedureSummary,
+    right: &ActivatedProcedureSummary,
+) -> bool {
+    left.actual_to_formal == right.actual_to_formal
+        && left.shard.completeness() == right.shard.completeness()
+        && left.shard.approximate() == right.shard.approximate()
+        && brokk_bifrost_semantic_model::analyzer::semantic_model::compiled_flow_claims_agree(
+            &left.record,
+            &right.record,
+        )
+}
+
 pub fn resolve_procedure_records(
     candidates: FamilyRows<
         impl IntoIterator<Item = ActivatedSemanticModelRecord<CompiledProcedureSummary>>,
@@ -5771,12 +6104,6 @@ pub fn resolve_procedure_records(
             ProcedureSummaryAcceptance::Reject => continue,
             ProcedureSummaryAcceptance::Accept(mapping) => mapping,
         };
-        if records.iter().any(|candidate| {
-            claims_agree(&candidate.record, &record)
-                && candidate.actual_to_formal == actual_to_formal
-        }) {
-            continue;
-        }
         let rank = (shard.evidence_rank, shard.source_rank);
         if best_rank.is_some_and(|best| rank < best) {
             continue;
@@ -5785,10 +6112,12 @@ pub fn resolve_procedure_records(
             best_rank = Some(rank);
             records.clear();
         }
-        if records
-            .iter()
-            .any(|candidate| claims_agree(&candidate.record, &record))
-        {
+        if records.iter().any(|candidate| {
+            claims_agree(&candidate.record, &record)
+                && candidate.actual_to_formal == actual_to_formal
+                && candidate.shard.completeness() == shard.completeness()
+                && candidate.shard.approximate() == shard.approximate()
+        }) {
             continue;
         }
         records.push(ActivatedProcedureSummary {
@@ -7163,9 +7492,9 @@ pub struct UnmaterializedExternalTarget {
     pub python_constructor_class: Option<Box<str>>,
     #[doc(hidden)]
     pub locator: SemanticLocator,
-    /// The shared declaration a call-specific alias `locator` binds, when the
-    /// call's actuals do not bind the formals positionally: a Python keyword
-    /// mapping or a reduced-form extension receiver.
+    /// The shared declaration a call-shape alias `locator` binds, when the
+    /// call's actuals do not bind the formals as plain positional arguments.
+    /// Set only by `qualify_call_shape`.
     formal_locator: Option<SemanticLocator>,
 }
 
@@ -7621,6 +7950,9 @@ impl UnmaterializedExternalTarget {
             self.language(),
             SemanticLanguage::Standard(Language::Python)
         );
+        // The artifact namespace belongs to the unqualified base; the call
+        // shape is applied once, last, below.
+        self.unqualify_call_shape();
         let (evidence, manifest) = match (evidence, manifest) {
             (None, None) => (None, None),
             (Some(evidence), Some(manifest)) => {
@@ -7682,7 +8014,6 @@ impl UnmaterializedExternalTarget {
             .into_boxed_slice();
         let actual_to_formal = python_actual_to_formal_slots(arguments, formals);
         self.resolver_owned_call_shape = true;
-        self.qualify_python_argument_mapping(formal_parameter_count, actual_to_formal.as_deref());
         self.selected_python_artifact = evidence;
         self.selected_python_model_manifest_sha256 = manifest;
         self.python_formal_call_shape = Some(PythonFormalCallShape {
@@ -7692,12 +8023,123 @@ impl UnmaterializedExternalTarget {
             actual_to_formal,
         });
         self.call_arguments = Some(arguments.to_vec().into_boxed_slice());
+        self.qualify_call_shape();
         Some(self)
     }
 
     pub fn with_call_arguments(mut self, arguments: &[SemanticCallArgument]) -> Self {
         self.call_arguments = Some(arguments.to_vec().into_boxed_slice());
+        self.qualify_call_shape();
         self
+    }
+
+    /// Whether every written argument is a plain positional argument, or the
+    /// target carries no argument shape. Such a call binds positionally to a
+    /// summary that names no formals and keeps the unqualified locator. Any
+    /// other call binds such a summary only through its positional prefix
+    /// (`summary_without_formals_actual_to_formal`).
+    pub fn written_shape_is_plain_positional(&self) -> bool {
+        self.call_arguments
+            .as_deref()
+            .is_none_or(call_arguments_are_plain_positional)
+    }
+
+    /// Whether the locator is a call-shape alias of the declaration's
+    /// `formal_summary_locator`.
+    pub fn is_call_shape_qualified(&self) -> bool {
+        self.formal_locator.is_some()
+    }
+
+    /// Restore the unqualified locator that `qualify_call_shape` aliased.
+    #[doc(hidden)]
+    pub fn unqualify_call_shape(&mut self) {
+        if let Some(base) = self.formal_locator.take() {
+            self.locator = base;
+        }
+    }
+
+    /// Qualify the actual locator by the written call shape, the one place a
+    /// call-specific alias is made. Calls with equal owner, member and arity
+    /// but different argument shapes bind a summary through different
+    /// mappings, so they must not share a locator, and summary binding and
+    /// lookup key on it (#22098). A call written as plain positional
+    /// arguments keeps the declaration locator. Every other call gets one
+    /// leading namespace segment whose digest covers the written shape:
+    /// per argument its expansion, domain and keyword name, never its value.
+    /// A Python call also covers its formal count and mapping, and a
+    /// reduced-form extension call covers its receiver binding.
+    ///
+    /// Idempotent, so it runs whenever an input of the digest changes.
+    #[doc(hidden)]
+    pub fn qualify_call_shape(&mut self) {
+        self.unqualify_call_shape();
+        let python = self.python_formal_call_shape.as_ref();
+        let python_mapping = python.and_then(|shape| shape.actual_to_formal.as_deref());
+        if !self.receiver_is_first_argument
+            && python_mapping.is_none()
+            && self.written_shape_is_plain_positional()
+        {
+            return;
+        }
+        let mut digest = brokk_bifrost_semantic::analyzer::semantic::LengthDelimitedDigest::new(
+            b"bifrost.call-shape.v1",
+        );
+        digest.push(&[u8::from(self.receiver_is_first_argument)]);
+        let arguments = self.call_arguments.as_deref().unwrap_or_default();
+        digest.push(&(arguments.len() as u64).to_le_bytes());
+        for argument in arguments {
+            digest.push(argument.expansion.label().as_bytes());
+            if let Some(domain) = argument.expansion.domain() {
+                digest.push(domain.label().as_bytes());
+                if let brokk_bifrost_semantic::analyzer::semantic::ArgumentDomain::LanguageDefined(
+                    payload,
+                ) = domain
+                {
+                    digest.push(payload.as_bytes());
+                }
+            }
+            match &argument.keyword {
+                Some(keyword) => {
+                    digest.push(&[1]);
+                    digest.push(keyword.as_bytes());
+                }
+                None => digest.push(&[0]),
+            }
+        }
+        digest.push(&[u8::from(python.is_some())]);
+        if let Some(shape) = python {
+            digest.push(&shape.formal_parameter_count.to_le_bytes());
+            digest.push(&[u8::from(shape.actual_to_formal.is_some())]);
+            for formal in python_mapping.unwrap_or_default() {
+                digest.push(&formal.to_le_bytes());
+            }
+        }
+        let base = self.locator.clone();
+        let mut segments = base.declaration().segments().to_vec();
+        segments.insert(
+            0,
+            DeclarationSegment::named(
+                brokk_bifrost_semantic::analyzer::semantic::ids::DeclarationSegmentKind::Namespace,
+                format!(
+                    "{CALL_SHAPE_NAMESPACE_PREFIX}{}",
+                    brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
+                        digest.finish().as_bytes()
+                    )
+                ),
+                base.anchor(),
+                0,
+            )
+            .expect("call-shape namespace is nonempty"),
+        );
+        self.locator = SemanticLocator::new(
+            base.mount(),
+            base.path().clone(),
+            base.language(),
+            DeclarationLocator::new(segments).expect("call-shape alias preserves declaration"),
+            base.role(),
+            base.anchor(),
+        );
+        self.formal_locator = Some(base);
     }
 
     /// Bind a reduced-form extension call `v.M(args...)` of the static
@@ -7707,74 +8149,13 @@ impl UnmaterializedExternalTarget {
     /// arguments positionally, so this call gets its own alias locator while
     /// summaries stay anchored to the declaration.
     pub fn bind_receiver_as_first_formal(&mut self) {
-        debug_assert!(!self.has_receiver && self.formal_locator.is_none());
+        debug_assert!(!self.has_receiver);
         self.receiver_is_first_argument = true;
-        self.formal_locator = Some(self.locator.clone());
-        let mut segments = self.locator.declaration().segments().to_vec();
-        segments.insert(
-            0,
-            DeclarationSegment::named(
-                brokk_bifrost_semantic::analyzer::semantic::ids::DeclarationSegmentKind::Namespace,
-                "bifrost.receiver-first-formal.v1",
-                self.locator.anchor(),
-                0,
-            )
-            .expect("receiver alias namespace is nonempty"),
-        );
-        self.locator = SemanticLocator::new(
-            self.locator.mount(),
-            self.locator.path().clone(),
-            self.locator.language(),
-            DeclarationLocator::new(segments).expect("receiver alias preserves declaration"),
-            self.locator.role(),
-            self.locator.anchor(),
-        );
+        self.qualify_call_shape();
     }
 
     pub const fn receiver_is_first_argument(&self) -> bool {
         self.receiver_is_first_argument
-    }
-
-    #[doc(hidden)]
-    pub fn qualify_python_argument_mapping(
-        &mut self,
-        formal_parameter_count: u32,
-        actual_to_formal: Option<&[u32]>,
-    ) {
-        self.formal_locator = Some(self.locator.clone());
-        if let Some(mapping) = actual_to_formal {
-            // Call-specific argument order is part of the target alias, while
-            // the shared summary remains anchored to its formal declaration.
-            let mut bytes = b"bifrost.python-call-mapping.v1\0".to_vec();
-            bytes.extend_from_slice(&formal_parameter_count.to_le_bytes());
-            for formal in mapping {
-                bytes.extend_from_slice(&formal.to_le_bytes());
-            }
-            let mut segments = self.locator.declaration().segments().to_vec();
-            segments.insert(
-                0,
-                DeclarationSegment::named(
-                    brokk_bifrost_semantic::analyzer::semantic::ids::DeclarationSegmentKind::Namespace,
-                    format!(
-                        "bifrost.python-call-mapping.{}",
-                        brokk_bifrost_core::analyzer::canonical_hash::lower_hex_string(
-                            &brokk_bifrost_core::analyzer::canonical_hash::sha256_bytes(&bytes)
-                        )
-                    ),
-                    self.locator.anchor(),
-                    0,
-                )
-                .expect("mapping digest namespace is nonempty"),
-            );
-            self.locator = SemanticLocator::new(
-                self.locator.mount(),
-                self.locator.path().clone(),
-                self.locator.language(),
-                DeclarationLocator::new(segments).expect("mapped target preserves declaration"),
-                self.locator.role(),
-                self.locator.anchor(),
-            );
-        }
     }
 
     pub fn python_formal_parameter_count(&self) -> Option<u32> {
@@ -7871,14 +8252,11 @@ impl UnmaterializedExternalTarget {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_python_mapping_for_test(mut self, mapping: Option<Vec<u32>>) -> Self {
-        let count = self
-            .python_formal_parameter_count()
-            .expect("test has formal shape");
-        self.qualify_python_argument_mapping(count, mapping.as_deref());
         self.python_formal_call_shape
             .as_mut()
             .expect("test has formal shape")
             .actual_to_formal = mapping.map(Vec::into_boxed_slice);
+        self.qualify_call_shape();
         self
     }
 
@@ -8392,6 +8770,103 @@ mod retained_bytes_tests {
 #[cfg(test)]
 mod declaration_position_remap_tests {
     use super::*;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#22098: a C# out argument made a result-only summary refuse binding")]
+    fn unclassified_width_does_not_place_formals() {
+        use brokk_bifrost_semantic::analyzer::semantic::{ArgumentDomain, ValueId};
+        use brokk_bifrost_semantic_model::analyzer::semantic_model::model::{
+            NormalResultTransferPartition, TransferPartitionSource, TransferPartitionStatus,
+        };
+        let base: CompiledProcedureSummary = serde_json::from_value(serde_json::json!({
+            "id": "test", "model_id": "test", "contract_version": 1, "content_sha256": "test",
+            "target": {"path": "x", "symbol": "f", "has_receiver": false, "parameter_count": 2},
+            "completeness": "complete", "locations": [], "transfers": [], "effects": []
+        }))
+        .unwrap();
+        let positional = SemanticCallArgument::direct(ValueId::new(0), ArgumentDomain::Positional);
+        let out = SemanticCallArgument::unclassified(ValueId::new(1));
+        for (name, language, args, fact, claim, expected) in [
+            (
+                "C# result",
+                Language::CSharp,
+                vec![positional.clone(), out.clone()],
+                true,
+                None,
+                true,
+            ),
+            (
+                "C# formal 1",
+                Language::CSharp,
+                vec![positional.clone(), out.clone()],
+                true,
+                Some(1),
+                false,
+            ),
+            (
+                "C# formal 0",
+                Language::CSharp,
+                vec![positional.clone(), out.clone()],
+                true,
+                Some(0),
+                true,
+            ),
+            (
+                "C# named out first",
+                Language::CSharp,
+                vec![out.clone(), positional.clone()],
+                true,
+                Some(0),
+                false,
+            ),
+            (
+                "no fact",
+                Language::Python,
+                vec![positional.clone(), out.clone()],
+                false,
+                None,
+                false,
+            ),
+            (
+                "Ruby forward",
+                Language::Ruby,
+                vec![positional.clone(), out.clone()],
+                false,
+                None,
+                false,
+            ),
+        ] {
+            let mut summary = base.clone();
+            if let Some(ordinal) = claim {
+                summary
+                    .transfer_partitions
+                    .push(NormalResultTransferPartition {
+                        source: TransferPartitionSource::InputParameter { ordinal },
+                        normal_result: 0,
+                        status: TransferPartitionStatus::Complete,
+                        limitations: vec![],
+                        provenance: vec![],
+                    });
+            }
+            let target = UnmaterializedExternalTarget::new_modeled(
+                "x",
+                "f",
+                SemanticLanguage::Standard(language),
+                2,
+                false,
+            )
+            .unwrap()
+            .with_call_arguments(&args);
+            let actual =
+                summary_without_formals_actual_to_formal_with_fact(&summary, &target, || fact);
+            assert_eq!(
+                actual,
+                expected.then(|| Some(vec![0, 1].into_boxed_slice())),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn multiple_shards_remap_every_declaration_posting_deterministically() {
@@ -8657,6 +9132,46 @@ mod declaration_contract_budget_tests {
                 extraction_deferred: false,
             }),
             decoded: Some(decoded),
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22120: equal summary claims with swapped actual-to-formal layouts must remain conflicting"
+    )]
+    fn conflicting_claims_keep_distinct_actual_mappings() {
+        let shard = Arc::new(shard_with_flows(1, "probe"));
+        let make = |id: &str| -> Arc<CompiledProcedureSummary> {
+            Arc::new(serde_json::from_value(serde_json::json!({
+                "id": id, "model_id": id, "contract_version": 1, "content_sha256": "0",
+                "target": {"path":"p", "symbol":"p.M", "has_receiver":false, "parameter_count":2},
+                "completeness":"complete", "locations":[], "transfers":[], "effects":[]
+            })).unwrap())
+        };
+        for swapped in [false, true] {
+            let first = ActivatedSemanticModelRecord::decoded(make("a"), Arc::clone(&shard));
+            let second = ActivatedSemanticModelRecord::decoded(make("b"), Arc::clone(&shard));
+            let matched = resolve_procedure_records(
+                FamilyRows::complete(vec![first, second]),
+                |_, _| true,
+                |_, summary| {
+                    let map = if summary.id == "a" || !swapped {
+                        vec![0, 1]
+                    } else {
+                        vec![1, 0]
+                    };
+                    ProcedureSummaryAcceptance::Accept(Some(map.into_boxed_slice()))
+                },
+            );
+            assert_eq!(
+                matched.disposition,
+                if swapped {
+                    SemanticModelMatchDisposition::Conflict
+                } else {
+                    SemanticModelMatchDisposition::Unique
+                }
+            );
+            assert_eq!(matched.records.len(), if swapped { 2 } else { 1 });
         }
     }
 

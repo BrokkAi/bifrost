@@ -1078,11 +1078,7 @@ fn emit(mut target: u32, value: u32) {
                         .push((path.clone(), format!("{outcome:?}")));
                     continue;
                 }
-                (
-                    None,
-                    SemanticIrPublicationOutcome::Error(error)
-                    | SemanticIrPublicationOutcome::Panicked(error),
-                ) => {
+                (None, SemanticIrPublicationOutcome::Error(error)) => {
                     report.invalid_lowering.push((path.clone(), error));
                     continue;
                 }

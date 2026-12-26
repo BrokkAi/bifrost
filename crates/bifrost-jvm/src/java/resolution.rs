@@ -49,6 +49,7 @@ use brokk_bifrost_core::analyzer::tree_walk::{
     TreeWalkAction, WalkControl, children_iter, first_named_child_of_kind, is_comment_kind,
     named_children, named_children_iter, walk_tree_preorder,
 };
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use brokk_bifrost_core::analyzer::{CodeUnit, Language};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -208,7 +209,8 @@ pub(super) struct JavaResolutionBuilder<'source> {
     execution_stack: Vec<JavaExecutionFrame>,
     execution_invalid_stack: Vec<bool>,
     execution_by_node: HashMap<usize, JavaExecutionFrame>,
-    pending_execution_sites: Vec<(ResolutionSiteId, usize)>,
+    /// Each reference with its enclosing declaration and its syntax node.
+    pending_execution_sites: Vec<(ResolutionSiteId, Option<ResolutionSiteId>, usize)>,
     anonymous_supertype_sites: HashSet<ResolutionSiteId>,
     facts: FileResolutionFacts,
     scan_index: ResolutionScanIndex,
@@ -260,7 +262,8 @@ pub(super) struct JavaResolutionBuilder<'source> {
     source_type_shapes: HashMap<usize, JavaTypeShape>,
     source_field_shapes: HashMap<usize, JavaFieldShape>,
     source_callable_shapes: HashMap<usize, JavaCallableShape>,
-    type_parameter_positions: HashMap<ResolutionSiteId, HashMap<ResolutionNameId, u32>>,
+    /// `None` marks a repeated name, which selects no parameter for certain.
+    type_parameter_positions: HashMap<ResolutionSiteId, HashMap<ResolutionNameId, Option<u32>>>,
     /// Disjoint byte ranges of the reference enumeration gaps published
     /// before the closed-world audit, for O(1) coverage checks.
     audit_covered_ranges: Vec<(usize, usize)>,
@@ -1033,7 +1036,7 @@ impl<'source> JavaResolutionBuilder<'source> {
         assert_eq!(self.unsupported_implicit_receiver_context_depth, 0);
         assert!(self.execution_stack.is_empty());
         assert!(self.execution_invalid_stack.is_empty());
-        for (reference, node_id) in std::mem::take(&mut self.pending_execution_sites) {
+        for (reference, owner, node_id) in std::mem::take(&mut self.pending_execution_sites) {
             let frame = self.execution_by_node.get(&node_id).unwrap_or_else(|| {
                 panic!("Java reference {reference} node {node_id} has no execution frame")
             });
@@ -1045,10 +1048,14 @@ impl<'source> JavaResolutionBuilder<'source> {
             // The grammar also admits a top-level main method that the
             // resolution producer does not publish as a callable declaration.
             // Its runtime caller identity is not established by this relation.
-            let frame = if frame
-                .callable_node
-                .is_some_and(|node| !self.declaration_sites.contains_key(&node))
-            {
+            // Nor is it for a type argument of an anonymous class that only
+            // the class body lowered: the body owns the reference, but the
+            // callable around the body runs the creation.
+            let frame = if frame.callable_node.is_some_and(|node| {
+                self.declaration_sites
+                    .get(&node)
+                    .is_none_or(|callable| owner != Some(*callable))
+            }) {
                 JavaExecutionFrame::unknown()
             } else {
                 frame
@@ -1192,6 +1199,7 @@ impl<'source> JavaResolutionBuilder<'source> {
             );
             self.facts.package_references.extend(package_references);
         }
+        self.facts.name_unnamed_sites(&mut self.site_occurrences);
         self.facts.validate_package_relations();
         crate::implicit_supertype::publish_written_supertype_names(&mut self.facts);
         self.finish_root_import_demands();
@@ -1199,6 +1207,7 @@ impl<'source> JavaResolutionBuilder<'source> {
         self.validate_reference_owners();
         self.validate_callable_receivers();
         self.finish_annotation_element_gaps(tree_root);
+        self.facts.repair_repeated_parameters();
         crate::closed_world::audit_closed_world(&mut self, tree_root);
         self.validate_reference_enumeration_gaps();
         assert_eq!(
@@ -3323,6 +3332,8 @@ impl<'source> JavaResolutionBuilder<'source> {
         self.claimed_identifier_nodes.insert(node.id());
         let Some(name) = self.intern_name(spelling) else {
             // A MISSING or zero-width identifier has no spelling.
+            self.facts
+                .add_unnamed_site(site, role, namespace, qualifier);
             self.add_gap(site, ResolutionGapKind::MalformedSyntax);
             return None;
         };
@@ -3345,7 +3356,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                     reference: site,
                     owner,
                 });
-            self.pending_execution_sites.push((site, node.id()));
+            self.pending_execution_sites.push((site, owner, node.id()));
         }
         Some(name)
     }
@@ -3456,8 +3467,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                 input,
                 output,
                 kind,
-                0,
-                0,
+                LayerChange::NONE,
                 value_transform,
             ));
     }
@@ -3517,12 +3527,11 @@ impl<'source> JavaResolutionBuilder<'source> {
                 });
             let position = dense_ordinal(position, "Java type parameter");
             if let Some(name) = self.intern_name(node_text(name_node, self.source)) {
-                let previous = self
-                    .type_parameter_positions
-                    .entry(owner)
-                    .or_default()
-                    .insert(name, position);
-                assert!(previous.is_none(), "Java type-parameter names are unique");
+                let positions = self.type_parameter_positions.entry(owner).or_default();
+                if positions.insert(name, Some(position)).is_some() {
+                    positions.insert(name, None);
+                    self.add_gap(declaration, ResolutionGapKind::MalformedSyntax);
+                }
             } else {
                 self.add_gap(declaration, ResolutionGapKind::MalformedSyntax);
             }
@@ -3595,18 +3604,19 @@ impl<'source> JavaResolutionBuilder<'source> {
             .get(&callable)
             .and_then(|positions| positions.get(&name))
         {
-            self.facts.callable_result_type_parameters.push(
-                ResolutionCallableResultTypeParameterFact {
-                    callable,
-                    position,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
-                },
-            );
+            if let Some(position) = position {
+                self.facts.callable_result_type_parameters.push(
+                    ResolutionCallableResultTypeParameterFact {
+                        callable,
+                        position,
+                        layers: TypeLayers::NONE,
+                    },
+                );
+            }
             return;
         }
         if let Some(owner) = self.type_contexts.last().map(|context| context.declaration)
-            && let Some(&position) = self
+            && let Some(&Some(position)) = self
                 .type_parameter_positions
                 .get(&owner)
                 .and_then(|positions| positions.get(&name))
@@ -3615,8 +3625,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                 ResolutionCallableResultTypeParameterFact {
                     callable,
                     position,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    layers: TypeLayers::NONE,
                 },
             );
         }
@@ -3929,7 +3938,8 @@ impl<'source> JavaResolutionBuilder<'source> {
             let reference = self.add_site(body, ResolutionSiteKind::TypeReference);
             // The enum body has an implicit supertype invocation, not an
             // executable frame established by this source position.
-            self.pending_execution_sites.push((reference, body.id()));
+            self.pending_execution_sites
+                .push((reference, Some(declaration), body.id()));
             assert!(self.anonymous_supertype_sites.insert(reference));
             let name = enclosing
                 .and_then(|context| context.name)
@@ -4342,6 +4352,14 @@ impl<'source> JavaResolutionBuilder<'source> {
         }
         let callable_properties = self.source_callable_shape_for(node).properties();
         let is_constructor = callable_properties.is_constructor;
+        if is_constructor
+            && self.type_contexts.last().is_some_and(|owner| {
+                matches!(owner.flavor, TypeFlavor::Interface | TypeFlavor::Annotation)
+            })
+        {
+            // Only recovery puts a constructor in an interface body.
+            return None;
+        }
         let binding_scope = self.current_scope();
         let declaration = self.add_identifier_site(
             name,
@@ -5073,7 +5091,11 @@ impl<'source> JavaResolutionBuilder<'source> {
             self.lower_implicit_close(node, receiver, transfer);
             return;
         }
-        assert!(is_spelled_identifier(name));
+        if !is_spelled_identifier(name) {
+            let site = self.add_site(node, ResolutionSiteKind::UnsupportedDeclaration);
+            self.add_gap(site, ResolutionGapKind::MalformedSyntax);
+            return;
+        }
         let statement = node
             .parent()
             .and_then(|resources| resources.parent())
@@ -5151,7 +5173,8 @@ impl<'source> JavaResolutionBuilder<'source> {
                 reference: callee,
                 owner,
             });
-        self.pending_execution_sites.push((callee, anchor.id()));
+        self.pending_execution_sites
+            .push((callee, owner, anchor.id()));
         self.facts
             .callable_receiver_origins
             .push(ResolutionCallableReceiverOriginFact {
@@ -5791,7 +5814,10 @@ impl<'source> JavaResolutionBuilder<'source> {
             }
         }
         for base in qualified_base_nodes {
-            let slot = self.type_slots_by_node[&base];
+            // A malformed wrapper takes the gap and leaves its base unlowered.
+            let Some(&slot) = self.type_slots_by_node.get(&base) else {
+                continue;
+            };
             let site = self.slot(slot).site;
             self.add_gap(site, ResolutionGapKind::AmbiguousQualifiedType);
         }
@@ -6362,8 +6388,7 @@ impl<'source> JavaResolutionBuilder<'source> {
                             self.expression_slot(operand),
                             output,
                             kind,
-                            0,
-                            0,
+                            LayerChange::NONE,
                             ResolutionTypeTransferValueTransform::Preserve,
                         ));
                 }
@@ -7161,10 +7186,16 @@ impl<'source> JavaResolutionBuilder<'source> {
         let object = node.child_by_field_name("object");
         let explicit_this = object.is_some_and(|object| object.kind() == "this");
         let reference_scope = if explicit_this {
-            self.type_contexts
+            // Recovery can leave a `this` access outside every type body.
+            let Some(body_scope) = self
+                .type_contexts
                 .last()
                 .and_then(|context| context.body_scope)
-                .expect("an explicit Java this member access has a current type body")
+            else {
+                self.lower_unsupported_expression_as(node, ResolutionGapKind::MalformedSyntax);
+                return;
+            };
+            body_scope
         } else {
             self.current_scope()
         };
@@ -7874,8 +7905,13 @@ impl<'source> JavaResolutionBuilder<'source> {
         self.facts
             .visibility_eligibilities
             .push(ResolutionVisibilityEligibilityFact { declaration });
-        if visibility != DeclaredVisibility::Public {
-            self.add_gap(declaration, ResolutionGapKind::UnsupportedVisibility);
+        match visibility {
+            DeclaredVisibility::Public => {}
+            // Recovery hid the scope the modifier applies to.
+            DeclaredVisibility::Unknown => {
+                self.add_gap(declaration, ResolutionGapKind::MalformedSyntax);
+            }
+            _ => self.add_gap(declaration, ResolutionGapKind::UnsupportedVisibility),
         }
     }
 
@@ -10377,8 +10413,7 @@ mod tests {
             input: make_call.result,
             output: field_receiver,
             kind: ResolutionTypeTransferKind::Receiver,
-            indirection_delta: 0,
-            reference_indirection_delta: 0,
+            change: LayerChange::NONE,
             value_transform: ResolutionTypeTransferValueTransform::Preserve,
         }));
 

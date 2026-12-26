@@ -22,7 +22,6 @@ use super::{
     SelectedResolutionContextMetrics, SelectedResolutionOperation,
     SelectedResolutionOperationMount, SelectedResolutionOperationOutcome,
     SelectedRustSourceDefinition, SelectedRustSourceDefinitionProjection,
-    project_rust_source_definitions,
 };
 use crate::CancellationToken;
 use crate::analyzer::resolution::{
@@ -49,8 +48,7 @@ use brokk_bifrost_resolution::graph_stage::{
 use brokk_bifrost_resolution::inventory::SelectedMountInventory;
 use brokk_bifrost_resolution::operation::stage::{
     GoForwardOperationContext, GoGraphFileContext, GoPackageStageUnit, GraphStageOperation,
-    GraphStageWorkers, JvmForwardOperationContext, JvmGraphFileContext,
-    RustGraphDefinitionProjection,
+    GraphStageWorkers, JvmForwardOperationContext, JvmGraphFileContext, RustGraphDefinition,
 };
 use brokk_bifrost_resolution::operation::{
     DeclarationProjection, OperationScope, SelectedMountLookup, SelectedOperation,
@@ -411,6 +409,19 @@ impl<'store: 'input, 'input> GraphStageOperation<'input>
         )
     }
 
+    fn forward_lexical_source_for_starts<'a>(
+        &'a self,
+        fragments: &'a HashSet<BindingFragmentId>,
+        starts: &'a [std::ops::Range<usize>],
+    ) -> Box<dyn BatchResolutionFragmentSource + 'a> {
+        Box::new(
+            self.ready
+                .lexical_source()
+                .with_forward_reference_fragments(fragments)
+                .with_forward_reference_starts(starts),
+        )
+    }
+
     fn reference_projection_facts(
         &self,
         batch: &FactReferenceBatchAnswer,
@@ -670,48 +681,50 @@ impl<'store: 'input, 'input> GraphStageOperation<'input>
 
     fn project_rust_graph_definitions(
         &self,
+        crate_keys: &[[u8; 32]],
         definitions: &[SemanticId],
         cancellation: &CancellationToken,
         session: &ResolutionSession,
-    ) -> Result<RustGraphDefinitionProjection> {
+    ) -> Result<Option<Vec<(SemanticId, RustGraphDefinition)>>> {
+        let closure = self.ready.rust_graph_unit_closure(crate_keys)?;
         Ok(
-            match project_rust_source_definitions(
+            match super::project_rust_source_definitions_in_context(
                 &self.ready,
                 SelectedResolutionOperation::mount_table(self),
                 definitions,
                 cancellation,
                 session,
+                super::RustDeclarationProjectionContext::GraphUnit(&closure),
             )? {
-                SelectedRustSourceDefinitionProjection::Complete(definitions) => {
-                    RustGraphDefinitionProjection::Complete(
-                        definitions
-                            .into_iter()
-                            .map(|(semantic, definition)| {
-                                (
-                                    semantic,
-                                    match definition {
-                                        SelectedRustSourceDefinition::Unit(unit, _) => Some(unit),
+                SelectedRustSourceDefinitionProjection::Complete(definitions) => Some(
+                    definitions
+                        .into_iter()
+                        .map(|(semantic, definition)| {
+                            (
+                                semantic,
+                                match definition {
+                                    Ok(SelectedRustSourceDefinition::Unit(unit, _)) => {
+                                        RustGraphDefinition::Unit(unit)
+                                    }
+                                    Ok(
                                         SelectedRustSourceDefinition::Lexical(_)
                                         | SelectedRustSourceDefinition::UniverseEntry
-                                        | SelectedRustSourceDefinition::WithoutUnit { .. } => None,
-                                    },
-                                )
-                            })
-                            .collect(),
-                    )
-                }
-                SelectedRustSourceDefinitionProjection::Unavailable(_) => {
-                    RustGraphDefinitionProjection::Unavailable
-                }
-                SelectedRustSourceDefinitionProjection::Cancelled => {
-                    RustGraphDefinitionProjection::Cancelled
-                }
+                                        | SelectedRustSourceDefinition::WithoutUnit { .. },
+                                    ) => RustGraphDefinition::OutOfGraph,
+                                    Err(_) => RustGraphDefinition::Unprojected,
+                                },
+                            )
+                        })
+                        .collect(),
+                ),
+                SelectedRustSourceDefinitionProjection::Cancelled => None,
             },
         )
     }
 
     fn stage_rust_workspace_reference_batches(
         &self,
+        crate_keys: &[[u8; 32]],
         blueprint: &dyn brokk_bifrost_resolution::resolution::snapshot_api::SelectedFactResolutionBlueprintApi,
         lexical: &dyn BatchResolutionFragmentSource,
         typed: &dyn SelectedTypedFactSource,
@@ -719,11 +732,15 @@ impl<'store: 'input, 'input> GraphStageOperation<'input>
         maximum_batch_size: usize,
         sink: &mut dyn FnMut(&FactReferenceBatchAnswer) -> Result<()>,
     ) -> Result<FactResolutionBatchSummary> {
-        self.ready.with_rust_workspace_fact_operation(
+        self.ready.with_workspace_fact_operation(
+            super::RustDemandPreparation::for_graph_unit(
+                self.ready.rust_graph_unit_closure(crate_keys)?,
+            ),
             super::concrete_fact_blueprint(blueprint)?,
             lexical,
             typed,
             cancellation,
+            &ResolutionSession::unbounded(),
             |facts| facts.stage_all_reference_batches(maximum_batch_size, sink),
         )
     }

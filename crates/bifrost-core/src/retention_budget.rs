@@ -1624,6 +1624,9 @@ impl RetentionBudget {
                 peak_accounted: AtomicU64::new(0),
                 evictions: Arc::new(AtomicU64::new(0)),
                 refused: AtomicU64::new(0),
+                full_builds: AtomicU64::new(0),
+                backing_refusals: AtomicU64::new(0),
+                backing_refused_bytes: AtomicU64::new(0),
                 revivals: AtomicU64::new(0),
                 #[cfg(any(test, feature = "test-support"))]
                 revival_tracker: Mutex::new(RevivalTracker {
@@ -1898,6 +1901,19 @@ impl AllocationCharge {
         Self::from_lease(lease)
     }
 
+    /// Keep active request inputs charged even when optional retention is refused.
+    pub fn acquire_owner_accounted(budget: &RetentionBudget, bytes: usize) -> Self {
+        match budget.shared_backing(bytes as u64) {
+            Some(lease) => Self::from_lease(Some(lease)),
+            None => {
+                let mut charge = Self::refused();
+                charge.lease =
+                    Some(budget.required_backing(Self::with_control_bytes(bytes) as u64));
+                charge
+            }
+        }
+    }
+
     fn from_lease(lease: Option<SharedBackingLease>) -> Self {
         Self {
             lease,
@@ -2072,6 +2088,7 @@ impl AllocationCharge {
     }
     fn claim_weight(&self) -> bool {
         self.is_charged()
+            && !self.resident_refused
             && self
                 .weighed
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2260,6 +2277,13 @@ impl<T> Accounted<T> {
             charge: AllocationCharge::acquire(budget, bytes),
         }
     }
+    /// Account for an active owner's value, retaining refusal provenance.
+    pub fn owner_accounted_with_bytes(budget: &RetentionBudget, value: T, bytes: usize) -> Self {
+        Self {
+            value,
+            charge: AllocationCharge::acquire_owner_accounted(budget, bytes),
+        }
+    }
     /// Charge required state using an existing byte estimate, even over capacity.
     pub fn charged_required_with_bytes(budget: &RetentionBudget, value: T, bytes: usize) -> Self {
         Self {
@@ -2363,7 +2387,9 @@ impl<T: SelfCharged> Deref for SharedAllocation<T> {
 }
 impl<T: SelfCharged> RetainedBytes for SharedAllocation<T> {
     fn retained_bytes(&self) -> usize {
-        if self.value.allocation_charge().is_charged() {
+        if self.value.allocation_charge().is_charged()
+            && !self.value.allocation_charge().resident_refused()
+        {
             std::mem::size_of::<Self>()
         } else {
             usize::MAX
@@ -2562,6 +2588,9 @@ struct RegionInner<K, V> {
     peak_accounted: AtomicU64,
     evictions: Arc<AtomicU64>,
     refused: AtomicU64,
+    full_builds: AtomicU64,
+    backing_refusals: AtomicU64,
+    backing_refused_bytes: AtomicU64,
     revivals: AtomicU64,
     #[cfg(any(test, feature = "test-support"))]
     revival_tracker: Mutex<RevivalTracker<K>>,
@@ -3108,6 +3137,9 @@ pub struct RegionStats {
     pub deferred_bytes: u64,
     pub evictions: u64,
     pub refused_admissions: u64,
+    pub full_builds: u64,
+    pub backing_refusals: u64,
+    pub backing_refused_bytes: u64,
     /// Shared allocations re-admitted after their entry was evicted.
     pub revivals: u64,
 }
@@ -3121,6 +3153,24 @@ where
     }
     pub fn namespace(&self) -> u64 {
         self.inner.namespace
+    }
+    /// Record a completed fill submitted for retention.
+    pub fn record_full_build(&self) {
+        self.inner.full_builds.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Return the number of completed fills submitted for retention.
+    pub fn full_builds(&self) -> u64 {
+        self.inner.full_builds.load(Ordering::Relaxed)
+    }
+
+    /// Count a refused backing allocation that prevented region admission.
+    pub fn record_backing_refusal(&self, bytes: u64) {
+        self.inner.refused.fetch_add(1, Ordering::Relaxed);
+        self.inner.backing_refusals.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .backing_refused_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
     }
     pub fn get(&self, key: &K) -> Option<Retained<V>> {
         self.get_with(key, |_| true)
@@ -3950,6 +4000,9 @@ where
         }
         stats.evictions = self.evictions.load(Ordering::Relaxed);
         stats.refused_admissions = self.refused.load(Ordering::Relaxed);
+        stats.full_builds = self.full_builds.load(Ordering::Relaxed);
+        stats.backing_refusals = self.backing_refusals.load(Ordering::Relaxed);
+        stats.backing_refused_bytes = self.backing_refused_bytes.load(Ordering::Relaxed);
         stats.revivals = self.revivals.load(Ordering::Relaxed);
         RetentionRegionSnapshot {
             name: self.name,
@@ -6996,5 +7049,119 @@ mod resident_refusal_execution_tests {
         let next = EvaluationExecution::default();
         assert_eq!(next.resident_refusals(), 0);
         assert!(next.verdict().is_content());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: backing allocation refusals were missing from region observations"
+    )]
+    fn backing_refusals_are_distinct_from_region_admission_refusals() {
+        use crate::analyzer::carried_context::{EvaluationExecution, ResidentRefusalScope};
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation_guard = evaluation.install();
+        let scope = Arc::new(ResidentRefusalScope::default());
+        let _scope_guard = scope.install();
+        let budget = RetentionBudget::for_test_capacity(4096);
+        let region = budget.region::<u64, u64>("22182.backing", Some(0));
+        region.record_full_build();
+        assert_eq!(region.full_builds(), 1);
+        let stats = region.stats();
+        assert_eq!(stats.full_builds, 1);
+        assert_eq!(
+            (
+                stats.refused_admissions,
+                stats.backing_refusals,
+                stats.backing_refused_bytes
+            ),
+            (0, 0, 0)
+        );
+        assert!(!scope.refused());
+        assert_eq!(evaluation.resident_refusals(), 0);
+        region.record_backing_refusal(100);
+        let stats = region.stats();
+        assert_eq!(
+            (
+                stats.refused_admissions,
+                stats.backing_refusals,
+                stats.backing_refused_bytes
+            ),
+            (1, 1, 100)
+        );
+        assert!(!scope.refused());
+        assert_eq!(evaluation.resident_refusals(), 0);
+        drop(region.insert(1, 1));
+        let stats = region.stats();
+        assert_eq!(
+            (
+                stats.refused_admissions,
+                stats.backing_refusals,
+                stats.backing_refused_bytes
+            ),
+            (2, 1, 100)
+        );
+    }
+}
+
+#[cfg(test)]
+mod owner_accounted_scan_tests {
+    use super::*;
+    use crate::analyzer::carried_context::EvaluationExecution;
+    use std::sync::Arc;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: refused scan inputs must remain charged and nonresident"
+    )]
+    fn owner_accounted_refusal_is_charged_but_cannot_be_admitted() {
+        let budget = RetentionBudget::for_test_capacity(1);
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _guard = evaluation.install();
+        let value = Arc::new(Accounted::owner_accounted_with_bytes(
+            &budget,
+            vec![0u8; 128],
+            128,
+        ));
+        assert!(value.allocation_charge().is_charged());
+        assert!(value.allocation_charge().resident_refused());
+        assert!(budget.accounted_bytes() >= 128);
+        assert_eq!(evaluation.resident_refusals(), 1);
+        let region =
+            budget.region::<u64, SharedAllocation<Accounted<Vec<u8>>>>("22182.owner", None);
+        drop(region.insert_shared(0, SharedAllocation::new(Arc::clone(&value))));
+        assert!(region.get(&0).is_none());
+        assert!(region.revive(&0).is_none());
+        let roomy = RetentionBudget::for_test_capacity(65536);
+        let other =
+            roomy.region::<u64, SharedAllocation<Accounted<Vec<u8>>>>("22182.roomy-gate", None);
+        drop(other.insert_shared(0, SharedAllocation::new(Arc::clone(&value))));
+        assert!(other.get(&0).is_none());
+        assert!(other.revive(&0).is_none());
+        let admitted = Arc::new(Accounted::owner_accounted_with_bytes(
+            &roomy,
+            vec![7u8; 32],
+            32,
+        ));
+        assert!(!admitted.allocation_charge().resident_refused());
+        drop(other.insert_shared(1, SharedAllocation::new(Arc::clone(&admitted))));
+        assert!(other.get(&1).is_some());
+        drop(value);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: active owner charges must evict optional residents"
+    )]
+    fn owner_charge_evicts_optional_residents() {
+        let budget = RetentionBudget::for_test_capacity(4096);
+        let region = budget.region::<u64, Vec<u8>>("22182.optional", None);
+        drop(region.insert(1, vec![0; 512]));
+        assert!(region.get(&1).is_some());
+        let active = Accounted::owner_accounted_with_bytes(&budget, vec![0u8; 8192], 8192);
+        assert!(active.allocation_charge().resident_refused());
+        assert!(budget.accounted_bytes() >= 8192);
+        assert!(region.get(&1).is_none());
+        drop(active);
+        assert_eq!(budget.accounted_bytes(), 0);
     }
 }

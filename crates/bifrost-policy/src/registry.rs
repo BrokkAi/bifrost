@@ -34,7 +34,7 @@ use super::definition::*;
 use super::loading::{
     EndpointClosureError, EndpointDirectoryError, LoadedRqlpSource, MatchDirectoryLimitError,
     MatchDirectoryLimits, PolicyDocumentLoadError, SelectorLoadError, enumerate_endpoint_directory,
-    load_endpoint_closure, read_rqlp_document, resolve_parsed_selector,
+    inline_selector_query, load_endpoint_closure, read_rqlp_document, resolve_parsed_selector,
 };
 use super::locator::{
     LocatorResolution, RegistrationLocatorMemo, resolve_policy_definition_locators,
@@ -1880,11 +1880,17 @@ impl PolicyRegistry {
         retained_bytes: &mut i128,
         locators: LocatorResolution<'_>,
     ) -> Result<ResolvedPolicySelector, PolicyRegistryError> {
+        // `authored` comes from the definition whose locators `build_policy`
+        // already bound. The parsed document is never bound.
+        let pre_binding = local_endpoint_selector(parsed, &path)
+            .and_then(inline_selector_query)
+            .cloned();
         let loaded = resolve_parsed_selector(
             self.workspace_root.as_ref(),
             parsed,
             path,
             authored,
+            pre_binding,
             locators,
         )?;
         if let Some(reference) = loaded.referenced.as_ref() {
@@ -2073,6 +2079,75 @@ fn parse_policy_bytes(
     parse_rqlp_source(source, identity).map_err(Into::into)
 }
 
+/// The authored selector of the policy-local endpoint at `path`.
+///
+/// Only sources, sinks, parameter entry points and typestate subjects become
+/// endpoint dependencies, so no other selector reaches an endpoint identity.
+fn local_endpoint_selector<'a>(
+    parsed: &'a ParsedRqlpDocument,
+    path: &PolicySelectorPath,
+) -> Option<&'a PolicySelector> {
+    fn entry<'a, T>(
+        entries: &'a [T],
+        segment: &str,
+        path: &PolicySelectorPath,
+        parts: impl Fn(&'a T) -> (&'a TaintEntryId, &'a PolicySelector),
+    ) -> Option<&'a PolicySelector> {
+        let id = path
+            .as_str()
+            .strip_prefix("/analysis/")?
+            .strip_prefix(segment)?
+            .strip_prefix("/entries/")?
+            .strip_suffix("/selector")?
+            .replace("~1", "/")
+            .replace("~0", "~");
+        entries
+            .iter()
+            .map(parts)
+            .find(|(entry_id, _)| entry_id.as_str() == id)
+            .map(|(_, selector)| selector)
+    }
+
+    let RqlpDocument::Policy { definition } = parsed.document() else {
+        return None;
+    };
+    match &definition.analysis {
+        PolicyAnalysis::Taint { spec } | PolicyAnalysis::Flow { spec } => {
+            let segments = definition.analysis.set_segments();
+            let source = |source: &'a TaintSourceSpec| (&source.id, &source.selector);
+            entry(&spec.sources.entries, segments.sources, path, source)
+                .or_else(|| {
+                    entry(&spec.sinks.entries, segments.sinks, path, |sink| {
+                        (&sink.id, &sink.selector)
+                    })
+                })
+                .or_else(|| {
+                    entry(
+                        &spec.entry_points.entries,
+                        segments.entry_points,
+                        path,
+                        |entry_point| (&entry_point.id, &entry_point.selector),
+                    )
+                })
+                .or_else(|| {
+                    let without = spec.without_flow.as_ref()?;
+                    entry(
+                        &without.sources.entries,
+                        WITHOUT_FLOW_SET_SEGMENTS.sources,
+                        path,
+                        source,
+                    )
+                })
+        }
+        PolicyAnalysis::Typestate { spec } => {
+            entry(&spec.subjects.entries, "subjects", path, |subject| {
+                (&subject.id, &subject.selector)
+            })
+        }
+        PolicyAnalysis::Match { .. } | PolicyAnalysis::Assertion { .. } => None,
+    }
+}
+
 fn inline_selector(
     path: PolicySelectorPath,
     authored: &PolicySelector,
@@ -2080,6 +2155,7 @@ fn inline_selector(
     locators: LocatorResolution<'_>,
 ) -> Result<ResolvedPolicySelector, PolicyRegistryError> {
     let mut authored = authored.clone();
+    let pre_binding_query = inline_selector_query(&authored).cloned();
     resolve_selector_locators(&mut authored, locators)?;
     let PolicySelector::Inline {
         schema,
@@ -2089,8 +2165,15 @@ fn inline_selector(
     else {
         return Err(PolicyRegistryError::CatalogFileSelector);
     };
-    ResolvedPolicySelector::try_new_with_locators(path, schema, query, origin, resolved_locators)
-        .map_err(Into::into)
+    ResolvedPolicySelector::try_new_with_pre_binding(
+        path,
+        schema,
+        query,
+        pre_binding_query.expect("an inline selector has a query before binding"),
+        origin,
+        resolved_locators,
+    )
+    .map_err(Into::into)
 }
 
 fn catalog_selector(
@@ -2148,10 +2231,12 @@ fn rekey_endpoint_selector(
         json_pointer_segment(endpoint.definition().id.as_str())
     ))?;
     let (schema, query) = endpoint.resolved_selector().as_authored_query();
-    ResolvedPolicySelector::try_new_with_locators(
+    let (_, pre_binding_query) = endpoint.resolved_selector().as_pre_binding_query();
+    ResolvedPolicySelector::try_new_with_pre_binding(
         path,
         *schema,
         query.clone(),
+        pre_binding_query.clone(),
         endpoint.resolved_selector().origin.clone(),
         endpoint.resolved_selector().resolved_locators.clone(),
     )

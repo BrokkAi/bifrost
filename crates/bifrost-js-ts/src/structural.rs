@@ -5,8 +5,9 @@ use brokk_bifrost_core::analyzer::tree_walk::has_recovery_ancestor;
 use brokk_bifrost_core::analyzer::common::try_node_source_text as node_text;
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     CalleeSpineStep, attach_operator_role, attach_positional_argument_roles,
-    attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent, first_named_child,
-    nearest_ancestor, node_range, terminal_callee_leaf, unquoted_string_content_span,
+    attach_role_with_derived_name, attach_terminal_callee, field_name_in_parent,
+    first_non_extra_named_child, nearest_ancestor, node_range, nth_non_extra_named_child,
+    terminal_callee_leaf, unquoted_string_content_span,
 };
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{
     linear_chain_tokens, qualified_chain_root, spelled_generic_arity,
@@ -21,7 +22,7 @@ use brokk_bifrost_core::analyzer::structural::facts::{
     IntegerLiteralValue, Span, decode_integer_literal_digits,
 };
 use brokk_bifrost_core::analyzer::structural::kinds::{
-    NormalizedKind, Role, RoleCoverage, RoleCoverageGap, RoleCoverageGaps,
+    KindRoleSupport, NormalizedKind, Role, RoleCoverage, RoleCoverageGap, RoleCoverageGaps,
 };
 use brokk_bifrost_core::analyzer::structural::materialization::{
     DeclarationMaterializationSupport, JS_TS_MATERIALIZATION_SUPPORT,
@@ -41,7 +42,7 @@ use brokk_bifrost_core::analyzer::structural::routes::{
     CuratedExportSurface, DEEP_IDENTITY_AXES, IdentityRouteSupport, RouteHopKind,
 };
 use brokk_bifrost_core::analyzer::structural::spec::{
-    CollectionCoverage, CollectionElement, EmbeddedLeafFact, LoopChildFrequency, RoleSink,
+    CollectionCoverage, CollectionElement, KindRoleCapabilityTable, LoopChildFrequency, RoleSink,
     StructuralSpec,
 };
 use brokk_bifrost_core::analyzer::tree_walk::ParentIndex;
@@ -380,7 +381,7 @@ fn js_ts_integer_literal_value(node: Node<'_>, source: &str) -> Option<IntegerLi
 
 fn js_ts_unwrap_parenthesized(mut node: Node<'_>) -> Option<Node<'_>> {
     while node.kind() == "parenthesized_expression" {
-        node = first_named_child(node)?;
+        node = first_non_extra_named_child(node)?;
     }
     Some(node)
 }
@@ -440,6 +441,14 @@ fn spine_wrapper_operand(node: Node<'_>) -> Option<Node<'_>> {
     crate::ts_owners::ts_wrapper_operand(node)
 }
 
+fn is_object_method(node: Node<'_>, kind: NormalizedKind) -> bool {
+    matches!(kind, NormalizedKind::Method | NormalizedKind::Constructor)
+        && node.kind() == "method_definition"
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "object")
+}
+
 fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
     let mut current = expression;
     loop {
@@ -455,8 +464,14 @@ fn expression_name_node<'tree>(expression: Node<'tree>) -> Option<Node<'tree>> {
             }
             "call_expression" => current = current.child_by_field_name("function")?,
             "new_expression" => current = current.child_by_field_name("constructor")?,
-            "decorator" | "parenthesized_expression" | "non_null_expression" => {
-                current = first_named_child(current)?;
+            "decorator" => current = first_non_extra_named_child(current)?,
+            "parenthesized_expression"
+            | "as_expression"
+            | "satisfies_expression"
+            | "type_assertion"
+            | "non_null_expression"
+            | "instantiation_expression" => {
+                current = spine_wrapper_operand(current)?;
             }
             _ => return None,
         }
@@ -481,25 +496,24 @@ fn jsx_opening_element<'tree>(element: Node<'tree>) -> Option<Node<'tree>> {
 
 fn jsx_expression_operand<'tree>(value: Node<'tree>) -> Option<Node<'tree>> {
     if value.kind() == "jsx_expression" {
-        first_named_child(value)
+        first_non_extra_named_child(value)
     } else {
         Some(value)
     }
 }
 
 fn jsx_spread_operand<'tree>(attribute: Node<'tree>) -> Option<Node<'tree>> {
-    jsx_spread_expression(first_named_child(attribute)?)
+    jsx_spread_expression(first_non_extra_named_child(attribute)?)
 }
 
 fn jsx_spread_expression<'tree>(spread: Node<'tree>) -> Option<Node<'tree>> {
     (spread.kind() == "spread_element")
-        .then(|| first_named_child(spread))
+        .then(|| first_non_extra_named_child(spread))
         .flatten()
 }
 
 fn jsx_attribute_value<'tree>(attribute: Node<'tree>) -> Option<Node<'tree>> {
-    attribute
-        .named_child(1)
+    nth_non_extra_named_child(attribute, 1)
         .and_then(jsx_expression_operand)
         .and_then(|value| {
             if value.kind() == "spread_element" {
@@ -554,7 +568,11 @@ fn js_ts_numeric_key_is_canonical(text: &str) -> bool {
 }
 
 fn attach_object_property_roles(sink: &mut RoleSink<'_>, property: Node<'_>) {
-    let Some(key) = property.child_by_field_name("key") else {
+    let Some(key) = property.child_by_field_name("key").or_else(|| {
+        (property.kind() == "method_definition")
+            .then(|| property.child_by_field_name("name"))
+            .flatten()
+    }) else {
         return;
     };
     if key.kind() != "computed_property_name" {
@@ -578,16 +596,51 @@ fn attach_argument_roles(sink: &mut RoleSink<'_>, arguments: Node<'_>) {
     attach_positional_argument_roles(sink, arguments, expression_name_node);
 }
 
+fn decorator_name(node: Node<'_>) -> Option<Node<'_>> {
+    let mut current = first_non_extra_named_child(node)?;
+    loop {
+        if current.kind() != "call_expression" && current.has_error() {
+            return None;
+        }
+        current = crate::ts_owners::ts_unwrap_expression(current)?;
+        if current.kind() == "call_expression" {
+            current = current.child_by_field_name("function")?;
+        } else {
+            return expression_name_node(current);
+        }
+    }
+}
+
 fn attach_decorators(sink: &mut RoleSink<'_>, declaration: Node<'_>) {
     for index in 0..declaration.named_child_count() {
         let Some(child) = declaration.named_child(index) else {
             continue;
         };
         if child.kind() == "decorator" {
-            attach_role_with_derived_name(sink, Role::Decorator, child, expression_name_node);
+            attach_role_with_derived_name(sink, Role::Decorator, child, decorator_name);
         }
     }
     attach_preceding_class_body_decorators(sink, declaration);
+    if matches!(
+        declaration.kind(),
+        "class_declaration" | "abstract_class_declaration" | "class"
+    ) && let Some(parent) = declaration
+        .parent()
+        .filter(|p| p.kind() == "export_statement")
+        && ["declaration", "value"].into_iter().any(|field| {
+            parent
+                .child_by_field_name(field)
+                .is_some_and(|child| child.id() == declaration.id())
+        })
+    {
+        let mut cursor = parent.walk();
+        for child in parent
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() == "decorator")
+        {
+            attach_role_with_derived_name(sink, Role::Decorator, child, decorator_name);
+        }
+    }
 }
 
 fn add_js_ts_binding_names(sink: &mut RoleSink<'_>, name: Node<'_>) {
@@ -656,14 +709,12 @@ fn attach_preceding_class_body_decorators(sink: &mut RoleSink<'_>, declaration: 
         };
         if child.id() == declaration.id() {
             for decorator in pending {
-                attach_role_with_derived_name(
-                    sink,
-                    Role::Decorator,
-                    decorator,
-                    expression_name_node,
-                );
+                attach_role_with_derived_name(sink, Role::Decorator, decorator, decorator_name);
             }
             return;
+        }
+        if child.is_extra() {
+            continue;
         }
         if child.kind() == "decorator" {
             pending.push(child);
@@ -1001,7 +1052,8 @@ impl JsTsStructuralSpec {
                         "jsx_opening_element" | "jsx_self_closing_element"
                     )
                 })
-                && first_named_child(node).is_some_and(|child| child.kind() == "spread_element"))
+                && first_non_extra_named_child(node)
+                    .is_some_and(|child| child.kind() == "spread_element"))
         {
             return false;
         }
@@ -1046,10 +1098,17 @@ impl JsTsStructuralSpec {
                     );
                     // Only a wrapper recovered from a parse error is refused; a
                     // bare member callee keeps its receiver as before.
-                    if (function.kind() == "member_expression" || !function.has_error())
-                        && let Some(function) = crate::ts_owners::ts_unwrap_expression(function)
-                        && function.kind() == "member_expression"
-                        && let Some(object) = function.child_by_field_name("object")
+                    let direct_receiver = matches!(
+                        function.kind(),
+                        "member_expression" | "subscript_expression"
+                    );
+                    if (direct_receiver || !function.has_error())
+                        && let Some(unwrapped) = crate::ts_owners::ts_unwrap_expression(function)
+                        && matches!(
+                            unwrapped.kind(),
+                            "member_expression" | "subscript_expression"
+                        )
+                        && let Some(object) = unwrapped.child_by_field_name("object")
                     {
                         attach_role_with_derived_name(
                             sink,
@@ -1085,6 +1144,9 @@ impl JsTsStructuralSpec {
                     }
                 }
                 attach_decorators(sink, node);
+                if is_object_method(node, kind) {
+                    attach_object_property_roles(sink, node);
+                }
             }
             NormalizedKind::Parameter => {
                 if let Some(name) = parameter_name_node(node) {
@@ -1133,7 +1195,13 @@ impl JsTsStructuralSpec {
                 _ => {}
             },
             NormalizedKind::Import => {
-                if let Some(source) = node.child_by_field_name("source") {
+                let source = node.child_by_field_name("source").or_else(|| {
+                    let mut cursor = node.walk();
+                    node.named_children(&mut cursor)
+                        .find(|child| child.kind() == "import_require_clause")
+                        .and_then(|child| child.child_by_field_name("source"))
+                });
+                if let Some(source) = source {
                     if let Some(name) = unquoted_string_span(source) {
                         sink.role_named_span(Role::Module, source, name);
                     } else {
@@ -1151,11 +1219,11 @@ impl JsTsStructuralSpec {
                 None => sink.set_name(node),
             },
             NormalizedKind::Decorator => {
-                if let Some(name) = first_named_child(node).and_then(expression_name_node) {
+                if let Some(name) = decorator_name(node) {
                     sink.set_name(name);
                 }
-                if let Some(call) = first_named_child(node)
-                    .and_then(js_ts_unwrap_parenthesized)
+                if let Some(call) = first_non_extra_named_child(node)
+                    .and_then(crate::ts_owners::ts_unwrap_expression)
                     .filter(|child| child.kind() == "call_expression")
                     && let Some(arguments) = call.child_by_field_name("arguments")
                 {
@@ -1198,12 +1266,12 @@ impl JsTsStructuralSpec {
                 attach_object_property_roles(sink, node);
             }
             NormalizedKind::ComputedProperty => {
-                if let Some(value) = first_named_child(node) {
+                if let Some(value) = first_non_extra_named_child(node) {
                     sink.role(Role::Value, value);
                 }
             }
             NormalizedKind::SpreadElement => {
-                if let Some(value) = first_named_child(node) {
+                if let Some(value) = first_non_extra_named_child(node) {
                     sink.role(Role::Value, value);
                 }
             }
@@ -1212,7 +1280,273 @@ impl JsTsStructuralSpec {
     }
 }
 
+const JS_KIND_ROLE_CAPABILITIES: KindRoleCapabilityTable = KindRoleCapabilityTable::new(&[
+    (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Receiver, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Arg, KindRoleSupport::Total),
+    (NormalizedKind::Decorator, Role::Arg, KindRoleSupport::Total),
+    (
+        NormalizedKind::Declaration,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Function,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Method,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Constructor,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Parameter,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Lambda,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Class,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Import,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Object,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Field,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Import, Role::Module, KindRoleSupport::Total),
+    (
+        NormalizedKind::ForLoop,
+        Role::Iterable,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::CollectionLiteral,
+        Role::Element,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (
+        NormalizedKind::JsxElement,
+        Role::Tag,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::JsxElement,
+        Role::Attributes,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::JsxElement,
+        Role::Children,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::JsxAttribute,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::JsxSpreadAttribute,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ObjectProperty,
+        Role::Key,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ObjectProperty,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ComputedProperty,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::SpreadElement,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+]);
+
+const TS_KIND_ROLE_CAPABILITIES: KindRoleCapabilityTable = KindRoleCapabilityTable::new(&[
+    (NormalizedKind::Call, Role::Callee, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Receiver, KindRoleSupport::Total),
+    (NormalizedKind::Call, Role::Arg, KindRoleSupport::Total),
+    (NormalizedKind::Decorator, Role::Arg, KindRoleSupport::Total),
+    (
+        NormalizedKind::Declaration,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Function,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Method,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Constructor,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Parameter,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Lambda,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Class,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Import,
+        Role::Decorator,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Object,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::FieldAccess,
+        Role::Field,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Left,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Right,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::Assignment,
+        Role::Operator,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Import, Role::Module, KindRoleSupport::Total),
+    (
+        NormalizedKind::ForLoop,
+        Role::Iterable,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::CollectionLiteral,
+        Role::Element,
+        KindRoleSupport::CheckedPerFact,
+    ),
+    (
+        NormalizedKind::JsxElement,
+        Role::Tag,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::JsxElement,
+        Role::Attributes,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::JsxElement,
+        Role::Children,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::JsxAttribute,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::JsxSpreadAttribute,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ObjectProperty,
+        Role::Key,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ObjectProperty,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::ComputedProperty,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (
+        NormalizedKind::SpreadElement,
+        Role::Value,
+        KindRoleSupport::Total,
+    ),
+    (NormalizedKind::Cast, Role::Value, KindRoleSupport::Total),
+    (NormalizedKind::Cast, Role::Type, KindRoleSupport::Total),
+]);
+
 impl StructuralSpec for JsTsStructuralSpec {
+    fn kind_role_capabilities(&self) -> Option<&'static KindRoleCapabilityTable> {
+        match self.language {
+            Language::JavaScript => Some(&JS_KIND_ROLE_CAPABILITIES),
+            Language::TypeScript => Some(&TS_KIND_ROLE_CAPABILITIES),
+            _ => unreachable!(),
+        }
+    }
+
     fn certified_role_kinds(&self, role: Role) -> &'static [NormalizedKind] {
         if role == Role::Element {
             &[NormalizedKind::CollectionLiteral]
@@ -1452,33 +1786,11 @@ impl StructuralSpec for JsTsStructuralSpec {
         // `Declaration` (#15165). Uninitialized declarators refine to
         // `Declaration` alone, and pure assignment expressions stay
         // `Assignment` alone.
-        (primary_kind == NormalizedKind::Assignment && node.kind() == "variable_declarator")
-            .then_some(NormalizedKind::Declaration)
-    }
-
-    fn embedded_leaf_facts(
-        &self,
-        node: Node<'_>,
-        kind: NormalizedKind,
-        _source: &str,
-        _cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
-        sink: &mut brokk_bifrost_core::analyzer::structural::spec::EmbeddedLeafSink<'_>,
-    ) -> Result<(), brokk_bifrost_core::execution_memory_budget::MemoryBudgetExceeded> {
-        if kind == NormalizedKind::Method
-            && node.kind() == "method_definition"
-            && node
-                .parent()
-                .is_some_and(|parent| parent.kind() == "object")
-        {
-            sink.push(EmbeddedLeafFact {
-                kind: NormalizedKind::ObjectProperty,
-                range: node_range(node),
-                parent: None,
-                construct: None,
-                occurrence_role: None,
-            })
+        if is_object_method(node, primary_kind) {
+            Some(NormalizedKind::ObjectProperty)
         } else {
-            Ok(())
+            (primary_kind == NormalizedKind::Assignment && node.kind() == "variable_declarator")
+                .then_some(NormalizedKind::Declaration)
         }
     }
 
@@ -2467,6 +2779,26 @@ mod element_coverage_budget_tests {
                 assert_eq!(coverage.len(), 1, "{source}");
                 assert_eq!(coverage[0].0, Role::Element, "{source}");
                 assert_eq!(coverage[0].1, expected, "{source}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod kind_role_table_invariants {
+    use super::*;
+
+    #[test]
+    fn declared_pairs_are_reachable_valid_and_well_typed() {
+        for spec in [
+            &JAVASCRIPT_STRUCTURAL_SPEC as &dyn StructuralSpec,
+            &TYPESCRIPT_STRUCTURAL_SPEC as &dyn StructuralSpec,
+        ] {
+            let table = spec.kind_role_capabilities().expect("adapter opted in");
+            for &(kind, role, support) in table.entries() {
+                assert!(spec.emits_kind(kind), "{:?} {:?}", kind, role);
+                assert!(role.valid_for(kind), "{:?} {:?}", kind, role);
+                assert!(support.valid_for_role(role), "{:?} {:?}", kind, role);
             }
         }
     }

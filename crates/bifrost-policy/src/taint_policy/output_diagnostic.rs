@@ -497,6 +497,7 @@ impl OutputDiagnosticRecord {
                             heap.add(detail.capacity());
                         }
                     }
+                    RefusalReason::FileNotLowered { detail } => heap.add(detail.capacity()),
                     RefusalReason::NoSemanticCallSite
                     | RefusalReason::NoValueObservation
                     | RefusalReason::UndecidedSelectorCall => {}
@@ -769,6 +770,9 @@ pub(super) fn render(record: &OutputDiagnosticRecord) -> PolicyDiagnostic {
                 RefusalReason::UndecidedSelectorCall => {
                     format!("taint selector could not decide the call at {site_text}")
                 }
+                RefusalReason::FileNotLowered { detail } => {
+                    file_not_lowered_message(&site.path, detail)
+                }
                 RefusalReason::NoSemanticCallSite => format!(
                     "taint semantic binding refused one site: the selector row at {site_text} does not identify a semantic call site"
                 ),
@@ -827,6 +831,14 @@ pub(super) fn render(record: &OutputDiagnosticRecord) -> PolicyDiagnostic {
             diagnostic.with_execution_cause(None)
         }
     }
+}
+
+/// One message for every selected row of a file that has no semantic artifact.
+pub(super) fn file_not_lowered_message(path: &str, detail: &str) -> String {
+    format!(
+        "taint analysis skipped every selected site in {}, which could not be lowered: {detail}",
+        path.replace('\\', "/")
+    )
 }
 
 #[cfg(test)]

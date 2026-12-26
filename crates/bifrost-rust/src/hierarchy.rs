@@ -1,9 +1,9 @@
 use crate::graph_support::{
     HierarchyReadContext, RustCargoRouteError, RustFactSource, RustImplHeaderOpen,
-    RustImplTraitHeader, RustItemMacroDecided, RustPlacedDeclaration, RustProofCompletion,
-    RustRoutedAnswer, is_rust_enum_declaration, is_rust_struct_declaration,
-    is_rust_trait_declaration, is_rust_type_alias_declaration, is_rust_union_declaration,
-    join_rust_fqn, live_file_at, resolve_imported_export_from_binder, resolve_module_files,
+    RustImplTraitHeader, RustPlacedDeclaration, RustProofCompletion, RustRoutedAnswer,
+    is_rust_enum_declaration, is_rust_struct_declaration, is_rust_trait_declaration,
+    is_rust_type_alias_declaration, is_rust_union_declaration, join_rust_fqn, live_file_at,
+    resolve_imported_export_from_binder, resolve_module_files,
 };
 pub use crate::header_evidence::{CensusCompleteness, CensusGap, SpellingGap, SpellingSet};
 use crate::header_evidence::{Implements, WhichTrait};
@@ -18,9 +18,8 @@ use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::rust_facts::{
     RustCallableSourceFact, RustDeclarationKind, RustGenericParameterSourceFact,
     RustImplSourceFact, RustItemBodyChildSourceFact, RustItemMacroExpansion,
-    RustItemMacroSourceFact, RustItemMacroSourcePosition, RustItemSourceFacts, RustMacroTokenTree,
-    RustSourceContextKind, RustTraitSourceFact, RustTypeSourceFact, RustTypeSourceShape,
-    RustTypeWrapperSourceKind,
+    RustItemMacroSourceFact, RustItemMacroSourcePosition, RustItemSourceFacts, RustTraitSourceFact,
+    RustTypeSourceFact, RustTypeSourceShape, RustTypeWrapperSourceKind,
 };
 use brokk_bifrost_core::analyzer::source_facts::{
     SourceDeclaration, SourceDeclarationId, SourceOccurrenceId,
@@ -727,19 +726,6 @@ pub fn rust_direct_descendants(
     })
 }
 
-/// One Rust member's family: the trait member it answers, or the impl members
-/// that answer it.
-///
-/// Answered per demand rather than out of a workspace map. The bound comes
-/// from the question: only the member's own file, the owning trait's file and
-/// the files the trait-implementation rows place an impl of that trait in can
-/// contribute a pair, so those are the files read.
-///
-/// The one fact that bound set cannot carry is the workspace-wide one: an
-/// `impl Trait for Type` whose trait reference never bound has no row in the
-/// relation to be found by, and it still means the trait's implementations are
-/// not exhaustively known. The unresolved inventory also covers structural
-/// subjects without nominal rows, so it is queried for every visible spelling.
 /// Enumerate trait spellings, stopping when the census is cancelled.
 pub type TraitSpellings<'a> =
     dyn Fn(&CodeUnit, &dyn Fn() -> bool) -> Result<SpellingSet, RustCargoRouteError> + 'a;
@@ -767,9 +753,13 @@ pub fn rust_member_family_of_while(
     )
 }
 
-/// [`rust_member_family_of_while`], and whether an unavailable setup read (the
-/// bound-impl or macro inventory) left the census open. The caller reports that
-/// as the operational stop the read itself is (#17938).
+/// Return the member family and whether a failed inventory read left the
+/// census open. The caller records that operational stop (#17938).
+///
+/// Authored impls are found through the bound and unresolved inventories
+/// for the trait's visible spellings. A derive or other macro can emit an
+/// impl without naming the trait at its invocation, so even a successful
+/// census cannot prove that it found every implementation.
 ///
 /// `headers` is the request's context: the owning-trait read and every
 /// residual impl header of the family walk share its single operation and its
@@ -811,15 +801,13 @@ pub fn rust_member_family_and_setup_of_while<'a>(
         let plan_answer =
             TraitImplPlan::read_partial(rust, &owning_trait, trait_spellings, keep_going)?;
         let (plan, mut inventory_complete) = plan_answer.value;
-        let (namings, macros_complete) = macro_namings(rust, &plan.spellings, keep_going)?;
-        inventory_complete &= macros_complete;
         let setup_unavailable = !inventory_complete;
         inventory_complete &= matches!(plan_answer.completion, RustProofCompletion::Complete)
             && matches!(owner_completion, RustProofCompletion::Complete);
         check_census(keep_going)?;
         // Read the member and trait files first, then every remaining file:
         // an open inventory can still contain established later edges.
-        let mut rest: Vec<ProjectFile> = plan.files().chain(namings.keys().cloned()).collect();
+        let mut rest: Vec<ProjectFile> = plan.files().collect();
         rest.push(owning_trait.source().clone());
         rest.retain(|file| file != member.source() && file != owning_trait.source());
         rest.sort();
@@ -837,10 +825,9 @@ pub fn rust_member_family_and_setup_of_while<'a>(
             member,
             &files,
             &plan,
-            &namings,
             inventory_complete,
         )
-        .map(|family| (family, setup_unavailable));
+        .map(|family| (open_trait_family(family), setup_unavailable));
     }
 
     // No owning trait resolved. Either the member joins no trait family at all,
@@ -858,25 +845,31 @@ pub fn rust_member_family_and_setup_of_while<'a>(
     }
     let files = [member.source().clone()];
     let index = RustHierarchyIndex::read_over_while(rust, token, headers, &files)?;
-    let family = index.member_family(member);
-    let family = if matches!(owner_completion, RustProofCompletion::Complete) {
-        family
-    } else {
-        let (implements, implemented_by) = match family {
-            RustMemberFamily::Proven {
-                implements,
-                implemented_by,
-            }
-            | RustMemberFamily::NotEnumerable {
-                implements,
-                implemented_by,
-                ..
-            } => (implements, implemented_by),
-            RustMemberFamily::NotTracked => (Vec::new(), Vec::new()),
-        };
-        RustMemberFamily::NotEnumerable { implements, implemented_by, reason: brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::CoverageIncomplete }
+    let family = match (index.member_family(member), owner_completion) {
+        // The walk placed the member in no trait, but the owner read stopped
+        // short, so that is not proof that it answers none.
+        (
+            RustMemberFamily::NotTracked,
+            RustProofCompletion::Open { .. },
+        ) => RustMemberFamily::NotEnumerable {
+            implements: Vec::new(),
+            implemented_by: Vec::new(),
+            reason: brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::CoverageIncomplete,
+        },
+        (family, _) => open_trait_family(family),
     };
     Ok((family, false))
+}
+
+fn open_trait_family(family: RustMemberFamily) -> RustMemberFamily {
+    match family {
+        RustMemberFamily::Proven { implements, implemented_by } => RustMemberFamily::NotEnumerable {
+            implements,
+            implemented_by,
+            reason: brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::CoverageIncomplete,
+        },
+        other => other,
+    }
 }
 
 /// Resolve only the declaration implemented by an authored impl member.
@@ -1095,58 +1088,6 @@ impl TraitImplPlan {
     fn files(&self) -> impl Iterator<Item = ProjectFile> + '_ {
         self.bound.keys().chain(self.other_files.iter()).cloned()
     }
-}
-
-/// Why one file's item macros could expand to an impl of the asked trait: the
-/// file writes one of its spellings inside a macro token tree (`None`), or it
-/// writes the name of a macro defined in a file that does (`Some`, with the
-/// macro and its defining files).
-type MacroNaming = Option<(String, Vec<ProjectFile>)>;
-
-/// Every live file whose item macros could expand to an impl of a trait with
-/// these spellings, and why. An `impl` a macro expands to is not an item until
-/// the macro is replayed, and replay reads only an invocation's own tokens, so
-/// no fact and no row describes one; these files are where it could come from.
-/// The result lives for one question.
-///
-/// Each spelling is read on its own, as the fact source reads them, so rows
-/// from the spellings that read survive one that is unavailable; the flag is
-/// false when any did not.
-fn macro_namings(
-    rust: &dyn RustFactSource,
-    spellings: &HashSet<String>,
-    keep_going: &dyn Fn() -> bool,
-) -> Result<(HashMap<ProjectFile, Vec<MacroNaming>>, bool), RustCargoRouteError> {
-    check_census(keep_going)?;
-    let mut names: Vec<String> = spellings.iter().cloned().collect();
-    names.sort();
-    let mut complete = true;
-    let mut rows = Vec::new();
-    for name in names {
-        check_census(keep_going)?;
-        rows.extend(
-            census_read(
-                &mut complete,
-                rust.rust_macro_expansion_blobs(std::slice::from_ref(&name)),
-            )?
-            .unwrap_or_default(),
-        );
-    }
-    rows.sort();
-    rows.dedup();
-    let live = rust.live_blobs();
-    let mut namings: HashMap<ProjectFile, Vec<MacroNaming>> = HashMap::default();
-    for row in rows {
-        check_census(keep_going)?;
-        let naming = row
-            .via
-            .map(|(name, defining)| (name, live.paths_for_oid(defining)));
-        for file in live.paths_for_oid(row.blob) {
-            check_census(keep_going)?;
-            namings.entry(file).or_default().push(naming.clone());
-        }
-    }
-    Ok((namings, complete))
 }
 
 /// Whether a declaration is a direct member of some `impl` block in its own
@@ -2527,9 +2468,6 @@ impl RustHierarchyIndex {
     /// it, or it is the impl that declares `member`, which is where the
     /// member's own impl is classified.
     ///
-    /// A file in the set may also hold an item macro whose expansion replay
-    /// does not see; see [`RustHierarchyBuilder::account_item_macros`].
-    ///
     /// Continue through all files even when the family is open: later files
     /// can still establish edges.
     #[allow(clippy::too_many_arguments)]
@@ -2541,7 +2479,6 @@ impl RustHierarchyIndex {
         member: &CodeUnit,
         files: &[ProjectFile],
         plan: &TraitImplPlan,
-        namings: &HashMap<ProjectFile, Vec<MacroNaming>>,
         inventory_complete: bool,
     ) -> Result<RustMemberFamily, RustCargoRouteError> {
         let keep_going = headers.keep_going();
@@ -2571,18 +2508,6 @@ impl RustHierarchyIndex {
                 continue;
             };
             builder.record_common_file_facts(rust, token, file, &source_index)?;
-            if let Some(namings) = namings.get(file) {
-                let result = builder.account_item_macros(
-                    rust,
-                    token,
-                    file,
-                    &source_index,
-                    trait_unit,
-                    &plan.spellings,
-                    namings,
-                );
-                builder.census_unit(result)?;
-            }
             let bound = plan.bound.get(file);
             // A row cannot be trusted for an impl of a multi-mounted file (it
             // carries one placement's unit) or for a cfg-conditional impl (it
@@ -3329,148 +3254,6 @@ impl RustHierarchyBuilder<'_> {
             }
         };
         self.record_replayed_impls(rust, token, file, source_index, root)
-    }
-
-    /// Account for the item macros of one file that could expand to an impl
-    /// of the one trait a bounded walk asks about, on the trait's behalf.
-    ///
-    /// The file is one [`macro_namings`] found: it writes one of the trait's
-    /// spellings inside a macro token tree, or the name of a macro defined in a
-    /// file that does. Replay reads only an invocation's own tokens, so what a
-    /// macro's rules add to them is seen by no fact and no row, as with
-    /// tract's `element_wise!(..);`, whose rules write the impl. An invocation
-    /// could name the trait when its own input writes a spelling, or when it
-    /// invokes one of the macros that brought the file here; a qualified
-    /// invocation's macro has no recorded name, so it could be any of them.
-    /// Only an invocation crate derivation decided to be a passthrough (its
-    /// rules replay the arguments' items and add nothing but a `cfg`
-    /// decoration) is known not to add one; any other such module-level item
-    /// invocation makes the trait's implementations not exhaustively known,
-    /// and is the reason. A decided statement-position invocation's arguments
-    /// are read the way a direct item's are: an impl among them is
-    /// uncertainty, never a promoted edge, unless the decoration is inactive
-    /// in every crate that places the file, when none of them is compiled.
-    /// An invocation in a
-    /// trait or impl body cannot declare an impl, and one in a function body
-    /// is not at an item position.
-    #[allow(clippy::too_many_arguments)]
-    fn account_item_macros(
-        &mut self,
-        rust: &dyn RustFactSource,
-        token: QueryToken<'_>,
-        file: &ProjectFile,
-        source_index: &RustHierarchyFileIndex<'_>,
-        trait_unit: &CodeUnit,
-        spellings: &HashSet<String>,
-        namings: &[MacroNaming],
-    ) -> Result<(), RustCargoRouteError> {
-        if self.unenumerable_traits.contains(trait_unit) {
-            return Ok(());
-        }
-        let facts = source_index.facts;
-        let mut invocations = Vec::new();
-        for macro_fact in &facts.items.macros {
-            self.census_check()?;
-            if macro_fact.position == RustItemMacroSourcePosition::Other {
-                continue;
-            }
-            let primary = source_index.contexts.is_primary(facts, macro_fact.context);
-            let Some(primary) = self.census_read(primary)? else {
-                continue;
-            };
-            if !primary {
-                continue;
-            }
-            let context = source_index.contexts.context(facts, macro_fact.context);
-            let Some(context) = self.census_read(context)? else {
-                continue;
-            };
-            if matches!(
-                context.kind,
-                RustSourceContextKind::FileRoot | RustSourceContextKind::Module
-            ) {
-                invocations.push(macro_fact);
-            }
-        }
-        if invocations.is_empty() {
-            return Ok(());
-        }
-        let invoked: HashSet<&str> = namings
-            .iter()
-            .flatten()
-            .map(|(name, _)| name.as_str())
-            .collect();
-        let inputs: HashMap<SourceOccurrenceId, &RustMacroTokenTree> = facts
-            .items
-            .macro_inputs
-            .iter()
-            .map(|input| (input.invocation, &input.tree))
-            .collect();
-        let decisions = rust.rust_item_macro_decisions(file)?;
-        for macro_fact in invocations {
-            self.census_check()?;
-            let decision = decisions
-                .iter()
-                .find(|decision| decision.invocation == macro_fact.invocation)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "an item-position macro invocation has its stored row: {macro_fact:?} \
-                         in {file:?}, rows {decisions:?}"
-                    )
-                });
-            let input = inputs.get(&macro_fact.invocation).unwrap_or_else(|| {
-                panic!(
-                    "an item-position macro invocation has its input: {macro_fact:?} in {file:?}"
-                )
-            });
-            let mut input_names_trait = false;
-            for token in &input.tokens {
-                self.census_check()?;
-                if token.syntax_kind == "identifier" && spellings.contains(input.token_text(token))
-                {
-                    input_names_trait = true;
-                    break;
-                }
-            }
-            let invokes_naming_macro = match decision.name.as_deref() {
-                Some(name) => invoked.contains(name),
-                None => !invoked.is_empty(),
-            };
-            if !input_names_trait && !invokes_naming_macro {
-                continue;
-            }
-            match decision.decided {
-                // Its items exist in no crate that places the file.
-                RustItemMacroDecided::Passthrough { compiled: false } => continue,
-                RustItemMacroDecided::Passthrough { compiled: true } => {
-                    match (macro_fact.position, macro_fact.expansion) {
-                        // `record_macro_expansion` replayed it already.
-                        (RustItemMacroSourcePosition::DirectItem, _) => continue,
-                        (_, RustItemMacroExpansion::Parsed(root)) => {
-                            self.record_replayed_impls(rust, token, file, source_index, root)?;
-                            continue;
-                        }
-                        (_, RustItemMacroExpansion::EmptyInterior) => continue,
-                        _ => {}
-                    }
-                }
-                RustItemMacroDecided::Undecided => {}
-            }
-            note_disqualified(
-                "unexpanded_item_macro",
-                &format!(
-                    "trait={} macro={:?} position={:?} invocation={:?} file={file:?} \
-                     input_names_trait={input_names_trait} namings={namings:?}",
-                    trait_unit.fq_name(),
-                    decision.name,
-                    macro_fact.position,
-                    macro_fact.invocation
-                ),
-            );
-            self.unenumerable_traits.insert(trait_unit.clone());
-            return Ok(());
-        }
-        Ok(())
     }
 
     /// Record the impls one replayed macro interior holds: each makes the

@@ -522,3 +522,60 @@ fn receiver_global_declarations_keep_reads_unknown() {
         result.render_text()
     );
 }
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21235: call bindings solved type flow for receiver calls whose dispatch answer could not use the proof"
+)]
+fn receiver_type_flow_runs_only_when_the_dispatch_answer_can_use_it() {
+    let bindings = |source: &str| {
+        let (_project, workspace) = inline_project::python_workspace(&[("sample.py", source)]);
+        let mut query =
+            CodeQuery::from_source("(call-bindings (call-shape (language python (call))))")
+                .expect("query");
+        query.execution_mode = CodeQueryExecutionMode::Profile;
+        let CodeQueryResponse::Profile(profile) = execute_workspace_request(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            &query,
+        ) else {
+            panic!("expected profile")
+        };
+        let last = profile
+            .result
+            .results
+            .iter()
+            .filter_map(|item| match &item.value {
+                CodeQueryResultValue::CallBinding { value } => Some(value.as_ref().clone()),
+                _ => None,
+            })
+            .max_by_key(|value| value.range.start_line)
+            .unwrap_or_else(|| panic!("{source}: {}", profile.result.render_text()));
+        (last, profile.work.semantic.type_flow.solves)
+    };
+
+    // The callee lookup is incomplete and dispatch names no closable target.
+    for source in [
+        "def f(obj):\n    obj.close()\n",
+        "class A:\n    def close(self): pass\nclass B(A):\n    def close(self): pass\ndef f(flag):\n    a = A() if flag else B()\n    a.close()\n",
+        "class A:\n    def __init__(self, x):\n        self.x = x\n    def g(self):\n        self.x.go()\n",
+    ] {
+        let (row, solves) = bindings(source);
+        assert_eq!(row.reason, Some("callee_incomplete"), "{source}: {row:#?}");
+        assert_eq!(row.dispatch_outcome, "unproven", "{source}: {row:#?}");
+        assert_eq!(row.dispatch_coverage, "open", "{source}: {row:#?}");
+        assert_eq!(solves, 0, "{source}: {row:#?}");
+    }
+
+    // A complete lookup still asks for the proof, whichever way it decides.
+    let (row, solves) =
+        bindings("class A:\n    def close(self): pass\ndef f():\n    a = A()\n    a.close()\n");
+    assert_eq!(solves, 1, "{row:#?}");
+    assert_eq!(row.dispatch_outcome, "resolved", "{row:#?}");
+    assert_eq!(row.dispatch_proof, Some("proven"), "{row:#?}");
+    let (row, solves) = bindings(
+        "class A:\n    def close(self): pass\n    def g(self):\n        self.close()\nclass B(A):\n    def close(self): pass\n",
+    );
+    assert_eq!(solves, 1, "{row:#?}");
+    assert_eq!(row.dispatch_outcome, "unproven", "{row:#?}");
+}

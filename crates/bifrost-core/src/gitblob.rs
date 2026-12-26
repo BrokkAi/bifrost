@@ -94,6 +94,22 @@ pub const CACHE_SUBDIR_NAME: &str = "cache";
 pub const CACHE_DIR_ENV: &str = "BIFROST_CACHE_DIR";
 pub const CACHE_ROOT_ENV: &str = "BIFROST_CACHE_ROOT";
 
+/// Path list (platform separator) of ancestor roots under which no
+/// per-repository cache may be used. A test or gate run sets it to the primary
+/// checkout so an analysis of unmerged code cannot write the checkout's shared
+/// `.bifrost/cache` (#22307).
+///
+/// This is an entry-point guard, not a filesystem sandbox. Writable opens,
+/// creations, repairs and cache-GC opens of per-repository stores and
+/// semantic-pack catalogs are refused when their directory resolves under a
+/// listed root; the check runs on entry and never rewrites the caller's path.
+/// It does not govern independent machine-level caches such as
+/// `store-templates` under `XDG_CACHE_HOME` (tests and gates isolate those with
+/// a private `XDG_CACHE_HOME`), nor a listed root planted inside a cache
+/// subdirectory, nor a non-existent intermediate component whose resolved
+/// destination lies outside the listed root. Shipped binaries read it too.
+pub const FORBID_CACHE_UNDER_ENV: &str = "BIFROST_FORBID_CACHE_UNDER";
+
 /// The directory Bifrost creates beneath `BIFROST_CACHE_DIR` to hold the
 /// store. `BIFROST_CACHE_DIR` itself names a directory the user owns, possibly a
 /// repository root, so the store and its self-ignoring `.gitignore` live in a
@@ -216,6 +232,142 @@ pub fn cache_dir_path(workspace_root: &Path) -> PathBuf {
         std::env::var_os(CACHE_DIR_ENV).filter(|value| !value.is_empty()),
         std::env::var_os(CACHE_ROOT_ENV).filter(|value| !value.is_empty()),
     )
+}
+
+/// Why [`check_cache_dir_guard`] refused or could not decide.
+#[derive(Debug)]
+pub enum CacheDirGuardError {
+    /// The directory resolves under a listed forbidden root.
+    Forbidden(std::io::Error),
+    /// A listed forbidden root could not be inspected.
+    InspectForbiddenRoot(std::io::Error),
+    /// The directory itself could not be inspected (not a confirmed match).
+    InspectTarget(std::io::Error),
+}
+
+impl CacheDirGuardError {
+    /// The underlying I/O error, whichever way the guard failed.
+    pub fn into_io_error(self) -> std::io::Error {
+        match self {
+            Self::Forbidden(error)
+            | Self::InspectForbiddenRoot(error)
+            | Self::InspectTarget(error) => error,
+        }
+    }
+}
+
+impl std::fmt::Display for CacheDirGuardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Forbidden(error)
+            | Self::InspectForbiddenRoot(error)
+            | Self::InspectTarget(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CacheDirGuardError {}
+
+/// Refuse a generated-cache directory that lies under a root named by
+/// [`FORBID_CACHE_UNDER_ENV`]. Succeeds when the variable is unset or empty.
+///
+/// This is a pure check: it creates nothing and callers keep using the path
+/// they passed. Every write entry point treats all errors as refusals; use
+/// [`check_cache_dir_guard`] only where an uninspectable target may degrade.
+pub fn check_cache_dir_allowed(path: &Path) -> std::io::Result<()> {
+    check_cache_dir_guard(path).map_err(CacheDirGuardError::into_io_error)
+}
+
+/// [`check_cache_dir_allowed`] with the forbidden roots supplied directly.
+#[doc(hidden)]
+pub fn check_cache_dir_allowed_under(
+    path: &Path,
+    forbidden_roots: &[PathBuf],
+) -> std::io::Result<()> {
+    check_cache_dir_guard_under(path, forbidden_roots).map_err(CacheDirGuardError::into_io_error)
+}
+
+/// [`check_cache_dir_allowed`] that tells a confirmed refusal from a failure to
+/// inspect the target.
+pub fn check_cache_dir_guard(path: &Path) -> std::result::Result<(), CacheDirGuardError> {
+    let roots = std::env::var_os(FORBID_CACHE_UNDER_ENV)
+        .map(|value| std::env::split_paths(&value).collect::<Vec<_>>())
+        .unwrap_or_default();
+    check_cache_dir_guard_under(path, &roots)
+}
+
+/// [`check_cache_dir_guard`] with the forbidden roots supplied directly.
+#[doc(hidden)]
+pub fn check_cache_dir_guard_under(
+    path: &Path,
+    forbidden_roots: &[PathBuf],
+) -> std::result::Result<(), CacheDirGuardError> {
+    let roots = forbidden_roots
+        .iter()
+        .filter(|root| !root.as_os_str().is_empty())
+        .collect::<Vec<_>>();
+    if roots.is_empty() {
+        return Ok(());
+    }
+    let resolved_roots = roots
+        .iter()
+        .map(|root| resolve_for_cache_guard(root))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(CacheDirGuardError::InspectForbiddenRoot)?;
+    let resolved = resolve_for_cache_guard(path).map_err(CacheDirGuardError::InspectTarget)?;
+    for resolved_root in resolved_roots {
+        if resolved.starts_with(&resolved_root) {
+            return Err(CacheDirGuardError::Forbidden(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "refusing to open or prepare cache directory {} under forbidden root {} ({})",
+                    resolved.display(),
+                    resolved_root.display(),
+                    FORBID_CACHE_UNDER_ENV
+                ),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Absolute, symlink-resolved spelling of `path` whether or not it exists.
+///
+/// The walk is component by component, resolving every prefix that exists, so a
+/// symlink is followed even when a missing component and `..` precede it. A
+/// prefix that cannot be inspected (a dangling link, a loop, no permission) is
+/// an error: only a prefix that is genuinely absent is kept as spelled.
+fn resolve_for_cache_guard(path: &Path) -> std::io::Result<PathBuf> {
+    use std::path::Component;
+    let mut resolved = PathBuf::new();
+    for component in std::path::absolute(path)?.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                // Canonicalizing a bare drive prefix (`C:`) resolves the
+                // process's drive-relative working directory on Windows.
+                resolved.push(prefix.as_os_str());
+                continue;
+            }
+            Component::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            Component::CurDir => continue,
+            Component::Normal(part) => {
+                crate::path_normalization::push_literal_component(&mut resolved, part);
+            }
+            Component::ParentDir => {
+                resolved.pop();
+            }
+        }
+        match resolved.canonicalize() {
+            Ok(canonical) => resolved = canonical,
+            Err(error) => match std::fs::symlink_metadata(&resolved) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(error),
+            },
+        }
+    }
+    #[cfg(windows)]
+    let resolved = crate::path_normalization::NormalizePath::normalize(resolved);
+    Ok(resolved)
 }
 
 fn cache_dir_path_with_overrides(
@@ -3660,9 +3812,10 @@ fn listed_working_tree_kind(path: &Path) -> bool {
 /// a cached listing for one created, removed or renamed path without walking
 /// the worktree.
 pub fn working_tree_path_is_listed(repo: &Repository, rel_path: &Path) -> Result<bool> {
-    if !rel_path
-        .components()
-        .all(|part| matches!(part, std::path::Component::Normal(_)))
+    if rel_path.as_os_str().is_empty()
+        || !rel_path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
     {
         return Ok(false);
     }
@@ -3670,7 +3823,7 @@ pub fn working_tree_path_is_listed(repo: &Repository, rel_path: &Path) -> Result
 }
 
 /// One index snapshot shared by a batch of point-membership probes.
-pub(crate) struct WorkingTreeMembership {
+pub struct WorkingTreeMembership {
     repo: Repository,
     workdir: PathBuf,
     normalized_workdir: PathBuf,
@@ -3719,8 +3872,19 @@ pub(crate) fn directory_can_contain_worktree_paths(
     Ok(!ignored)
 }
 
+fn validate_worktree_relative(relative: &Path) -> Result<()> {
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return Err("invalid worktree relative path".to_owned());
+    }
+    Ok(())
+}
+
 impl WorkingTreeMembership {
-    pub(crate) fn new(repo: &Repository) -> Result<Self> {
+    pub fn new(repo: &Repository) -> Result<Self> {
         let repo = Repository::open(repo.path()).map_err(|error| error.to_string())?;
         let workdir = workdir(&repo)?
             .canonicalize()
@@ -3736,8 +3900,75 @@ impl WorkingTreeMembership {
         })
     }
 
-    pub(crate) fn contains(&self, relative: &Path) -> Result<bool> {
+    pub fn contains(&self, relative: &Path) -> Result<bool> {
+        validate_worktree_relative(relative)?;
         self.contains_inner(relative, false)
+    }
+
+    /// Whether a directory entry named `relative` is visible as a link: tracked
+    /// by the owning repository's index, or untracked and not ignored there.
+    /// The owner is the outer repository or the materialized submodule holding
+    /// the path. Only the link's own name is judged: its target is never read,
+    /// so a link leaving its submodule is listed rather than refused.
+    pub(crate) fn contains_link_name(&self, relative: &Path) -> Result<bool> {
+        validate_worktree_relative(relative)?;
+        let mut relative = relative.to_path_buf();
+        let mut child_membership: Option<WorkingTreeMembership> = None;
+        loop {
+            let membership = child_membership.as_ref().unwrap_or(self);
+            let index = membership.repo.index().map_err(|error| error.to_string())?;
+            // Only strict ancestors can be gitlinks; a link sitting at a gitlink
+            // path is judged by its own name.
+            let gitlink = relative
+                .parent()
+                .into_iter()
+                .flat_map(Path::ancestors)
+                .filter(|path| !path.as_os_str().is_empty())
+                .find_map(|path| {
+                    (0..=3)
+                        .filter_map(|stage| index.get_path(path, stage))
+                        .find(|entry| entry.mode == 0o160000)
+                })
+                .map(|entry| index_path_to_string(&entry))
+                .transpose()?;
+            if let Some(gitlink) = gitlink {
+                let Some(child) = materialized_submodule(&membership.repo, &gitlink)? else {
+                    return Ok(false);
+                };
+                relative = relative
+                    .strip_prefix(&gitlink)
+                    .expect("gitlink prefix matched")
+                    .to_path_buf();
+                child_membership = Some(WorkingTreeMembership::new(&child)?);
+                continue;
+            }
+            if (0..=3).any(|stage| index.get_path(&relative, stage).is_some()) {
+                return Ok(true);
+            }
+            if membership.is_in_untracked_nested_repo(&relative)? {
+                return Ok(false);
+            }
+            return membership
+                .repo
+                .is_path_ignored(&relative)
+                .map(|ignored| !ignored)
+                .map_err(|error| error.to_string());
+        }
+    }
+
+    /// Native Git does not enumerate the contents of an untracked nested
+    /// repository. A point update must not admit them either.
+    fn is_in_untracked_nested_repo(&self, relative: &Path) -> Result<bool> {
+        let Some(owner) = self.workdir.join(relative).parent().and_then(discover) else {
+            return Ok(false);
+        };
+        let owner_workdir = owner
+            .workdir()
+            .map(Path::canonicalize)
+            .transpose()
+            .map_err(|error| error.to_string())?
+            .map(NormalizePath::normalize);
+        Ok(owner_workdir.as_deref() != Some(self.normalized_workdir.as_path()))
     }
 
     fn contains_inner(&self, relative: &Path, in_child: bool) -> Result<bool> {
@@ -3789,8 +4020,18 @@ impl WorkingTreeMembership {
                     }
                 }
             }
-            if !listed_working_tree_kind(&membership.workdir.join(&relative)) {
-                return Ok(false);
+            match membership.workdir.join(&relative).symlink_metadata() {
+                Ok(metadata) if metadata.is_file() || metadata.is_symlink() => {}
+                Ok(_) => return Ok(false),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(false);
+                }
+                Err(error) => return Err(error.to_string()),
             }
             if in_child && !contained_child_file(&membership.workdir, &relative)? {
                 return Ok(false);
@@ -3798,23 +4039,8 @@ impl WorkingTreeMembership {
             if index.get_path(&relative, 0).is_some() {
                 return Ok(true);
             }
-            // Native Git does not enumerate the contents of an untracked nested
-            // repository. A point update must not admit them either.
-            if let Some(owner) = membership
-                .workdir
-                .join(&relative)
-                .parent()
-                .and_then(discover)
-            {
-                let owner_workdir = owner
-                    .workdir()
-                    .map(Path::canonicalize)
-                    .transpose()
-                    .map_err(|error| error.to_string())?
-                    .map(NormalizePath::normalize);
-                if owner_workdir.as_deref() != Some(membership.normalized_workdir.as_path()) {
-                    return Ok(false);
-                }
+            if membership.is_in_untracked_nested_repo(&relative)? {
+                return Ok(false);
             }
             return membership
                 .repo
@@ -5487,6 +5713,14 @@ fn dirty_worktree_paths_and_ignored(
     }
 
     let (dirty, non_utf8, ignored, malformed) = parse_status_records(&output.stdout);
+    // `git status` reports `opendir()` failures on stderr (caught by the
+    // `!output.stderr.is_empty()` gate below, #21264), whereas upstream Git's
+    // `dir.c::read_cached_dir` treats a mid-stream `readdir()` failure (such as
+    // `EIO`/`ESTALE` after `opendir()` succeeded) as end-of-directory with no
+    // warning and exit status 0. Untracked files past that point are an
+    // explicit upstream Git/OS boundary rather than a detectable listing error
+    // (#22082); tracked files remain unaffected because they come from the
+    // index.
     let unverified = malformed || !output.stderr.is_empty() || !warnings_supported;
     Ok((dirty, non_utf8, ignored, unverified, output.stderr))
 }

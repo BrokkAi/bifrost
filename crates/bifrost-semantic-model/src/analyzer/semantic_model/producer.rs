@@ -385,6 +385,7 @@ pub struct ExactArtifact {
     source_entries: Vec<ExactSourceEntry>,
     sha256: String,
     raw_len: u64,
+    opened_identity: Option<brokk_bifrost_core::content_digest::FileIdentity>,
 }
 
 #[derive(Debug, Clone)]
@@ -515,6 +516,7 @@ impl ExactArtifact {
             bytes,
             source_entries: normalized,
             sha256,
+            opened_identity: None,
         })
     }
 
@@ -553,6 +555,10 @@ impl ExactArtifact {
 
     pub fn raw_len(&self) -> u64 {
         self.raw_len
+    }
+
+    pub fn opened_identity(&self) -> Option<&brokk_bifrost_core::content_digest::FileIdentity> {
+        self.opened_identity.as_ref()
     }
 }
 
@@ -704,7 +710,7 @@ pub fn read_exact_artifact_while(
         });
     }
 
-    let file = File::open(path).map_err(|error| ProducerDiagnostic {
+    let mut file = File::open(path).map_err(|error| ProducerDiagnostic {
         severity: ProducerDiagnosticSeverity::Error,
         source_entry: None,
         code: "artifact.open".to_owned(),
@@ -715,8 +721,9 @@ pub fn read_exact_artifact_while(
             limits.max_diagnostic_message_bytes,
         ),
     })?;
+    let before_identity = brokk_bifrost_core::content_digest::open_file_identity(&file).ok();
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    let mut reader = file.take(limits.max_artifact_bytes.saturating_add(1));
+    let mut reader = (&mut file).take(limits.max_artifact_bytes.saturating_add(1));
     let mut buffer = [0_u8; 64 * 1024];
     loop {
         if is_cancelled() {
@@ -747,6 +754,7 @@ pub fn read_exact_artifact_while(
         }
         bytes.extend_from_slice(&buffer[..read]);
     }
+    let after_identity = brokk_bifrost_core::content_digest::open_file_identity(&file).ok();
     if bytes.len() as u64 > limits.max_artifact_bytes {
         return Err(ProducerDiagnostic {
             severity: ProducerDiagnosticSeverity::Error,
@@ -767,6 +775,7 @@ pub fn read_exact_artifact_while(
         raw_len: bytes.len() as u64,
         bytes,
         source_entries: Vec::new(),
+        opened_identity: before_identity.filter(|before| after_identity.as_ref() == Some(before)),
     })
 }
 
@@ -1203,6 +1212,7 @@ pub fn read_exact_source_set_seekable_while(
         source_entries: entries,
         sha256: lower_hex_string(&digest),
         raw_len,
+        opened_identity: None,
     })
 }
 

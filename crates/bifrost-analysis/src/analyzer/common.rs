@@ -1087,6 +1087,13 @@ impl QueryCacheBuildReceipt {
             })
     }
 
+    /// A closed component may be retained by a caller with its own input
+    /// currency and memory admission checks.
+    pub fn reusable_closed_component(&self) -> bool {
+        self.reasons.is_empty()
+            && crate::analyzer::i_analyzer::read_channels_allow_strict_replay(self.channels)
+    }
+
     pub fn is_complete(&self) -> bool {
         self.reasons.is_empty()
             && !self.channels.has_noncontent_verdict()
@@ -1132,18 +1139,23 @@ impl QueryCacheBuildReceipt {
     }
 
     /// A JS/TS scan may only replay when its selected inventory was captured.
-    pub fn has_workspace_file_inventory(&self) -> bool {
-        self.keys.iter().any(|key| {
-            matches!(
-                key,
+    pub fn has_js_ts_selected_inventories(&self) -> bool {
+        [
+            crate::analyzer::Language::JavaScript,
+            crate::analyzer::Language::TypeScript,
+        ]
+        .iter()
+        .all(|language| {
+            self.keys.iter().any(|key| {
+                matches!(key,
                 crate::analyzer::ReadKey::Lookup {
                     question: crate::analyzer::LookupQuestion::WorkspaceFact {
-                        family: crate::analyzer::WorkspaceFactFamily::WorkspaceFileInventory,
+                        family: crate::analyzer::WorkspaceFactFamily::SelectedLanguageFileInventory,
+                        language: found,
                         ..
-                    },
-                    ..
-                }
-            )
+                    }, ..
+                } if found == language)
+            })
         })
     }
 
@@ -1289,12 +1301,37 @@ fn replay_failed_query_cache_build<T>(
 /// coordinator. Values stay charged until the last external `Arc<Accounted<T>>`
 /// drops, evict cleanly under pressure, and return uncharged request-local
 /// fallbacks when the budget refuses admission.
+static NEXT_BUDGETED_CELL_EPOCH: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+fn next_budgeted_cell_epoch() -> u64 {
+    let epoch = NEXT_BUDGETED_CELL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert_ne!(epoch, u64::MAX, "budgeted cell epoch overflow");
+    epoch
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+struct GenerationCellKey(u64);
+impl RetainedBytes for GenerationCellKey {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+struct CellEpochState<T> {
+    generation: u64,
+    wave: Arc<TransientWave<Arc<Accounted<T>>>>,
+}
 #[doc(hidden)]
 pub struct BudgetedArcCell<T> {
     budget: RetentionBudget,
-    region: BudgetRegion<BudgetedCellKey, SharedAllocation<Accounted<T>>>,
+    region: BudgetRegion<GenerationCellKey, SharedAllocation<Accounted<T>>>,
     weigh: Arc<dyn Fn(&T) -> usize + Send + Sync>,
-    wave: TransientWave<Arc<Accounted<T>>>,
+    current_generation: std::sync::atomic::AtomicU64,
+    epoch_state: Mutex<CellEpochState<T>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CELL_INVALIDATE_AFTER_SWAP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
 }
 
 impl<T> std::fmt::Debug for BudgetedArcCell<T> {
@@ -1311,11 +1348,16 @@ impl<T: Send + Sync + 'static> BudgetedArcCell<T> {
         name: &'static str,
         weigh: impl Fn(&T) -> usize + Send + Sync + 'static,
     ) -> Self {
+        let generation = next_budgeted_cell_epoch();
         Self {
             budget: budget.clone(),
             region: budget.region(name, None),
             weigh: Arc::new(weigh),
-            wave: TransientWave::new(),
+            current_generation: std::sync::atomic::AtomicU64::new(generation),
+            epoch_state: Mutex::new(CellEpochState {
+                generation,
+                wave: Arc::new(TransientWave::new()),
+            }),
         }
     }
 
@@ -1325,11 +1367,16 @@ impl<T: Send + Sync + 'static> BudgetedArcCell<T> {
         byte_cap: u64,
         weigh: impl Fn(&T) -> usize + Send + Sync + 'static,
     ) -> Self {
+        let generation = next_budgeted_cell_epoch();
         Self {
             budget: budget.clone(),
             region: budget.region_with_byte_cap(name, byte_cap),
             weigh: Arc::new(weigh),
-            wave: TransientWave::new(),
+            current_generation: std::sync::atomic::AtomicU64::new(generation),
+            epoch_state: Mutex::new(CellEpochState {
+                generation,
+                wave: Arc::new(TransientWave::new()),
+            }),
         }
     }
 
@@ -1337,29 +1384,100 @@ impl<T: Send + Sync + 'static> BudgetedArcCell<T> {
         &self.budget
     }
 
-    pub fn get(&self) -> Option<Arc<Accounted<T>>> {
-        self.region
-            .get(&BudgetedCellKey)
-            .or_else(|| self.region.revive(&BudgetedCellKey))
-            .map(|hit| Arc::clone(hit.arc()))
+    /// Number of completed fills submitted for retention by this cell.
+    pub fn full_build_count(&self) -> u64 {
+        self.region.full_builds()
     }
 
+    /// Current observational statistics for this cell's retention region.
+    pub fn region_stats(&self) -> brokk_bifrost_core::retention_budget::RegionStats {
+        self.region.stats()
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.current_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn join_epoch(
+        &self,
+    ) -> (
+        u64,
+        Arc<crate::analyzer::pool_memo::PoolSafeMemo<Arc<Accounted<T>>>>,
+    ) {
+        let (generation, transient) = {
+            let state = self.epoch_state.lock().expect("cell epoch poisoned");
+            (state.generation, Arc::clone(&state.wave))
+        };
+        (generation, transient.join())
+    }
+    pub fn get(&self) -> Option<Arc<Accounted<T>>> {
+        self.get_for_generation(
+            self.current_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+    fn get_for_generation(&self, generation: u64) -> Option<Arc<Accounted<T>>> {
+        let key = GenerationCellKey(generation);
+        self.region
+            .get(&key)
+            .or_else(|| self.region.revive(&key))
+            .map(|hit| Arc::clone(hit.arc()))
+    }
     pub fn is_ready(&self) -> bool {
         self.get().is_some()
     }
-
     pub fn invalidate_all(&self) {
-        self.region.invalidate_all();
+        let (previous, old_wave) = {
+            let mut state = self.epoch_state.lock().expect("cell epoch poisoned");
+            let previous = state.generation;
+            state.generation = next_budgeted_cell_epoch();
+            self.current_generation
+                .store(state.generation, std::sync::atomic::Ordering::SeqCst);
+            (
+                previous,
+                std::mem::replace(&mut state.wave, Arc::new(TransientWave::new())),
+            )
+        };
+        drop(old_wave);
+        #[cfg(test)]
+        CELL_INVALIDATE_AFTER_SWAP.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        self.region.invalidate(&GenerationCellKey(previous));
     }
-
-    fn charge_and_retain(&self, value: T) -> Arc<Accounted<T>> {
+    fn charge_and_retain_for_generation(
+        &self,
+        generation: u64,
+        value: T,
+        owner_accounted_on_refusal: bool,
+    ) -> Arc<Accounted<T>> {
+        self.region.record_full_build();
+        if self.current_generation() != generation {
+            return Arc::new(Accounted::uncharged(value));
+        }
         let bytes = budgeted_accounted_bytes::<T>((self.weigh)(&value));
-        let accounted = Arc::new(Accounted::charged_with_bytes(&self.budget, value, bytes));
-        if accounted.allocation_charge().is_charged() {
+        let accounted = Arc::new(if owner_accounted_on_refusal {
+            Accounted::owner_accounted_with_bytes(&self.budget, value, bytes)
+        } else {
+            Accounted::charged_with_bytes(&self.budget, value, bytes)
+        });
+        let charge = accounted.allocation_charge();
+        if charge.resident_refused() {
+            self.region.record_backing_refusal(bytes as u64);
+        }
+        if self.current_generation() != generation {
+            return accounted;
+        }
+        if charge.is_charged() && !charge.resident_refused() {
             drop(self.region.insert_shared(
-                BudgetedCellKey,
+                GenerationCellKey(generation),
                 SharedAllocation::new(Arc::clone(&accounted)),
             ));
+            if self.current_generation() != generation {
+                self.region.invalidate(&GenerationCellKey(generation));
+            }
         }
         accounted
     }
@@ -1372,12 +1490,11 @@ impl<T: Send + Sync + 'static> BudgetedArcCell<T> {
         if let Some(hit) = self.get() {
             return hit;
         }
-        let wave = self.wave.join();
+        let (generation, wave) = self.join_epoch();
         let built = wave.get_or_build(
-            || self.charge_and_retain(build_parallel()),
-            || self.charge_and_retain(build_serial()),
+            || self.charge_and_retain_for_generation(generation, build_parallel(), false),
+            || self.charge_and_retain_for_generation(generation, build_serial(), false),
         );
-        self.wave.finish(&wave);
         Arc::clone(built.as_ref())
     }
 
@@ -1388,9 +1505,10 @@ impl<T: Send + Sync + 'static> BudgetedArcCell<T> {
         if let Some(hit) = self.get() {
             return hit;
         }
-        let wave = self.wave.join();
-        let built = wave.get_or_build_on_dedicated_pool(|| self.charge_and_retain(build()));
-        self.wave.finish(&wave);
+        let (generation, wave) = self.join_epoch();
+        let built = wave.get_or_build_on_dedicated_pool(|| {
+            self.charge_and_retain_for_generation(generation, build(), false)
+        });
         Arc::clone(built.as_ref())
     }
 
@@ -1398,13 +1516,16 @@ impl<T: Send + Sync + 'static> BudgetedArcCell<T> {
         if let Some(hit) = self.get() {
             return hit;
         }
-        let wave = self.wave.join();
+        let (generation, wave) = self.join_epoch();
         let built = wave
             .get_or_try_build_pool_independent(|| {
-                Ok::<_, std::convert::Infallible>(self.charge_and_retain(build()))
+                Ok::<_, std::convert::Infallible>(self.charge_and_retain_for_generation(
+                    generation,
+                    build(),
+                    false,
+                ))
             })
             .expect("infallible pool-independent build");
-        self.wave.finish(&wave);
         Arc::clone(built.as_ref())
     }
 }
@@ -1439,13 +1560,28 @@ fn shared_budgeted_fill<T: Send + Sync + 'static>(
     analyzer: &dyn IAnalyzer,
     cell: &BudgetedArcCell<T>,
     built_here: &std::sync::atomic::AtomicBool,
+    generation: u64,
     build: impl FnOnce() -> T,
 ) -> Result<Arc<Accounted<T>>, FailedBudgetedBuild<T>> {
+    shared_budgeted_fill_with_mode(analyzer, cell, built_here, generation, false, build)
+}
+
+fn shared_budgeted_fill_with_mode<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    built_here: &std::sync::atomic::AtomicBool,
+    generation: u64,
+    owner_accounted: bool,
+    build: impl FnOnce() -> T,
+) -> Result<Arc<Accounted<T>>, FailedBudgetedBuild<T>> {
+    if let Some(hit) = cell.get_for_generation(generation) {
+        return Ok(hit);
+    }
     built_here.store(true, std::sync::atomic::Ordering::Relaxed);
     let (attempt, receipt) =
         capture_query_cache_build(analyzer, || complete_query_cache_fill(analyzer, build));
     match attempt {
-        Ok(value) => Ok(cell.charge_and_retain(value)),
+        Ok(value) => Ok(cell.charge_and_retain_for_generation(generation, value, owner_accounted)),
         Err(value) => Err(FailedBudgetedBuild {
             value: Arc::new(Accounted::uncharged(value)),
             receipt,
@@ -1463,6 +1599,123 @@ fn replay_failed_budgeted_build<T>(
     Arc::clone(&failure.value)
 }
 
+/// One owner-accounted input within an active scan.
+type ActiveScanEntry<T> = (u64, Option<u64>, Arc<Accounted<T>>);
+pub struct ActiveScanSlot<T> {
+    cached: Mutex<Option<ActiveScanEntry<T>>>,
+}
+impl<T> Default for ActiveScanSlot<T> {
+    fn default() -> Self {
+        Self {
+            cached: Mutex::new(None),
+        }
+    }
+}
+impl<T> ActiveScanSlot<T> {
+    fn get(&self, generation: u64, domain: Option<u64>) -> Option<Arc<Accounted<T>>> {
+        self.cached
+            .lock()
+            .expect("scan slot poisoned")
+            .as_ref()
+            .filter(|(g, d, _)| *g == generation && *d == domain)
+            .map(|(_, _, value)| Arc::clone(value))
+    }
+    fn publish_if_current(
+        &self,
+        cell: &BudgetedArcCell<T>,
+        generation: u64,
+        domain: Option<u64>,
+        value: Arc<Accounted<T>>,
+    ) where
+        T: Send + Sync + 'static,
+    {
+        let old = {
+            let mut cached = self.cached.lock().expect("scan slot poisoned");
+            if cell.current_generation() != generation {
+                return;
+            }
+            cached.replace((generation, domain, value))
+        };
+        drop(old);
+    }
+}
+fn record_scan_refusal<T>(value: &Accounted<T>) {
+    if value.allocation_charge().resident_refused()
+        && let Some(scope) =
+            brokk_bifrost_core::analyzer::carried_context::ResidentRefusalScope::current()
+    {
+        scope.record();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_SCAN_AFTER_JOIN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+    static ACTIVE_SCAN_BEFORE_PUBLISH: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
+pub fn complete_budgeted_arc_cell_in_active_scan<T: Send + Sync + 'static>(
+    analyzer: &dyn IAnalyzer,
+    cell: &BudgetedArcCell<T>,
+    slot: Option<&ActiveScanSlot<T>>,
+    build: impl FnOnce() -> T,
+) -> Arc<Accounted<T>> {
+    let Some(slot) = slot else {
+        return complete_budgeted_arc_cell(analyzer, cell, build);
+    };
+    if let Some(hit) = cell.get() {
+        return hit;
+    }
+    let domain = crate::analyzer::i_analyzer::current_request_cache_domain();
+    let initial_generation = cell.current_generation();
+    if let Some(hit) = slot.get(initial_generation, domain)
+        && cell.current_generation() == initial_generation
+    {
+        record_scan_refusal(&hit);
+        return hit;
+    }
+    let (generation, wave) = cell.join_epoch();
+    #[cfg(test)]
+    ACTIVE_SCAN_AFTER_JOIN.with(|hook| {
+        if let Some(hook) = hook.borrow_mut().take() {
+            hook();
+        }
+    });
+    if let Some(hit) = slot.get(generation, domain)
+        && cell.current_generation() == generation
+    {
+        drop(wave);
+        record_scan_refusal(&hit);
+        return hit;
+    }
+    let built_here = std::sync::atomic::AtomicBool::new(false);
+    let result = wave.get_or_try_build_wave_inline(|| {
+        shared_budgeted_fill_with_mode(analyzer, cell, &built_here, generation, true, build)
+    });
+    let built = built_here.load(std::sync::atomic::Ordering::Relaxed);
+    match result {
+        Ok(value) => {
+            #[cfg(test)]
+            ACTIVE_SCAN_BEFORE_PUBLISH.with(|hook| {
+                if let Some(hook) = hook.borrow_mut().take() {
+                    hook();
+                }
+            });
+            if value.allocation_charge().is_charged() {
+                slot.publish_if_current(cell, generation, domain, Arc::clone(value.as_ref()));
+            }
+            record_scan_refusal(value.as_ref());
+            let answer = Arc::clone(value.as_ref());
+            drop(wave);
+            answer
+        }
+        Err(failure) => {
+            drop(wave);
+            replay_failed_budgeted_build(failure, built)
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn complete_budgeted_arc_cell<T: Send + Sync + 'static>(
     analyzer: &dyn IAnalyzer,
@@ -1473,10 +1726,10 @@ pub fn complete_budgeted_arc_cell<T: Send + Sync + 'static>(
         return hit;
     }
     let built_here = std::sync::atomic::AtomicBool::new(false);
-    let wave = cell.wave.join();
-    let result = wave
-        .get_or_try_build_wave_inline(|| shared_budgeted_fill(analyzer, cell, &built_here, build));
-    cell.wave.finish(&wave);
+    let (generation, wave) = cell.join_epoch();
+    let result = wave.get_or_try_build_wave_inline(|| {
+        shared_budgeted_fill(analyzer, cell, &built_here, generation, build)
+    });
     match result {
         Ok(value) => Arc::clone(value.as_ref()),
         Err(failure) => replay_failed_budgeted_build(
@@ -1497,12 +1750,11 @@ pub fn complete_budgeted_arc_cell_pool<T: Send + Sync + 'static>(
         return hit;
     }
     let built_here = std::sync::atomic::AtomicBool::new(false);
-    let wave = cell.wave.join();
+    let (generation, wave) = cell.join_epoch();
     let result = wave.get_or_try_build_wave(
-        || shared_budgeted_fill(analyzer, cell, &built_here, build_parallel),
-        || shared_budgeted_fill(analyzer, cell, &built_here, build_serial),
+        || shared_budgeted_fill(analyzer, cell, &built_here, generation, build_parallel),
+        || shared_budgeted_fill(analyzer, cell, &built_here, generation, build_serial),
     );
-    cell.wave.finish(&wave);
     match result {
         Ok(value) => Arc::clone(value.as_ref()),
         Err(failure) => replay_failed_budgeted_build(
@@ -1527,13 +1779,14 @@ fn shared_optional_budgeted_fill<T: Send + Sync + 'static>(
     analyzer: &dyn IAnalyzer,
     cell: &BudgetedArcCell<T>,
     built_here: &std::sync::atomic::AtomicBool,
+    generation: u64,
     build: impl FnOnce() -> Option<T>,
 ) -> Result<Arc<Accounted<T>>, FailedOptionalBudgetedBuild<T>> {
     built_here.store(true, std::sync::atomic::Ordering::Relaxed);
     let (attempt, receipt) =
         capture_query_cache_build(analyzer, || complete_query_cache_fill(analyzer, build));
     match attempt {
-        Ok(Some(value)) => Ok(cell.charge_and_retain(value)),
+        Ok(Some(value)) => Ok(cell.charge_and_retain_for_generation(generation, value, false)),
         Ok(None) => Err(FailedOptionalBudgetedBuild {
             value: None,
             receipt,
@@ -1585,13 +1838,12 @@ fn complete_budgeted_arc_cell_pool_while_result<T: Send + Sync + 'static>(
         return Ok(Some(hit));
     }
     let built_here = std::sync::atomic::AtomicBool::new(false);
-    let wave = cell.wave.join();
+    let (generation, wave) = cell.join_epoch();
     let result = wave.get_or_try_build_wave_while(
         keep_going,
-        || shared_optional_budgeted_fill(analyzer, cell, &built_here, parallel),
-        || shared_optional_budgeted_fill(analyzer, cell, &built_here, serial),
+        || shared_optional_budgeted_fill(analyzer, cell, &built_here, generation, parallel),
+        || shared_optional_budgeted_fill(analyzer, cell, &built_here, generation, serial),
     );
-    cell.wave.finish(&wave);
     match result {
         Ok(value) => Ok(value.map(|inner| Arc::clone(inner.as_ref()))),
         Err(failure) => {
@@ -1613,11 +1865,10 @@ pub fn complete_budgeted_arc_cell_on_dedicated_pool<T: Send + Sync + 'static>(
         return hit;
     }
     let built_here = std::sync::atomic::AtomicBool::new(false);
-    let wave = cell.wave.join();
+    let (generation, wave) = cell.join_epoch();
     let result = wave.get_or_try_build_on_dedicated_pool_wave(|| {
-        shared_budgeted_fill(analyzer, cell, &built_here, build)
+        shared_budgeted_fill(analyzer, cell, &built_here, generation, build)
     });
-    cell.wave.finish(&wave);
     match result {
         Ok(value) => Arc::clone(value.as_ref()),
         Err(failure) => replay_failed_budgeted_build(
@@ -1688,7 +1939,7 @@ fn budgeted_arc_cell_with_walk_admission<T: Send + Sync + 'static>(
         return (hit, complete);
     }
     let built_here = std::sync::atomic::AtomicBool::new(false);
-    let wave = cell.wave.join();
+    let (generation, wave) = cell.join_epoch();
     let result = wave.get_or_try_build_wave_inline(|| {
         built_here.store(true, std::sync::atomic::Ordering::Relaxed);
         let _fill = crate::analyzer::AnalyzerQueryScope::for_retained_fill(analyzer);
@@ -1715,7 +1966,11 @@ fn budgeted_arc_cell_with_walk_admission<T: Send + Sync + 'static>(
             && walk_content_channels_admitted(receipt.channels);
         let receipt = Arc::new(receipt);
         match attempt {
-            Ok(value) => Ok(cell.charge_and_retain(ReplayableQueryCacheValue { value, receipt })),
+            Ok(value) => Ok(cell.charge_and_retain_for_generation(
+                generation,
+                ReplayableQueryCacheValue { value, receipt },
+                false,
+            )),
             Err(value) => Err(ReplayableBudgetedFailure {
                 value: Arc::new(Accounted::uncharged(ReplayableQueryCacheValue {
                     value,
@@ -1725,7 +1980,6 @@ fn budgeted_arc_cell_with_walk_admission<T: Send + Sync + 'static>(
             }),
         }
     });
-    cell.wave.finish(&wave);
     let (entry, walk_admissible) = match result {
         Ok(value) => (Arc::clone(value.as_ref()), value.receipt.is_complete()),
         Err(failure) => (Arc::clone(&failure.value), failure.walk_admissible),
@@ -1748,11 +2002,10 @@ pub fn replayable_budgeted_arc_cell_on_dedicated_pool<T: Send + Sync + 'static>(
         return hit;
     }
     let built_here = std::sync::atomic::AtomicBool::new(false);
-    let wave = cell.wave.join();
+    let (generation, wave) = cell.join_epoch();
     let result = wave.get_or_try_build_on_dedicated_pool_wave(|| {
-        shared_replayable_budgeted_fill(analyzer, cell, &built_here, build)
+        shared_replayable_budgeted_fill(analyzer, cell, &built_here, generation, build)
     });
-    cell.wave.finish(&wave);
     replay_budgeted_wave_result(result, &built_here)
 }
 
@@ -1760,6 +2013,7 @@ fn shared_replayable_budgeted_fill<T: Send + Sync + 'static>(
     analyzer: &dyn IAnalyzer,
     cell: &BudgetedArcCell<ReplayableQueryCacheValue<T>>,
     built_here: &std::sync::atomic::AtomicBool,
+    generation: u64,
     build: impl FnOnce() -> T,
 ) -> Result<Arc<Accounted<ReplayableQueryCacheValue<T>>>, ReplayableBudgetedFailure<T>> {
     built_here.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1777,7 +2031,11 @@ fn shared_replayable_budgeted_fill<T: Send + Sync + 'static>(
     });
     let receipt = Arc::new(receipt);
     match attempt {
-        Ok(value) => Ok(cell.charge_and_retain(ReplayableQueryCacheValue { value, receipt })),
+        Ok(value) => Ok(cell.charge_and_retain_for_generation(
+            generation,
+            ReplayableQueryCacheValue { value, receipt },
+            false,
+        )),
         Err(value) => Err(ReplayableBudgetedFailure {
             value: Arc::new(Accounted::uncharged(ReplayableQueryCacheValue {
                 value,
@@ -6737,8 +6995,8 @@ pub mod mutation_memo {
             self.receipt.replay();
         }
 
-        pub fn has_workspace_file_inventory(&self) -> bool {
-            self.receipt.has_workspace_file_inventory()
+        pub fn has_js_ts_selected_inventories(&self) -> bool {
+            self.receipt.has_js_ts_selected_inventories()
         }
 
         fn is_receipt_charged(&self) -> bool {
@@ -6808,7 +7066,7 @@ pub mod mutation_memo {
             cancellation,
             stopped,
             budget,
-            QueryCacheBuildReceipt::has_workspace_file_inventory,
+            QueryCacheBuildReceipt::has_js_ts_selected_inventories,
             build,
         )
     }
@@ -6886,27 +7144,55 @@ pub mod mutation_memo {
         )
     }
 
+    /// A completed per-member answer, and whether its scan may be reused.
+    ///
     /// Incomplete scans return None and are never retained across requests.
+    /// A miss runs under one capture of the whole scan, and that capture alone
+    /// decides reuse: only a clean closed component that answered is kept. An
+    /// unclean but complete scan still answers this caller and replays its
+    /// whole receipt into it, and is kept nowhere, so the next question scans
+    /// again and carries the same evidence. A clean capture replays nothing:
+    /// the caller's authority records the answer Fact, which covers the scan's
+    /// own keys, so a clean closure never widens the caller's receipt.
     pub fn completed_member<V: Copy + Send + Sync + 'static>(
+        analyzer: &dyn IAnalyzer,
         memo: &MemberCache<V>,
         owner: &str,
         member: &str,
         scan: impl FnOnce() -> Option<V>,
-    ) -> Option<V> {
+    ) -> (Option<V>, bool) {
         let key = MemberKey {
             owner: owner.to_owned(),
             member: member.to_owned(),
         };
         if let Some(answer) = memo.get(&key) {
-            Some(**answer)
-        } else {
-            scan().inspect(|&answer| {
-                memo.insert(key, answer);
-            })
+            // A cancelled request gets no answer from a kept entry: the hit
+            // polls before it serves, and records the cancellation once.
+            if analyzer
+                .active_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                analyzer.record_query_incomplete(crate::analyzer::QueryReadIncomplete::Cancelled);
+                return (None, false);
+            }
+            return (Some(**answer), true);
         }
+        let (answer, receipt) =
+            crate::analyzer::i_analyzer::QueryReadReceipt::capture_deferred(analyzer, scan);
+        if !receipt.reusable_closed_component() {
+            receipt.replay(analyzer);
+            return (answer, false);
+        }
+        if let Some(answer) = answer {
+            memo.insert(key, answer);
+        }
+        (answer, true)
     }
 
     /// Attribute a completed per-member answer on both a fill and a hit.
+    ///
+    /// An answer from an unclean scan is attributed as its source, never as a
+    /// Fact: the caller learns what the scan read, not that the answer holds.
     pub fn read_completed_member<V: Copy + Send + Sync + 'static>(
         memo: &crate::analyzer::workspace_authority::WorkspaceAuthorityMemo<MemberCache<V>>,
         analyzer: &dyn IAnalyzer,
@@ -6915,11 +7201,12 @@ pub mod mutation_memo {
         scan: impl FnOnce() -> Option<V>,
         inputs: impl FnOnce(Option<V>) -> crate::analyzer::workspace_authority::AuthorityInputs<'static>,
     ) -> Option<V> {
-        memo.read(
+        let (answer, _) = memo.read(
             &crate::analyzer::workspace_authority::memo_attribution(analyzer),
-            |cache| completed_member(cache, owner, member, scan),
-            |answer| inputs(*answer),
-        )
+            |cache| completed_member(analyzer, cache, owner, member, scan),
+            |(answer, certified)| inputs(if *certified { *answer } else { None }),
+        );
+        answer
     }
 
     /// Walk the selected inventory until the caller stops or a file decides the index.
@@ -7111,6 +7398,949 @@ pub mod mutation_memo {
                 0,
                 "the final owner releases the receipt charge"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod budgeted_arc_cell_refusal_tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: budgeted cell backing refusals did not report repeated full builds"
+    )]
+    fn budgeted_arc_cell_backing_refusal_metrics_follow_all_build_paths() {
+        use super::{BudgetedArcCell, RetentionBudget, budgeted_accounted_bytes};
+        use brokk_bifrost_core::analyzer::carried_context::{
+            EvaluationExecution, ResidentRefusalScope,
+        };
+        use std::sync::Arc;
+        for method in 0..3 {
+            for tight in [false, true] {
+                let budget = RetentionBudget::for_test_capacity(if tight { 1 } else { 65_536 });
+                let cell = BudgetedArcCell::new(&budget, "22182.cell", |v: &Vec<u8>| v.capacity());
+                let evaluation = Arc::new(EvaluationExecution::default());
+                let _evaluation_guard = evaluation.install();
+                let scope = Arc::new(ResidentRefusalScope::default());
+                let _scope_guard = scope.install();
+                for _ in 0..3 {
+                    let result = match method {
+                        0 => cell.get_or_build(|| vec![1u8; 128], || vec![1u8; 128]),
+                        1 => cell.get_or_build_pool_independent(|| vec![1u8; 128]),
+                        _ => cell.get_or_build_on_dedicated_pool(|| vec![1u8; 128]),
+                    };
+                    assert_eq!(result.len(), 128);
+                }
+                let n = if tight { 3 } else { 1 };
+                assert_eq!(cell.full_build_count(), n);
+                let stats = cell.region_stats();
+                assert_eq!(stats.full_builds, n);
+                let snapshot = budget.snapshot();
+                let observed = snapshot
+                    .regions
+                    .iter()
+                    .find(|r| r.name == "22182.cell")
+                    .expect("cell region");
+                assert_eq!(observed.stats.full_builds, n);
+                assert_eq!(stats.refused_admissions, if tight { 3 } else { 0 });
+                assert_eq!(stats.backing_refusals, if tight { 3 } else { 0 });
+                assert_eq!(
+                    stats.backing_refused_bytes,
+                    if tight {
+                        3 * budgeted_accounted_bytes::<Vec<u8>>(128) as u64
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(scope.refused(), tight);
+                assert_eq!(evaluation.resident_refusals(), if tight { 3 } else { 0 });
+            }
+        }
+        let budget = RetentionBudget::for_test_capacity(65_536);
+        let cell = BudgetedArcCell::with_byte_cap(&budget, "22182.entry-cap", 0, |_: &Vec<u8>| 128);
+        drop(cell.get_or_build_pool_independent(|| vec![1u8; 128]));
+        let stats = cell.region_stats();
+        assert_eq!(stats.refused_admissions, 1);
+        assert_eq!(
+            (stats.backing_refusals, stats.backing_refused_bytes),
+            (0, 0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod active_scan_budgeted_cell_tests {
+    use super::*;
+    use crate::analyzer::workspace::EmptyAnalyzer;
+    use crate::analyzer::{Language, TestProject};
+    use brokk_bifrost_core::analyzer::carried_context::{
+        ActiveScanInputsGuard, EvaluationExecution, ResidentRefusalScope, active_scan_input_bundle,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn wait_for_release(rx: &std::sync::mpsc::Receiver<()>, phase: &str) {
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("timed out waiting for release: {phase}")
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: repeated scan fills under resident refusal rebuilt uncharged indexes"
+    )]
+    fn active_scan_reuses_charged_refusal_and_releases_it() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.active", |v: &Vec<u8>| v.capacity());
+        let builds = AtomicUsize::new(0);
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        for expected in 1..=2 {
+            let guard = ActiveScanInputsGuard::enter();
+            let slot =
+                active_scan_input_bundle::<ActiveScanSlot<Vec<u8>>>(budget.owner_id()).unwrap();
+            for _ in 0..5 {
+                let scope = Arc::new(ResidentRefusalScope::default());
+                let _capture = scope.install();
+                let value = complete_budgeted_arc_cell_in_active_scan(
+                    &analyzer,
+                    &cell,
+                    Some(&slot),
+                    || {
+                        builds.fetch_add(1, Ordering::Relaxed);
+                        vec![1; 128]
+                    },
+                );
+                assert!(value.allocation_charge().is_charged());
+                assert!(value.allocation_charge().resident_refused());
+                assert!(scope.refused());
+                assert!(budget.accounted_bytes() >= 128);
+            }
+            assert_eq!(builds.load(Ordering::Relaxed), expected);
+            assert_eq!(evaluation.resident_refusals(), expected as u64);
+            drop(slot);
+            drop(guard);
+            assert_eq!(budget.accounted_bytes(), 0);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: invalidation must fence old cell fills from new residents"
+    )]
+    fn invalidation_fences_in_flight_generation() {
+        let budget = RetentionBudget::for_test_capacity(65536);
+        let cell = Arc::new(BudgetedArcCell::new(
+            &budget,
+            "22182.generation",
+            |v: &Vec<u8>| v.capacity(),
+        ));
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let old_cell = Arc::clone(&cell);
+            let old = scope.spawn(move || {
+                old_cell.get_or_build_pool_independent(|| {
+                    started_tx.send(()).unwrap();
+                    wait_for_release(&release_rx, "worker");
+                    vec![1]
+                })
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("worker start timed out or worker panicked");
+            cell.invalidate_all();
+            let new = cell.get_or_build_pool_independent(|| vec![2]);
+            release_tx.send(()).unwrap();
+            assert_eq!(&**old.join().unwrap(), &[1]);
+            assert_eq!(&**new, &[2]);
+            assert_eq!(&**cell.get().unwrap(), &[2]);
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: a stopped waiter must not detach an active cell wave"
+    )]
+    fn stopped_while_waiter_keeps_foreign_builder_wave() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.while", |v: &Vec<u8>| v.capacity());
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let builder = scope.spawn(move || {
+                let release_rx = Mutex::new(release_rx);
+                let build = || {
+                    started_tx.send(()).expect("builder start receiver dropped");
+                    wait_for_release(&release_rx.lock().unwrap(), "builder");
+                    Some(vec![1u8; 128])
+                };
+                complete_budgeted_arc_cell_pool_while(
+                    analyzer_ref,
+                    cell_ref,
+                    &|| true,
+                    build,
+                    build,
+                )
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("worker start timed out or worker panicked");
+            let (_, original) = cell.join_epoch();
+            assert!(
+                complete_budgeted_arc_cell_pool_while(
+                    &analyzer,
+                    &cell,
+                    &|| false,
+                    || panic!("waiter built"),
+                    || panic!("waiter built")
+                )
+                .is_none()
+            );
+            let (_, following) = cell.join_epoch();
+            assert!(
+                Arc::ptr_eq(&original, &following),
+                "stopped waiter detached the active wave"
+            );
+            release_tx.send(()).unwrap();
+            assert_eq!(builder.join().unwrap().unwrap().len(), 128);
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: detached old generation clearing must not evict the next generation"
+    )]
+    fn old_generation_clear_preserves_new_generation() {
+        let budget = RetentionBudget::for_test_capacity(65536);
+        let cell = BudgetedArcCell::new(&budget, "22182.old-clear", |v: &Vec<u8>| v.capacity());
+        drop(cell.get_or_build_pool_independent(|| vec![1]));
+        std::thread::scope(|threads| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let cell_ref = &cell;
+            let invalidator = threads.spawn(move || {
+                CELL_INVALIDATE_AFTER_SWAP.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        started_tx.send(()).unwrap();
+                        wait_for_release(&release_rx, "worker");
+                    }))
+                });
+                cell_ref.invalidate_all();
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("worker start timed out or worker panicked");
+            let new = cell.get_or_build_pool_independent(|| vec![2]);
+            release_tx.send(()).unwrap();
+            invalidator.join().unwrap();
+            assert_eq!(&**new, &[2]);
+            assert_eq!(&**cell.get().unwrap(), &[2]);
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: exited and unwound scans must release charged inputs"
+    )]
+    fn exited_and_unwound_scans_release_input() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.abort", |v: &Vec<u8>| v.capacity());
+        for unwind in [false, true] {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _guard = ActiveScanInputsGuard::enter();
+                let slot =
+                    active_scan_input_bundle::<ActiveScanSlot<Vec<u8>>>(budget.owner_id()).unwrap();
+                drop(complete_budgeted_arc_cell_in_active_scan(
+                    &analyzer,
+                    &cell,
+                    Some(&slot),
+                    || vec![1; 128],
+                ));
+                assert!(budget.accounted_bytes() >= 128);
+                if unwind {
+                    panic!("exercise unwind");
+                }
+            }));
+            assert_eq!(outcome.is_err(), unwind);
+            assert_eq!(budget.accounted_bytes(), 0);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: retained fills must not reuse the ordinary request scan slot"
+    )]
+    fn active_slot_respects_retained_fill_domain() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.domain", |v: &Vec<u8>| v.capacity());
+        let _guard = ActiveScanInputsGuard::enter();
+        let slot = active_scan_input_bundle::<ActiveScanSlot<Vec<u8>>>(budget.owner_id()).unwrap();
+        let outer = crate::analyzer::AnalyzerQueryScope::new(&analyzer);
+        assert_eq!(
+            **complete_budgeted_arc_cell_in_active_scan(&analyzer, &cell, Some(&slot), || vec![1]),
+            [1]
+        );
+        {
+            let _fill = crate::analyzer::AnalyzerQueryScope::for_retained_fill(&analyzer);
+            assert_eq!(
+                **complete_budgeted_arc_cell_in_active_scan(
+                    &analyzer,
+                    &cell,
+                    Some(&slot),
+                    || vec![2]
+                ),
+                [2]
+            );
+        }
+        assert_eq!(
+            **complete_budgeted_arc_cell_in_active_scan(&analyzer, &cell, Some(&slot), || vec![3]),
+            [3]
+        );
+        drop(outer);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: nested active scan fills must not deadlock a single-worker pool"
+    )]
+    fn nested_active_fills_work_on_one_worker() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let outer = BudgetedArcCell::new(&budget, "22182.outer", |v: &Vec<u8>| v.capacity());
+        let inner = BudgetedArcCell::new(&budget, "22182.inner", |v: &Vec<u8>| v.capacity());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let _guard = ActiveScanInputsGuard::enter();
+            let outer_slot = ActiveScanSlot::default();
+            let inner_slot = ActiveScanSlot::default();
+            let result = complete_budgeted_arc_cell_in_active_scan(
+                &analyzer,
+                &outer,
+                Some(&outer_slot),
+                || {
+                    let nested = complete_budgeted_arc_cell_in_active_scan(
+                        &analyzer,
+                        &inner,
+                        Some(&inner_slot),
+                        || vec![1u8],
+                    );
+                    vec![nested[0] + 1]
+                },
+            );
+            assert_eq!(&**result, &[2]);
+        });
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: post-join slot hits must not detach a foreign wave"
+    )]
+    fn post_join_slot_hit_keeps_foreign_wave() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.foreign-wave", |v: &Vec<u8>| v.capacity());
+        let slot = Arc::new(ActiveScanSlot::default());
+        let value = Arc::new(Accounted::owner_accounted_with_bytes(&budget, vec![7u8], 1));
+        let (generation, foreign) = cell.join_epoch();
+        std::thread::scope(|scope| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let worker_wave = foreign.clone();
+            let worker = scope.spawn(move || {
+                worker_wave.get_or_try_build_wave_inline(|| {
+                    started_tx.send(()).unwrap();
+                    wait_for_release(&release_rx, "worker");
+                    Ok::<_, FailedBudgetedBuild<Vec<u8>>>(Arc::new(Accounted::uncharged(vec![8])))
+                })
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("worker start timed out or worker panicked");
+            let hook_slot = slot.clone();
+            let hook_value = value.clone();
+            ACTIVE_SCAN_AFTER_JOIN.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    *hook_slot.cached.lock().unwrap() = Some((generation, None, hook_value))
+                }))
+            });
+            let result =
+                complete_budgeted_arc_cell_in_active_scan(&analyzer, &cell, Some(&slot), || {
+                    panic!("slot hit must not build")
+                });
+            assert!(Arc::ptr_eq(&result, &value));
+            assert!(Arc::ptr_eq(&foreign, &cell.join_epoch().1));
+            release_tx.send(()).unwrap();
+            assert!(worker.join().unwrap().is_ok());
+        });
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: incomplete active fills must never enter scan slots"
+    )]
+    fn incomplete_fill_is_not_cached_in_active_slot() {
+        use crate::analyzer::{AnalyzerQueryScope, QueryReadIncomplete};
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.incomplete", |v: &Vec<u8>| v.capacity());
+        let slot = ActiveScanSlot::default();
+        for value in 1..=2 {
+            let _scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+            let result =
+                complete_budgeted_arc_cell_in_active_scan(&analyzer, &cell, Some(&slot), || {
+                    analyzer.record_query_incomplete(QueryReadIncomplete::SemanticEvidenceGap(
+                        "test incomplete".into(),
+                    ));
+                    vec![value]
+                });
+            assert_eq!(&**result, &[value]);
+            assert!(!result.allocation_charge().is_charged());
+        }
+        assert!(slot.cached.lock().unwrap().is_none());
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: a scan follower must not retain a foreign uncharged refused fill"
+    )]
+    fn foreign_uncharged_wave_is_not_cached() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.foreign", |v: &Vec<u8>| v.capacity());
+        let slot = ActiveScanSlot::default();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        std::thread::scope(|threads| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let leader_evaluation = evaluation.clone();
+            let leader = threads.spawn(move || {
+                let _evaluation = leader_evaluation.install();
+                complete_budgeted_arc_cell(analyzer_ref, cell_ref, || {
+                    started_tx.send(()).unwrap();
+                    wait_for_release(&release_rx, "worker");
+                    vec![4u8; 128]
+                })
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("worker start timed out or worker panicked");
+            let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+            let follower_evaluation = evaluation.clone();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let slot_ref = &slot;
+            let follower = threads.spawn(move || {
+                ACTIVE_SCAN_AFTER_JOIN.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        joined_tx.send(()).expect("join receiver dropped");
+                    }));
+                });
+                let _evaluation = follower_evaluation.install();
+                let refusal = Arc::new(ResidentRefusalScope::default());
+                let _scope = refusal.install();
+                let value = complete_budgeted_arc_cell_in_active_scan(
+                    analyzer_ref,
+                    cell_ref,
+                    Some(slot_ref),
+                    || panic!("foreign wave should supply value"),
+                );
+                (value, refusal.refused())
+            });
+            joined_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("follower join timed out or worker panicked");
+            release_tx.send(()).expect("release receiver dropped");
+            let built = leader.join().unwrap();
+            let (followed, refused) = follower.join().unwrap();
+            assert!(Arc::ptr_eq(&built, &followed));
+            assert!(refused);
+            assert!(!followed.allocation_charge().is_charged());
+            assert!(slot.cached.lock().unwrap().is_none());
+            assert_eq!(evaluation.resident_refusals(), 1);
+        });
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: invalidated in-flight scan fills must not enter the replacement slot"
+    )]
+    fn stale_scan_fill_does_not_replace_new_slot() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.stale-slot", |v: &Vec<u8>| v.capacity());
+        let slot = ActiveScanSlot::default();
+        std::thread::scope(|threads| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let slot_ref = &slot;
+            let old = threads.spawn(move || {
+                complete_budgeted_arc_cell_in_active_scan(
+                    analyzer_ref,
+                    cell_ref,
+                    Some(slot_ref),
+                    || {
+                        started_tx.send(()).unwrap();
+                        wait_for_release(&release_rx, "worker");
+                        vec![1u8; 128]
+                    },
+                )
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("worker start timed out or worker panicked");
+            cell.invalidate_all();
+            let new =
+                complete_budgeted_arc_cell_in_active_scan(&analyzer, &cell, Some(&slot), || {
+                    vec![2u8; 128]
+                });
+            release_tx.send(()).unwrap();
+            assert_eq!(old.join().unwrap()[0], 1);
+            assert_eq!(new[0], 2);
+            assert_eq!(slot.get(cell.current_generation(), None).unwrap()[0], 2);
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: charged wave followers must preserve refusal evidence without recounting"
+    )]
+    fn charged_wave_follower_preserves_refusal_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.charged-wave", |v: &Vec<u8>| v.capacity());
+        let slot = ActiveScanSlot::default();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        std::thread::scope(|threads| {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let leader_evaluation = evaluation.clone();
+            let leader = threads.spawn(move || {
+                let _evaluation = leader_evaluation.install();
+                let leader_slot = ActiveScanSlot::default();
+                complete_budgeted_arc_cell_in_active_scan(
+                    analyzer_ref,
+                    cell_ref,
+                    Some(&leader_slot),
+                    || {
+                        started_tx.send(()).unwrap();
+                        wait_for_release(&release_rx, "worker");
+                        vec![4u8; 128]
+                    },
+                )
+            });
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("worker start timed out or worker panicked");
+            let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+            let follower_evaluation = evaluation.clone();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let slot_ref = &slot;
+            let follower = threads.spawn(move || {
+                ACTIVE_SCAN_AFTER_JOIN.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        joined_tx.send(()).expect("join receiver dropped");
+                    }));
+                });
+                let _evaluation = follower_evaluation.install();
+                let refusal = Arc::new(ResidentRefusalScope::default());
+                let _scope = refusal.install();
+                let value = complete_budgeted_arc_cell_in_active_scan(
+                    analyzer_ref,
+                    cell_ref,
+                    Some(slot_ref),
+                    || panic!("foreign wave should supply value"),
+                );
+                (value, refusal.refused())
+            });
+            joined_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("follower join timed out or worker panicked");
+            release_tx.send(()).expect("release receiver dropped");
+            let built = leader.join().unwrap();
+            let (followed, refused) = follower.join().unwrap();
+            assert!(Arc::ptr_eq(&built, &followed));
+            assert!(refused);
+            assert!(followed.allocation_charge().is_charged());
+            assert!(slot.cached.lock().unwrap().is_some());
+            assert_eq!(evaluation.resident_refusals(), 1);
+        });
+        assert!(budget.accounted_bytes() >= 128);
+        drop(slot);
+        assert_eq!(budget.accounted_bytes(), 0);
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: publish a refused scan input before detaching its wave"
+    )]
+    fn active_scan_publishes_before_finishing_wave() {
+        use brokk_bifrost_core::analyzer::carried_context::CarriedContext;
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.publish-before-finish", |v: &Vec<u8>| {
+            v.capacity()
+        });
+        let _guard = ActiveScanInputsGuard::enter();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _evaluation = evaluation.install();
+        let context = CarriedContext::current();
+        let slot = active_scan_input_bundle::<ActiveScanSlot<Vec<u8>>>(budget.owner_id()).unwrap();
+        let builds = AtomicUsize::new(0);
+        std::thread::scope(|threads| {
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let (result_tx, result_rx) = std::sync::mpsc::channel();
+            let context_a = context.clone();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let slot_ref = &slot;
+            let builds_ref = &builds;
+            let first = threads.spawn(move || {
+                context_a.run(|| {
+                    ACTIVE_SCAN_BEFORE_PUBLISH.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            paused_tx.send(()).expect("pause receiver dropped");
+                            wait_for_release(&release_rx, "publication");
+                        }))
+                    });
+                    complete_budgeted_arc_cell_in_active_scan(
+                        analyzer_ref,
+                        cell_ref,
+                        Some(slot_ref),
+                        || {
+                            builds_ref.fetch_add(1, Ordering::SeqCst);
+                            vec![1u8; 128]
+                        },
+                    )
+                })
+            });
+            let paused = paused_rx.recv_timeout(Duration::from_secs(10));
+            paused.expect("builder did not reach publication hook");
+            assert!(cell.get().is_none(), "refused value must not be resident");
+            let context_b = context.clone();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let slot_ref = &slot;
+            let builds_ref = &builds;
+            let second = threads.spawn(move || {
+                context_b.run(|| {
+                    let refusal = Arc::new(ResidentRefusalScope::default());
+                    let _scope = refusal.install();
+                    let value = complete_budgeted_arc_cell_in_active_scan(
+                        analyzer_ref,
+                        cell_ref,
+                        Some(slot_ref),
+                        || {
+                            builds_ref.fetch_add(1, Ordering::SeqCst);
+                            vec![2u8; 128]
+                        },
+                    );
+                    result_tx
+                        .send((value, refusal.refused()))
+                        .expect("result receiver dropped");
+                })
+            });
+            let received = result_rx.recv_timeout(Duration::from_secs(10));
+            release_tx.send(()).expect("release receiver dropped");
+            let first = first.join().unwrap();
+            second.join().unwrap();
+            let (second, refused) = received.expect("slot hit blocked before wave release");
+            assert!(refused);
+            assert!(Arc::ptr_eq(&first, &second));
+            assert_eq!(cell.full_build_count(), 1);
+            assert_eq!(builds.load(Ordering::SeqCst), 1);
+            assert_eq!(cell.region_stats().backing_refusals, 1);
+            let third =
+                complete_budgeted_arc_cell_in_active_scan(&analyzer, &cell, Some(&slot), || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    vec![3u8; 128]
+                });
+            assert!(Arc::ptr_eq(&first, &third));
+            assert_eq!(cell.full_build_count(), 1);
+            assert_eq!(builds.load(Ordering::SeqCst), 1);
+            assert_eq!(cell.region_stats().backing_refusals, 1);
+            assert_eq!(evaluation.resident_refusals(), 1);
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: different cells on one owner must not share a slot epoch"
+    )]
+    fn distinct_cells_have_distinct_slot_epochs() {
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let a = BudgetedArcCell::new(&budget, "22182.epoch-a", |v: &Vec<u8>| v.capacity());
+        let b = BudgetedArcCell::new(&budget, "22182.epoch-b", |v: &Vec<u8>| v.capacity());
+        let slot = ActiveScanSlot::default();
+        assert_eq!(
+            &**complete_budgeted_arc_cell_in_active_scan(&analyzer, &a, Some(&slot), || vec![1]),
+            &[1]
+        );
+        assert_eq!(
+            &**complete_budgeted_arc_cell_in_active_scan(&analyzer, &b, Some(&slot), || vec![2]),
+            &[2]
+        );
+        assert_eq!((a.full_build_count(), b.full_build_count()), (1, 1));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: a refused charge must be recorded when its epoch is invalidated while weighing"
+    )]
+    fn invalidation_during_weigh_records_refusal() {
+        let budget = RetentionBudget::for_test_capacity(1);
+        let holder = Arc::new(std::sync::OnceLock::<
+            std::sync::Weak<BudgetedArcCell<Vec<u8>>>,
+        >::new());
+        let weigher_holder = holder.clone();
+        let cell = Arc::new(BudgetedArcCell::new(
+            &budget,
+            "22182.refusal-epoch",
+            move |v: &Vec<u8>| {
+                weigher_holder
+                    .get()
+                    .unwrap()
+                    .upgrade()
+                    .unwrap()
+                    .invalidate_all();
+                v.capacity()
+            },
+        ));
+        holder.set(Arc::downgrade(&cell)).unwrap();
+        let evaluation = Arc::new(EvaluationExecution::default());
+        let _guard = evaluation.install();
+        let generation = cell.current_generation();
+        let value = cell.charge_and_retain_for_generation(generation, vec![1; 128], true);
+        assert!(value.allocation_charge().resident_refused());
+        assert_eq!(cell.region_stats().backing_refusals, 1);
+        assert_eq!(evaluation.resident_refusals(), 1);
+        assert!(cell.get().is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: an old scan fill cannot overwrite a newer generation slot"
+    )]
+    fn stale_scan_cannot_displace_published_generation() {
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        let analyzer = EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+        let budget = RetentionBudget::for_test_capacity(1);
+        let cell = BudgetedArcCell::new(&budget, "22182.stale-publish", |v: &Vec<u8>| v.capacity());
+        let slot = ActiveScanSlot::default();
+        std::thread::scope(|threads| {
+            let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let analyzer_ref = &analyzer;
+            let cell_ref = &cell;
+            let slot_ref = &slot;
+            let old = threads.spawn(move || {
+                ACTIVE_SCAN_BEFORE_PUBLISH.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        paused_tx.send(()).expect("pause receiver dropped");
+                        wait_for_release(&release_rx, "publication");
+                    }))
+                });
+                complete_budgeted_arc_cell_in_active_scan(
+                    analyzer_ref,
+                    cell_ref,
+                    Some(slot_ref),
+                    || vec![1u8; 128],
+                )
+            });
+            let paused = paused_rx.recv_timeout(Duration::from_secs(10));
+            paused.expect("old fill did not pause");
+            cell.invalidate_all();
+            let new =
+                complete_budgeted_arc_cell_in_active_scan(&analyzer, &cell, Some(&slot), || {
+                    vec![2u8; 128]
+                });
+            release_tx.send(()).expect("release receiver dropped");
+            assert_eq!(old.join().unwrap()[0], 1);
+            let hit =
+                complete_budgeted_arc_cell_in_active_scan(&analyzer, &cell, Some(&slot), || {
+                    panic!("new slot lost")
+                });
+            assert!(Arc::ptr_eq(&new, &hit));
+            assert_eq!(cell.full_build_count(), 2);
+        });
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: a departing scan must not detach a wave held by another scan"
+    )]
+    fn cross_scan_wave_survives_original_scan_exit() {
+        use std::time::Duration;
+        let timeout = Duration::from_secs(10);
+        for ordinary in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let analyzer =
+                EmptyAnalyzer::new(Arc::new(TestProject::new(root.path(), Language::Ruby)));
+            let budget = RetentionBudget::for_test_capacity(1);
+            let cell =
+                BudgetedArcCell::new(&budget, "22182.cross-scan", |v: &Vec<u8>| v.capacity());
+            let builds = AtomicUsize::new(0);
+            std::thread::scope(|threads| {
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (a_release_tx, a_release_rx) = std::sync::mpsc::channel();
+                let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+                let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+                let (b_release_tx, b_release_rx) = std::sync::mpsc::channel();
+                let (go_tx, go_rx) = std::sync::mpsc::channel();
+                let budget_a = &budget;
+                let analyzer_a = &analyzer;
+                let cell_a = &cell;
+                let builds_a = &builds;
+                let a = threads.spawn(move || {
+                    let guard = (!ordinary).then(ActiveScanInputsGuard::enter);
+                    let slot = guard.as_ref().and_then(|_| {
+                        active_scan_input_bundle::<ActiveScanSlot<Vec<u8>>>(budget_a.owner_id())
+                    });
+                    let build = || {
+                        builds_a.fetch_add(1, Ordering::SeqCst);
+                        started_tx.send(()).expect("start receiver dropped");
+                        wait_for_release(&a_release_rx, "scan A");
+                        vec![4u8; 128]
+                    };
+                    let value = if ordinary {
+                        complete_budgeted_arc_cell(analyzer_a, cell_a, build)
+                    } else {
+                        complete_budgeted_arc_cell_in_active_scan(
+                            analyzer_a,
+                            cell_a,
+                            slot.as_deref(),
+                            build,
+                        )
+                    };
+                    drop(slot);
+                    drop(guard);
+                    value
+                });
+                started_rx.recv_timeout(timeout).unwrap();
+                let budget_b = &budget;
+                let analyzer_b = &analyzer;
+                let cell_b = &cell;
+                let builds_b = &builds;
+                let b = threads.spawn(move || {
+                    let guard = ActiveScanInputsGuard::enter();
+                    let slot =
+                        active_scan_input_bundle::<ActiveScanSlot<Vec<u8>>>(budget_b.owner_id())
+                            .unwrap();
+                    let slot_b1 = slot.clone();
+                    let b1 = threads.spawn(move || {
+                        ACTIVE_SCAN_AFTER_JOIN.with(|hook| {
+                            *hook.borrow_mut() = Some(Box::new(move || {
+                                joined_tx.send(()).expect("join receiver dropped");
+                            }))
+                        });
+                        ACTIVE_SCAN_BEFORE_PUBLISH.with(|hook| {
+                            *hook.borrow_mut() = Some(Box::new(move || {
+                                paused_tx.send(()).expect("pause receiver dropped");
+                                wait_for_release(&b_release_rx, "scan B");
+                            }))
+                        });
+                        let refusal = Arc::new(ResidentRefusalScope::default());
+                        let _scope = refusal.install();
+                        let value = complete_budgeted_arc_cell_in_active_scan(
+                            analyzer_b,
+                            cell_b,
+                            Some(&slot_b1),
+                            || {
+                                builds_b.fetch_add(1, Ordering::SeqCst);
+                                vec![5u8; 128]
+                            },
+                        );
+                        (value, refusal.refused())
+                    });
+                    go_rx
+                        .recv_timeout(timeout)
+                        .expect("scan B go timed out or controller panicked");
+                    let refusal = Arc::new(ResidentRefusalScope::default());
+                    let _scope = refusal.install();
+                    let second = complete_budgeted_arc_cell_in_active_scan(
+                        analyzer_b,
+                        cell_b,
+                        Some(&slot),
+                        || {
+                            builds_b.fetch_add(1, Ordering::SeqCst);
+                            vec![6u8; 128]
+                        },
+                    );
+                    let refused = refusal.refused();
+                    b_release_tx.send(()).expect("B release receiver dropped");
+                    let (first, first_refused) = b1.join().unwrap();
+                    assert!(Arc::ptr_eq(&first, &second));
+                    assert!(first_refused && refused);
+                    drop(slot);
+                    drop(guard);
+                    second
+                });
+                let joined = joined_rx.recv_timeout(timeout);
+                a_release_tx.send(()).expect("A release receiver dropped");
+                joined.expect("second scan did not join");
+                let a_value = a.join().unwrap();
+                let weak = Arc::downgrade(&a_value);
+                drop(a_value);
+                let paused = paused_rx.recv_timeout(timeout);
+                if !ordinary {
+                    assert!(
+                        budget.accounted_bytes() >= 128,
+                        "second scan wave must keep the charge alive"
+                    );
+                }
+                go_tx.send(()).expect("go receiver dropped");
+                paused.expect("second scan did not pause");
+                let b_value = b.join().unwrap();
+                assert!(Arc::ptr_eq(&weak.upgrade().unwrap(), &b_value));
+                assert_eq!(builds.load(Ordering::SeqCst), 1);
+                assert_eq!(cell.full_build_count(), 1);
+                assert_eq!(cell.region_stats().backing_refusals, 1);
+                drop(b_value);
+            });
+            assert_eq!(budget.accounted_bytes(), 0);
+            let guard = ActiveScanInputsGuard::enter();
+            let slot =
+                active_scan_input_bundle::<ActiveScanSlot<Vec<u8>>>(budget.owner_id()).unwrap();
+            drop(complete_budgeted_arc_cell_in_active_scan(
+                &analyzer,
+                &cell,
+                Some(&slot),
+                || {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    vec![7u8; 128]
+                },
+            ));
+            drop(slot);
+            drop(guard);
+            assert_eq!(builds.load(Ordering::SeqCst), 2);
+            assert_eq!(budget.accounted_bytes(), 0);
         }
     }
 }

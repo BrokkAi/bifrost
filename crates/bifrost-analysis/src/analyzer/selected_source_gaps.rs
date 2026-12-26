@@ -10,7 +10,6 @@ use brokk_bifrost_core::analyzer::Language;
 use brokk_bifrost_core::analyzer::project::{
     WorkspaceFileOmission, WorkspaceFileOmissionReason, omission_may_hide_source,
 };
-use brokk_bifrost_core::path_utils::rel_path_string;
 use std::borrow::Cow;
 
 /// `path` for a diagnostic message, keeping the message within the policy
@@ -207,6 +206,29 @@ pub fn refused_sources_with_cancellation(
     refused_sources_inner(analyzer, cancellation, false)
 }
 
+/// Render a refusal for path-scope matching without aliasing an exact path.
+pub fn refused_source_scope_path(file: &ProjectFile) -> String {
+    if let Some(exact) = brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path()) {
+        return exact;
+    }
+    #[cfg(unix)]
+    {
+        use std::fmt::Write;
+        let mut path = String::new();
+        for chunk in file.rel_path().as_os_str().as_encoded_bytes().utf8_chunks() {
+            path.push_str(&chunk.valid().replace("\\x", "\\x5cx"));
+            for byte in chunk.invalid() {
+                write!(&mut path, "\\x{byte:02x}").expect("writing to a String cannot fail");
+            }
+        }
+        path
+    }
+    #[cfg(not(unix))]
+    {
+        brokk_bifrost_core::path_utils::rel_path_string(file)
+    }
+}
+
 fn refused_sources_inner(
     analyzer: &dyn IAnalyzer,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
@@ -233,7 +255,7 @@ fn refused_sources_inner(
             };
             let file = ProjectFile::new(root, refused.path());
             Some(RefusedSource {
-                path: rel_path_string(&file),
+                path: refused_source_scope_path(&file),
                 file,
                 blob: Some(blob_oid),
                 class: RefusedSourceClass::Content(code),
@@ -252,7 +274,7 @@ fn refused_sources_inner(
             .selected_path_evidence_denials()
             .into_iter()
             .map(|(owner, file)| RefusedSource {
-                path: rel_path_string(&file),
+                path: refused_source_scope_path(&file),
                 file,
                 blob: None,
                 class: RefusedSourceClass::PathEvidenceDenial,
@@ -324,6 +346,10 @@ fn refused_sources_inner(
                     || global
                         && (omission.path.as_os_str().is_empty()
                             || listing_omissions.supplies_descendant(&omission.path));
+                debug_assert!(
+                    !language_wide || unattributable,
+                    "a language-wide source is unattributable"
+                );
                 let file = ProjectFile::new(root, &omission.path);
                 let extra_covered_languages: Vec<_> = if !global && entry.via_symlink_dir.is_some()
                 {
@@ -366,7 +392,7 @@ fn refused_sources_inner(
                     )
                 };
                 Some(RefusedSource {
-                    path: rel_path_string(&file),
+                    path: refused_source_scope_path(&file),
                     file,
                     blob: None,
                     class: RefusedSourceClass::ListingOmission,
@@ -377,7 +403,7 @@ fn refused_sources_inner(
                     via_symlink_dir: entry.via_symlink_dir.map(std::path::Path::to_path_buf),
                     extra_covered_languages,
                     refusal: if let Some(link) = entry.via_symlink_dir {
-                        let link = rel_path_string(&ProjectFile::new(root, link));
+                        let link = refused_source_scope_path(&ProjectFile::new(root, link));
                         Cow::Owned(format!(
                             "an unsupplied path behind symlink directory `{}`",
                             bounded_path_text(&link)
@@ -541,10 +567,24 @@ pub fn reverse_source_inventory(analyzer: &dyn IAnalyzer) -> Vec<RefusedSource> 
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static REVERSE_INVENTORY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many reverse source inventory reads this thread started since the last
+/// call, for a test that proves a question did no inventory work.
+#[cfg(any(test, feature = "test-support"))]
+pub fn take_reverse_source_inventory_reads_for_test() -> usize {
+    REVERSE_INVENTORY_READS.with(|reads| reads.replace(0))
+}
+
 pub fn reverse_source_inventory_with_cancellation(
     analyzer: &dyn IAnalyzer,
     cancellation: Option<&brokk_bifrost_core::cancellation::CancellationToken>,
 ) -> Result<Vec<RefusedSource>, DirectoryLinkConfigScanCancelled> {
+    #[cfg(any(test, feature = "test-support"))]
+    REVERSE_INVENTORY_READS.with(|reads| reads.set(reads.get() + 1));
     reverse_source_inventory_inner(analyzer, cancellation, false)
 }
 
@@ -596,13 +636,18 @@ pub fn record_refused_source_read(analyzer: &dyn IAnalyzer, source: &RefusedSour
         analyzer.selected_parse_variant(&source.file)
     });
     match variant {
-        Some(variant) => analyzer.record_read(super::ReadKey::file(
-            owner,
-            source.path.clone(),
-            blob,
-            variant,
-        )),
-        None => analyzer.record_unattributed_read(),
+        Some(variant)
+            if brokk_bifrost_core::path_utils::exact_rel_path_key(source.file.rel_path())
+                .is_some() =>
+        {
+            analyzer.record_read(super::ReadKey::file(
+                owner,
+                source.path.clone(),
+                blob,
+                variant,
+            ))
+        }
+        _ => analyzer.record_unattributed_read(),
     }
 }
 
@@ -808,7 +853,7 @@ mod tests {
             },
             owner,
             omission,
-            unattributable: false,
+            unattributable: language_wide,
             language_wide,
             refusal: "test refusal".into(),
             via_symlink_dir: None,
@@ -913,5 +958,104 @@ mod tests {
             source.class == RefusedSourceClass::UnpublishedSource
                 && source.owner == Some(Language::Rust)
         }));
+    }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: scope matching preserves non-exact native refusal paths"
+    )]
+    fn non_exact_refusal_scope_paths_do_not_alias_exact_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = std::env::temp_dir().join("selected-source-gaps-test");
+        let exact = ProjectFile::new(&root, "a/b.js");
+        let root_bad = ProjectFile::new(&root, r"a\b.js");
+        let nested_bad = ProjectFile::new(&root, r"src/a\b.js");
+        let bytes = ProjectFile::new(
+            &root,
+            PathBuf::from(std::ffi::OsString::from_vec(b"src/bad\xff.js".to_vec())),
+        );
+        assert_eq!(refused_source_scope_path(&exact), "a/b.js");
+        assert_eq!(refused_source_scope_path(&root_bad), r"a\b.js");
+        assert_eq!(refused_source_scope_path(&nested_bad), r"src/a\b.js");
+        assert_eq!(refused_source_scope_path(&bytes), r"src/bad\xff.js");
+        let present = BTreeSet::from([Language::JavaScript]);
+        let covered = |file: ProjectFile, matches: &dyn Fn(&str) -> bool| {
+            let mut refusal = source("placeholder.js", Some(Language::JavaScript), None, false);
+            refusal.path = refused_source_scope_path(&file);
+            refusal.file = file;
+            refused_source_covers_scope(&refusal, Language::JavaScript, &[], &present, matches)
+        };
+        assert!(!covered(root_bad.clone(), &|p| p == "a/b.js"));
+        assert!(!covered(root_bad.clone(), &|p| p.starts_with("a/")));
+        assert!(covered(root_bad.clone(), &|p| !p.contains('/')
+            && p.ends_with(".js")));
+        assert!(covered(root_bad, &|_| true));
+        assert!(!covered(nested_bad.clone(), &|p| p == "src/a/b.js"));
+        assert!(!covered(nested_bad.clone(), &|p| p.starts_with("src/a/")));
+        assert!(covered(nested_bad, &|p| p.starts_with("src/")));
+        assert!(!covered(bytes.clone(), &|p| p == "src/bad\u{fffd}.js"));
+        assert!(covered(bytes, &|p| p.starts_with("src/")));
+    }
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: escaped invalid bytes cannot alias literal escape text"
+    )]
+    fn non_exact_refusal_scope_encoding_is_unambiguous() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = std::env::temp_dir().join("selected-source-gaps-test");
+        let literal = ProjectFile::new(&root, r"src/bad\xff.js");
+        let invalid = ProjectFile::new(
+            &root,
+            PathBuf::from(std::ffi::OsString::from_vec(b"src/bad\xff.js".to_vec())),
+        );
+        let slash = ProjectFile::new(&root, "a/b.js");
+        let backslash = ProjectFile::new(&root, r"a\b.js");
+        assert_eq!(refused_source_scope_path(&literal), r"src/bad\x5cxff.js");
+        assert_eq!(refused_source_scope_path(&invalid), r"src/bad\xff.js");
+        assert_ne!(
+            refused_source_scope_path(&literal),
+            refused_source_scope_path(&invalid)
+        );
+        assert_eq!(
+            refused_source_scope_path(&slash),
+            brokk_bifrost_core::path_utils::rel_path_string(&slash)
+        );
+        assert_eq!(refused_source_scope_path(&backslash), r"a\b.js");
+        assert_ne!(
+            refused_source_scope_path(&slash),
+            refused_source_scope_path(&backslash)
+        );
+        let present = BTreeSet::from([Language::JavaScript]);
+        for file in [literal, invalid, slash, backslash] {
+            let path = refused_source_scope_path(&file);
+            for class in [
+                RefusedSourceClass::PathEvidenceDenial,
+                RefusedSourceClass::ListingOmission,
+            ] {
+                let omission = (class == RefusedSourceClass::ListingOmission).then(|| {
+                    let mut row =
+                        omission("placeholder.js", WorkspaceFileOmissionReason::NotSupplied);
+                    row.path = file.rel_path().to_path_buf();
+                    row
+                });
+                let mut entry = source(
+                    "placeholder.js",
+                    Some(Language::JavaScript),
+                    omission,
+                    false,
+                );
+                entry.class = class;
+                entry.path = path.clone();
+                entry.file = file.clone();
+                assert!(refused_source_covers_scope(
+                    &entry,
+                    Language::JavaScript,
+                    &[],
+                    &present,
+                    |candidate| candidate == path
+                ));
+            }
+        }
     }
 }

@@ -281,8 +281,7 @@ impl ContextualFunctionTypeSource for ClosureContextSource<'_, '_, '_> {
                 })
                 .map(|row| ContextualDeclaredType {
                     slot: row.source_slot(),
-                    indirection: row.rule().indirection_delta(),
-                    reference_indirection: row.rule().reference_indirection_delta(),
+                    change: row.rule().change(),
                 })
                 .collect(),
         ))
@@ -463,15 +462,9 @@ impl FactEvaluation<'_, '_> {
                 transfer.kind() == ResolutionTypeTransferKind::DeclaredType
                     && transfer.rule().target_slot() == formal
             })
-            .map(|transfer| {
-                (
-                    transfer.source_slot(),
-                    transfer.rule().indirection_delta(),
-                    transfer.rule().reference_indirection_delta(),
-                )
-            })
+            .map(|transfer| (transfer.source_slot(), transfer.rule().change()))
             .collect::<Vec<_>>();
-        let [(written, 0, 0)] = declared[..] else {
+        let [(written, LayerChange::NONE)] = declared[..] else {
             return Ok(Some(Unfilled));
         };
         let mut owners = vec![written];
@@ -608,8 +601,7 @@ impl FactEvaluation<'_, '_> {
                     }
                     let rule = call_result_instantiation_rule(
                         context.binder,
-                        i64::from(written_type.indirection),
-                        i64::from(written_type.reference_indirection),
+                        LayerChange::push(written_type.layers),
                     );
                     let mut values = Vec::with_capacity(written_state.possible_values().len());
                     for value in written_state.possible_values() {
@@ -686,8 +678,7 @@ impl FactEvaluation<'_, '_> {
             if let Some(pattern) = pattern {
                 match call_result_instantiation_rule(
                     context.binder,
-                    -i64::from(pattern.indirection()),
-                    -i64::from(pattern.reference_indirection()),
+                    LayerChange::strip(pattern.layers()),
                 )
                 .apply_with_unwrap(value, UnwrapAdjustment::Peel(pattern.unwrap_indirection()))
                 {
@@ -712,11 +703,8 @@ impl FactEvaluation<'_, '_> {
             Some(false) => return Ok(Some(Unfilled)),
             Some(true) => {}
         }
-        let rule = call_result_instantiation_rule(
-            context.binder,
-            i64::from(written_type.indirection),
-            i64::from(written_type.reference_indirection),
-        );
+        let rule =
+            call_result_instantiation_rule(context.binder, LayerChange::push(written_type.layers));
         Ok(Some(match rule.apply(value) {
             TypeTransferApplication::Value(value) => ClosureBinderFill::Filled {
                 values: vec![value],

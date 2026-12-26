@@ -108,9 +108,11 @@ impl PreparedPackageInputs {
         manifest_oid: Oid,
         units: BTreeMap<CrateKey, PreparedUnitInput>,
         sources: &[(&str, Oid)],
+        unavailable: &[(String, &'static str)],
         spool: &Connection,
     ) -> Result<Self> {
         assert!(sources.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert!(unavailable.windows(2).all(|pair| pair[0] < pair[1]));
         let mut digest = Sha256::new();
         hash_cell(&mut digest, b"rust-package-route-input:v4");
         hash_cell(&mut digest, &derivation_identity());
@@ -187,6 +189,14 @@ impl PreparedPackageInputs {
             for (path, oid) in paths {
                 hash_cell(&mut digest, path.as_bytes());
                 hash_cell(&mut digest, oid.as_bytes());
+            }
+        }
+        if !unavailable.is_empty() {
+            hash_cell(&mut digest, b"unavailable");
+            hash_cell(&mut digest, &(unavailable.len() as u64).to_le_bytes());
+            for (path, cause) in unavailable {
+                hash_cell(&mut digest, path.as_bytes());
+                hash_cell(&mut digest, cause.as_bytes());
             }
         }
         Ok(Self {
@@ -492,6 +502,35 @@ mod tests {
     use super::*;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable package inputs must change only nonempty identities"
+    )]
+    fn unavailable_inputs_change_digest_without_changing_empty_baseline() {
+        let spool = open_witness_spool().unwrap();
+        let oid = Oid::from_str(&"b".repeat(40)).unwrap();
+        let digest = |unavailable: &[(String, &'static str)]| {
+            PreparedPackageInputs::new(
+                PathBuf::from("Cargo.toml"),
+                oid,
+                BTreeMap::new(),
+                &[],
+                unavailable,
+                &spool,
+            )
+            .unwrap()
+            .digest
+        };
+        let baseline = digest(&[]);
+        let oversized = digest(&[("src/main.rs".into(), "oversized")]);
+        assert_ne!(baseline, oversized);
+        assert_ne!(
+            oversized,
+            digest(&[("src/main.rs".into(), "read_unavailable")])
+        );
+        assert_eq!(baseline, digest(&[]));
+    }
+
+    #[test]
     fn input_rows_carry_empty_claim_units_and_preserve_output() {
         let store = super::super::super::super::AnalyzerStore::open_ephemeral().unwrap();
         let conn = store.conn.lock().unwrap();
@@ -524,6 +563,7 @@ mod tests {
                         value: PreparedUnitValue::Healthy { summary: 1 },
                     },
                 )]),
+                &[],
                 &[],
                 &spool,
             )

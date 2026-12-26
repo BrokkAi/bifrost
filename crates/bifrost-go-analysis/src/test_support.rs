@@ -90,11 +90,6 @@ pub fn go_discovery_analyzer(
 ) -> (crate::analyzer::go::GoAnalyzer, Arc<AnalyzerStore>) {
     use crate::analyzer::go::GoAnalyzer;
 
-    use brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome;
-
-    use brokk_bifrost_analysis::analyzer::store::go_package_context::profile_digest;
-
-    use brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile;
     let context = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::ephemeral_store_context(
         project.as_ref(),
     )
@@ -107,7 +102,23 @@ pub fn go_discovery_analyzer(
         None,
     )
     .unwrap();
-    crate::analyzer::go::prepare_go_for_test(&go);
+    prepare_go_discovery_for_test(&go, project.as_ref(), &config, &store);
+    (go, store)
+}
+
+/// Prepare discovery on an existing generation while retaining its store.
+pub fn prepare_go_discovery_for_test(
+    go: &crate::analyzer::go::GoAnalyzer,
+    project: &dyn brokk_bifrost_core::analyzer::project::Project,
+    config: &brokk_bifrost_core::analyzer::config::AnalyzerConfig,
+    store: &Arc<AnalyzerStore>,
+) {
+    use brokk_bifrost_analysis::analyzer::store::go_package_context::GoInputObservationOutcome;
+
+    use brokk_bifrost_analysis::analyzer::store::go_package_context::profile_digest;
+
+    use brokk_bifrost_analysis::analyzer::store::go_package_context::source_inventory_profile;
+    crate::analyzer::go::prepare_go_for_test(go);
     // Discovery consumes per-file facts, prepared above on demand.
     let snapshot = go
         .selected_snapshot_for_test()
@@ -115,14 +126,14 @@ pub fn go_discovery_analyzer(
     let cancellation = CancellationToken::default();
     let GoInputObservationOutcome::Ready(before) =
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref())
-            .observe_go_context_inputs(&snapshot, project.as_ref(), &cancellation)
+            .observe_go_context_inputs(&snapshot, project, &cancellation)
             .unwrap()
     else {
         panic!("fixture Go inputs must be selected");
     };
     let mut discovery = crate::analyzer::go::dependency_discovery::discover_go_packages(
         &config.go,
-        project.as_ref(),
+        project,
         &brokk_bifrost_analysis::analyzer::semantic_model::DependencyPackLimits::default(),
         Some(&cancellation),
     );
@@ -164,7 +175,7 @@ pub fn go_discovery_analyzer(
             "Go discovery authority=source-inventory, build_selection_unavailable={:?}",
             go.build_selection_error()
         );
-        return (go, store);
+        return;
     }
     let mut canonical = discovery
         .canonical
@@ -172,7 +183,7 @@ pub fn go_discovery_analyzer(
         .expect("the unavailable branch returned");
     // This helper publishes only the root invocation. Give it the
     // same structural module membership as the production producer.
-    canonical.domain.modules = brokk_bifrost_go::packages::go_module_roots(project.as_ref())
+    canonical.domain.modules = brokk_bifrost_go::packages::go_module_roots(project)
         .into_iter()
         .filter(|module| module.workspace_dir.as_os_str().is_empty())
         .map(|module| (String::new(), module.import_path))
@@ -184,9 +195,9 @@ pub fn go_discovery_analyzer(
         "the tool authority is distinct"
     );
     let context_id = publish_go_discovery_tail_for_test(
-        &go,
+        go,
         brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(store.as_ref()),
-        project.as_ref(),
+        project,
         project.root(),
         &snapshot,
         &before,
@@ -209,7 +220,6 @@ pub fn go_discovery_analyzer(
         "Go-tool summary derivations: {:?}",
         report.failed
     );
-    crate::analyzer::go::prepare_go_for_test(&go);
+    crate::analyzer::go::prepare_go_for_test(go);
     eprintln!("Go discovery authority=tool, profile={profile:?}");
-    (go, store)
 }

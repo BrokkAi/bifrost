@@ -2525,10 +2525,10 @@ fn native_definition_withdraws_only_the_alternative_that_has_no_unit() {
     let without_unit = || {
         (
             SemanticId::for_test("native-points-without-unit"),
-            SelectedRustSourceDefinition::WithoutUnit {
+            Ok(SelectedRustSourceDefinition::WithoutUnit {
                 source_file: file.clone(),
                 declaration_range: None,
-            },
+            }),
         )
     };
 
@@ -2539,7 +2539,7 @@ fn native_definition_withdraws_only_the_alternative_that_has_no_unit() {
                 without_unit(),
                 (
                     SemanticId::for_test("native-points-unit"),
-                    SelectedRustSourceDefinition::Unit(unit.clone(), None),
+                    Ok(SelectedRustSourceDefinition::Unit(unit.clone(), None)),
                 ),
             ]),
         ),
@@ -8061,7 +8061,12 @@ fn unprojected_definition_records_foreign_selected_files() {
         None,
     );
     let prover = BatchVariantProver::new(query);
-    let outcome = WithCallEvidence(&mut CallEvidence::default(), &mut None, &prover).adapt(
+    let outcome = WithCallEvidence(
+        &mut CallEvidence::default(),
+        &mut Default::default(),
+        &prover,
+    )
+    .adapt(
         &query,
         SelectedRustCallerReferenceOutcome::Operation(
             SelectedResolutionOperationOutcome::Unavailable(
@@ -8364,7 +8369,14 @@ fn primitive_universe_certificate_refuses_unselected_ast_content() {
         );
         primitive_universe_reason(&query, &*operation, &cancellation)
     };
-    assert!(lookup(source).is_ok(), "selected source certifies");
+    let before = lookup(source).expect("selected source certifies");
+    let root = fixture.file("src/lib.rs");
+    let selected = analyzer.inner.file_source(&root).unwrap();
+    let oid = analyzer.inner.live_snapshot().oid_for_path(&root).unwrap();
+    assert_eq!(
+        git2::Oid::hash_object(git2::ObjectType::Blob, selected.as_bytes()).unwrap(),
+        oid
+    );
     assert!(
         lookup(&format!("// different reference AST\n{source}")).is_err(),
         "an AST from an unselected referencing source cannot certify"
@@ -8376,9 +8388,14 @@ fn primitive_universe_certificate_refuses_unselected_ast_content() {
         "// edited root\nmod mysql;\n",
     )
     .unwrap();
-    assert!(
-        lookup(source).is_err(),
-        "a live root edit cannot certify an old selection"
+    // #22364: the retained root is the selected generation, so the edit
+    // cannot change the proof until the analyzer updates.
+    let retained = analyzer.inner.file_source(&root).unwrap();
+    assert_eq!(retained, selected);
+    assert_ne!(retained, "// edited root\nmod mysql;\n");
+    assert_eq!(
+        format!("{:?}", lookup(source).unwrap()),
+        format!("{before:?}")
     );
 }
 
@@ -9986,7 +10003,9 @@ fn selected_external_reexport_has_terminal_coordinates() {
             "{outcome:#?}"
         );
         if name == "g()" {
-            let groups = coords.expect("qualified external import carries coordinates");
+            let groups = coords
+                .boundary_coordinates
+                .expect("qualified external import carries coordinates");
             assert_eq!(groups.len(), 1);
             assert_eq!(groups[0][0].relative_path, "src/bridge.rs");
             assert_eq!(groups[0][0].bound_name, "g");
@@ -10012,7 +10031,7 @@ fn selected_external_reexport_has_terminal_coordinates() {
             );
         } else {
             assert!(
-                coords.is_none(),
+                coords.boundary_coordinates.is_none(),
                 "the synthetic boundary lacks terminal evidence"
             );
         }
@@ -10511,4 +10530,99 @@ fn unknown_inventory_selection_reason_has_no_label() {
         Some("UnsupportedMacroGeneratedModule")
     );
     assert_eq!(inventory_selection_reason("FutureRustGapReason"), None);
+}
+
+/// A rustc `@path` argument file in `build` or `target` rustflags, and
+/// `[profile]` rustflags, can supply `--extern` with no dependency row. Each
+/// opens the extern prelude and refuses the primitive certificate, as a literal
+/// `--extern` does. Ordinary `--cfg` flags keep both proven.
+#[test]
+#[hardwon(
+    "#22915: rustflags @file arguments and [profile] rustflags left the extern prelude closed"
+)]
+fn argument_files_and_profile_rustflags_open_the_extern_prelude() {
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    const SOURCE: &str = "fn sink(_: &str) {}\npub fn query(sql: &str) { sink(sql); }\n";
+    let mut observed = Vec::new();
+    for (label, config, expected) in [
+        (
+            "ordinary cfg flags",
+            "[build]\nrustflags = ['--cfg', 'tuned']\n",
+            ("certified", false),
+        ),
+        (
+            "build argument file",
+            "[build]\nrustflags = ['@args.txt']\n",
+            ("ExternPrelude", true),
+        ),
+        (
+            "target argument file",
+            "[target.'cfg(unix)']\nrustflags = '@args.txt'\n[target.'cfg(windows)']\nrustflags = '@args.txt'\n",
+            ("ExternPrelude", true),
+        ),
+        (
+            "profile rustflags",
+            "[profile.dev]\nrustflags = ['--extern', 'str=missing.rlib']\n",
+            ("ExternPrelude", true),
+        ),
+    ] {
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "b/Cargo.toml",
+                "[package]\nname = 'b'\nversion = '0.1.0'\nedition = '2021'\n",
+            )
+            .file("b/src/lib.rs", SOURCE)
+            .file("b/args.txt", "--extern\nstr=missing.rlib\n")
+            .file("b/.cargo/config.toml", config)
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer = brokk_bifrost_analysis::analyzer::resolve_analyzer::<RustAnalyzer>(
+            workspace.analyzer(),
+        )
+        .unwrap();
+        let cancellation = CancellationToken::default();
+        let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let brokk_bifrost_analysis::analyzer::operation::open::SelectedOperationOpenOutcome::Ready(
+            operation,
+        ) = factory.open_for_test(&cancellation).unwrap()
+        else {
+            panic!("selected operation")
+        };
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let file = project.file("b/src/lib.rs");
+        let tree = rust_tree(SOURCE);
+        let site = reference_site(SOURCE, "str");
+        let query = crate::analyzer::rust::test_support::bounded_receiver_query(
+            analyzer,
+            &file,
+            SOURCE,
+            Some(&tree),
+            &site,
+            ReceiverAnalysisBudget::default(),
+            None,
+        );
+        let primitive = match primitive_universe_reason(&query, &*operation, &cancellation) {
+            Ok(_) => "certified",
+            Err(PrimitiveUniverseRefusal::ExternPrelude) => "ExternPrelude",
+            Err(other) => panic!("{label}: unexpected refusal {other:?}"),
+        };
+        let feature = brokk_bifrost_core::analyzer::rust_facts::RustCfgCondition::Atom(
+            "feature=\"extra\"".into(),
+        );
+        let open = crate::analyzer::rust::std_types::selected_cfg_activations(
+            analyzer,
+            &file,
+            &[feature],
+            &cancellation,
+        )
+        .extern_prelude_open;
+        observed.push((label, (primitive, open), expected));
+    }
+    assert!(
+        observed
+            .iter()
+            .all(|(_, actual, expected)| actual == expected),
+        "{observed:#?}"
+    );
 }

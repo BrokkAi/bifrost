@@ -82,6 +82,76 @@ LEFT JOIN main.rust_resolution_unit_summary_contexts context
  ON context.summary_id=occurrence.summary_id
 ORDER BY ancestry.route,ancestry.depth"#;
 
+pub(crate) const RUST_GRAPH_UNIT_MACRO_HOSTS_SQL: &str = "WITH unit AS MATERIALIZED (
+  SELECT DISTINCT summary_id, unit_key FROM temp.selected_rust_unit_closure WHERE root_unit_key=?1
+), own AS MATERIALIZED (
+  SELECT listed.summary_id, listed.member_ordinal, mount.blob_id
+  FROM unit
+  CROSS JOIN main.resolution_unit_summary_members AS listed ON listed.summary_id=unit.summary_id
+  CROSS JOIN temp.selected_resolution_mounts AS mount
+    ON mount.storage_language='rust' AND mount.persisted_relative_path=listed.rel_path
+  WHERE unit.unit_key=?1
+), dependency AS MATERIALIZED (
+  SELECT summary_id FROM unit WHERE unit_key<>?1
+), generated(present) AS MATERIALIZED (
+  SELECT 1 FROM dependency
+  CROSS JOIN main.rust_resolution_unit_summary_generated_names AS item
+    ON item.summary_id=dependency.summary_id
+  LIMIT 1
+), names(name) AS MATERIALIZED (
+  SELECT identity.spelling FROM generated CROSS JOIN own
+  CROSS JOIN main.resolution_reference_lookup_identities AS reference
+    ON reference.blob_id=own.blob_id
+  CROSS JOIN main.resolution_identities AS identity ON identity.id=reference.identity_id
+  WHERE identity.spelling IS NOT NULL
+  UNION
+  SELECT segment.terminal_spelling FROM generated CROSS JOIN own
+  CROSS JOIN main.resolution_root_route_segments AS segment ON segment.blob_id=own.blob_id
+  WHERE segment.terminal_spelling IS NOT NULL
+), hosts(summary_id, member_ordinal) AS MATERIALIZED (
+  SELECT item.summary_id, item.member_ordinal
+  FROM dependency
+  CROSS JOIN main.rust_resolution_unit_summary_generated_names AS item
+    ON item.summary_id=dependency.summary_id
+  WHERE item.name IN (SELECT name FROM names)
+  UNION
+  SELECT unit.summary_id, item.member_ordinal
+  FROM unit
+  CROSS JOIN main.rust_resolution_unit_summary_generated_names AS item
+    ON item.summary_id=unit.summary_id
+  WHERE unit.unit_key=?1
+  UNION
+  SELECT own.summary_id, own.member_ordinal
+  FROM own
+  WHERE NOT EXISTS (
+    SELECT 1 FROM main.rust_resolution_unit_summary_generated_names AS listed
+    WHERE listed.summary_id=own.summary_id AND listed.member_ordinal=own.member_ordinal
+  ) AND EXISTS (
+    SELECT 1 FROM main.source_rust_macro_inputs AS input
+    CROSS JOIN main.source_rust_item_macro_expansions AS expansion
+      ON expansion.blob_id=input.blob_id
+     AND expansion.invocation_occurrence_id=input.invocation_occurrence_id
+    CROSS JOIN main.source_rust_item_contexts AS host
+      ON host.blob_id=expansion.blob_id AND host.occurrence_id=expansion.context_occurrence_id
+    LEFT JOIN main.source_rust_item_contexts AS body_owner
+      ON host.context_kind=6 AND body_owner.blob_id=host.blob_id
+     AND body_owner.occurrence_id=host.parent_occurrence_id
+    WHERE input.blob_id=own.blob_id AND input.native_gap_site IS NOT NULL
+      AND (host.context_kind IN (2, 3) OR body_owner.context_kind IN (2, 3)
+        OR EXISTS (
+          SELECT 1 FROM main.source_rust_macro_input_tokens AS token
+          WHERE token.blob_id=input.blob_id
+            AND token.invocation_occurrence_id=input.invocation_occurrence_id
+            AND token.syntax_kind='impl'))
+  )
+)
+SELECT DISTINCT unit.unit_key, member.rel_path
+ FROM unit
+ LEFT JOIN hosts ON hosts.summary_id=unit.summary_id
+ LEFT JOIN main.resolution_unit_summary_members AS member
+  ON member.summary_id=hosts.summary_id AND member.member_ordinal=hosts.member_ordinal
+ ORDER BY 1, 2";
+
 pub(crate) const UNIT_CLOSURE_SQL: &str = "SELECT DISTINCT unit_key FROM temp.selected_rust_unit_closure WHERE root_unit_key IN (SELECT unhex(value) FROM json_each(?1)) ORDER BY unit_key";
 
 /// Whether a module declares or imports a name (`?1` summary, `?2` module
@@ -536,7 +606,8 @@ pub struct RustSummaryDependencyKey {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RustReferenceSiteShapeRow {
-    pub site_kind: i64,
+    /// `None` for a synthetic reference, which publishes no site kind.
+    pub site_kind: Option<i64>,
     pub has_nonzero_root_route: bool,
     pub has_zero_root_route: bool,
     pub root_segment: Option<Box<str>>,
@@ -675,13 +746,26 @@ pub struct BoundaryImportKey {
 pub type BoundaryImportRow = (
     String,
     String,
-    bool,
+    Option<usize>,
+    Option<usize>,
     String,
     u32,
     Option<u32>,
     String,
     String,
 );
+
+/// The blocks that hold the globs one import token stands for. A named token
+/// and a module-level glob have no rows.
+pub(crate) const RUST_BOUNDARY_GLOB_BLOCK_SQL: &str =
+    "SELECT DISTINCT imported.local_start, imported.local_end
+ FROM main.resolution_semantic_catalog AS token
+ CROSS JOIN main.source_rust_import_targets AS imported
+   ON imported.blob_id=token.blob_id AND imported.is_glob=1 AND imported.local_start IS NOT NULL
+ CROSS JOIN main.source_imports AS source
+   ON source.blob_id=imported.blob_id AND source.import_id=imported.source_import_id
+  AND source.declaration_start_byte=token.import_start_byte
+ WHERE token.blob_id=?1 AND token.local_key=?2 AND token.import_route_kind='star'";
 
 // The rival queries are one-shot and disable memoization; their zero byte
 // callbacks are never used for retained-memory accounting.
@@ -711,11 +795,11 @@ selected_queries! {
         sql: crate::analyzer::store::resolution_operation::rust_crate_context::BOUNDARY_IMPORT_NAMES,
         read: |statement: &mut rusqlite::Statement<'_>, key: &BoundaryImportKey| {
             Ok(statement.query_map(params![key.mount_ordinal, key.semantic_key], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?))
             })?.collect::<rusqlite::Result<Vec<_>>>()?)
         },
         bytes: |rows: &Vec<BoundaryImportRow>| {
-            rows.capacity() * std::mem::size_of::<BoundaryImportRow>() + rows.iter().map(|row| row.0.capacity() + row.1.capacity() + row.3.capacity() + row.6.capacity() + row.7.capacity()).sum::<usize>()
+            rows.capacity() * std::mem::size_of::<BoundaryImportRow>() + rows.iter().map(|row| row.0.capacity() + row.1.capacity() + row.4.capacity() + row.7.capacity() + row.8.capacity()).sum::<usize>()
         },
         params_bytes: |key: &BoundaryImportKey| content_bytes(&key.content) + std::mem::size_of::<BoundaryImportKey>() + key.units.capacity() * 32,
         contract: |key: &BoundaryImportKey, _: &Vec<BoundaryImportRow>| {
@@ -725,6 +809,17 @@ selected_queries! {
             dependencies
         },
         selection_stable: true
+    }
+    selection BoundaryGlobBlocks {
+        params: SourceSemantic,
+        answer: Vec<(usize, usize)>,
+        sql: RUST_BOUNDARY_GLOB_BLOCK_SQL,
+        read: |statement: &mut rusqlite::Statement<'_>, token: &SourceSemantic| {
+            Ok(statement.query_map(params![token.content.mount.blob_id, token.key], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+        bytes: |answer: &Vec<(usize, usize)>| answer.capacity() * std::mem::size_of::<(usize, usize)>(),
+        params_bytes: |token: &SourceSemantic| content_bytes(&token.content) + std::mem::size_of::<i64>(),
+        contract: |token: &SourceSemantic, _: &Vec<(usize, usize)>| path_dependency(&token.content)
     }
     selection TraitAliasAdmission {
         params: RecordedContent, answer: (), sql: crate::analyzer::store::RUST_ALIAS_ADMISSION_SQL,
@@ -1386,6 +1481,38 @@ ORDER BY 1",
         selection_stable: true
     }
 
+    // The crates that a selected crate can reach, itself included, in summary
+    // order.
+    selection RustCrateClosure {
+        params: [u8; 32],
+        answer: Vec<(i64, [u8; 32])>,
+        sql: "SELECT summary_id, unit_key FROM temp.selected_rust_unit_closure
+WHERE root_unit_key = ?1 ORDER BY summary_id",
+        read: |statement: &mut rusqlite::Statement<'_>, root: &[u8; 32]| {
+            let closure = statement
+                .query_map([root], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if !closure.iter().any(|(_, unit_key)| unit_key == root) {
+                return Err(crate::analyzer::store::StoreError::corrupt(
+                    "a selected Rust crate is missing from its own dependency closure",
+                ));
+            }
+            Ok(closure)
+        },
+        bytes: |answer: &Vec<(i64, [u8; 32])>| {
+            answer.capacity() * std::mem::size_of::<(i64, [u8; 32])>()
+        },
+        params_bytes: |_: &[u8; 32]| std::mem::size_of::<[u8; 32]>(),
+        contract: |root: &[u8; 32], answer: &Vec<(i64, [u8; 32])>| NonEmpty {
+            first: rust_unit_summary_dependency(*root),
+            rest: answer
+                .iter()
+                .filter(|(_, unit_key)| unit_key != root)
+                .map(|(_, unit_key)| rust_unit_summary_dependency(*unit_key))
+                .collect(),
+        }
+    }
+
     selection RustReferenceWorkspaceCrate {
         params: RustWorkspaceCrateKey,
         answer: Option<(Box<str>, [u8; 32])>,
@@ -1518,6 +1645,65 @@ ORDER BY 1, 2 LIMIT 1"
         selection_stable: true
     }
 
+    // The macro hosts a graph unit of crate `?1` stages whichever of the
+    // crate's files the request names, with the crate that compiles each. Of
+    // the crate's own files these are the ones whose capsules define something
+    // another file can bind without spelling it: a crate-declared item, an
+    // `impl` block anywhere in an invocation's tokens, or a member an
+    // invocation adds to an `impl` or trait body. A dependency's file is a host
+    // only when a file of the crate spells an item it generates, so spellings
+    // are read only when a dependency generates one. The lookup starts from the
+    // selected dependencies: the index on names holds every stored summary, so
+    // a probe there would cost more as the store keeps more revisions. File
+    // content comes from the selected mounts, which the capsules are read from
+    // too.
+    //
+    // Reading the invocation's tokens is enough: only a macro that emits its
+    // item arguments unchanged is expanded. An `impl` that a `macro_rules!`
+    // body writes (`($t:ty) => { impl $t { .. } }`) is never lowered, so a
+    // reference through it is withheld whichever files the request names.
+    // `impl` in a type position also selects its file, which stages a capsule
+    // nothing binds. A crate with no host answers one NULL path, so the answer
+    // names the whole closure it read.
+    //
+    // The spelled names and the macro tokens are body content. An edit to them
+    // can leave every unit summary, and so the declared dependencies, as they
+    // were, so this answer must not outlive its one read.
+    selection RustGraphUnitMacroHosts {
+        params: [u8; 32],
+        answer: Vec<([u8; 32], Option<Box<str>>)>,
+        sql: RUST_GRAPH_UNIT_MACRO_HOSTS_SQL,
+        read: |statement: &mut rusqlite::Statement<'_>, root: &[u8; 32]| {
+            Ok(statement
+                .query_map([root], |row| {
+                    Ok((row.get(0)?, row.get::<_, Option<String>>(1)?.map(String::into_boxed_str)))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+        bytes: |answer: &Vec<([u8; 32], Option<Box<str>>)>| {
+            answer.capacity() * std::mem::size_of::<([u8; 32], Option<Box<str>>)>()
+                + answer
+                    .iter()
+                    .filter_map(|(_, path)| path.as_ref())
+                    .map(|path| path.len())
+                    .sum::<usize>()
+        },
+        params_bytes: |_: &[u8; 32]| std::mem::size_of::<[u8; 32]>(),
+        contract: |root: &[u8; 32], answer: &Vec<([u8; 32], Option<Box<str>>)>| {
+            let mut units = answer.iter().map(|(unit, _)| *unit).collect::<Vec<_>>();
+            units.dedup();
+            NonEmpty {
+                first: rust_unit_summary_dependency(*root),
+                rest: units
+                    .into_iter()
+                    .filter(|unit| unit != root)
+                    .map(rust_unit_summary_dependency)
+                    .collect(),
+            }
+        },
+        cache_in_memo: false
+    }
+
     selection RustSummaryDependencyBoundary {
         params: RustSummaryDependencyKey,
         answer: Option<Box<str>>,
@@ -1572,5 +1758,109 @@ LIMIT 1",
             rust_summary_dependencies(params.owner_unit_key, None)
         },
         selection_stable: true
+    }
+    // The blocks around a function-local `use`, innermost first.
+    selection RustLocalOwnerChain {
+        params: RustLocalScopeKey,
+        answer: Vec<(i64, u32)>,
+        sql: crate::analyzer::store::resolution_operation::rust_crate_context::LOCAL_OWNER_CHAIN,
+        read: |statement: &mut rusqlite::Statement<'_>, key: &RustLocalScopeKey| {
+            Ok(statement.query_map(params![key.summary, key.module, key.blob, key.scope], |row| Ok((row.get(0)?, row.get(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+        bytes: |rows: &Vec<(i64, u32)>| rows.capacity() * std::mem::size_of::<(i64, u32)>(),
+        params_bytes: |key: &RustLocalScopeKey| content_bytes(&key.content) + std::mem::size_of::<RustLocalScopeKey>() + key.module.capacity(),
+        contract: |key: &RustLocalScopeKey, _: &Vec<(i64, u32)>| local_scope_dependencies(&key.content),
+        selection_stable: true
+    }
+    selection RustLocalOwnerName {
+        params: RustLocalOwnerNameKey,
+        answer: RustLocalOwnerNameRow,
+        sql: crate::analyzer::store::resolution_operation::rust_crate_context::LOCAL_OWNER_NAME,
+        read: |statement: &mut rusqlite::Statement<'_>, key: &RustLocalOwnerNameKey| {
+            Ok(statement.query_row(params![key.summary, key.owner, key.namespace, key.name], |row| {
+                Ok(RustLocalOwnerNameRow { complete: row.get(0)?, bound: row.get(1)?, block_item: row.get(2)? })
+            })?)
+        },
+        bytes: |_: &RustLocalOwnerNameRow| std::mem::size_of::<RustLocalOwnerNameRow>(),
+        params_bytes: |key: &RustLocalOwnerNameKey| content_bytes(&key.content) + std::mem::size_of::<RustLocalOwnerNameKey>() + key.name.capacity(),
+        contract: |key: &RustLocalOwnerNameKey, _: &RustLocalOwnerNameRow| local_scope_dependencies(&key.content),
+        selection_stable: true
+    }
+    selection RustLocalUseRoutes {
+        params: RustLocalUseRoutesKey,
+        answer: Vec<RustLocalUseRouteRow>,
+        sql: crate::analyzer::store::resolution_operation::rust_crate_context::LOCAL_USE_ROUTES,
+        read: |statement: &mut rusqlite::Statement<'_>, key: &RustLocalUseRoutesKey| {
+            Ok(statement.query_map(params![key.summary, key.owner, key.namespace, key.path], |row| {
+                Ok(RustLocalUseRouteRow {
+                    bound_name: row.get(0)?,
+                    target: match row.get::<_, Option<Vec<u8>>>(1)? {
+                        Some(unit_key) => Some((unit_key, row.get(2)?, row.get(3)?, row.get(4)?)),
+                        None => None,
+                    },
+                })
+            })?.collect::<rusqlite::Result<Vec<_>>>()?)
+        },
+        bytes: |rows: &Vec<RustLocalUseRouteRow>| {
+            rows.capacity() * std::mem::size_of::<RustLocalUseRouteRow>()
+                + rows.iter().map(|row| {
+                    row.bound_name.as_ref().map_or(0, String::capacity)
+                        + row.target.as_ref().map_or(0, |(key, _, path, name)| key.capacity() + path.capacity() + name.capacity())
+                }).sum::<usize>()
+        },
+        params_bytes: |key: &RustLocalUseRoutesKey| content_bytes(&key.content) + std::mem::size_of::<RustLocalUseRoutesKey>(),
+        contract: |key: &RustLocalUseRoutesKey, _: &Vec<RustLocalUseRouteRow>| local_scope_dependencies(&key.content),
+        selection_stable: true
+    }
+}
+
+/// The block scope a function-local `use` stands in, in one crate placement.
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct RustLocalScopeKey {
+    pub content: RecordedContent,
+    pub summary: i64,
+    pub module: String,
+    pub blob: i64,
+    pub scope: u32,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct RustLocalOwnerNameKey {
+    pub content: RecordedContent,
+    pub summary: i64,
+    pub owner: i64,
+    pub namespace: &'static str,
+    pub name: String,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct RustLocalOwnerNameRow {
+    /// The owner publishes every binding of the name.
+    pub complete: bool,
+    pub bound: bool,
+    /// One binding leads to an item that a block declares.
+    pub block_item: bool,
+}
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+pub struct RustLocalUseRoutesKey {
+    pub content: RecordedContent,
+    pub summary: i64,
+    pub owner: i64,
+    pub namespace: &'static str,
+    /// The path of the reference to the import's target, as a key within its
+    /// file.
+    pub path: u32,
+}
+#[derive(Clone, Debug)]
+pub struct RustLocalUseRouteRow {
+    /// Absent for `as _`.
+    pub bound_name: Option<String>,
+    /// The published target: its unit key, the selected summary of that unit,
+    /// its module path and its name.
+    pub target: Option<(Vec<u8>, Option<i64>, String, String)>,
+}
+
+fn local_scope_dependencies(content: &RecordedContent) -> NonEmpty<SelectedDependency> {
+    NonEmpty {
+        first: path_dependency(content).first,
+        rest: vec![rust_file_units_dependency(content)],
     }
 }

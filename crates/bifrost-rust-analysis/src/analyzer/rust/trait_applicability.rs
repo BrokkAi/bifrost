@@ -2730,7 +2730,11 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
                 arguments,
             };
         }
-        let receiver_facts = super::semantic::RustReceiverTypeFacts::from_tree(source, tree);
+        let receiver_facts = super::native_points::ReceiverFactsRequest::new(
+            self.analyzer,
+            self.resolver.cancellation(),
+        )
+        .for_proof_source(self.analyzer, self.rust, file, source, tree);
         if let Some(ty_node) = receiver_facts.declared_receiver_type(source, tree, expr) {
             let empty_subst = std::collections::HashMap::new();
             let mut bound_ty = self.source_bound_subject_type(
@@ -3428,6 +3432,11 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn test_workspace_clone(&self, unit: &CodeUnit) -> bool {
+        self.workspace_nominal_is_clone(unit, &[], 16, &mut Default::default())
+    }
+
     fn workspace_nominal_is_clone(
         &self,
         unit: &CodeUnit,
@@ -3699,6 +3708,17 @@ impl<'a, 'resolver> ModelApplicability<'a, 'resolver> {
                         self,
                     ) && super::std_types::prelude_item_of(&outcome, "macro").as_deref()
                         == Some("Clone")
+                        && brokk_bifrost_rust::item_free::derive_name_is_builtin(
+                            &brokk_bifrost_rust::lexical_scope::RustPlainScope::new(
+                                &prepared,
+                                self.rust.inner.adapter().lexical_caches(),
+                            ),
+                            item,
+                            "Clone",
+                        )
+                        && self
+                            .resolver
+                            .builtin_derive_context(unit.source(), prepared.source_oid())
                     {
                         derives_clone = true;
                         break;
@@ -5227,10 +5247,6 @@ fn resolve_trait(
     node: tree_sitter::Node<'_>,
     model: &ModelApplicability<'_, '_>,
 ) -> Option<TraitIdentity> {
-    use brokk_bifrost_analysis::analyzer::semantic_model::overlay::RustReexportNamespace;
-    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
-        DefinitionLookupStatus, UnindexedClaimKind,
-    };
     let head = if node.kind() == "generic_type" {
         node.child_by_field_name("type")?
     } else {
@@ -5259,115 +5275,17 @@ fn resolve_trait(
             .unique()?;
         return Some(TraitIdentity::Model(symbol.id.clone()));
     }
-    let canonical_root_path = matches!(head.kind(), "scoped_type_identifier" | "scoped_identifier")
-        .then(|| brokk_bifrost_rust::graph_support::rust_path_segments(head))
-        .flatten()
-        .and_then(|segments| {
-            let components = crate::analyzer::rust::external_calls::canonical_rust_external_owner_components_with_resolver(
-                analyzer,
-                file,
-                source,
-                tree,
-                &segments,
-                model.resolver.cancellation(),
-                |query| model.resolver.resolve(query),
-            );
-            let written = segments
-                .iter()
-                .map(|segment| rust_node_text(*segment, source))
-                .collect::<Vec<_>>();
-            (!components.iter().map(String::as_str).eq(written)).then(|| components.join("."))
-        });
-    let identity = if let Some(path) = canonical_root_path {
-        path
-    } else {
-        let subjects = value
-            .diagnostics
-            .iter()
-            .filter_map(|diagnostic| diagnostic.claim.as_ref())
-            .filter(|claim| claim.kind == UnindexedClaimKind::ExternalBoundary)
-            .flat_map(|claim| claim.subjects.iter())
-            .collect::<Vec<_>>();
-        match subjects.as_slice() {
-            [subject] if value.status == DefinitionLookupStatus::UnresolvableImportBoundary => {
-                (*subject).clone()
-            }
-            [subject] => (*subject).clone(),
-            [] if matches!(head.kind(), "scoped_type_identifier" | "scoped_identifier") => {
-                let segments = brokk_bifrost_rust::graph_support::rust_path_segments(head)?;
-                let root = *segments.first()?;
-                if brokk_bifrost_rust::graph_support::rust_path_is_leading_absolute(root) {
-                    model
-                        .resolver
-                        .absolute_external_components(file, rust_node_text(root, source))?
-                        .into_iter()
-                        .chain(
-                            segments
-                                .iter()
-                                .skip(1)
-                                .map(|segment| rust_node_text(*segment, source).to_owned()),
-                        )
-                        .collect::<Vec<_>>()
-                        .join(".")
-                } else {
-                    let scope = AnalyzerQueryScope::new(analyzer);
-                    let imports = model.resolver.import_infos(file, scope.token())?;
-                    let root_name = rust_node_text(root, source);
-                    if !crate::analyzer::rust::external_calls::native_external_root_with_resolver(
-                        analyzer,
-                        file,
-                        source,
-                        tree,
-                        root,
-                        model.resolver.cancellation(),
-                        &imports,
-                        |import| {
-                            model.resolver.glob_name_absent(
-                                file,
-                                import,
-                                brokk_bifrost_rust::graph_support::RustGlobNamespace::Type,
-                                root_name,
-                            )
-                        },
-                        |query| model.resolver.resolve(query),
-                    ) {
-                        return None;
-                    }
-                    segments
-                        .iter()
-                        .map(|segment| rust_node_text(*segment, source))
-                        .collect::<Vec<_>>()
-                        .join(".")
-                }
-            }
-            [] if matches!(head.kind(), "type_identifier" | "identifier") => {
-                let name = rust_node_text(head, source);
-                let scope = AnalyzerQueryScope::new(analyzer);
-                let imports = model.resolver.import_infos(file, scope.token())?;
-                let mut paths = imports.iter().filter_map(|import| {
-                    if import.local_name() == Some(name) {
-                        import.path.as_ref()
-                    } else {
-                        None
-                    }
-                });
-                let path = paths.next()?.render_segments(".");
-                if paths.next().is_some() {
-                    return None;
-                }
-                path
-            }
-            _ => return None,
-        }
-    };
+    let identity = crate::analyzer::rust::external_calls::external_type_path(
+        analyzer,
+        file,
+        source,
+        tree,
+        head,
+        &value,
+        model.resolver,
+    )?;
     let symbol = crate::analyzer::rust::crate_identity::RustOverlayCrates::new(Some(model.overlay))
-        .unique_symbol(&identity, RustReexportNamespace::TypeOrModule)
-        .or_else(|| {
-            model
-                .overlay
-                .symbols_named_in_family(&identity, "rust", SemanticModelNamespace::TypeOrModule)
-                .unique()
-        })?;
+        .declared_or_reexported_type(&identity)?;
     if symbol.provenance.ambiguous
         || !symbol.externally_visible()
         || symbol.kind != crate::analyzer::semantic_model::SemanticModelSymbolKind::Trait

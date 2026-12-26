@@ -8,10 +8,11 @@ use brokk_bifrost_flow_api::ordering::{
 
 use crate::dataflow::{
     CuratedCallModel, CuratedCallModelFingerprint, ExternalSemanticSummarySet,
-    ExternalSummarySetFingerprint, MAX_SUMMARY_BOUNDARY_BINDINGS, SemanticInputStatus,
-    SemanticProcedureSummary, SummaryBoundary, SummaryBoundaryKind, SummaryDataflowResult,
-    SummaryEffect, SummaryEffectKey, SummaryEvidence, SummaryExitKind, SummaryOrigin, SummaryPort,
-    SummaryTransfer, SummaryWitness, SummaryWitnessStepKind, UnmodeledCallBehavior,
+    ExternalSummaryCallSlot, ExternalSummarySetFingerprint, MAX_SUMMARY_BOUNDARY_BINDINGS,
+    SemanticInputStatus, SemanticProcedureSummary, SummaryBoundary, SummaryBoundaryKind,
+    SummaryDataflowResult, SummaryEffect, SummaryEffectKey, SummaryEvidence, SummaryExitKind,
+    SummaryOrigin, SummaryPort, SummaryTransfer, SummaryWitness, SummaryWitnessStepKind,
+    UnmodeledCallBehavior,
 };
 use crate::flow_state::procedure_public_digest;
 use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::ProcedureFeasibility;
@@ -41,6 +42,7 @@ use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::{
     GapOpenness, classify_gap_openness,
 };
+use brokk_bifrost_analysis::analyzer::semantic::{FieldMatch, partial_flow::CallerMemberIndex};
 
 use super::model::push_summary_identity;
 use super::{
@@ -278,7 +280,8 @@ pub struct ValueFlowConditionalSourceSummaryRule {
 pub struct ValueFlowCarrierSummaryIdentity {
     unmodeled_call_behavior: UnmodeledCallBehavior,
     external_summaries: Box<[ExternalSummarySetFingerprint]>,
-    fallback_globals: Box<[ValueFlowCarrierKey]>,
+    /// Each global an unmodeled call reads, and whether it can also write it.
+    fallback_globals: Box<[(ValueFlowCarrierKey, bool)]>,
     has_snapshot: bool,
     payload_projection: Option<StableDigest>,
     local_rules: Box<[ValueFlowLocalSummaryRule]>,
@@ -437,8 +440,9 @@ impl ValueFlowCarrierSummaryIdentity {
             digest.push(summary.as_bytes());
         }
         push_summary_len(&mut digest, self.fallback_globals.len());
-        for carrier in &self.fallback_globals {
+        for (carrier, writable) in &self.fallback_globals {
             push_summary_carrier(&mut digest, carrier, Some(procedure));
+            push_summary_bool(&mut digest, *writable);
         }
         push_summary_bool(&mut digest, self.has_snapshot);
 
@@ -726,7 +730,7 @@ impl ValueFlowCarrierSummaryIdentity {
             .saturating_add(
                 self.fallback_globals
                     .iter()
-                    .map(ValueFlowCarrierKey::retained_bytes)
+                    .map(|(carrier, _)| carrier.retained_bytes())
                     .fold(0usize, usize::saturating_add),
             )
             .saturating_add(fallbacks)
@@ -2362,6 +2366,7 @@ fn same_propagation_configuration(left: &ValueFlowPlan, right: &ValueFlowPlan) -
         && left.unmodeled_call_behavior == right.unmodeled_call_behavior
         && left.backbone.external_summaries == right.backbone.external_summaries
         && left.backbone.curated_call_models == right.backbone.curated_call_models
+        && left.backbone.call_unwritable_globals == right.backbone.call_unwritable_globals
         && left.backbone.modeled_boundaries == right.backbone.modeled_boundaries
         && left.backbone.closed_call_slots() == right.backbone.closed_call_slots()
         && left.backbone.closed_call_boundaries() == right.backbone.closed_call_boundaries()
@@ -2632,6 +2637,7 @@ impl StableDigestInput for StablePropagationInput<'_> {
             call_rule_reverse_index: _, // Derived lookup index.
             fallback_profiles: _,       // Not part of the exact propagation compatibility relation.
             fallback_locations: _,      // Derived fallback lookup state.
+            call_unwritable_globals, // Narrows the fallback transfers, and no other input implies it.
             closed_calls: _,
             has_exact_calls: _, // Derived from retained procedure semantics.
             summary_location_bindings,
@@ -2669,6 +2675,15 @@ impl StableDigestInput for StablePropagationInput<'_> {
             &StableBytes(unmodeled_call_behavior.label().as_bytes()),
         );
         write_external_summary_set(output, external_summaries);
+        // Absent for every plan no language proof narrowed, so those keep the
+        // identity they had before this input existed.
+        if !call_unwritable_globals.is_empty() {
+            output.sequence_canonical(
+                b"call_unwritable_globals",
+                &self.0.call_unwritable_global_keys(),
+                |record, key| record.digest(b"carrier", &stable_carrier_digest(key)),
+            );
+        }
         output.sequence_canonical(
             b"curated_call_models",
             curated_call_models,
@@ -3649,6 +3664,9 @@ struct ValueFlowPlanBackbone {
     call_rule_reverse_index: CallRuleReverseIndex,
     fallback_profiles: Box<[CallFallbackProfile]>,
     fallback_locations: FallbackLocationIndex,
+    /// Global locations a language proved no unmodeled call can write. The
+    /// fallback index is built without them, so it must be rebuilt with them.
+    call_unwritable_globals: HashSet<ValueFlowCarrier>,
     /// Query-local slot bindings, boundary receipts and their derived index.
     /// Ordinary procedures retain no separate allocation.
     closed_calls: Option<Box<ClosedCallPlanData>>,
@@ -4238,6 +4256,14 @@ impl ValueFlowPlan {
         }
         for key in &self.backbone.carrier_keys {
             digest.push(key.stable_fingerprint().as_bytes());
+        }
+        // Each entry is a fixed-width digest, and a plan nothing narrowed keeps
+        // its identity.
+        if !self.backbone.call_unwritable_globals.is_empty() {
+            digest.push(b"call_unwritable_globals");
+            for key in self.call_unwritable_global_keys() {
+                digest.push(key.stable_fingerprint().as_bytes());
+            }
         }
         // The solver may retain equally keyed relations in input order while
         // their proof or overwrite verdict differs. Public identity hashes
@@ -5125,18 +5151,18 @@ impl ValueFlowPlan {
                 if owners.peek().is_none() {
                     continue;
                 }
-                let incompatible_model = external_summaries
-                    .summary_for_boundary(&boundary.kind)
-                    .is_some_and(|(summary, shape)| {
-                        shape.authority
-                            != crate::dataflow::ExternalSummaryShapeAuthority::ResolverValidated
-                            || !matches!(summary.origin(), SummaryOrigin::External(_))
-                            || !crate::semantic_summary::closed_call_may_replace_summary_flows(
-                                summary,
-                            )
-                    });
                 let target_shape = closed_call_target_shape_key(boundary);
                 for call in owners {
+                    let incompatible_model = external_summaries
+                        .summary_for_call_boundary(call, &boundary.kind)
+                        .is_some_and(|(summary, shape)| {
+                            shape.authority
+                                != crate::dataflow::ExternalSummaryShapeAuthority::ResolverValidated
+                                || !matches!(summary.origin(), SummaryOrigin::External(_))
+                                || !crate::semantic_summary::closed_call_may_replace_summary_flows(
+                                    summary,
+                                )
+                        });
                     closed_call_boundaries.push((
                         call.clone(),
                         boundary.kind.clone(),
@@ -5228,7 +5254,7 @@ impl ValueFlowPlan {
                 {
                     let locator = executed.locator().clone();
                     let available = external_summaries
-                        .summary_and_actual_to_formal_for(&locator)
+                        .summary_for_call_target(call, ExternalSummaryCallSlot::Executed, &locator)
                         .is_some();
                     collection_executed_targets.push((call.clone(), locator, available));
                 }
@@ -5797,8 +5823,12 @@ impl ValueFlowPlan {
         merge_duplicate_call_rules(&mut call_rules);
 
         let carrier_components = build_carrier_components(carriers.len(), &local_rules);
-        let fallback_locations =
-            build_fallback_location_index(&carriers, &carrier_ids, &carrier_components);
+        let fallback_locations = build_fallback_location_index(
+            &carriers,
+            &carrier_ids,
+            &carrier_components,
+            &HashSet::default(),
+        );
         let fallback_profiles = build_call_fallback_profiles(
             std::iter::once(&root)
                 .chain(snapshot_procedures.iter())
@@ -5874,13 +5904,13 @@ impl ValueFlowPlan {
         let mut modeled_boundaries = Vec::new();
         for boundary in boundaries {
             for call in boundary_calls(boundary) {
-                let Some(target) =
+                let Some((target, slot)) =
                     projection_summary_target(boundary, call, &collection_executed_targets)
                 else {
                     continue;
                 };
                 let Some((summary, _)) =
-                    external_summaries.summary_and_actual_to_formal_for(target)
+                    external_summaries.summary_for_call_target(call, slot, target)
                 else {
                     continue;
                 };
@@ -5915,6 +5945,7 @@ impl ValueFlowPlan {
                 call_rule_reverse_index,
                 fallback_profiles: fallback_profiles.into_boxed_slice(),
                 fallback_locations,
+                call_unwritable_globals: HashSet::default(),
                 has_exact_calls,
                 closed_calls: if closed_call_slots_merged.is_empty()
                     && closed_call_boundaries.is_empty()
@@ -6266,6 +6297,66 @@ impl ValueFlowPlan {
         self
     }
 
+    /// The global locations this plan's unmodeled-call fallback treats as both
+    /// written and read by every such call.
+    pub fn unmodeled_call_globals(&self) -> impl Iterator<Item = &AbstractLocation> {
+        self.backbone
+            .fallback_locations
+            .bounded_globals
+            .iter()
+            .map(|id| match &self.backbone.carriers[id.index()] {
+                ValueFlowCarrier::Location(location) => location.as_ref(),
+                carrier => unreachable!("fallback global is not a location: {carrier:?}"),
+            })
+    }
+
+    /// Keys of the withdrawn globals, in key order. A plan derived from this
+    /// one can drop a carrier, so the keys come from the globals themselves.
+    fn call_unwritable_global_keys(&self) -> Vec<ValueFlowCarrierKey> {
+        let mut keys = self
+            .backbone
+            .call_unwritable_globals
+            .iter()
+            .map(|carrier| {
+                carrier
+                    .stable_key()
+                    .expect("the global was keyed when its plan was built")
+            })
+            .collect::<Vec<_>>();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Withdraw globals that a language proved no unmodeled call can write
+    /// (#21675). Such a call still reads them, since their own initializers can
+    /// carry a label.
+    pub fn with_call_unwritable_globals(
+        mut self,
+        locations: impl IntoIterator<Item = AbstractLocation>,
+    ) -> Self {
+        let withdrawn = locations
+            .into_iter()
+            .map(|location| ValueFlowCarrier::Location(Box::new(location)))
+            .collect::<HashSet<_>>();
+        if withdrawn.is_empty() {
+            return self;
+        }
+        let ids = withdrawn
+            .iter()
+            .map(|carrier| {
+                self.carrier_id(carrier)
+                    .expect("a withdrawn global is one of this plan's carriers")
+            })
+            .collect::<HashSet<_>>();
+        let backbone = Arc::make_mut(&mut self.backbone);
+        let locations = &mut backbone.fallback_locations;
+        locations.bounded_globals.retain(|id| !ids.contains(id));
+        locations.read_only_globals.extend(ids);
+        locations.read_only_globals.sort_unstable();
+        backbone.call_unwritable_globals.extend(withdrawn);
+        self
+    }
+
     pub const fn guard_projection_mode(
         &self,
     ) -> brokk_bifrost_analysis::analyzer::semantic::partial_flow::GuardProjectionMode {
@@ -6304,6 +6395,7 @@ impl ValueFlowPlan {
             .carriers
             .iter()
             .chain(&self.backbone.classified_carriers)
+            .chain(&self.backbone.call_unwritable_globals)
         {
             carrier.for_each_retained_artifact(&mut visit);
         }
@@ -6451,6 +6543,10 @@ impl ValueFlowPlan {
             self.backbone.snapshot_completeness.retained_heap(heap);
             self.backbone.call_binding_index.retained_heap(heap);
             heap.add(self.backbone.fallback_locations.retained_heap_bytes());
+            heap.hash_set(&self.backbone.call_unwritable_globals);
+            for key in self.call_unwritable_global_keys() {
+                heap.add(std::mem::size_of::<AbstractLocation>() + key.retained_bytes());
+            }
             heap.add(self.backbone.sink_index.retained_heap_bytes());
             heap.add(self.backbone.probe_index.retained_heap_bytes());
             for model in &self.backbone.curated_call_models {
@@ -6600,6 +6696,7 @@ impl ValueFlowPlan {
             .carriers
             .iter()
             .chain(&self.backbone.classified_carriers)
+            .chain(&self.backbone.call_unwritable_globals)
         {
             carrier.retained_artifacts(census);
         }
@@ -6799,6 +6896,18 @@ impl ValueFlowPlan {
                     .fold(0usize, usize::saturating_add),
             )
             .saturating_add(self.backbone.fallback_locations.retained_heap_bytes())
+            .saturating_add(
+                self.backbone
+                    .call_unwritable_globals
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ValueFlowCarrier>().saturating_add(1)),
+            )
+            .saturating_add(
+                self.call_unwritable_global_keys()
+                    .iter()
+                    .map(|key| std::mem::size_of::<AbstractLocation>() + key.retained_bytes())
+                    .fold(0usize, usize::saturating_add),
+            )
             .saturating_add(self.backbone.closed_calls.as_deref().map_or(0, |data| {
                 std::mem::size_of::<ClosedCallPlanData>()
                     .saturating_add(size_of_val(data.slots.as_ref()))
@@ -6913,7 +7022,7 @@ impl ValueFlowPlan {
     ) -> Result<Self, ValueFlowPlanError> {
         validate_external_summaries(&summaries, &self.root, self.unmodeled_call_behavior)?;
         if self.backbone.external_summaries != summaries
-            && summaries.entries().any(|(_, summary)| {
+            && summaries.all_summaries().any(|summary| {
                 summary.transfers().iter().any(|transfer| {
                     matches!(
                         transfer.exit().port().root(),
@@ -6950,7 +7059,11 @@ impl ValueFlowPlan {
                     || compare_calls(&entries[index].0, &entries[index + 1].0) != Ordering::Equal);
             let available = unique
                 && summaries
-                    .summary_and_actual_to_formal_for(&entries[index].1)
+                    .summary_for_call_target(
+                        &entries[index].0,
+                        ExternalSummaryCallSlot::Executed,
+                        &entries[index].1,
+                    )
                     .is_some();
             backbone.collection_executed_targets[index].2 = available;
         }
@@ -7235,6 +7348,7 @@ impl ValueFlowPlan {
             &self.backbone.carriers,
             &self.backbone.carrier_ids,
             &carrier_components,
+            &self.backbone.call_unwritable_globals,
         );
         Arc::make_mut(&mut self.backbone).fallback_profiles = build_call_fallback_profiles(
             std::iter::once(&self.root)
@@ -7720,8 +7834,12 @@ impl ValueFlowPlan {
         }
 
         let carrier_components = build_carrier_components(carriers.len(), &local_rules);
-        let fallback_locations =
-            build_fallback_location_index(&carriers, &carrier_ids, &carrier_components);
+        let fallback_locations = build_fallback_location_index(
+            &carriers,
+            &carrier_ids,
+            &carrier_components,
+            &self.backbone.call_unwritable_globals,
+        );
         let fallback_profiles = build_call_fallback_profiles(
             std::iter::once(&self.root)
                 .chain(self.backbone.snapshot_procedures.iter())
@@ -7764,6 +7882,7 @@ impl ValueFlowPlan {
                 call_rule_reverse_index,
                 fallback_profiles: fallback_profiles.into_boxed_slice(),
                 fallback_locations,
+                call_unwritable_globals: self.backbone.call_unwritable_globals.clone(),
                 has_exact_calls: self.backbone.has_exact_calls,
                 summary_location_bindings: summary_location_bindings.into_boxed_slice(),
                 sinks: bound_sinks.into_boxed_slice(),
@@ -8092,8 +8211,12 @@ impl ValueFlowPlan {
             .collect::<Result<Vec<_>, ValueFlowPlanError>>()?;
 
         let carrier_components = build_carrier_components(carriers.len(), &local_rules);
-        let fallback_locations =
-            build_fallback_location_index(&carriers, &carrier_ids, &carrier_components);
+        let fallback_locations = build_fallback_location_index(
+            &carriers,
+            &carrier_ids,
+            &carrier_components,
+            &first.backbone.call_unwritable_globals,
+        );
         let fallback_profiles = build_call_fallback_profiles(
             std::iter::once(&first.root)
                 .chain(first.backbone.snapshot_procedures.iter())
@@ -8135,6 +8258,7 @@ impl ValueFlowPlan {
                 call_rule_reverse_index,
                 fallback_profiles: fallback_profiles.into_boxed_slice(),
                 fallback_locations,
+                call_unwritable_globals: first.backbone.call_unwritable_globals.clone(),
                 has_exact_calls: first.backbone.has_exact_calls,
                 summary_location_bindings: summary_location_bindings.into_boxed_slice(),
                 sinks: sinks.into_boxed_slice(),
@@ -8916,7 +9040,7 @@ impl ValueFlowPlan {
         call: &CallSiteHandle,
         context: &OracleCallContext,
     ) -> Option<AuthoredArmClosure> {
-        let target = result
+        let (target, slot) = result
             .coverage()
             .boundaries()
             .iter()
@@ -8927,7 +9051,7 @@ impl ValueFlowPlan {
                 };
                 self.body_summary_target(call, kind)
             })?;
-        self.authored_target_closure(call, context, target)
+        self.authored_target_closure(call, context, target, slot)
     }
 
     fn authored_dispatch_target(kind: &DispatchBoundaryKind) -> Option<&SemanticLocator> {
@@ -8947,6 +9071,7 @@ impl ValueFlowPlan {
         call: &CallSiteHandle,
         context: &OracleCallContext,
         target: &SemanticLocator,
+        slot: ExternalSummaryCallSlot,
     ) -> Option<AuthoredArmClosure> {
         if context.was_truncated() || self.has_binding_for_call(call) {
             return None;
@@ -8955,6 +9080,7 @@ impl ValueFlowPlan {
             call,
             context,
             target,
+            slot,
             &self.backbone.external_summaries,
             self.is_resolved_external_call(call),
             |transfers, actual_to_formal| {
@@ -9040,8 +9166,8 @@ impl ValueFlowPlan {
                             )
                         })
                     {
-                        let target = self.body_summary_target(call, kind)?;
-                        Some(self.authored_target_closure(call, &context, target)?)
+                        let (target, slot) = self.body_summary_target(call, kind)?;
+                        Some(self.authored_target_closure(call, &context, target, slot)?)
                     } else if matches!(kind, DispatchBoundaryKind::Unresolved) {
                         self.authored_arm_closure(result, call, &context)
                     } else {
@@ -9082,9 +9208,12 @@ impl ValueFlowPlan {
                     return None;
                 }
                 match step.boundary().and_then(Self::authored_dispatch_target) {
-                    Some(target) => {
-                        self.authored_target_closure(call, &OracleCallContext::empty(), target)
-                    }
+                    Some(target) => self.authored_target_closure(
+                        call,
+                        &OracleCallContext::empty(),
+                        target,
+                        ExternalSummaryCallSlot::Declared,
+                    ),
                     None => self.authored_arm_closure(result, call, &OracleCallContext::empty()),
                 }
             } else {
@@ -9137,9 +9266,12 @@ impl ValueFlowPlan {
             let Some(target) = step.boundary().and_then(Self::authored_dispatch_target) else {
                 continue;
             };
-            if let Some(closure) =
-                self.authored_target_closure(call, &OracleCallContext::empty(), target)
-                && !closures.contains(&closure)
+            if let Some(closure) = self.authored_target_closure(
+                call,
+                &OracleCallContext::empty(),
+                target,
+                ExternalSummaryCallSlot::Declared,
+            ) && !closures.contains(&closure)
             {
                 closures.push(closure);
             }
@@ -9169,7 +9301,12 @@ impl ValueFlowPlan {
                 self.authored_arm_closure(result, call, boundary.call_context())
             } else {
                 Self::authored_dispatch_target(kind).and_then(|target| {
-                    self.authored_target_closure(call, boundary.call_context(), target)
+                    self.authored_target_closure(
+                        call,
+                        boundary.call_context(),
+                        target,
+                        ExternalSummaryCallSlot::Declared,
+                    )
                 })
             };
             if let Some(closure) = closure
@@ -9603,11 +9740,19 @@ impl ValueFlowPlan {
                 let fallback_globals = if builder.fallback_rules.is_empty() {
                     Box::default()
                 } else {
-                    self.backbone
-                        .fallback_locations
+                    let locations = &self.backbone.fallback_locations;
+                    let key =
+                        |id: &ValueFlowCarrierId| self.backbone.carrier_keys[id.index()].clone();
+                    locations
                         .bounded_globals
                         .iter()
-                        .map(|carrier| self.backbone.carrier_keys[carrier.index()].clone())
+                        .map(|id| (key(id), true))
+                        .chain(
+                            locations
+                                .read_only_globals
+                                .iter()
+                                .map(|id| (key(id), false)),
+                        )
                         .collect()
                 };
                 let payload_projection = self
@@ -9667,6 +9812,7 @@ impl ValueFlowPlan {
             ))
             .saturating_add(self.fallback_component_identity_work_rows())
             .saturating_add(self.backbone.fallback_locations.bounded_globals.len())
+            .saturating_add(self.backbone.fallback_locations.read_only_globals.len())
     }
 
     fn fallback_component_identity_work_rows(&self) -> usize {
@@ -9748,6 +9894,20 @@ impl ValueFlowPlan {
     ) -> Box<[ExternalSummarySetFingerprint]> {
         let mut fingerprints = Vec::new();
         for call in procedure.semantics().call_sites() {
+            let call_handle = procedure
+                .call_site_handle(call.id)
+                .expect("call row belongs to procedure");
+            if let Some((locator, _)) = self.collection_executed_target(&call_handle) {
+                fingerprints.extend(
+                    self.backbone
+                        .external_summaries
+                        .fingerprint_for_call_target(
+                            &call_handle,
+                            ExternalSummaryCallSlot::Executed,
+                            locator,
+                        ),
+                );
+            }
             let targets: &[CallableTarget] = match &call.declared_targets {
                 CallableTargetResolution::Proven(target) => std::slice::from_ref(target),
                 CallableTargetResolution::Ambiguous(targets)
@@ -9757,14 +9917,24 @@ impl ValueFlowPlan {
                     return vec![self.backbone.external_summaries.fingerprint()].into_boxed_slice();
                 }
             };
-            fingerprints.extend(targets.iter().filter_map(|target| match target {
-                CallableTarget::Local(_) => None,
-                // An artifact descriptor has not selected an executable body
-                // or a locator-keyed summary yet. Keep the whole summary set
-                // in the validity key until demand materialization binds it.
-                CallableTarget::Artifact(_) => Some(self.backbone.external_summaries.fingerprint()),
-                CallableTarget::Unmaterialized(locator) | CallableTarget::External(locator) => {
-                    self.backbone.external_summaries.fingerprint_for(locator)
+            fingerprints.extend(targets.iter().filter_map(|target| {
+                match target {
+                    CallableTarget::Local(_) => None,
+                    // An artifact descriptor has not selected an executable body
+                    // or a locator-keyed summary yet. Keep the whole summary set
+                    // in the validity key until demand materialization binds it.
+                    CallableTarget::Artifact(_) => {
+                        Some(self.backbone.external_summaries.fingerprint())
+                    }
+                    CallableTarget::Unmaterialized(locator) | CallableTarget::External(locator) => {
+                        self.backbone
+                            .external_summaries
+                            .fingerprint_for_call_target(
+                                &call_handle,
+                                ExternalSummaryCallSlot::Declared,
+                                locator,
+                            )
+                    }
                 }
             }));
         }
@@ -9788,6 +9958,12 @@ impl ValueFlowPlan {
             || self
                 .backbone
                 .fallback_locations
+                .read_only_globals
+                .binary_search(&carrier)
+                .is_ok()
+            || self
+                .backbone
+                .fallback_locations
                 .location_components
                 .get(&carrier)
                 .is_some_and(|component| {
@@ -9798,6 +9974,62 @@ impl ValueFlowPlan {
                 })
     }
 
+    /// The carriers a transfer out of `call` can read in the caller, apart from
+    /// abstract locations.
+    ///
+    /// This names every slot a binding, an authored or curated model, a closed
+    /// call or the unmodeled fallback can take an input from, whichever of them
+    /// a given edge applies. A model can name a result slot as an input: the
+    /// receiver of an external constructor is its result.
+    #[doc(hidden)]
+    pub fn call_read_carriers<'a>(
+        &'a self,
+        call: &'a CallSiteHandle,
+    ) -> impl Iterator<Item = ValueFlowCarrierId> + 'a {
+        let row = call
+            .procedure()
+            .semantics()
+            .call_site(call.id())
+            .expect("a call-site handle names a live call");
+        let slots = std::iter::once(row.callee)
+            .chain(row.receiver)
+            .chain(row.arguments.iter().map(|argument| argument.value))
+            .chain(row.normal_result_values())
+            .chain(row.thrown)
+            .filter_map(|value| {
+                let value = call
+                    .procedure()
+                    .value_handle(value)
+                    .expect("a call slot names a live value");
+                self.carrier_id(&ValueFlowCarrier::for_value(value))
+            });
+        let rules = &self.backbone.call_rules;
+        let first_rule = rules.partition_point(|rule| compare_calls(&rule.call, call).is_lt());
+        let bound = rules[first_rule..]
+            .iter()
+            .take_while(move |rule| &rule.call == call)
+            .filter(|rule| rule.kind == CallFlowRuleKind::Call)
+            .map(|rule| rule.source);
+        let bindings = &self.backbone.summary_location_bindings;
+        let first_binding =
+            bindings.partition_point(|binding| compare_calls(&binding.call, call).is_lt());
+        let located = bindings[first_binding..]
+            .iter()
+            .take_while(move |binding| &binding.call == call)
+            .filter_map(|binding| binding.carrier);
+        slots.chain(bound).chain(located)
+    }
+
+    /// The callee carriers that return edges read at a callee's exits.
+    #[doc(hidden)]
+    pub fn return_rule_sources(&self) -> impl Iterator<Item = &ValueFlowCarrier> {
+        self.backbone
+            .call_rules
+            .iter()
+            .filter(|rule| rule.kind != CallFlowRuleKind::Call)
+            .map(|rule| &self.backbone.carriers[rule.source.index()])
+    }
+
     /// The bound external summary that closes one dispatch boundary, with its
     /// actual-to-formal mapping.
     pub fn external_summary_for_boundary(
@@ -9805,11 +10037,11 @@ impl ValueFlowPlan {
         call: &CallSiteHandle,
         boundary: &DispatchBoundaryKind,
     ) -> Option<(&SemanticProcedureSummary, SummaryCallBinding<'_>)> {
-        let target = self.body_summary_target(call, boundary)?;
+        let (target, slot) = self.body_summary_target(call, boundary)?;
         let (summary, shape) = self
             .backbone
             .external_summaries
-            .summary_and_actual_to_formal_for(target)?;
+            .summary_for_call_target(call, slot, target)?;
         let binding = SummaryCallBinding::new(target, shape);
         if binding.is_possible_runtime_target() && self.curated_model_for_call(call).is_some() {
             return None;
@@ -9821,15 +10053,14 @@ impl ValueFlowPlan {
         &'a self,
         call: &CallSiteHandle,
         boundary: &'a DispatchBoundaryKind,
-    ) -> Option<&'a SemanticLocator> {
+    ) -> Option<(&'a SemanticLocator, ExternalSummaryCallSlot)> {
         let declared = Self::authored_dispatch_target(boundary)?;
-        if self.is_collection_cell_call(call) {
-            Some(
-                self.collection_executed_target(call)
-                    .map_or(declared, |(locator, _)| locator),
-            )
+        if self.is_collection_cell_call(call)
+            && let Some((locator, _)) = self.collection_executed_target(call)
+        {
+            Some((locator, ExternalSummaryCallSlot::Executed))
         } else {
-            Some(declared)
+            Some((declared, ExternalSummaryCallSlot::Declared))
         }
     }
 
@@ -9914,8 +10145,8 @@ impl ValueFlowPlan {
         if !self
             .backbone
             .external_summaries
-            .entries()
-            .any(|(_, summary)| {
+            .all_summaries()
+            .any(|summary| {
                 summary.transfers().iter().any(|transfer| {
                     matches!(
                         transfer.exit().port().root(),
@@ -9957,9 +10188,14 @@ impl ValueFlowPlan {
                     SummaryOrigin::External(_)
                 ) && self
                     .body_summary_target(call, boundary)
-                    .is_some_and(|target| {
-                        self.authored_target_closure(call, &OracleCallContext::empty(), target)
-                            .is_some()
+                    .is_some_and(|(target, slot)| {
+                        self.authored_target_closure(
+                            call,
+                            &OracleCallContext::empty(),
+                            target,
+                            slot,
+                        )
+                        .is_some()
                     })
                     || summary
                         .transfers()
@@ -10257,7 +10493,7 @@ impl ValueFlowPlan {
             |boundary| {
                 self.backbone
                     .external_summaries
-                    .summary_for_boundary(&boundary.kind)
+                    .summary_for_call_boundary(call, &boundary.kind)
                     .is_some_and(|(summary, shape)| {
                         shape.authority
                             == crate::dataflow::ExternalSummaryShapeAuthority::ResolverValidated
@@ -10307,7 +10543,7 @@ impl ValueFlowPlan {
         ) && !self
             .backbone
             .external_summaries
-            .summary_for_boundary(&evidence.boundary)
+            .summary_for_call_boundary(call, &evidence.boundary)
             .is_some_and(|(summary, shape)| {
                 shape.authority == crate::dataflow::ExternalSummaryShapeAuthority::ResolverValidated
                     && matches!(summary.origin(), SummaryOrigin::External(_))
@@ -10811,9 +11047,14 @@ impl ValueFlowPlan {
                         SummaryOrigin::External(_)
                     ) && boundary
                         .and_then(|boundary| self.body_summary_target(call, boundary))
-                        .is_some_and(|target| {
-                            self.authored_target_closure(call, &OracleCallContext::empty(), target)
-                                .is_some()
+                        .is_some_and(|(target, slot)| {
+                            self.authored_target_closure(
+                                call,
+                                &OracleCallContext::empty(),
+                                target,
+                                slot,
+                            )
+                            .is_some()
                         })
                         || summary.transfers().iter().all(|transfer| {
                             summary_evidence_is_proven_complete(transfer.evidence())
@@ -12439,8 +12680,10 @@ pub fn glob_only() {}
     }
 
     #[test]
-    #[hardwon("#22050: (review round 5) possible summary proof and curated precedence must agree")]
-    fn possible_summary_proof_and_curated_precedence() {
+    #[hardwon(
+        "#22120+#22050: summary proof and curated precedence must stay local to the authorized call"
+    )]
+    fn issue_22120_possible_summary_proof_and_curated_precedence() {
         use crate::dataflow::{
             ExternalSummaryCompatibilityKey, ExternalSummaryContentHash, ExternalSummaryModelId,
             ExternalSummaryOrigin, ExternalSummaryTarget, ProcedureSummaryIdentity,
@@ -12453,7 +12696,7 @@ pub fn glob_only() {}
         let mut plan = value_flow_plan_from_language(
             Language::Ruby,
             "flow.rb",
-            "def run(value)\n Foo.bar(value)\nend\n",
+            "def run(value)\n Foo.bar(value)\n Foo.bar(value)\nend\n",
         );
         let site = &plan.root().semantics().call_sites()[0];
         let call = plan.root().call_site_handle(site.id).unwrap();
@@ -12537,21 +12780,37 @@ pub fn glob_only() {}
             key.dependencies(),
             plan.unmodeled_call_behavior,
         );
-        let set = ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+        let set = ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
             vec![],
-            vec![(binding, summary)],
+            vec![summary],
+            vec![brokk_bifrost_flow_api::dataflow::reusable_summary::CallAuthorizedUnmaterializedSummaryBinding::for_call(&call, brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Declared, binding)],
             compatibility,
         )
         .unwrap();
         Arc::make_mut(&mut plan.backbone).external_summaries = set;
+        assert!(
+            plan.backbone
+                .external_summaries
+                .summary_for(&locator)
+                .is_none()
+        );
         let boundary = DispatchBoundaryKind::External(Some(locator));
+        // Distinct call occurrences cannot use an authorization just because
+        // the external target locator is the same.
+        let other_site = &plan.root().semantics().call_sites()[1];
+        let other_call = plan.root().call_site_handle(other_site.id).unwrap();
+        assert_ne!(call, other_call);
+        assert!(
+            plan.external_summary_for_boundary(&other_call, &boundary)
+                .is_none()
+        );
         assert!(
             plan.external_summary_for_boundary(&call, &boundary)
                 .unwrap()
                 .1
                 .is_possible_runtime_target()
         );
-        let collect = |plan: &ValueFlowPlan| {
+        let collect = |plan: &ValueFlowPlan, call: &CallSiteHandle| {
             let mut result = Vec::new();
             for input in plan
                 .backbone
@@ -12560,7 +12819,7 @@ pub fn glob_only() {}
                 .filter_map(|carrier| plan.carrier_id(carrier))
             {
                 plan.visit_boundary_transfers(
-                    &call,
+                    call,
                     Some(&boundary),
                     IcfgEdgeKind::CallToNormalContinuation,
                     false,
@@ -12574,7 +12833,14 @@ pub fn glob_only() {}
             }
             result
         };
-        let possible = collect(&plan);
+        let possible = collect(&plan, &call);
+        let unauthorized = collect(&plan, &other_call);
+        assert!(
+            unauthorized
+                .iter()
+                .all(|transfer| transfer.model_fingerprint.is_none()),
+            "{unauthorized:?}"
+        );
         assert!(
             possible
                 .iter()
@@ -12603,10 +12869,941 @@ pub fn glob_only() {}
         Arc::make_mut(&mut curated_only.backbone).external_summaries =
             ExternalSemanticSummarySet::try_new(vec![], compatibility).unwrap();
         assert_eq!(
-            collect(&plan),
-            collect(&curated_only),
+            collect(&plan, &call),
+            collect(&curated_only, &call),
             "curated model must select the same edges as without the possible summary"
         );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22120: distinct formal locators selecting one authored summary must retain every call authorization"
+    )]
+    fn issue_22120_same_locator_snapshot_binding_is_call_scoped() {
+        use crate::dataflow::{
+            ExternalSummaryCompatibilityKey, SummaryBehaviorKey, SummaryContextKey,
+            SummarySchemaVersion, SummarySemanticsVersion,
+        };
+        use crate::semantic_summary::{
+            bind_snapshot_unmaterialized_procedure_summaries,
+            unmaterialized_external_call_occurrences,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            OracleRelationArena, OracleRelationId, OracleRelationOwner, OracleRelationRecord,
+            SemanticLanguage, UnmaterializedExternalTarget,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogPackSourceKind, CompilerOptions, SemanticModelActivationEvidence, SourceFormat,
+            compile_source, test_snapshot_from_compiled_pack_with_evidences,
+        };
+
+        let source = br#"{
+          "schema_version":16,"pack_id":"test.22120.identity","version":"1.0.0",
+          "producer":{"name":"test","version":"1.0.0"},"language":"go","ecosystem":"go",
+          "compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"NOASSERTION",
+          "completeness":"complete","safety":{"generated_code_only":false,"review_required":false},
+          "shards":[{"id":"s","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":[{
+            "id":"s.sink","target":{"path":"fixture.go","symbol":"test.Owner.sink(value)","has_receiver":false,"parameter_count":1},
+            "completeness":"complete","transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}],"effects":[]
+          }]}}] }"#;
+        let pack = compile_source(SourceFormat::Json, source, &CompilerOptions::default()).unwrap();
+        let snapshot = test_snapshot_from_compiled_pack_with_evidences(
+            pack,
+            vec![SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "go".into(),
+                ecosystem: "go".into(),
+                package: None,
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            CatalogPackSourceKind::EphemeralWorkspace,
+        );
+        let base = value_flow_plan_from_language(
+            Language::Ruby,
+            "flow.rb",
+            "def run(value)\n Foo.bar(value)\n Foo.bar(value)\nend\n",
+        );
+        let calls = base
+            .root()
+            .semantics()
+            .call_sites()
+            .iter()
+            .map(|row| base.root().call_site_handle(row.id).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 2);
+        let target = UnmaterializedExternalTarget::new_modeled(
+            "test.Owner",
+            "sink",
+            SemanticLanguage::Standard(Language::Go),
+            1,
+            false,
+        )
+        .unwrap();
+        let locator = target.locator().clone();
+        let target = UnmaterializedExternalTarget::new_for_resolver_owned_call(
+            "test.Owner",
+            "sink",
+            1,
+            false,
+            None,
+            locator.clone(),
+        );
+        let identity_only = target.clone().with_target_identity_only();
+        assert_eq!(identity_only.locator(), target.locator());
+        let make_boundary = |call: &CallSiteHandle, target: UnmaterializedExternalTarget| {
+            let kind = DispatchBoundaryKind::External(Some(locator.clone()));
+            let record =
+                OracleRelationRecord::dispatch_boundary(kind.clone(), [], OracleLimits::default())
+                    .unwrap();
+            let arena = OracleRelationArena::new(
+                OracleRelationOwner::Dispatch(call.clone()),
+                vec![record],
+                OracleLimits::default(),
+            )
+            .unwrap();
+            DispatchBoundary {
+                kind,
+                from_import_boundary: false,
+                external_callee_identity: None,
+                exact_external_target: None,
+                unmaterialized_external_target: Some(target),
+                executed_external_target: None,
+                proof: ProofStatus::Proven,
+                completeness: EvidenceCompleteness::Partial("external body".into()),
+                partial_cause: None,
+                provenance: vec![arena.handle(OracleRelationId::new(0)).unwrap()]
+                    .into_boxed_slice(),
+            }
+        };
+        let a = make_boundary(&calls[0], identity_only);
+        let b = make_boundary(&calls[1], target.clone());
+        let same_target_a = make_boundary(&calls[0], target.clone());
+        let position = brokk_bifrost_analysis::analyzer::semantic::SourcePosition::new(1, 0, 1);
+        let anchor = brokk_bifrost_analysis::analyzer::semantic::SourceAnchor::new(
+            brokk_bifrost_analysis::analyzer::semantic::SourceSpan::new(position, position)
+                .unwrap(),
+            0,
+        );
+        let other_locator = SemanticLocator::new(
+            locator.mount(),
+            locator.path().clone(),
+            locator.language(),
+            locator.declaration().clone(),
+            locator.role(),
+            anchor,
+        );
+        let other_target = UnmaterializedExternalTarget::new_for_resolver_owned_call(
+            "test.Owner",
+            "sink",
+            1,
+            false,
+            None,
+            other_locator.clone(),
+        );
+        let other_b = make_boundary(&calls[1], other_target);
+        let root_key = base.root().artifact().key();
+        let behavior = base.unmodeled_call_behavior();
+        let compatibility = ExternalSummaryCompatibilityKey::new(
+            SummarySchemaVersion::CURRENT,
+            SummarySemanticsVersion::hash_bytes(b"22120"),
+            SummaryContextKey::hash_bytes(b"22120"),
+            SummaryBehaviorKey::hash_bytes(b"22120").with_unmodeled_call_behavior(behavior),
+            root_key.dependencies(),
+            behavior,
+        );
+        let bind = |boundaries: &[DispatchBoundary]| {
+            let occurrences = unmaterialized_external_call_occurrences(boundaries);
+            bind_snapshot_unmaterialized_procedure_summaries(
+                &snapshot,
+                &occurrences,
+                root_key,
+                compatibility,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let ab = bind(&[a.clone(), b.clone()]);
+        let ba = bind(&[b.clone(), a.clone()]);
+        let only = bind(std::slice::from_ref(&b));
+        let only_a = bind(std::slice::from_ref(&same_target_a));
+        let both_same = bind(&[same_target_a.clone(), b.clone()]);
+        let both_same_reverse = bind(&[b.clone(), same_target_a.clone()]);
+        assert_eq!(both_same.fingerprint(), both_same_reverse.fingerprint());
+        let executed = crate::semantic_summary::UnmaterializedExternalCallOccurrence::for_call(
+            &calls[1],
+            ExternalSummaryCallSlot::Executed,
+            target.clone(),
+        );
+        let executed_set = bind_snapshot_unmaterialized_procedure_summaries(
+            &snapshot,
+            &[executed],
+            root_key,
+            compatibility,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(
+            only.fingerprint_for_call_target(
+                &calls[1],
+                ExternalSummaryCallSlot::Declared,
+                &locator
+            ),
+            executed_set.fingerprint_for_call_target(
+                &calls[1],
+                ExternalSummaryCallSlot::Executed,
+                &locator
+            )
+        );
+        assert_ne!(
+            only_a.fingerprint_for_call_target(
+                &calls[0],
+                ExternalSummaryCallSlot::Declared,
+                &locator
+            ),
+            only.fingerprint_for_call_target(
+                &calls[1],
+                ExternalSummaryCallSlot::Declared,
+                &locator
+            )
+        );
+        let mut only_a_plan = base.clone();
+        Arc::make_mut(&mut only_a_plan.backbone).external_summaries = only_a;
+        let mut only_b_plan = base.clone();
+        Arc::make_mut(&mut only_b_plan.backbone).external_summaries = only.clone();
+        assert_ne!(
+            only_a_plan.external_summary_fingerprints_for(base.root()),
+            only_b_plan.external_summary_fingerprints_for(base.root())
+        );
+        let multi = bind(&[same_target_a.clone(), other_b.clone()]);
+        let multi_reverse = bind(&[other_b.clone(), same_target_a.clone()]);
+        let other_only = bind(std::slice::from_ref(&other_b));
+        assert_eq!(multi.fingerprint(), multi_reverse.fingerprint());
+        assert_eq!(
+            multi.summary_for_call_target(&calls[0], ExternalSummaryCallSlot::Declared, &locator),
+            only_a_plan
+                .backbone
+                .external_summaries
+                .summary_for_call_target(&calls[0], ExternalSummaryCallSlot::Declared, &locator)
+        );
+        assert_eq!(
+            multi.summary_for_call_target(
+                &calls[1],
+                ExternalSummaryCallSlot::Declared,
+                &other_locator
+            ),
+            other_only.summary_for_call_target(
+                &calls[1],
+                ExternalSummaryCallSlot::Declared,
+                &other_locator
+            )
+        );
+        assert!(
+            multi
+                .summary_for_call_target(&calls[0], ExternalSummaryCallSlot::Declared, &locator)
+                .is_some()
+        );
+        assert!(
+            multi
+                .summary_for_call_target(
+                    &calls[1],
+                    ExternalSummaryCallSlot::Declared,
+                    &other_locator
+                )
+                .is_some()
+        );
+        let second_summary = multi
+            .summary_for_call_target(&calls[1], ExternalSummaryCallSlot::Declared, &other_locator)
+            .unwrap()
+            .0;
+        assert_eq!(
+            second_summary.key().artifact().mount(),
+            other_locator.mount()
+        );
+        assert_eq!(second_summary.key().artifact().path(), other_locator.path());
+        assert_eq!(
+            second_summary.key().artifact().language(),
+            other_locator.language()
+        );
+        assert_eq!(ab.fingerprint(), ba.fingerprint());
+        assert_eq!(ab.fingerprint(), only.fingerprint());
+        assert!(ab.summary_for(&locator).is_none());
+        assert!(
+            ab.summary_for_call_target(&calls[0], ExternalSummaryCallSlot::Declared, &locator)
+                .is_none()
+        );
+        assert!(
+            ab.summary_for_call_target(&calls[1], ExternalSummaryCallSlot::Declared, &locator)
+                .is_some()
+        );
+        assert!(authored_call_closures(&calls[0], &[&a.kind], &ab, false).is_empty());
+        assert_eq!(
+            authored_call_closures(&calls[1], &[&b.kind], &ab, false),
+            authored_call_closures(&calls[1], &[&b.kind], &only, false)
+        );
+        assert_eq!(
+            authored_call_closures(&calls[1], &[&b.kind], &ab, false).len(),
+            1
+        );
+        let mut reverse_plan = base.clone();
+        Arc::make_mut(&mut reverse_plan.backbone).external_summaries = ba;
+        let mut plan = base.clone();
+        Arc::make_mut(&mut plan.backbone).external_summaries = ab;
+        assert_eq!(plan.public_fingerprint(), reverse_plan.public_fingerprint());
+        let left = plan.carrier_summary_identities();
+        let right = reverse_plan.carrier_summary_identities();
+        assert_eq!(
+            left[plan.root()].procedure_local_fingerprint(plan.root().semantics().locator()),
+            right[plan.root()].procedure_local_fingerprint(plan.root().semantics().locator())
+        );
+        let context = OracleCallContext::empty();
+        assert!(
+            plan.authored_target_closure(
+                &calls[0],
+                &context,
+                &locator,
+                ExternalSummaryCallSlot::Declared
+            )
+            .is_none()
+        );
+        assert!(
+            plan.authored_target_closure(
+                &calls[1],
+                &context,
+                &locator,
+                ExternalSummaryCallSlot::Declared
+            )
+            .is_some()
+        );
+        let transfers = |call: &CallSiteHandle| {
+            let mut result = Vec::new();
+            for input in plan
+                .backbone
+                .carriers
+                .iter()
+                .filter_map(|carrier| plan.carrier_id(carrier))
+            {
+                plan.visit_boundary_transfers(
+                    call,
+                    Some(&b.kind),
+                    IcfgEdgeKind::CallToNormalContinuation,
+                    false,
+                    false,
+                    input,
+                    |transfer| {
+                        result.push(transfer);
+                        true
+                    },
+                );
+            }
+            result
+        };
+        assert!(
+            transfers(&calls[0])
+                .iter()
+                .all(|transfer| transfer.model_fingerprint.is_none())
+        );
+        assert!(
+            transfers(&calls[1])
+                .iter()
+                .any(|transfer| transfer.model_fingerprint.is_some())
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22120: unavailable summary dependency must withhold only dependent roots and preserve independent sibling roots"
+    )]
+    fn issue_22120_unavailable_dependencies_prune_only_dependent_roots() {
+        use crate::dataflow::{
+            ExternalSummaryCompatibilityKey, SummaryBehaviorKey, SummaryContextKey,
+            SummarySchemaVersion, SummarySemanticsVersion,
+        };
+        use crate::semantic_summary::{
+            UnmaterializedExternalCallOccurrence, bind_active_unmaterialized_procedure_summaries,
+            bind_snapshot_unmaterialized_procedure_summaries,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticLanguage, UnmaterializedExternalTarget,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogPackSourceKind, CompilerOptions, SemanticModelActivationEvidence, SourceFormat,
+            compile_source, test_snapshot_from_compiled_pack_with_evidences,
+        };
+        use serde_json::json;
+        let mut records = Vec::new();
+        for (name, effects) in [
+            (
+                "wrapper",
+                json!([{"kind":"call","event":"e.wrapper","callee":"s.missing"}]),
+            ),
+            (
+                "ambiguous",
+                json!([{"kind":"ambiguous_call","event":"e.ambiguous","input":{"kind":"parameter","ordinal":0},"candidates":["s.good","s.missing"]}]),
+            ),
+            (
+                "cycle_a",
+                json!([{"kind":"call","event":"e.a","callee":"s.cycle_b"}]),
+            ),
+            (
+                "cycle_b",
+                json!([{"kind":"call","event":"e.b1","callee":"s.cycle_a"},{"kind":"call","event":"e.b2","callee":"s.missing"}]),
+            ),
+            ("missing", json!([])),
+            ("good", json!([])),
+            ("independent", json!([])),
+        ] {
+            records.push(json!({"id":format!("s.{name}"),"target":{"path":"fixture.go","symbol":format!("test.Owner.{name}(value)"),"has_receiver":false,"parameter_count":1},"completeness":"complete","transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}],"effects":effects}));
+        }
+        let source = json!({"schema_version":16,"pack_id":"test.22120.dependencies","version":"1.0.0","producer":{"name":"test","version":"1.0.0"},"language":"go","ecosystem":"go","compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"NOASSERTION","completeness":"complete","safety":{"generated_code_only":false,"review_required":false},"shards":[{"id":"s","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":records}}]});
+        let make_snapshot = |source: &serde_json::Value| {
+            let pack = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            test_snapshot_from_compiled_pack_with_evidences(
+                pack,
+                vec![SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "go".into(),
+                    ecosystem: "go".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                }],
+                CatalogPackSourceKind::EphemeralWorkspace,
+            )
+        };
+        let snapshot = make_snapshot(&source);
+        let plan = value_flow_plan_from_language(
+            Language::Ruby,
+            "flow.rb",
+            "def run(value)\n Foo.a(value)\n Foo.b(value)\n Foo.c(value)\n Foo.d(value)\n Foo.e(value)\n Foo.f(value)\nend\n",
+        );
+        let calls = plan
+            .root()
+            .semantics()
+            .call_sites()
+            .iter()
+            .map(|row| plan.root().call_site_handle(row.id).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(calls.len(), 6);
+        let names = [
+            "wrapper",
+            "ambiguous",
+            "cycle_a",
+            "cycle_b",
+            "good",
+            "independent",
+        ];
+        let occurrences = calls
+            .iter()
+            .zip(names)
+            .map(|(call, name)| {
+                UnmaterializedExternalCallOccurrence::for_call(
+                    call,
+                    ExternalSummaryCallSlot::Declared,
+                    UnmaterializedExternalTarget::new_modeled(
+                        "test.Owner",
+                        name,
+                        SemanticLanguage::Standard(Language::Go),
+                        1,
+                        false,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let key = plan.root().artifact().key();
+        let behavior = plan.unmodeled_call_behavior();
+        let compatibility = ExternalSummaryCompatibilityKey::new(
+            SummarySchemaVersion::CURRENT,
+            SummarySemanticsVersion::hash_bytes(b"22120-dependencies"),
+            SummaryContextKey::hash_bytes(b"22120-dependencies"),
+            SummaryBehaviorKey::hash_bytes(b"22120-dependencies")
+                .with_unmodeled_call_behavior(behavior),
+            key.dependencies(),
+            behavior,
+        );
+        let independent = bind_active_unmaterialized_procedure_summaries(
+            snapshot.active_models(),
+            &occurrences[5..],
+            key,
+            compatibility,
+        )
+        .unwrap()
+        .unwrap();
+        for set in [
+            bind_active_unmaterialized_procedure_summaries(
+                snapshot.active_models(),
+                &occurrences,
+                key,
+                compatibility,
+            )
+            .unwrap()
+            .unwrap(),
+            bind_snapshot_unmaterialized_procedure_summaries(
+                &snapshot,
+                &occurrences,
+                key,
+                compatibility,
+            )
+            .unwrap()
+            .unwrap(),
+        ] {
+            assert_eq!(
+                set.summary_for_call_target(
+                    &calls[5],
+                    ExternalSummaryCallSlot::Declared,
+                    occurrences[5].target.locator()
+                ),
+                independent.summary_for_call_target(
+                    &calls[5],
+                    ExternalSummaryCallSlot::Declared,
+                    occurrences[5].target.locator()
+                )
+            );
+            for (index, occurrence) in occurrences.iter().enumerate() {
+                assert_eq!(
+                    set.summary_for_call_target(
+                        &calls[index],
+                        ExternalSummaryCallSlot::Declared,
+                        occurrence.target.locator()
+                    )
+                    .is_some(),
+                    index >= 4,
+                    "{}",
+                    names[index]
+                );
+            }
+        }
+        let matched = snapshot
+            .active_models()
+            .procedure_summaries_for_external_target(&occurrences[0].target);
+        let [selected] = matched.records.as_slice() else {
+            panic!("wrapper selected: {matched:?}")
+        };
+        let family = snapshot
+            .active_models()
+            .procedure_summary_family(&selected.shard, ["s.wrapper"])
+            .unwrap();
+        let corrupt_payload = family
+            .iter()
+            .filter(|record| record.id != "s.missing")
+            .cloned()
+            .collect::<Vec<_>>();
+        let result = crate::semantic_summary::lower_unmaterialized_summary_family_by_formal_locator(
+            &corrupt_payload,
+            ["s.wrapper"],
+            &selected.shard,
+            &[],
+            key,
+            compatibility,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(
+                    crate::semantic_summary::ProcedureSummaryBindingError::ActiveModelSelection { .. }
+                )
+            ),
+            "missing referenced ID must be a hard error"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22120: alternate formal locators must lower once into complete recursive dependency graphs"
+    )]
+    fn issue_22120_bound_nodes_preserve_recursive_peers_and_scale_linearly() {
+        use crate::dataflow::{
+            ExternalSummaryCallIdentity, ExternalSummaryCompatibilityKey, SummaryBehaviorKey,
+            SummaryContextKey, SummaryDependencyKey, SummarySchemaVersion, SummarySemanticsVersion,
+        };
+        use crate::semantic_summary::{
+            BOUND_NODE_COUNTS, UnmaterializedExternalCallOccurrence,
+            bind_snapshot_unmaterialized_procedure_summaries,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::StableDigest;
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticLanguage, SourceAnchor, SourcePosition, SourceSpan,
+            UnmaterializedExternalTarget,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogPackSourceKind, CompilerOptions, SemanticModelActivationEvidence, SourceFormat,
+            compile_source, test_snapshot_from_compiled_pack_with_evidences,
+        };
+        use serde_json::json;
+        for case in ["acyclic", "self", "mutual", "scale"] {
+            let count = if case == "scale" {
+                8
+            } else if case == "self" {
+                1
+            } else {
+                2
+            };
+            let mut records = Vec::new();
+            for i in 0..count {
+                let callee = match case {
+                    "acyclic" if i == 0 => Some(1),
+                    "self" => Some(0),
+                    "mutual" => Some(1 - i),
+                    _ => None,
+                };
+                let effects = callee.map(|j| json!([{"kind":"call","event":format!("e{i}"),"callee":format!("s{j}")}])).unwrap_or(json!([]));
+                records.push(json!({"id":format!("s{i}"),"target":{"path":"fixture.go","symbol":format!("test.Owner.f{i}(value)"),"has_receiver":false,"parameter_count":1},"completeness":"complete","transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}],"effects":effects}));
+            }
+            let source = json!({"schema_version":16,"pack_id":"test.22120.boundnodes","version":"1.0.0","producer":{"name":"test","version":"1.0.0"},"language":"go","ecosystem":"go","compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"NOASSERTION","completeness":"complete","safety":{"generated_code_only":false,"review_required":false},"shards":[{"id":"s","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":records}}]});
+            let pack = compile_source(
+                SourceFormat::Json,
+                &serde_json::to_vec(&source).unwrap(),
+                &CompilerOptions::default(),
+            )
+            .unwrap();
+            let snapshot = test_snapshot_from_compiled_pack_with_evidences(
+                pack,
+                vec![SemanticModelActivationEvidence {
+                    authored_block: None,
+                    language: "go".into(),
+                    ecosystem: "go".into(),
+                    package: None,
+                    module: None,
+                    toolchain: None,
+                    target: None,
+                    configuration: None,
+                    production_input_digest: None,
+                    verified_raw_artifacts: Vec::new(),
+                }],
+                CatalogPackSourceKind::EphemeralWorkspace,
+            );
+            let plan = value_flow_plan_from_language(
+                Language::Ruby,
+                "flow.rb",
+                "def run(value)
+ Foo.a(value)
+end
+",
+            );
+            let key = plan.root().artifact().key();
+            let behavior = plan.unmodeled_call_behavior();
+            let compatibility = ExternalSummaryCompatibilityKey::new(
+                SummarySchemaVersion::CURRENT,
+                SummarySemanticsVersion::hash_bytes(b"22120-bound"),
+                SummaryContextKey::hash_bytes(b"22120-bound"),
+                SummaryBehaviorKey::hash_bytes(b"22120-bound")
+                    .with_unmodeled_call_behavior(behavior),
+                key.dependencies(),
+                behavior,
+            );
+            let mut occurrences = Vec::new();
+            for i in 0..count {
+                let member = format!("f{i}");
+                let base = UnmaterializedExternalTarget::new_modeled(
+                    "test.Owner",
+                    member.as_str(),
+                    SemanticLanguage::Standard(Language::Go),
+                    1,
+                    false,
+                )
+                .unwrap();
+                for alt in 0..2 {
+                    let loc = base.locator();
+                    let mut segments = loc.declaration().segments().to_vec();
+                    if alt == 1 {
+                        let original = &segments[0];
+                        segments[0] =
+                            brokk_bifrost_analysis::analyzer::semantic::DeclarationSegment::named(
+                                original.kind(),
+                                format!("{}Alias", original.name().unwrap()),
+                                original.anchor(),
+                                original.sibling_ordinal(),
+                            )
+                            .unwrap();
+                    }
+                    let declaration =
+                        brokk_bifrost_analysis::analyzer::semantic::DeclarationLocator::new(
+                            segments,
+                        )
+                        .unwrap();
+                    let pos =
+                        SourcePosition::new((i * 2 + alt + 1) as u32, 0, (i * 2 + alt + 1) as u32);
+                    let locator = SemanticLocator::new(
+                        loc.mount(),
+                        loc.path().clone(),
+                        loc.language(),
+                        declaration,
+                        loc.role(),
+                        SourceAnchor::new(SourceSpan::new(pos, pos).unwrap(), 0),
+                    );
+                    let target = UnmaterializedExternalTarget::new_for_resolver_owned_call(
+                        "test.Owner",
+                        member.as_str(),
+                        1,
+                        false,
+                        None,
+                        locator,
+                    );
+                    let id = ExternalSummaryCallIdentity::from_digest(StableDigest::sha256(
+                        format!("{i}-{alt}").as_bytes(),
+                    ));
+                    occurrences.push(UnmaterializedExternalCallOccurrence::for_identity(
+                        id,
+                        ExternalSummaryCallSlot::Declared,
+                        target,
+                    ));
+                }
+            }
+            BOUND_NODE_COUNTS.with(|counts| counts.set((0, 0)));
+            let set = bind_snapshot_unmaterialized_procedure_summaries(
+                &snapshot,
+                &occurrences,
+                key,
+                compatibility,
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                BOUND_NODE_COUNTS.with(|counts| counts.get()),
+                (1, 2 * count),
+                "{case}"
+            );
+            let selected = occurrences
+                .iter()
+                .map(|occ| {
+                    set.summary_for_call_identity_target(occ.call, occ.slot, occ.target.locator())
+                        .expect("each occurrence authorized")
+                        .0
+                })
+                .collect::<Vec<_>>();
+            if case == "self" {
+                for summary in &selected {
+                    assert!(summary.recursive_group().is_some());
+                    assert!(matches!(
+                        summary.dependencies(),
+                        [SummaryDependencyKey::Recursive(_)]
+                    ));
+                    assert_eq!(
+                        summary.dependencies()[0].identity(),
+                        summary.key().identity()
+                    );
+                }
+                assert_ne!(
+                    selected[0].key().identity(),
+                    selected[1].key().identity(),
+                    "targets={:?} / {:?}; summaries={:#?}",
+                    occurrences[0].target.locator(),
+                    occurrences[1].target.locator(),
+                    set.all_summaries().map(|s| s.key()).collect::<Vec<_>>()
+                );
+                assert_ne!(selected[0].recursive_group(), selected[1].recursive_group());
+            } else if case == "mutual" {
+                assert_eq!(selected[0].recursive_group(), selected[2].recursive_group());
+                assert!(selected[0].recursive_group().is_some());
+                assert!(selected[1].recursive_group().is_none());
+                assert!(
+                    matches!(&selected[1].dependencies()[0], SummaryDependencyKey::Complete(k) if k.as_ref() == selected[2].key())
+                );
+            } else if case == "acyclic" {
+                assert!(
+                    matches!(&selected[0].dependencies()[0], SummaryDependencyKey::Complete(k) if k.as_ref() == selected[2].key())
+                );
+                assert!(
+                    selected[2].dependencies().is_empty() && selected[3].dependencies().is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#22120: independent summary shards must visit each admitted occurrence only once")]
+    fn issue_22120_per_shard_admission_visits_are_linear() {
+        use crate::dataflow::{
+            ExternalSummaryCallIdentity, ExternalSummaryCompatibilityKey, SummaryBehaviorKey,
+            SummaryContextKey, SummarySchemaVersion, SummarySemanticsVersion,
+        };
+        use crate::semantic_summary::{
+            LOWER_OCCURRENCE_VISITS, UnmaterializedExternalCallOccurrence,
+            bind_snapshot_unmaterialized_procedure_summaries,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic::{
+            SemanticLanguage, StableDigest, UnmaterializedExternalTarget,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogPackSourceKind, CompilerOptions, SemanticModelActivationEvidence, SourceFormat,
+            compile_source, test_snapshot_from_compiled_pack_with_evidences,
+        };
+        use serde_json::json;
+        let shards = (0..8).map(|i| json!({"id":format!("s{i}"),"activation":[{}],"payload":{"kind":"procedure_summaries","summaries":[{"id":format!("m{i}"),"target":{"path":"fixture.go","symbol":format!("test.Owner.f{i}(value)"),"has_receiver":false,"parameter_count":1},"completeness":"complete","transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}],"effects":[]}]}})).collect::<Vec<_>>();
+        let source = json!({"schema_version":16,"pack_id":"test.22120.shards","version":"1.0.0","producer":{"name":"test","version":"1.0.0"},"language":"go","ecosystem":"go","compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"NOASSERTION","completeness":"complete","safety":{"generated_code_only":false,"review_required":false},"shards":shards});
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let snapshot = test_snapshot_from_compiled_pack_with_evidences(
+            pack,
+            vec![SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "go".into(),
+                ecosystem: "go".into(),
+                package: None,
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            CatalogPackSourceKind::EphemeralWorkspace,
+        );
+        let plan = value_flow_plan_from_language(
+            Language::Ruby,
+            "flow.rb",
+            "def run(value)\n Foo.a(value)\nend\n",
+        );
+        let key = plan.root().artifact().key();
+        let behavior = plan.unmodeled_call_behavior();
+        let compatibility = ExternalSummaryCompatibilityKey::new(
+            SummarySchemaVersion::CURRENT,
+            SummarySemanticsVersion::hash_bytes(b"22120-shards"),
+            SummaryContextKey::hash_bytes(b"22120-shards"),
+            SummaryBehaviorKey::hash_bytes(b"22120-shards").with_unmodeled_call_behavior(behavior),
+            key.dependencies(),
+            behavior,
+        );
+        let occurrences = (0..8)
+            .map(|i| {
+                let target = UnmaterializedExternalTarget::new_modeled(
+                    "test.Owner",
+                    format!("f{i}"),
+                    SemanticLanguage::Standard(Language::Go),
+                    1,
+                    false,
+                )
+                .unwrap();
+                let call = ExternalSummaryCallIdentity::from_digest(StableDigest::sha256(
+                    format!("call{i}").as_bytes(),
+                ));
+                UnmaterializedExternalCallOccurrence::for_identity(
+                    call,
+                    ExternalSummaryCallSlot::Declared,
+                    target,
+                )
+            })
+            .collect::<Vec<_>>();
+        LOWER_OCCURRENCE_VISITS.with(|visits| visits.set(0));
+        let set = bind_snapshot_unmaterialized_procedure_summaries(
+            &snapshot,
+            &occurrences,
+            key,
+            compatibility,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(LOWER_OCCURRENCE_VISITS.with(|visits| visits.get()), 8);
+        for occurrence in &occurrences {
+            assert!(
+                set.summary_for_call_identity_target(
+                    occurrence.call,
+                    occurrence.slot,
+                    occurrence.target.locator()
+                )
+                .is_some()
+            );
+        }
+
+        // Two independently selected shards disagree on the same call and locator.
+        // Both arms are individually bindable, but their joint occurrence is refused
+        // before shard partitioning and therefore causes no lowering visits.
+        let mut collision_source = source.clone();
+        collision_source["shards"]
+            .as_array_mut()
+            .unwrap()
+            .truncate(2);
+        collision_source["shards"][1]["payload"]["summaries"][0]["target"]["symbol"] =
+            json!("test.Other.f0(value)");
+        let collision_pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&collision_source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let collision_snapshot = test_snapshot_from_compiled_pack_with_evidences(
+            collision_pack,
+            vec![SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "go".into(),
+                ecosystem: "go".into(),
+                package: None,
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            CatalogPackSourceKind::EphemeralWorkspace,
+        );
+        let first = occurrences[0].clone();
+        let second_target = UnmaterializedExternalTarget::new_for_resolver_owned_call(
+            "test.Other",
+            "f0",
+            1,
+            false,
+            None,
+            first.target.locator().clone(),
+        );
+        let second = UnmaterializedExternalCallOccurrence::for_identity(
+            first.call,
+            first.slot,
+            second_target,
+        );
+        let first_selected = collision_snapshot
+            .active_models()
+            .procedure_summaries_for_external_target(&first.target);
+        let second_selected = collision_snapshot
+            .active_models()
+            .procedure_summaries_for_external_target(&second.target);
+        let ([first_row], [second_row]) = (
+            first_selected.records.as_slice(),
+            second_selected.records.as_slice(),
+        ) else {
+            panic!("both shards must select: {first_selected:?} {second_selected:?}")
+        };
+        assert!(!Arc::ptr_eq(&first_row.shard, &second_row.shard));
+        assert!(
+            first_row
+                .bind_unmaterialized_call_shape(&first.target)
+                .is_some()
+        );
+        assert!(
+            second_row
+                .bind_unmaterialized_call_shape(&second.target)
+                .is_some()
+        );
+        LOWER_OCCURRENCE_VISITS.with(|visits| visits.set(0));
+        assert!(
+            bind_snapshot_unmaterialized_procedure_summaries(
+                &collision_snapshot,
+                &[first, second],
+                key,
+                compatibility
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(LOWER_OCCURRENCE_VISITS.with(|visits| visits.get()), 0);
     }
 
     #[test]
@@ -12769,12 +13966,12 @@ pub fn glob_only() {}
         );
         assert!(
             summaries
-                .summary_and_actual_to_formal_for(&declared)
+                .summary_for_call_target(&call, ExternalSummaryCallSlot::Declared, &declared)
                 .is_some()
         );
         assert!(
             summaries
-                .summary_and_actual_to_formal_for(&executed)
+                .summary_for_call_target(&call, ExternalSummaryCallSlot::Executed, &executed)
                 .is_none()
         );
         Arc::make_mut(&mut master.backbone).external_summaries = summaries.clone();
@@ -16117,7 +17314,7 @@ fn validate_external_summaries(
 }
 
 fn has_endpoint_projections(summaries: &ExternalSemanticSummarySet) -> bool {
-    summaries.entries().any(|(_, summary)| {
+    summaries.all_summaries().any(|summary| {
         summary.transfers().iter().any(|transfer| {
             transfer.input().projection().is_some() || transfer.exit().port().projection().is_some()
         })
@@ -16244,7 +17441,7 @@ fn projection_summary_target<'a>(
     boundary: &'a DispatchBoundary,
     call: &CallSiteHandle,
     collection_targets: &'a [(CallSiteHandle, SemanticLocator, bool)],
-) -> Option<&'a SemanticLocator> {
+) -> Option<(&'a SemanticLocator, ExternalSummaryCallSlot)> {
     if matches!(boundary.kind, DispatchBoundaryKind::Deferred { .. }) {
         return None;
     }
@@ -16253,9 +17450,13 @@ fn projection_summary_target<'a>(
         .ok()
         .and_then(|index| {
             let (_, locator, available) = &collection_targets[index];
-            available.then_some(locator)
+            available.then_some((locator, ExternalSummaryCallSlot::Executed))
         })
-        .or_else(|| boundary.target_locator())
+        .or_else(|| {
+            boundary
+                .target_locator()
+                .map(|target| (target, ExternalSummaryCallSlot::Declared))
+        })
 }
 
 /// A projected read consumes the named component, not the whole operand. The
@@ -16272,10 +17473,12 @@ fn projected_model_read_collapse(
     }
     boundaries.iter().any(|boundary| {
         boundary_calls(boundary).any(|call| {
-            let Some(target) = projection_summary_target(boundary, call, collection_targets) else {
+            let Some((target, slot)) =
+                projection_summary_target(boundary, call, collection_targets)
+            else {
                 return false;
             };
-            let Some((summary, mapping)) = summaries.summary_and_actual_to_formal_for(target)
+            let Some((summary, mapping)) = summaries.summary_for_call_target(call, slot, target)
             else {
                 return false;
             };
@@ -16422,6 +17625,8 @@ struct CallLocationRule<'a> {
     kind: CallFlowRuleKind,
     source: &'a AbstractLocation,
     target: &'a AbstractLocation,
+    /// Whether the caller location is proven to name the callee's member.
+    found: FieldMatch,
     proof: ProofStatus,
     completeness: EvidenceCompleteness,
 }
@@ -16492,7 +17697,8 @@ struct WritebackCallLocationRules<'a, Sink> {
 impl<Sink: CallLocationRuleSink> CallLocationRuleSink for WritebackCallLocationRules<'_, Sink> {
     fn push(&mut self, rule: CallLocationRule<'_>) -> Result<(), ValueFlowPlanError> {
         for (index, formal) in self.formals.iter().enumerate() {
-            if &formal.origin.location == rule.source
+            if rule.found == FieldMatch::Same
+                && &formal.origin.location == rule.source
                 && self.snapshot.is_some_and(|snapshot| {
                     snapshot.relations().iter().any(|relation| {
                         matches!(
@@ -16552,10 +17758,12 @@ fn admit_endpoint_projection_carriers<'snapshot>(
     let mut model_edges = Vec::new();
     for boundary in boundaries {
         for call in boundary_calls(boundary) {
-            let Some(target) = projection_summary_target(boundary, call, collection_targets) else {
+            let Some((target, slot)) =
+                projection_summary_target(boundary, call, collection_targets)
+            else {
                 continue;
             };
-            let Some((summary, mapping)) = summaries.summary_and_actual_to_formal_for(target)
+            let Some((summary, mapping)) = summaries.summary_for_call_target(call, slot, target)
             else {
                 continue;
             };
@@ -16783,11 +17991,12 @@ fn authored_summary_closure(
     call: &CallSiteHandle,
     context: &OracleCallContext,
     target: &SemanticLocator,
+    slot: ExternalSummaryCallSlot,
     summaries: &ExternalSemanticSummarySet,
     exact_external_receiver: bool,
     bindable: impl FnOnce(&[SummaryTransfer], SummaryCallBinding<'_>) -> bool,
 ) -> Option<AuthoredArmClosure> {
-    let (summary, call_shape) = summaries.summary_and_actual_to_formal_for(target)?;
+    let (summary, call_shape) = summaries.summary_for_call_target(call, slot, target)?;
     if call_shape.authority == crate::dataflow::ExternalSummaryShapeAuthority::PossibleRuntimeTarget
     {
         return None;
@@ -16894,6 +18103,7 @@ pub fn authored_call_closures(
                 call,
                 &context,
                 target,
+                ExternalSummaryCallSlot::Declared,
                 summaries,
                 resolved_external,
                 bindable,
@@ -17521,6 +18731,7 @@ struct CallerOriginIndex<'snapshot> {
         HashMap<brokk_bifrost_analysis::analyzer::semantic::ValueId, Vec<Option<AccessPathRoot>>>,
     /// Resume values of directly awaited calls (#18156).
     await_results: HashSet<brokk_bifrost_analysis::analyzer::semantic::ValueId>,
+    members: CallerMemberIndex<'snapshot>,
 }
 
 impl<'snapshot> CallerOriginIndexes<'snapshot> {
@@ -17598,6 +18809,7 @@ impl<'snapshot> CallerOriginIndexes<'snapshot> {
                 member_owners,
                 addressed_places,
                 await_results,
+                members: CallerMemberIndex::new(snapshot),
             });
             self.entries.len() - 1
         };
@@ -17930,27 +19142,49 @@ fn append_projected_location_rules<'snapshot>(
                     EvidenceCompleteness::Partial("call-location access path was bounded".into()),
                 );
             }
-            output.push(CallLocationRule {
-                bindings,
-                kind,
-                // The caller side of both directions is the same projected
-                // location: the actual's own storage with the formal's
-                // selectors appended. Using the bare origin in the call
-                // direction asked whether the whole container is tainted rather
-                // than the member the callee reads, so no member rule fired.
-                source: if kind == CallFlowRuleKind::Call {
-                    &location
+            let spellings = match caller_snapshot {
+                Some(snapshot) => caller_origins
+                    .for_snapshot(snapshot)
+                    .members
+                    .spellings(location),
+                None => vec![(location, FieldMatch::Same)],
+            };
+            // The last copy is the original, so one spelling clones nothing.
+            let evidence = std::iter::repeat_n((proof, completeness), spellings.len());
+            for ((location, found), (proof, completeness)) in spellings.into_iter().zip(evidence) {
+                let proof = if found == FieldMatch::Same {
+                    proof
                 } else {
-                    &formal_location.origin.location
-                },
-                target: if kind == CallFlowRuleKind::Call {
-                    &formal_location.origin.location
-                } else {
-                    &location
-                },
-                proof,
-                completeness,
-            })?;
+                    merge_call_rule_proof(
+                        &proof,
+                        ProofStatus::Unproven(
+                            "the member's owner is not known in both files".into(),
+                        ),
+                    )
+                };
+                output.push(CallLocationRule {
+                    bindings,
+                    kind,
+                    // The caller side of both directions is the same projected
+                    // location: the actual's own storage with the formal's
+                    // selectors appended. Using the bare origin in the call
+                    // direction asked whether the whole container is tainted rather
+                    // than the member the callee reads, so no member rule fired.
+                    source: if kind == CallFlowRuleKind::Call {
+                        &location
+                    } else {
+                        &formal_location.origin.location
+                    },
+                    target: if kind == CallFlowRuleKind::Call {
+                        &formal_location.origin.location
+                    } else {
+                        &location
+                    },
+                    found,
+                    proof,
+                    completeness,
+                })?;
+            }
         }
     }
     Ok(complete)
@@ -18232,6 +19466,7 @@ fn append_global_call_location_rules(
                         kind,
                         source: location,
                         target: location,
+                        found: FieldMatch::Same,
                         proof: proof.clone(),
                         completeness: completeness.clone(),
                     }
@@ -18964,6 +20199,8 @@ fn build_call_fallback_profiles(
 struct FallbackLocationIndex {
     by_component: HashMap<usize, Vec<ValueFlowCarrierId>>,
     bounded_globals: Vec<ValueFlowCarrierId>,
+    /// Globals an unmodeled call can read but was proved not to write.
+    read_only_globals: Vec<ValueFlowCarrierId>,
     location_components: HashMap<ValueFlowCarrierId, usize>,
 }
 
@@ -18988,6 +20225,7 @@ impl FallbackLocationIndex {
         let bounded_globals = self
             .bounded_globals
             .capacity()
+            .saturating_add(self.read_only_globals.capacity())
             .saturating_mul(std::mem::size_of::<ValueFlowCarrierId>());
         let location_components = self
             .location_components
@@ -19030,6 +20268,7 @@ fn build_fallback_location_index(
     carriers: &[ValueFlowCarrier],
     carrier_ids: &HashMap<ValueFlowCarrier, ValueFlowCarrierId>,
     carrier_components: &[usize],
+    call_unwritable_globals: &HashSet<ValueFlowCarrier>,
 ) -> FallbackLocationIndex {
     let mut index = FallbackLocationIndex::default();
     for (position, carrier) in carriers.iter().enumerate() {
@@ -19040,7 +20279,11 @@ fn build_fallback_location_index(
             .expect("canonical carrier count is bounded before fallback indexing");
         let root = location.path().root();
         if is_global_root(root) {
-            index.bounded_globals.push(id);
+            if call_unwritable_globals.contains(carrier) {
+                index.read_only_globals.push(id);
+            } else {
+                index.bounded_globals.push(id);
+            }
         } else if let Some(component) = root_carrier(root)
             .and_then(|carrier| carrier_ids.get(&carrier).copied())
             .map(|carrier| carrier_components[carrier.index()])
@@ -19050,6 +20293,7 @@ fn build_fallback_location_index(
         }
     }
     index.bounded_globals.sort_unstable();
+    index.read_only_globals.sort_unstable();
     for locations in index.by_component.values_mut() {
         locations.sort_unstable();
     }
@@ -19983,8 +21227,12 @@ impl ValueFlowPlan {
         self.set_local_rules_for_test(rules);
         let backbone = Arc::make_mut(&mut self.backbone);
         let components = build_carrier_components(backbone.carriers.len(), &backbone.local_rules);
-        backbone.fallback_locations =
-            build_fallback_location_index(&backbone.carriers, &backbone.carrier_ids, &components);
+        backbone.fallback_locations = build_fallback_location_index(
+            &backbone.carriers,
+            &backbone.carrier_ids,
+            &components,
+            &backbone.call_unwritable_globals,
+        );
     }
 
     pub fn map_sink_specs_for_test(

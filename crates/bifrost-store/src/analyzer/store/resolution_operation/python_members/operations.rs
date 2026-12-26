@@ -10,7 +10,7 @@ use brokk_bifrost_core::analyzer::usages::resolution_session::ResolutionSession;
 /// schema, unowned-write and rollback witnesses. Any difference means the
 /// scan's inputs changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(in crate::analyzer::store::resolution_operation) struct MutationAuthority {
+pub(in crate::analyzer::store) struct MutationAuthority {
     summary: i64,
     profile: super::super::python_lexical::PythonBindingProfile,
     scope: [u8; 32],
@@ -183,14 +183,38 @@ fn replay_mutation_statement(
     brokk_bifrost_core::attribution::statement_started(sql, connection);
 }
 
-struct MutationConstruction {
-    rows: Vec<StructuralMutation>,
-    quality: MutationQuality,
+/// The two structural mutation inventories a query reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MutationScan {
+    All,
+    /// Only the writes whose names can affect a class's parents.
+    Parent,
 }
 
-pub(in crate::analyzer::store::resolution_operation) struct MutationMemoEntry {
-    authority: MutationAuthority,
+impl MutationScan {
+    fn sql(self) -> &'static str {
+        match self {
+            Self::All => ALL_STRUCTURAL_MUTATIONS_SQL,
+            Self::Parent => PARENT_STRUCTURAL_MUTATIONS_SQL,
+        }
+    }
+}
+
+struct MutationConstruction {
+    rows: std::sync::Arc<[StructuralMutation]>,
+    quality: MutationQuality,
+    /// What the writes on unknown receivers leave open. Only
+    /// [`MutationScan::All`] reads them.
+    obligation: Option<QueryObligation>,
+    _retained: Option<brokk_bifrost_core::retention_budget::BudgetedValue<MutationMemoEntry>>,
+}
+
+/// One completed scan. [`PythonMutationQuery::may_reuse`] says who may read it.
+pub(in crate::analyzer::store) struct MutationMemoEntry {
+    inventory: u64,
+    /// The main database the filling operation last revalidated the entry at.
     main: std::sync::Mutex<MainPublication>,
+    witness: Option<crate::analyzer::store::resolution_selection::RetainedReadWitness>,
     rows: std::sync::Arc<[StructuralMutation]>,
     obligation: Option<QueryObligation>,
     recorded_steps: usize,
@@ -221,16 +245,32 @@ impl brokk_bifrost_core::retention_budget::RetainedBytes for MutationMemoEntry {
     }
 }
 
+impl brokk_bifrost_core::retention_budget::RetainedBytes for MutationScan {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+    }
+}
+
 impl brokk_bifrost_core::retention_budget::RetainedBytes for MutationAuthority {
     fn retained_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
     }
 }
 
+type MutationMemoKey = (MutationAuthority, MutationScan);
+type HeldMutationScan = brokk_bifrost_core::retention_budget::Retained<MutationMemoEntry>;
+
+/// A pooled reader outlives many summaries and publications, so what it keeps
+/// is bounded by count as well as by the budget.
+const MUTATION_MEMO_ENTRIES: usize = 64;
+
+/// Completed mutation scans. The retained selection, which owns the reader's
+/// TEMP mounts and moves with it from operation to operation, keeps those a
+/// later operation can read. The operation's inventory keeps the others.
 #[derive(Default)]
-pub(in crate::analyzer::store::resolution_operation) struct PythonMutationMemo(
+pub(in crate::analyzer::store) struct PythonMutationMemo(
     std::cell::OnceCell<
-        brokk_bifrost_core::retention_budget::BudgetRegion<MutationAuthority, MutationMemoEntry>,
+        brokk_bifrost_core::retention_budget::BudgetRegion<MutationMemoKey, MutationMemoEntry>,
     >,
 );
 impl Drop for PythonMutationMemo {
@@ -241,23 +281,25 @@ impl Drop for PythonMutationMemo {
     }
 }
 impl PythonMutationMemo {
-    fn get(
-        &self,
-        key: &MutationAuthority,
-    ) -> Option<brokk_bifrost_core::retention_budget::Retained<MutationMemoEntry>> {
+    fn get(&self, key: &MutationMemoKey) -> Option<HeldMutationScan> {
         self.0.get()?.get(key)
     }
     fn insert(
         &self,
-        key: MutationAuthority,
+        key: MutationMemoKey,
         entry: MutationMemoEntry,
         budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
     ) -> brokk_bifrost_core::retention_budget::BudgetedValue<MutationMemoEntry> {
         self.0
-            .get_or_init(|| budget.region("store.python-mutation-inventories", None))
+            .get_or_init(|| {
+                budget.region(
+                    "store.python-mutation-inventories",
+                    Some(MUTATION_MEMO_ENTRIES),
+                )
+            })
             .insert(key, entry)
     }
-    fn invalidate(&self, key: &MutationAuthority) {
+    fn invalidate(&self, key: &MutationMemoKey) {
         if let Some(region) = self.0.get() {
             region.invalidate(key);
         }
@@ -280,10 +322,10 @@ struct MutationWitness {
 }
 
 /// One operation's mutation evidence. Raw rows and their derived views are
-/// inseparable; no result is retained on the selected inventory.
+/// inseparable. Only completed scans are kept past the query, on the retained
+/// selection; every query certifies, replays and validates what it reuses.
 #[doc(hidden)]
 pub struct PythonMutationQuery<'query, 'store> {
-    memo: std::rc::Rc<PythonMutationMemo>,
     selection:
         &'query crate::analyzer::store::resolution_selection::SelectedResolutionMountInventory<
             'store,
@@ -343,7 +385,6 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         let selection = &*ready.inventory;
         let (authority, main) = MutationAuthority::current(selection, summary, profile)?;
         Ok(Self {
-            memo: ready.python_mutation_memo.clone(),
             selection,
             store: ready.store,
             read_reuse: ready
@@ -413,109 +454,398 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         Ok(())
     }
 
+    fn memos(&self) -> [&'query PythonMutationMemo; 2] {
+        [
+            &self.selection.retained().python_mutation_memo,
+            &self.selection.python_operation_mutations,
+        ]
+    }
+
+    /// The completed scan this query may read in place of its own.
+    fn reusable(&self, key: &MutationMemoKey) -> Result<Option<HeldMutationScan>> {
+        for memo in self.memos() {
+            if let Some(entry) = memo.get(key) {
+                if self.may_reuse(key.1, &entry)? {
+                    return Ok(Some(entry));
+                }
+                memo.invalidate(key);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether this query may read a scan the reader already holds.
+    ///
+    /// The operation that scanned every write revalidates its own scan, so an
+    /// unrelated commit to main does not cost it another one (#14715). That
+    /// check compares mount fingerprints, which do not see a summary repaired
+    /// in place under its own id. Every other reuse therefore needs the exact
+    /// publication the scan read: a commit is a miss, not a question.
+    fn may_reuse(&self, scan: MutationScan, entry: &MutationMemoEntry) -> Result<bool> {
+        if scan != MutationScan::All
+            || entry.inventory != self.selection.selected_read_request_identity()
+        {
+            return Ok(entry.witness.is_some()
+                && entry.witness == self.selection.retained_read_witness()?);
+        }
+        let main = std::cell::Cell::new(*entry.main.lock().expect("mutation memo poisoned"));
+        self.authority.validate(
+            self.selection,
+            &main,
+            self.cancellation,
+            "Python mutation memo belongs to stale selected inputs",
+        )?;
+        *entry.main.lock().expect("mutation memo poisoned") = main.get();
+        Ok(true)
+    }
+
+    /// Read one inventory from the retained selection or by its scan. A reuse
+    /// takes the scan's own steps; a session that cannot afford them scans, so
+    /// it stops exactly where the scan stops.
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: selected mutation inventory"
     )]
+    fn scan(&self, scan: MutationScan) -> Result<MutationConstruction> {
+        let key = (self.authority, scan);
+        let held = self.reusable(&key)?;
+        if let Some(entry) = &held {
+            let steps = entry.recorded_steps;
+            if steps == 0
+                || (!self.session.is_stopped() && steps < self.session.scope_lookahead_limit())
+            {
+                if self.session.scope_steps_in_bulk(steps) {
+                    replay_mutation_statement(self.selection, scan.sql());
+                    return Ok(MutationConstruction {
+                        rows: entry.rows.clone(),
+                        quality: MutationQuality::Completed,
+                        obligation: entry.obligation.clone(),
+                        _retained: Some(
+                            brokk_bifrost_core::retention_budget::BudgetedValue::Retained(
+                                entry.clone(),
+                            ),
+                        ),
+                    });
+                }
+                if self.cancellation.is_cancelled() {
+                    return Err(StoreError::cancelled("Python mutation read cancelled"));
+                }
+            }
+        }
+        // Taken before the scan: `data_version` never returns to a value it
+        // left, so a commit during the scan makes the entry a miss.
+        let witness = self.selection.retained_read_witness()?;
+        let steps_before = self.session.scope_step_calls();
+        let (mut rows, mut quality, class_writes) = read_structural_mutations(
+            self.selection,
+            self.authority.summary,
+            self.authority.profile,
+            self.session,
+            self.cancellation,
+            scan.sql(),
+            |blob| {
+                crate::analyzer::store::python_binding_rows::PythonBindingRows::load(
+                    self.selection.connection(),
+                    &self.store.cache_budget,
+                    blob,
+                    None,
+                    self.cancellation,
+                )
+            },
+        )?;
+        // The parent scan already lets no class name narrow a write, and it does
+        // not read the writes that a decorator proof depends on.
+        if scan == MutationScan::All {
+            quality = self.open_replaced_class_receivers(&mut rows, &class_writes, quality)?;
+        }
+        let rows = std::sync::Arc::<[StructuralMutation]>::from(rows);
+        self.validate_current_authority()?;
+        let obligation = match scan {
+            MutationScan::All => dynamic_receiver_query_obligation(&rows),
+            MutationScan::Parent => None,
+        };
+        // A scan without a witness serves only its own operation, and only
+        // when it read every write (see `may_reuse`).
+        let [retained_memo, operation_memo] = self.memos();
+        let memo = match (&witness, scan) {
+            (Some(_), _) => Some(retained_memo),
+            (None, MutationScan::All) => Some(operation_memo),
+            (None, MutationScan::Parent) => None,
+        };
+        let mut retained = None;
+        if let Some(memo) = memo
+            && held.is_none()
+            && quality == MutationQuality::Completed
+            && !self.cancellation.is_cancelled()
+            && !self.session.is_stopped()
+        {
+            let entry = MutationMemoEntry {
+                inventory: self.selection.selected_read_request_identity(),
+                main: std::sync::Mutex::new(self.main.get()),
+                witness,
+                rows: rows.clone(),
+                obligation: obligation.clone(),
+                recorded_steps: self.session.scope_step_calls() - steps_before,
+            };
+            retained = Some(memo.insert(key, entry, self.store.retention_budget()));
+            // Admission weighs the inventory and settles the owner budget,
+            // which can outlast the deadline; an inventory admitted after
+            // cancellation is not left for reuse.
+            if self.cancellation.is_cancelled() {
+                memo.invalidate(&key);
+            }
+        }
+        Ok(MutationConstruction {
+            rows,
+            quality,
+            obligation,
+            _retained: retained,
+        })
+    }
+
+    /// Opens every write whose receiver name was bound to a class that has a
+    /// decorator not proven to keep it. The decorators run before the name is
+    /// bound, so such a write may reach any object (#22787).
+    ///
+    /// A decorator proof holds only while no write replaces the decorator's
+    /// import, so opening one write can defeat another class's proof. The writes
+    /// start closed and open until every remaining proof holds. That is sound: a
+    /// write through a class runs after the class's decorators, so the first
+    /// replaced import cannot need a class that the replacement decorated.
+    ///
+    /// Every loop here takes a session step before each unit of its work.
+    fn open_replaced_class_receivers(
+        &self,
+        rows: &mut [StructuralMutation],
+        class_writes: &ClassWrites,
+        quality: MutationQuality,
+    ) -> Result<MutationQuality> {
+        let mut step = || !self.cancellation.is_cancelled() && self.session.scope_step();
+        let completed = quality == MutationQuality::Completed
+            && self
+                .decorated_classes(class_writes, &mut step)?
+                .is_some_and(|classes| {
+                    Self::open_writes_of_replaced_classes(rows, &classes, &mut step)
+                });
+        if self.cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Python mutation read cancelled"));
+        }
+        if completed {
+            return Ok(quality);
+        }
+        // The only stop exit. The session refuses every further step, so this
+        // takes none: it reads nothing and marks the writes already in memory.
+        for &row in class_writes.values().flatten() {
+            rows[row].open_receiver = true;
+        }
+        Ok(match quality {
+            MutationQuality::Completed => MutationQuality::Stopped(
+                crate::analyzer::resolution::temporal_binding::Stop::Budget,
+            ),
+            stopped => stopped,
+        })
+    }
+
+    /// The written classes that have decorators. `None` when `step` refused or a
+    /// proof stopped.
+    fn decorated_classes<'a>(
+        &self,
+        class_writes: &'a ClassWrites,
+        step: &mut impl FnMut() -> bool,
+    ) -> Result<Option<Vec<DecoratedClass<'a>>>> {
+        use crate::analyzer::store::python_member_rows::{
+            class_decorator_expressions, class_decorator_proofs,
+        };
+        let mut classes = Vec::new();
+        for (&(ordinal, class_site), writes) in class_writes {
+            if !step() {
+                return Ok(None);
+            }
+            let mount = self
+                .selection
+                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+            let decorators =
+                class_decorator_expressions(self.selection, mount.blob_id(), class_site)?;
+            if decorators.is_empty() {
+                continue;
+            }
+            let proofs = class_decorator_proofs(
+                self.selection,
+                self.cache_budget(),
+                self.authority.summary,
+                mount.blob_id(),
+                mount.blob_oid(),
+                mount.persisted_relative_path(),
+                &decorators,
+                self.session,
+                self.cancellation,
+            )?;
+            if !self.session.observe_cancellation() {
+                return Ok(None);
+            }
+            let kept_by = proofs.and_then(|proofs| {
+                proofs
+                    .into_iter()
+                    .map(|proof| proof.import.filter(|_| proof.keeps_class))
+                    .collect()
+            });
+            classes.push(DecoratedClass { kept_by, writes });
+        }
+        Ok(Some(classes))
+    }
+
+    /// Opens the writes of each class that its decorators may replace: those not
+    /// proven to keep it, and those whose import some write may replace. A write
+    /// that this opens may replace further imports.
+    ///
+    /// The imports are indexed by the cells that [`Self::may_replace_import`]
+    /// compares, and a matching write takes the cell out, so the work follows
+    /// the writes and never pairs every class with every write.
+    ///
+    /// Returns false, with the writes undecided, when `step` refused.
+    fn open_writes_of_replaced_classes(
+        rows: &mut [StructuralMutation],
+        classes: &[DecoratedClass<'_>],
+        step: &mut impl FnMut() -> bool,
+    ) -> bool {
+        let mut by_container = HashMap::<&str, ClassesByName<'_>>::default();
+        let mut by_name = ClassesByName::new();
+        // A provider __class__ swap affects every member of that provider.
+        // Builtins writes can identify the module without a container.
+        let mut by_provider = HashMap::<&str, Vec<usize>>::default();
+        let mut builtins = ClassesByName::new();
+        let mut closed = Vec::new();
+        let mut replaced = Vec::new();
+        for (class, DecoratedClass { kept_by, writes }) in classes.iter().enumerate() {
+            if !step() {
+                return false;
+            }
+            closed.push(*writes);
+            let Some(imports) = kept_by else {
+                replaced.push(class);
+                continue;
+            };
+            for import in imports {
+                if !step() {
+                    return false;
+                }
+                by_provider.entry(&import.provider).or_default().push(class);
+                if import.module == "builtins" {
+                    builtins.entry(&import.member).or_default().push(class);
+                }
+                for (container, name) in [
+                    (&import.importer, &import.bound),
+                    (&import.provider, &import.member),
+                ] {
+                    let cells = by_container.entry(container).or_default();
+                    cells.entry(name).or_default().push(class);
+                    by_name.entry(name).or_default().push(class);
+                }
+            }
+        }
+        let mut next = 0;
+        let mut opened = Vec::new();
+        loop {
+            for class in replaced.drain(..) {
+                for &row in std::mem::take(&mut closed[class]) {
+                    if !step() {
+                        return false;
+                    }
+                    if !rows[row].open_receiver {
+                        rows[row].open_receiver = true;
+                        opened.push(row);
+                    }
+                }
+            }
+            // `by_name` holds every cell, so once it is empty every class is open.
+            if by_name.is_empty() {
+                return true;
+            }
+            let row = match opened.pop() {
+                Some(row) => row,
+                None if next < rows.len() => {
+                    next += 1;
+                    next - 1
+                }
+                None => return true,
+            };
+            if !step() {
+                return false;
+            }
+            let write = &rows[row];
+            let any_object = Self::may_write_any_object(write);
+            let swaps_class = write.replaces_instance_class();
+            // A new import hook or an unbounded module class swap can
+            // replace every import. Drain each affected index only once.
+            let replaces_all = (write.builtins || any_object) && write.matches_name("__import__")
+                || (any_object && swaps_class);
+            let mut take_all = |cells: &mut ClassesByName<'_>| {
+                for class in std::mem::take(cells).into_values().flatten() {
+                    if !step() {
+                        return false;
+                    }
+                    replaced.push(class);
+                }
+                true
+            };
+            if replaces_all {
+                if !take_all(&mut by_name) {
+                    return false;
+                }
+            } else if any_object {
+                if !take_matching_classes(write, &mut by_name, &mut replaced, step) {
+                    return false;
+                }
+            } else {
+                if write.builtins && !builtins.is_empty() {
+                    let completed = if swaps_class {
+                        take_all(&mut builtins)
+                    } else {
+                        take_matching_classes(write, &mut builtins, &mut replaced, step)
+                    };
+                    if !completed {
+                        return false;
+                    }
+                }
+                for container in &write.containers {
+                    if !step() {
+                        return false;
+                    }
+                    if swaps_class && let Some(classes) = by_provider.remove(container.as_str()) {
+                        for class in classes {
+                            if !step() {
+                                return false;
+                            }
+                            replaced.push(class);
+                        }
+                    }
+                    if let Some(cells) = by_container.get_mut(container.as_str())
+                        && !take_matching_classes(write, cells, &mut replaced, step)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     fn ensure_outcome(&self) -> Result<()> {
         self.validate_current_authority()?;
         if self.outcome.borrow().is_none() {
-            {
-                if let Some(entry) = self.memo.get(&self.authority) {
-                    let main =
-                        std::cell::Cell::new(*entry.main.lock().expect("mutation memo poisoned"));
-                    entry.authority.validate(
-                        self.selection,
-                        &main,
-                        self.cancellation,
-                        "Python mutation memo belongs to stale selected inputs",
-                    )?;
-                    *entry.main.lock().expect("mutation memo poisoned") = main.get();
-                    let steps = entry.recorded_steps;
-                    if steps == 0
-                        || (!self.session.is_stopped()
-                            && steps < self.session.scope_lookahead_limit())
-                    {
-                        if self.session.scope_steps_in_bulk(steps) {
-                            *self.outcome.borrow_mut() = Some(MutationOutcome {
-                                authority: self.authority,
-                                rows: entry.rows.clone(),
-                                _retained: Some(
-                                    brokk_bifrost_core::retention_budget::BudgetedValue::Retained(
-                                        entry.clone(),
-                                    ),
-                                ),
-                                quality: MutationQuality::Completed,
-                                spaces: HashMap::default(),
-                                obligation: entry.obligation.clone(),
-                            });
-                            replay_mutation_statement(self.selection, ALL_STRUCTURAL_MUTATIONS_SQL);
-                            return Ok(());
-                        }
-                        if self.cancellation.is_cancelled() {
-                            return Err(StoreError::cancelled("Python mutation read cancelled"));
-                        }
-                    }
-                }
-            }
-            let steps_before = self.session.scope_step_calls();
-            let construction = read_structural_mutations(
-                self.selection,
-                self.authority.summary,
-                self.authority.profile,
-                self.session,
-                self.cancellation,
-                ALL_STRUCTURAL_MUTATIONS_SQL,
-                |blob| {
-                    crate::analyzer::store::python_binding_rows::PythonBindingRows::load(
-                        self.selection.connection(),
-                        &self.store.cache_budget,
-                        blob,
-                        None,
-                        self.cancellation,
-                    )
-                },
-            )?;
-            let obligation = dynamic_receiver_query_obligation(&construction.rows);
+            let construction = self.scan(MutationScan::All)?;
             assert!(
-                construction.quality == MutationQuality::Completed || obligation.is_some(),
+                construction.quality == MutationQuality::Completed
+                    || construction.obligation.is_some(),
                 "a stopped mutation receiver must retain its open obligation"
             );
-            let mut outcome = MutationOutcome {
+            *self.outcome.borrow_mut() = Some(MutationOutcome {
                 authority: self.authority,
-                rows: construction.rows.into(),
-                _retained: None,
+                rows: construction.rows,
+                _retained: construction._retained,
                 quality: construction.quality,
                 spaces: HashMap::default(),
-                obligation,
-            };
-            self.validate_current_authority()?;
-            if outcome.quality == MutationQuality::Completed
-                && !self.cancellation.is_cancelled()
-                && !self.session.is_stopped()
-            {
-                let entry = MutationMemoEntry {
-                    authority: self.authority,
-                    main: std::sync::Mutex::new(self.main.get()),
-                    rows: outcome.rows.clone(),
-                    obligation: outcome.obligation.clone(),
-                    recorded_steps: self.session.scope_step_calls() - steps_before,
-                };
-                if self.memo.get(&self.authority).is_none() {
-                    outcome._retained = Some(self.memo.insert(
-                        self.authority,
-                        entry,
-                        self.store.retention_budget(),
-                    ));
-                    // Admission weighs the inventory and settles the owner
-                    // budget, which can outlast the deadline; an inventory
-                    // admitted after cancellation is not left for reuse.
-                    if self.cancellation.is_cancelled() {
-                        self.memo.invalidate(&self.authority);
-                    }
-                }
-            }
-            *self.outcome.borrow_mut() = Some(outcome);
+                obligation: construction.obligation,
+            });
         } else {
             replay_mutation_statement(self.selection, ALL_STRUCTURAL_MUTATIONS_SQL);
         }
@@ -623,33 +953,12 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         Ok(self.parent_write_opens_completed()?.unwrap_or((true, true)))
     }
 
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "selected parent-write answer is certified by its replayable fact"
-    )]
     pub(in crate::analyzer::store::resolution_operation) fn parent_write_opens_completed(
         &self,
     ) -> Result<Option<(bool, bool)>> {
         self.validate_current_authority()?;
         if self.parent_outcome.borrow().is_none() {
-            let construction = read_structural_mutations(
-                self.selection,
-                self.authority.summary,
-                self.authority.profile,
-                self.session,
-                self.cancellation,
-                PARENT_STRUCTURAL_MUTATIONS_SQL,
-                |blob| {
-                    crate::analyzer::store::python_binding_rows::PythonBindingRows::load(
-                        self.selection.connection(),
-                        &self.store.cache_budget,
-                        blob,
-                        None,
-                        self.cancellation,
-                    )
-                },
-            )?;
-            self.validate_current_authority()?;
+            let construction = self.scan(MutationScan::Parent)?;
             *self.parent_outcome.borrow_mut() = Some(construction);
         } else {
             replay_mutation_statement(self.selection, PARENT_STRUCTURAL_MUTATIONS_SQL);
@@ -666,7 +975,7 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
             let mut bases_open = false;
             let mut entries_open = false;
             let mut assumed = 0;
-            for row in &outcome.rows {
+            for row in outcome.rows.iter() {
                 let literal = row.parent_write_kind().expect("parent candidate");
                 let known = row.known_parent_receiver();
                 if !literal && !known {
@@ -701,28 +1010,29 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         self.with_outcome(|outcome| Ok(outcome.obligation.clone()))
     }
 
-    pub(crate) fn module_mutation_counts(
+    /// Whether a retained write from any file can change what reading this name
+    /// from the `builtins` module returns. That module has no container for
+    /// `can_write`. A new `__class__` can intercept every read, and a write
+    /// whose receiver is unknown might reach the module too.
+    pub(in crate::analyzer::store::resolution_operation) fn builtin_written(
         &self,
-        containers: &[String],
         name: &str,
-    ) -> Result<(usize, usize)> {
+    ) -> Result<bool> {
         self.with_outcome(|outcome| {
-            Ok((
-                outcome
-                    .rows
-                    .iter()
-                    .filter(|row| row.matches_name(name))
-                    .count(),
-                outcome
-                    .rows
-                    .iter()
-                    .filter(|row| {
-                        containers
-                            .iter()
-                            .any(|container| row.can_write(container, name))
-                    })
-                    .count(),
-            ))
+            Ok(outcome.rows.iter().any(|row| {
+                (row.builtins || row.open_receiver)
+                    && (row.matches_name(name) || row.replaces_instance_class())
+            }))
+        })
+    }
+
+    /// Whether a retained write from any file can replace the module cell.
+    pub(crate) fn module_cell_written(&self, container: &str, name: &str) -> Result<bool> {
+        self.with_outcome(|outcome| {
+            Ok(outcome
+                .rows
+                .iter()
+                .any(|row| row.can_write(container, name)))
         })
     }
 
@@ -740,6 +1050,32 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         })
     }
 
+    /// Whether a recorded write may replace the class entry `name` that a read
+    /// finds. `owners` is the receiver's whole resolution order, and `runtime`
+    /// says that the receiver is an instance. A write of a computed name through
+    /// an unknown receiver is not counted: the query obligation reports it (#7362).
+    pub(crate) fn class_entry_may_be_replaced(
+        &self,
+        owners: &[SemanticId],
+        name: &str,
+        runtime: bool,
+    ) -> Result<bool> {
+        self.with_outcome(|outcome| {
+            Ok(outcome.quality != MutationQuality::Completed
+                || outcome.rows.iter().any(|row| {
+                    let named = row.matches_name(name);
+                    let lookup = runtime
+                        && (row.replaces_instance_dict()
+                            || row.replaces_instance_class()
+                            || row.mutates_class_getattribute());
+                    let owned = (runtime || !row.instance_receiver)
+                        && owners.iter().any(|owner| row.classes.contains(owner));
+                    (owned && (named || lookup))
+                        || (row.open_receiver && row.name_kind != 2 && named)
+                }))
+        })
+    }
+
     fn class_objects_may_be_mutated(&self, owners: &[SemanticId]) -> Result<bool> {
         self.with_outcome(|outcome| {
             Ok(outcome
@@ -754,19 +1090,42 @@ impl<'query, 'store> PythonMutationQuery<'query, 'store> {
         importer: &str,
         bound: &str,
         provider: &str,
+        module: &str,
         member: &str,
     ) -> Result<bool> {
         self.with_outcome(|outcome| {
             Ok(!outcome.rows.iter().any(|mutation| {
-                mutation.can_write(importer, bound)
-                    || mutation.can_write(provider, member)
-                    || ((mutation.open_receiver
-                        || (mutation.containers.is_empty()
-                            && mutation.classes.is_empty()
-                            && !mutation.builtins))
-                        && (mutation.matches_name(bound) || mutation.matches_name(member)))
+                Self::may_replace_import(mutation, importer, bound, provider, module, member)
             }))
         })
+    }
+
+    fn may_replace_import(
+        mutation: &StructuralMutation,
+        importer: &str,
+        bound: &str,
+        provider: &str,
+        module: &str,
+        member: &str,
+    ) -> bool {
+        // External providers share an empty container. Only the module
+        // spelling distinguishes a builtins member from other imports.
+        let any_object = Self::may_write_any_object(mutation);
+        let builtin_provider = module == "builtins" && mutation.builtins;
+        mutation.can_write(importer, bound)
+            || mutation.can_write(provider, member)
+            || (any_object && (mutation.matches_name(bound) || mutation.matches_name(member)))
+            || (builtin_provider && mutation.matches_name(member))
+            || (mutation.replaces_instance_class()
+                && (any_object
+                    || builtin_provider
+                    || mutation.containers.iter().any(|c| c == provider)))
+            || ((mutation.builtins || any_object) && mutation.matches_name("__import__"))
+    }
+
+    fn may_write_any_object(mutation: &StructuralMutation) -> bool {
+        mutation.open_receiver
+            || (mutation.containers.is_empty() && mutation.classes.is_empty() && !mutation.builtins)
     }
 
     pub(in crate::analyzer::store) fn implicit_inputs_provider<'use_query>(
@@ -842,7 +1201,7 @@ impl crate::analyzer::store::resolution_typed::SelectedImplicitInputProvider
         for name in ["_GenericAlias", "Generic", "Protocol"] {
             if !self
                 .mutations
-                .preserves_import("typing", name, "typing", name)?
+                .preserves_import("typing", name, "typing", "typing", name)?
             {
                 return Ok(false);
             }
@@ -876,14 +1235,12 @@ impl crate::analyzer::store::resolution_typed::SelectedImplicitInputProvider
 pub(in crate::analyzer::store::resolution_operation) struct OperationRow {
     witness: MutationWitness,
     mount: u32,
-    structural: bool,
     instance_receiver: bool,
     decorated_receiver: bool,
     site: u32,
     pub(super) form: u8,
     pub(super) replaces_dict: bool,
     pub(super) replaces_class: bool,
-    pub(super) callee: Option<SemanticId>,
     pub(super) receiver: Option<SemanticId>,
     owners: std::rc::Rc<[SemanticId]>,
 }
@@ -891,152 +1248,10 @@ impl OperationRow {
     fn validate(&self, rules: &PythonRules<'_, '_, '_>) -> Result<()> {
         rules.mutations.validate_witness(&self.witness)
     }
-    // Receiver disjointness is enough for universe exclusion. Demanding the
-    // builtin setter while proving that same builtin would create a cycle.
-    // Unresolved candidates stay open; member rows also prove API authority.
-    #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-    pub fn module_receiver(
-        &self,
-        rules: &PythonRules<'_, '_, '_>,
-        answers: &[(DemandReferenceKey, &FactResolutionAnswer)],
-    ) -> Result<Option<ModuleMutation>> {
-        self.validate(rules)?;
-        if self.structural {
-            let mut mutation = ModuleMutation::structurally_selected();
-            mutation.witness = Some(self.witness.clone());
-            return Ok(Some(mutation));
-        }
-        let Some(receiver) = self.receiver else {
-            return Ok(None);
-        };
-        let mut mutation = ModuleMutation {
-            witness: Some(self.witness.clone()),
-            targets: Vec::new(),
-            complete: false,
-        };
-        let Some((_, answer)) = answers.iter().find(|(key, _)| key.reference == receiver) else {
-            return Ok(Some(mutation));
-        };
-        if answer.binding().completion() != &ResolutionCompletion::Complete {
-            return Ok(Some(mutation));
-        }
-        // A module declaration denotes the module object. An ordinary variable
-        // declaration denotes a cell and cannot prove receiver disjointness.
-        let mut modules = !answer.binding().targets().is_empty();
-        for target in answer.binding().targets() {
-            let Some(ordinal) = target.ordinal() else {
-                modules = false;
-                break;
-            };
-            let mount = super::super::SelectedMountTable::new(&rules.ready.inventory)
-                .mount_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
-            let blob = rules
-                .ready
-                .inventory
-                .mount_record_by_ordinal(mount.ordinal())?
-                .blob_id();
-            let module = super::super::python_demand::module_declaration_site(
-                rules.ready.inventory.connection(),
-                blob,
-            )?
-            .map(|site| crate::analyzer::resolution::mounted_site_semantic(mount.fragment(), site));
-            modules &= module == Some(*target);
-        }
-        if modules {
-            mutation.targets = answer.binding().targets().to_vec();
-            mutation.complete = true;
-            return Ok(Some(mutation));
-        }
-        let frontiers = answer
-            .projections()
-            .iter()
-            .filter(|projection| projection.reference() == receiver)
-            .flat_map(|projection| {
-                answer
-                    .projected_frontiers()
-                    .iter()
-                    .filter(move |frontier| frontier.slot() == projection.output_slot())
-            })
-            .collect::<Vec<_>>();
-        mutation.complete = !frontiers.is_empty();
-        for frontier in frontiers {
-            mutation.complete &= frontier.completion() == &ResolutionCompletion::Complete
-                && !frontier.possible_values().is_empty();
-            for value in frontier.possible_values() {
-                if let ResolutionSlotValue::TypeObject(ty, None) = value {
-                    mutation.targets.push(ty.identity());
-                } else {
-                    // A runtime nominal type alone does not identify a module
-                    // object, and can include unmodeled aliases/subclasses.
-                    mutation.complete = false;
-                }
-            }
-        }
-        Ok(Some(mutation))
-    }
-
     // These are work seeds only. The fallible proof consumers validate the
     // operation witness before interpreting a dependency as authority.
     pub fn universe_prerequisites(&self) -> impl Iterator<Item = SemanticId> {
         self.receiver.into_iter()
-    }
-}
-
-// A source close keeps only the receiver's identity proof, never all forward
-// answers or a workspace owner index. Applicability cannot change this owner.
-#[derive(Clone)]
-pub(in crate::analyzer::store::resolution_operation) struct ModuleMutation {
-    witness: Option<MutationWitness>,
-    targets: Vec<SemanticId>,
-    complete: bool,
-}
-impl ModuleMutation {
-    pub fn structurally_selected() -> Self {
-        Self {
-            witness: None,
-            targets: Vec::new(),
-            complete: false,
-        }
-    }
-
-    fn validate(&self, rules: &PythonRules<'_, '_, '_>) -> Result<()> {
-        if let Some(witness) = &self.witness {
-            rules.mutations.validate_witness(witness)
-        } else {
-            rules.mutations.validate_current_authority()
-        }
-    }
-
-    pub fn namespace_completion(
-        &self,
-        reason: SemanticId,
-        rules: &PythonRules<'_, '_, '_>,
-    ) -> Result<ResolutionCompletion> {
-        self.validate(rules)?;
-        Ok(if self.complete && !self.targets.is_empty() {
-            ResolutionCompletion::Complete
-        } else {
-            ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
-                reason,
-            )])
-        })
-    }
-
-    pub fn completion(
-        &self,
-        owner: SemanticId,
-        rules: &PythonRules<'_, '_, '_>,
-    ) -> Result<ResolutionCompletion> {
-        self.validate(rules)?;
-        Ok(
-            if self.complete && !self.targets.is_empty() && !self.targets.contains(&owner) {
-                ResolutionCompletion::Complete
-            } else {
-                ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
-                    owner,
-                )])
-            },
-        )
     }
 }
 
@@ -1070,9 +1285,7 @@ pub(in crate::analyzer::store::resolution_operation) fn instance_replacement_rea
     row: &OperationRow,
     reference: SemanticId,
 ) -> ResolutionIncompleteReason {
-    ResolutionIncompleteReason::UnsupportedSemantic(
-        row.receiver.or(row.callee).unwrap_or(reference),
-    )
+    ResolutionIncompleteReason::UnsupportedSemantic(row.receiver.unwrap_or(reference))
 }
 
 /// Collect proven instance `__class__` replacements across every non-fixed
@@ -1141,40 +1354,6 @@ pub(super) fn attribute_rows(
     source_rows(half.rules, spelling, &[owner])
 }
 
-#[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-pub(in crate::analyzer::store::resolution_operation) fn import_rows(
-    rules: &PythonRules<'_, '_, '_>,
-    blob: i64,
-    site: u32,
-) -> Result<Read<Vec<OperationRow>>> {
-    rules.mutations.validate_current_authority()?;
-    let imports=rules.ready.inventory.connection().prepare_cached(
-        "SELECT imported.target_container,coalesce(imported.requested_name,'') FROM python_unit_summary_imports imported
-         JOIN resolution_unit_summary_members member ON member.summary_id=imported.summary_id AND member.member_ordinal=imported.member_ordinal
- JOIN temp.selected_unit_member_mounts member_selected ON member_selected.summary_id=member.summary_id AND member_selected.member_ordinal=member.member_ordinal
- JOIN temp.surface_dense imported_site ON imported_site.blob_id=member_selected.blob_id AND imported_site.id_space=1 AND imported_site.surface_ordinal=imported.import_surface_ordinal
-         WHERE imported.summary_id=?1 AND member_selected.blob_id=?2 AND imported_site.dense_id=?3")?
-        .query_map(rusqlite::params![rules.summary,blob,site], |row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rules.mutations.with_outcome(|outcome| {
-        let inventory = &outcome.rows;
-        let operations = inventory
-            .iter()
-            .filter(|mutation| {
-                imports.iter().any(|(container, name)| {
-                    if name.is_empty() || name == "*" {
-                        mutation.containers.contains(container)
-                    } else {
-                        mutation.can_write(container, name)
-                    }
-                })
-            })
-            .map(|mutation| mutation.operation(&[], rules.mutations.witness()))
-            .collect();
-        Ok(Read::ready(operations))
-    })
-}
-
 pub(super) fn owner_rows(
     half: &PythonMemberContext<'_, '_, '_>,
     spelling: &str,
@@ -1185,17 +1364,7 @@ pub(super) fn owner_rows(
     }
     half.rules
         .record_dynamic_receiver_scope(half.reference, half.query_obligations)?;
-    Ok(match source_rows(half.rules, spelling, &[owner])? {
-        Read::Ready {
-            mut value,
-            completion,
-        } => {
-            value.retain(|row| row.structural || row.receiver.is_some());
-            Read::Ready { value, completion }
-        }
-        Read::Cancelled(completion) => Read::Cancelled(completion),
-        Read::Unavailable { reason, completion } => Read::Unavailable { reason, completion },
-    })
+    source_rows(half.rules, spelling, &[owner])
 }
 
 pub(in crate::analyzer::store::resolution_operation) fn universe_rows(
@@ -1283,7 +1452,6 @@ pub(super) fn late_inventory(
 
 pub(in crate::analyzer::store::resolution_operation) enum OperationProof {
     Reference(DemandReferenceKey),
-    NoEffect,
     Instance(ResolutionCompletion),
     Possible {
         class_object: bool,
@@ -1339,126 +1507,31 @@ pub(in crate::analyzer::store::resolution_operation) fn prove(
             .find(|(key, _)| key.reference == reference)
             .map(|(_, answer)| *answer)
     };
-    if row.structural {
-        // A decorated method's first parameter is an instance only when its
-        // typed receiver proves one. The write is then an instance write; any
-        // other answer keeps the possible class-object write (#22038).
-        if row.decorated_receiver
-            && let Some(receiver) = row.receiver
-        {
-            let Some(selected) = answer(receiver) else {
-                return Ok(OperationProof::Reference(DemandReferenceKey::caller(
-                    receiver,
-                )));
-            };
-            let (values, complete) = receiver_values(selected, receiver);
-            if selected.completion() == &ResolutionCompletion::Complete
-                && complete
-                && !values.is_empty()
-                && values
-                    .iter()
-                    .all(|value| matches!(value, ResolutionSlotValue::Runtime { .. }))
-            {
-                return Ok(OperationProof::Instance(ResolutionCompletion::Complete));
-            }
-        }
-        return Ok(OperationProof::Possible {
-            class_object: true,
-            completion: ResolutionCompletion::Complete,
-        });
-    }
-    let mut completion = ResolutionCompletion::Complete;
-    let mut class_object = false;
-    if let Some(receiver) = row.receiver {
+    // A decorated method's first parameter is an instance only when its
+    // typed receiver proves one. The write is then an instance write; any
+    // other answer keeps the possible class-object write (#22038).
+    if row.decorated_receiver
+        && let Some(receiver) = row.receiver
+    {
         let Some(selected) = answer(receiver) else {
             return Ok(OperationProof::Reference(DemandReferenceKey::caller(
                 receiver,
             )));
         };
-        completion = completion.combine(selected.completion());
         let (values, complete) = receiver_values(selected, receiver);
-        rules.observations.borrow_mut().push(format!(
-            "dynamic receiver site={} reference={receiver:?} binding-complete={} frontier-complete={complete} targets={:?} values={values:?} completion={:?}",
-            row.site, selected.binding().completion() == &ResolutionCompletion::Complete,
-            selected.binding().targets(), selected.completion()));
-        if selected.completion() != &ResolutionCompletion::Complete {
-            return Ok(OperationProof::Possible {
-                class_object: false,
-                completion,
-            });
-        }
-        if complete && !values.is_empty() {
-            if values.iter().all(|value|matches!(value,ResolutionSlotValue::TypeObject(ty, None) if fixed_owner(rules.ready,ty.identity())))
-                || (row.owners.is_empty() && values.iter().all(|value|matches!(value,ResolutionSlotValue::TypeObject(_, None)))) {
-                return Ok(OperationProof::NoEffect);
-            }
-
-            if values
+        if selected.completion() == &ResolutionCompletion::Complete
+            && complete
+            && !values.is_empty()
+            && values
                 .iter()
                 .all(|value| matches!(value, ResolutionSlotValue::Runtime { .. }))
-            {
-                // A proved runtime value never changes a class dictionary.
-                // Its unknown instance inventory is handled by the late path.
-                return Ok(OperationProof::Instance(completion));
-            }
-            class_object=values.iter().all(|value|matches!(value,ResolutionSlotValue::TypeObject(ty, None) if row.owners.contains(&ty.identity())));
-            if !row.owners.is_empty()
-                && values
-                    .iter()
-                    .all(|value| !row.owners.contains(&value.ty().identity()))
-            {
-                return Ok(OperationProof::NoEffect);
-            }
-        }
-        if selected.binding().completion() == &ResolutionCompletion::Complete
-            && let [target] = selected.binding().targets()
-            && values.iter().all(|value| value.obligation().is_none())
-            && is_class(rules.ready, *target)?
         {
-            if row.owners.is_empty() || !row.owners.contains(target) {
-                return Ok(OperationProof::NoEffect);
-            }
-            class_object = true;
-        }
-    }
-    if let Some(callee) = row.callee {
-        let Some(selected) = answer(callee) else {
-            return Ok(OperationProof::Reference(DemandReferenceKey::caller(
-                callee,
-            )));
-        };
-        completion = completion.combine(selected.binding().completion());
-        if selected.binding().completion() != &ResolutionCompletion::Complete {
-            return Ok(OperationProof::Possible {
-                class_object: false,
-                completion,
-            });
-        }
-        let expected = match row.form {
-            1 => builtin(rules.ready, "setattr"),
-            2 => builtin(rules.ready, "delattr"),
-            0 | 3..=7 => None,
-            other => {
-                return Err(StoreError::corrupt(format!(
-                    "invalid Python member operation form {other}"
-                )));
-            }
-        };
-        if selected.binding().completion() == &ResolutionCompletion::Complete
-            && let [target] = selected.binding().targets()
-            && let Some(expected) = expected
-            && *target != expected
-        {
-            return Ok(OperationProof::NoEffect);
+            return Ok(OperationProof::Instance(ResolutionCompletion::Complete));
         }
     }
     Ok(OperationProof::Possible {
-        // The class-object coordinate is proved. An unresolved candidate API
-        // can replace this binding, so retain its target with Unknown binding.
-        // A proved shadowed builtin callee was excluded above. API confirmation
-        // and certain/potential assembly belong to the later confirmation step.
-        class_object,
-        completion,
+        class_object: true,
+        completion: ResolutionCompletion::Complete,
     })
 }
 
@@ -1497,9 +1570,6 @@ pub(super) fn classify(
     }
     let completion = match prove(half.rules, row, &replies(input))? {
         OperationProof::Reference(key) => return Ok(AccessRowPoll::Reference(key)),
-        OperationProof::NoEffect => {
-            return Ok(AccessRowPoll::Observed(ResolutionCompletion::Complete));
-        }
         OperationProof::Instance(_)
             if half.super_cursor.is_some()
                 && (!row.replaces_class
@@ -1592,7 +1662,7 @@ pub(in crate::analyzer::store::resolution_operation) fn receipt(
 /// evaluation, identifies imports and direct assignment aliases of module objects.
 /// Nothing in this inventory survives the request.
 #[derive(Clone, Debug)]
-pub(in crate::analyzer::store::resolution_operation) struct StructuralMutation {
+pub(in crate::analyzer::store) struct StructuralMutation {
     pub containers: Vec<String>,
     classes: Vec<SemanticId>,
     builtins: bool,
@@ -1669,10 +1739,8 @@ impl StructuralMutation {
             form: self.form,
             replaces_dict: self.replaces_instance_dict(),
             replaces_class: self.replaces_instance_class(),
-            structural: true,
             instance_receiver: self.instance_receiver,
             decorated_receiver: self.decorated_receiver,
-            callee: None,
             receiver: self.receiver,
             owners: std::rc::Rc::from(owners),
         }
@@ -1801,6 +1869,55 @@ impl StructuralReceiverKind {
     }
 }
 
+/// The writes, as indexes of the scan's rows, whose receiver name was bound to
+/// each class statement, by its mount and site.
+type ClassWrites = std::collections::BTreeMap<(u32, u32), Vec<usize>>;
+
+struct DecoratedClass<'a> {
+    /// The imports that keep the declared class while no write replaces them,
+    /// or `None` when some decorator is not proven to keep it.
+    kept_by: Option<Vec<crate::analyzer::store::python_member_rows::PythonImportCandidate>>,
+    writes: &'a [usize],
+}
+
+/// Classes, as indexes, by an attribute name that their decorators read.
+type ClassesByName<'a> = std::collections::BTreeMap<&'a str, Vec<usize>>;
+
+/// Moves the classes of every name that `write` matches out of `cells`: the
+/// reverse of [`StructuralMutation::matches_name`]. False when `step` refused.
+fn take_matching_classes(
+    write: &StructuralMutation,
+    cells: &mut ClassesByName<'_>,
+    taken: &mut Vec<usize>,
+    step: &mut impl FnMut() -> bool,
+) -> bool {
+    let names = write
+        .names
+        .iter()
+        .map(|name| (name.as_str(), write.name_kind == 1));
+    // A computed name matches as the empty prefix does.
+    let computed = (write.name_kind == 2).then_some(("", true));
+    for (name, prefix) in names.chain(computed) {
+        if !step() {
+            return false;
+        }
+        while let Some(cell) = cells
+            .range::<str, _>((std::ops::Bound::Included(name), std::ops::Bound::Unbounded))
+            .next()
+            .map(|(&cell, _)| cell)
+            .filter(|&cell| cell == name || (prefix && cell.starts_with(name)))
+        {
+            for class in cells.remove(cell).unwrap_or_default() {
+                if !step() {
+                    return false;
+                }
+                taken.push(class);
+            }
+        }
+    }
+    true
+}
+
 // Both authored references and imported module cells use the same bounded
 // binding-row walk. A module cell must select its reaching bindings too: an
 // old class declaration alone does not identify a subsequently rebound import.
@@ -1831,7 +1948,7 @@ fn structural_mutations(
         return Err(StoreError::cancelled("module mutation scan cancelled"));
     }
     // #9575: no result reuse without a receipt covering every selected read.
-    let rows = read_structural_mutations(
+    let (rows, _, _) = read_structural_mutations(
         selection,
         summary,
         profile,
@@ -1840,7 +1957,7 @@ fn structural_mutations(
         ALL_STRUCTURAL_MUTATIONS_SQL,
         load_binding_rows,
     )?;
-    Ok(rows.rows.into())
+    Ok(rows.into())
 }
 
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
@@ -1860,7 +1977,7 @@ fn read_structural_mutations(
             >,
         >,
     >,
-) -> Result<MutationConstruction> {
+) -> Result<(Vec<StructuralMutation>, MutationQuality, ClassWrites)> {
     use super::super::python_lexical::{self, PythonBindingProofs};
     use crate::analyzer::resolution::temporal_binding::SessionBudget;
     use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBindingEventKind;
@@ -1888,6 +2005,7 @@ fn read_structural_mutations(
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut result = Vec::new();
+            let mut class_writes = ClassWrites::new();
             let mut quality = MutationQuality::Completed;
             // Full results of binding-row reads are held for this scan only.
             let mut bindings = HashMap::default();
@@ -2139,6 +2257,7 @@ fn read_structural_mutations(
                                 && let Some(key)=connection.prepare_cached("SELECT semantic_key FROM resolution_semantic_sites WHERE blob_id=?1 AND source_site=?2 AND semantic_role='definition'")?.query_row(
                                     rusqlite::params![blob,authored],|row|row.get::<_,u32>(0)).optional()? {
                                 classes.push(SemanticId::local(mount,key));
+                                class_writes.entry((mount,authored)).or_default().push(result.len());
                             } else {
                                 receiver_kind = receiver_kind.max(Some(StructuralReceiverKind::UnresolvedName));
                                 open_receiver = true;
@@ -2204,10 +2323,7 @@ fn read_structural_mutations(
                     name_kind,
                 });
             }
-            Ok(MutationConstruction {
-                rows: result,
-                quality,
-            })
+            Ok((result, quality, class_writes))
         },
     )
 }
@@ -2407,6 +2523,290 @@ mod tests {
         assert!(!cls.instance_receiver);
         assert!(dynamic_receiver_obligation(&[cls]).is_some());
     }
+    /// The published write's receiver is the class at site 103. Decorate it with
+    /// the expression at site 102, which names a class and so proves nothing.
+    fn decorated_write_fixture() -> (
+        AnalyzerStore,
+        crate::analyzer::store::WorkspaceId,
+        crate::analyzer::store::WorkspaceSnapshots,
+    ) {
+        let fixture = published_mutation_fixture();
+        fixture.0.conn.execute_fixture(|connection| {
+            let blob: i64 = connection
+                .query_row("SELECT id FROM blobs WHERE lang='python'", [], |row| row.get(0))
+                .unwrap();
+            for site in [102, 103] {
+                connection.execute("INSERT INTO python_member_sites(blob_id,site,scope,start_byte,end_byte) VALUES(?1,?2,100,0,1)", rusqlite::params![blob,site]).unwrap();
+            }
+            connection.execute("INSERT INTO python_member_type_slots(blob_id,slot,site) VALUES(?1,105,102)", [blob]).unwrap();
+            connection.execute("INSERT INTO python_member_decorators(blob_id,declaration,ordinal,expression_site,value_slot,role) VALUES(?1,103,0,102,105,0)", [blob]).unwrap();
+            connection.execute("INSERT INTO python_unit_summary_roots(summary_id,root_slot,root_path,authority,ordered,observation,target_digest) VALUES(9575,0,'','workspace',1,'runtime',?1)", [[0_u8;32].as_slice()]).unwrap();
+        });
+        fixture
+    }
+
+    #[test]
+    #[hardwon("#22787: a decorated class's write reached only the declared class")]
+    fn decorated_class_write_is_open_when_cold_held_or_stopped() {
+        type Fixture = (
+            AnalyzerStore,
+            crate::analyzer::store::WorkspaceId,
+            crate::analyzer::store::WorkspaceSnapshots,
+        );
+        let read = |(store, workspace, snapshots): &Fixture, budget| {
+            with_operation(store, workspace, snapshots, |ready| {
+                let cancellation = CancellationToken::new();
+                let session = ResolutionSession::bounded_with_total_work(
+                    ReceiverAnalysisBudget::default(),
+                    budget,
+                    Some(&cancellation),
+                );
+                let query = PythonMutationQuery::new(
+                    ready,
+                    9575,
+                    PythonBindingProfile::Runtime,
+                    &session,
+                    &cancellation,
+                )
+                .unwrap();
+                let obligation = query.dynamic_receiver_obligation().unwrap();
+                let outcome = query.outcome.borrow();
+                let outcome = outcome.as_ref().unwrap();
+                let held = held_scan(ready, &(query.authority, MutationScan::All)).is_some();
+                assert_eq!(outcome.rows.len(), 1);
+                assert_eq!(outcome.rows[0].classes.len(), 1, "the class stays a target");
+                assert_eq!(outcome.rows[0].open_receiver, obligation.is_some());
+                (
+                    outcome.quality == MutationQuality::Completed,
+                    held,
+                    outcome.rows.clone(),
+                    session.scope_step_calls(),
+                )
+            })
+        };
+        let undecorated = published_mutation_fixture();
+        let (completed, _, rows, plain_steps) = read(&undecorated, AMPLE);
+        assert!(completed && !rows[0].open_receiver);
+        // The last step is for the class, before its decorators are read.
+        let (completed, held, rows, _) = read(&published_mutation_fixture(), plain_steps - 1);
+        assert!(!completed && !held && rows[0].open_receiver);
+
+        let decorated = decorated_write_fixture();
+        // The steps of an undecorated class fit, so the stop is in the proof.
+        let (completed, held, rows, _) = read(&decorated, plain_steps);
+        assert!(!completed && !held && rows[0].open_receiver);
+        let (completed, held, cold, steps) = read(&decorated, AMPLE);
+        assert!(completed && held && cold[0].open_receiver);
+        assert!(steps > plain_steps, "the proof charges the scan's session");
+        let (completed, held, again, replayed) = read(&decorated, AMPLE);
+        assert!(completed && held);
+        assert!(std::sync::Arc::ptr_eq(&cold, &again));
+        assert_eq!(steps, replayed);
+        let (completed, _, rows, _) = read(&decorated, steps - 1);
+        assert!(!completed && rows[0].open_receiver, "a replay stops too");
+    }
+
+    /// A write through `containers` or a class; with neither, any object.
+    fn write(
+        containers: &[&str],
+        class: bool,
+        name_kind: u8,
+        names: &[&str],
+    ) -> StructuralMutation {
+        StructuralMutation {
+            containers: containers
+                .iter()
+                .map(|&container| container.into())
+                .collect(),
+            classes: class.then(|| SemanticId::local(0, 1)).into_iter().collect(),
+            builtins: false,
+            open_receiver: false,
+            instance_receiver: false,
+            decorated_receiver: false,
+            mount: 0,
+            site: 1,
+            form: 1,
+            receiver_kind: "unresolved_name",
+            receiver: None,
+            names: names.iter().map(|&name| name.into()).collect(),
+            name_kind,
+        }
+    }
+
+    fn import(
+        importer: &str,
+        bound: &str,
+        provider: &str,
+        module: &str,
+        member: &str,
+    ) -> PythonImportCandidate {
+        PythonImportCandidate {
+            module: module.into(),
+            member: member.into(),
+            importer: importer.into(),
+            bound: bound.into(),
+            provider: provider.into(),
+        }
+    }
+
+    /// One proven class per import, each with one closed write, and `others`
+    /// writes that can replace none of the imports. Returns the steps taken.
+    fn unrelated_steps(classes: usize, others: usize) -> usize {
+        let mut rows = (0..classes)
+            .map(|_| write(&[], true, 0, &["method"]))
+            .collect::<Vec<_>>();
+        for other in 0..others {
+            rows.push(match other % 4 {
+                // The decorator's spelling, in a module that is not involved.
+                0 => write(&["elsewhere"], false, 0, &["dataclass"]),
+                1 => write(&["dataclasses"], false, 1, &["datab"]),
+                2 => write(&["dataclasses"], false, 0, &["field"]),
+                _ => write(&[], true, 2, &[]),
+            });
+        }
+        let writes = (0..classes).collect::<Vec<_>>();
+        let classes = writes
+            .iter()
+            .map(|class| {
+                let importer = format!("importer{class}");
+                DecoratedClass {
+                    kept_by: Some(vec![import(
+                        &importer,
+                        "dataclass",
+                        "dataclasses",
+                        "dataclasses",
+                        "dataclass",
+                    )]),
+                    writes: std::slice::from_ref(class),
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut steps = 0;
+        assert!(PythonMutationQuery::open_writes_of_replaced_classes(
+            &mut rows,
+            &classes,
+            &mut || {
+                steps += 1;
+                true
+            }
+        ));
+        assert!(rows.iter().all(|row| !row.open_receiver));
+        steps
+    }
+
+    #[test]
+    #[hardwon("#22787: checking the decorator proofs paired every class with every write")]
+    fn unrelated_writes_do_not_multiply_the_decorator_checks() {
+        // Every import and every write counts, even a write that names no cell.
+        let steps = unrelated_steps(50, 400);
+        assert!((500..=1200).contains(&steps), "{steps}");
+        assert_eq!(2 * steps, unrelated_steps(100, 800));
+    }
+
+    mod replaced_import_properties {
+        use super::*;
+        use proptest::prelude::*;
+
+        const CONTAINERS: [&str; 3] = ["m", "n", ""];
+        const NAMES: [&str; 7] = ["a", "ab", "abc", "b", "ba", "__class__", "__import__"];
+        const PATTERNS: [&str; 8] = ["", "a", "ab", "abc", "b", "c", "__class__", "__import__"];
+
+        fn rows() -> impl Strategy<Value = Vec<StructuralMutation>> {
+            let row = (
+                proptest::sample::subsequence(CONTAINERS.to_vec(), 0..=2),
+                0..16_u8,
+                0..3_u8,
+                proptest::sample::subsequence(PATTERNS.to_vec(), 0..=2),
+            )
+                .prop_map(|(containers, flags, name_kind, names)| {
+                    let mut row = write(&containers, flags & 1 != 0, name_kind, &names);
+                    row.form = if flags & 8 == 0 { 1 } else { 3 };
+                    row.builtins = flags & 4 != 0;
+                    row.open_receiver = flags & 2 != 0;
+                    row
+                });
+            proptest::collection::vec(row, 1..8)
+        }
+
+        type Class = (Option<Vec<PythonImportCandidate>>, Vec<usize>);
+
+        fn classes() -> impl Strategy<Value = Vec<Class>> {
+            let import = (
+                proptest::sample::select(vec!["m", "n"]),
+                proptest::sample::select(NAMES.to_vec()),
+                proptest::sample::select(CONTAINERS.to_vec()),
+                proptest::sample::select(vec!["builtins", "dataclasses"]),
+                proptest::sample::select(NAMES.to_vec()),
+            )
+                .prop_map(|(importer, bound, provider, module, member)| {
+                    import(importer, bound, provider, module, member)
+                });
+            let class = (
+                proptest::option::weighted(0.8, proptest::collection::vec(import, 1..3)),
+                proptest::collection::vec(0..8_usize, 1..4),
+            );
+            proptest::collection::vec(class, 0..5)
+        }
+
+        proptest! {
+            /// The index must open exactly the writes that repeated use of
+            /// `may_replace_import` opens.
+            #[test]
+            #[hardwon("#22989: a builtins write, module __class__ swap or __import__ replacement left an import proven")]
+            fn the_index_agrees_with_may_replace_import(
+                rows in rows(),
+                mut classes in classes(),
+            ) {
+                for (_, writes) in &mut classes {
+                    writes.iter_mut().for_each(|row| *row %= rows.len());
+                }
+                let mut expected = rows.clone();
+                loop {
+                    let replaced = classes
+                        .iter()
+                        .filter(|(imports, _)| imports.as_ref().is_none_or(|imports| {
+                            imports.iter().any(|import| {
+                                expected.iter().any(|row| PythonMutationQuery::may_replace_import(
+                                    row, &import.importer, &import.bound, &import.provider, &import.module, &import.member,
+                                ))
+                            })
+                        }))
+                        .flat_map(|(_, writes)| writes)
+                        .filter(|&&row| !expected[row].open_receiver)
+                        .copied()
+                        .collect::<Vec<_>>();
+                    if replaced.is_empty() {
+                        break;
+                    }
+                    replaced.into_iter().for_each(|row| expected[row].open_receiver = true);
+                }
+                let (kept_by, writes): (Vec<_>, Vec<_>) = classes.into_iter().unzip();
+                let classes = kept_by
+                    .into_iter()
+                    .zip(&writes)
+                    .map(|(kept_by, writes)| DecoratedClass { kept_by, writes })
+                    .collect::<Vec<_>>();
+                let run = |budget: usize| {
+                    let (mut actual, mut taken) = (rows.clone(), 0);
+                    let completed = PythonMutationQuery::open_writes_of_replaced_classes(
+                        &mut actual, &classes, &mut || { taken += 1; taken <= budget },
+                    );
+                    (completed, actual, taken)
+                };
+                let (completed, actual, steps) = run(usize::MAX);
+                prop_assert!(completed);
+                let open = |rows: &[StructuralMutation]| {
+                    rows.iter().map(|row| row.open_receiver).collect::<Vec<_>>()
+                };
+                prop_assert_eq!(open(&actual), open(&expected));
+                // Any smaller budget must be reported, wherever it runs out.
+                for budget in 0..steps {
+                    prop_assert!(!run(budget).0, "{} of {}", budget, steps);
+                }
+            }
+        }
+    }
+
     #[test]
     fn structural_receiver_transfer_codes_match_encoding() {
         use brokk_bifrost_core::analyzer::resolution_facts::{
@@ -2428,6 +2828,7 @@ mod tests {
     use super::super::super::python_lexical::PythonBindingProfile;
     use super::*;
     use crate::analyzer::store::AnalyzerStore;
+    use crate::analyzer::store::python_member_rows::PythonImportCandidate;
     use crate::analyzer::store::resolution_selection::{
         SelectedResolutionLanguage, SelectedResolutionMountInventoryOutcome,
         tests::qualifier_completion_gap_fixture_with_source,
@@ -2521,7 +2922,6 @@ mod tests {
         let (authority, main) =
             MutationAuthority::current(selection, 9575, PythonBindingProfile::Runtime).unwrap();
         Ok(PythonMutationQuery {
-            memo: Default::default(),
             selection,
             store,
             read_reuse: read_reuse.ok_or_else(|| {
@@ -2536,6 +2936,15 @@ mod tests {
             outcome: std::cell::RefCell::new(None),
             parent_outcome: std::cell::RefCell::new(None),
         })
+    }
+
+    fn parent_row(query: &PythonMutationQuery<'_, '_>) -> StructuralMutation {
+        query.parent_outcome.borrow().as_ref().unwrap().rows[0].clone()
+    }
+
+    fn set_parent_row(query: &PythonMutationQuery<'_, '_>, row: StructuralMutation) {
+        let mut outcome = query.parent_outcome.borrow_mut();
+        outcome.as_mut().unwrap().rows = [row].into();
     }
 
     /// One selected Python blob with a published mutation (`setattr`-form
@@ -2668,10 +3077,9 @@ mod tests {
             assert!(mutations.dynamic_receiver_obligation().unwrap().is_none());
             assert_eq!(mutations.parent_write_opens().unwrap(), (bases, entries));
             for role in ["method_receiver", "class_receiver"] {
-                let mut outcome = mutations.parent_outcome.borrow_mut();
-                let row = &mut outcome.as_mut().unwrap().rows[0];
+                let mut row = parent_row(&mutations);
                 row.receiver_kind = role;
-                drop(outcome);
+                set_parent_row(&mutations, row);
                 assert_eq!(
                     mutations.parent_write_opens().unwrap(),
                     (false, false),
@@ -2679,12 +3087,11 @@ mod tests {
                 );
             }
             for role in ["method_receiver", "class_receiver"] {
-                let mut outcome = mutations.parent_outcome.borrow_mut();
-                let row = &mut outcome.as_mut().unwrap().rows[0];
+                let mut row = parent_row(&mutations);
                 row.receiver_kind = role;
                 row.name_kind = 0;
                 row.names = vec!["__bases__".to_owned()];
-                drop(outcome);
+                set_parent_row(&mutations, row);
                 assert_eq!(
                     mutations.parent_write_opens().unwrap(),
                     (true, false),
@@ -2692,35 +3099,32 @@ mod tests {
                 );
             }
             for form in [3, 4] {
-                let mut outcome = mutations.parent_outcome.borrow_mut();
-                let row = &mut outcome.as_mut().unwrap().rows[0];
+                let mut row = parent_row(&mutations);
                 row.form = form;
                 row.receiver_kind = "unresolved_name";
                 row.open_receiver = false;
                 row.name_kind = 0;
                 row.names = vec!["__mro_entries__".to_owned()];
-                drop(outcome);
+                set_parent_row(&mutations, row);
                 assert_eq!(
                     mutations.parent_write_opens().unwrap(),
                     (false, true),
                     "form {form}"
                 );
-                let mut outcome = mutations.parent_outcome.borrow_mut();
-                let row = &mut outcome.as_mut().unwrap().rows[0];
+                let mut row = parent_row(&mutations);
                 row.names = vec!["__bases__".to_owned()];
                 assert_eq!(row.parent_write_kind(), None, "form {form}");
                 row.name_kind = 2;
                 row.names.clear();
-                drop(outcome);
+                set_parent_row(&mutations, row);
                 assert_eq!(
                     mutations.parent_write_opens().unwrap(),
                     (false, true),
                     "known form {form}"
                 );
-                let mut outcome = mutations.parent_outcome.borrow_mut();
-                let row = &mut outcome.as_mut().unwrap().rows[0];
+                let mut row = parent_row(&mutations);
                 row.open_receiver = true;
-                drop(outcome);
+                set_parent_row(&mutations, row);
                 assert_eq!(
                     mutations.parent_write_opens().unwrap(),
                     (false, false),
@@ -2866,13 +3270,7 @@ mod tests {
         first.dynamic_receiver_obligation().unwrap();
         let rows = first.outcome.borrow().as_ref().unwrap().rows.clone();
         assert!(!rows.is_empty());
-        assert!(
-            selected
-                .ready
-                .python_mutation_memo
-                .get(&first.authority)
-                .is_none()
-        );
+        assert!(held_scan(&selected.ready, &(first.authority, MutationScan::All)).is_none());
         let second_session =
             ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
         let second = PythonMutationQuery::new(
@@ -2986,13 +3384,12 @@ mod tests {
         read(&first);
         let reused = if memo { &second } else { &first };
         if memo {
-            assert!(
-                selected
-                    .ready
-                    .python_mutation_memo
-                    .get(&first.authority)
-                    .is_some()
-            );
+            let scan = if parent {
+                MutationScan::Parent
+            } else {
+                MutationScan::All
+            };
+            assert!(held_scan(&selected.ready, &(first.authority, scan)).is_some());
         }
         let hit = std::sync::Arc::new(MutationAttribution::default());
         {
@@ -3018,18 +3415,31 @@ mod tests {
         );
         read(scoped_read);
         let trace = super::super::super::selected_sql_trace::finish_production_selected_sql_trace_on_connection(selected.ready.inventory.connection());
-        assert_eq!(
-            trace.statement_count(),
-            0,
-            "reuse executed SQL: {:?}",
-            trace.statements
-        );
+        // A parent memo hit rechecks the publication stamp even within the
+        // same operation. It must execute exactly these checks and no scan.
+        if parent && memo {
+            assert_eq!(
+                trace.statements,
+                [
+                    "PRAGMA main.data_version",
+                    crate::analyzer::store::MAIN_SCHEMA_VERSION_SQL,
+                    crate::analyzer::store::TEMP_SCHEMA_VERSION_SQL,
+                ]
+            );
+        } else {
+            assert_eq!(trace.statement_count(), 0, "{:?}", trace.statements);
+        }
     }
 
     #[test]
     #[hardwon("#19602: operation mutation memo omitted unattributed refusal")]
     fn mutation_memo_hit_attribution() {
         mutation_reuse_attribution(false, true);
+    }
+
+    #[test]
+    fn mutation_parent_memo_hit_attribution() {
+        mutation_reuse_attribution(true, true);
     }
 
     #[test]
@@ -3095,11 +3505,11 @@ mod tests {
                 .is_some()
         );
         assert!(
-            selected
-                .ready
-                .python_mutation_memo
-                .get(&stopped_query.authority)
-                .is_none()
+            held_scan(
+                &selected.ready,
+                &(stopped_query.authority, MutationScan::All)
+            )
+            .is_none()
         );
         let cancelled = CancellationToken::new();
         cancelled.cancel();
@@ -3118,11 +3528,11 @@ mod tests {
                 .is_cancelled()
         );
         assert!(
-            selected
-                .ready
-                .python_mutation_memo
-                .get(&cancelled_query.authority)
-                .is_none()
+            held_scan(
+                &selected.ready,
+                &(cancelled_query.authority, MutationScan::All)
+            )
+            .is_none()
         );
         let first_session =
             ResolutionSession::bounded(ReceiverAnalysisBudget::default(), Some(&cancellation));
@@ -3227,6 +3637,471 @@ mod tests {
         assert!(changed_session.scope_step_calls() > 0);
     }
 
+    /// One selected operation of `store`. Dropping it returns the reader, so
+    /// the next operation of the same selection opens on it.
+    fn with_operation<T>(
+        store: &AnalyzerStore,
+        workspace: &crate::analyzer::store::WorkspaceId,
+        snapshots: &crate::analyzer::store::WorkspaceSnapshots,
+        body: impl FnOnce(&ReadySelectedResolution<'_, '_>) -> T,
+    ) -> T {
+        use super::super::super::{
+            SelectedResolutionOperationInput, SelectedResolutionOperationOpenOutcome,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let project = crate::analyzer::project::TestProject::new(root.path(), Language::Python);
+        let cancellation = CancellationToken::new();
+        let services = MutationServices::default();
+        let languages = [SelectedResolutionLanguage::new("python", Language::Python)];
+        let SelectedResolutionOperationOpenOutcome::Ready(selected) = store
+            .open_selected_resolution_operation(
+                SelectedResolutionOperationInput::new(
+                    &project,
+                    workspace,
+                    snapshots,
+                    &languages,
+                    &[],
+                )
+                .with_read_reuse(&services),
+                &cancellation,
+            )
+            .unwrap()
+        else {
+            panic!("selected Python operation")
+        };
+        body(&selected.ready)
+    }
+
+    /// The scan this reader holds under `key`, for this operation or any other.
+    fn held_scan(
+        ready: &ReadySelectedResolution<'_, '_>,
+        key: &MutationMemoKey,
+    ) -> Option<HeldMutationScan> {
+        let inventory = &ready.inventory;
+        let retained = &inventory.retained().python_mutation_memo;
+        retained
+            .get(key)
+            .or_else(|| inventory.python_operation_mutations.get(key))
+    }
+
+    /// One inventory read by a fresh query: its rows and its scope steps.
+    /// `None` rows are a stopped scan.
+    fn read_inventory(
+        ready: &ReadySelectedResolution<'_, '_>,
+        scan: MutationScan,
+        budget: usize,
+    ) -> (Option<std::sync::Arc<[StructuralMutation]>>, usize) {
+        let cancellation = CancellationToken::new();
+        let session = ResolutionSession::bounded_with_total_work(
+            ReceiverAnalysisBudget::default(),
+            budget,
+            Some(&cancellation),
+        );
+        let query = PythonMutationQuery::new(
+            ready,
+            9575,
+            PythonBindingProfile::Runtime,
+            &session,
+            &cancellation,
+        )
+        .unwrap();
+        let (rows, quality) = match scan {
+            MutationScan::All => {
+                query.dynamic_receiver_obligation().unwrap();
+                let outcome = query.outcome.borrow();
+                let outcome = outcome.as_ref().unwrap();
+                (outcome.rows.clone(), outcome.quality)
+            }
+            MutationScan::Parent => {
+                query.parent_write_opens_completed().unwrap();
+                let outcome = query.parent_outcome.borrow();
+                let outcome = outcome.as_ref().unwrap();
+                (outcome.rows.clone(), outcome.quality)
+            }
+        };
+        let steps = session.scope_step_calls();
+        (
+            (quality == MutationQuality::Completed).then_some(rows),
+            steps,
+        )
+    }
+
+    const AMPLE: usize = 10_000;
+
+    /// A published write that both inventories read.
+    fn parent_write_fixture() -> (
+        AnalyzerStore,
+        crate::analyzer::store::WorkspaceId,
+        crate::analyzer::store::WorkspaceSnapshots,
+    ) {
+        let fixture = published_mutation_fixture();
+        rename_write(&fixture.0, "__bases__");
+        fixture
+    }
+
+    /// Repair the published write in place, as a summary repair does: the
+    /// selection's mounts and summary keep their identities.
+    fn rename_write(store: &AnalyzerStore, name: &'static str) {
+        store.conn.execute_fixture(move |connection| {
+            connection
+                .execute(
+                    "UPDATE python_member_operation_names SET spelling=?1 WHERE operation=9575",
+                    [name],
+                )
+                .unwrap();
+        });
+    }
+
+    const SCANS: [MutationScan; 2] = [MutationScan::All, MutationScan::Parent];
+
+    /// Fill both inventories in one operation, then read them in a second one
+    /// on the same reader. Returns, per inventory, the two reads' rows.
+    fn read_across_operations(
+        fixture: &(
+            AnalyzerStore,
+            crate::analyzer::store::WorkspaceId,
+            crate::analyzer::store::WorkspaceSnapshots,
+        ),
+        end_first: impl FnOnce(&ReadySelectedResolution<'_, '_>),
+        between: impl FnOnce(&AnalyzerStore),
+        begin_second: impl FnOnce(&ReadySelectedResolution<'_, '_>),
+    ) -> [[std::sync::Arc<[StructuralMutation]>; 2]; 2] {
+        let (store, workspace, snapshots) = fixture;
+        let first = with_operation(store, workspace, snapshots, |ready| {
+            let rows = SCANS.map(|scan| read_inventory(ready, scan, AMPLE).0.unwrap());
+            end_first(ready);
+            rows
+        });
+        between(store);
+        let second = with_operation(store, workspace, snapshots, |ready| {
+            // Without the first operation's entries a rescan would prove
+            // nothing about when they may be read.
+            let (authority, _) =
+                MutationAuthority::current(&ready.inventory, 9575, PythonBindingProfile::Runtime)
+                    .unwrap();
+            for (scan, rows) in SCANS.into_iter().zip(&first) {
+                let entry = ready
+                    .inventory
+                    .retained()
+                    .python_mutation_memo
+                    .get(&(authority, scan))
+                    .expect("the second operation opens on the first one's reader");
+                assert!(std::sync::Arc::ptr_eq(&entry.rows, rows));
+            }
+            begin_second(ready);
+            SCANS.map(|scan| read_inventory(ready, scan, AMPLE).0.unwrap())
+        });
+        let [all, parent] = first;
+        let [second_all, second_parent] = second;
+        [[all, second_all], [parent, second_parent]]
+    }
+
+    fn assert_rescanned(reads: &[[std::sync::Arc<[StructuralMutation]>; 2]; 2], change: &str) {
+        for [first, second] in reads {
+            assert!(!std::sync::Arc::ptr_eq(first, second), "{change}");
+            assert_eq!(format!("{first:?}"), format!("{second:?}"), "{change}");
+        }
+    }
+
+    fn write_temp(ready: &ReadySelectedResolution<'_, '_>, sql: &str) {
+        ready
+            .inventory
+            .with_owned_temp_write(|connection| {
+                connection.execute_batch(sql)?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn a_later_operation_replays_a_completed_scan_and_its_exact_work() {
+        let fixture = parent_write_fixture();
+        let reads = read_across_operations(&fixture, |_| {}, |_| {}, |_| {});
+        for [first, second] in &reads {
+            assert!(!first.is_empty());
+            assert!(std::sync::Arc::ptr_eq(first, second));
+        }
+        let (store, workspace, snapshots) = &fixture;
+        for scan in SCANS {
+            let steps = with_operation(store, workspace, snapshots, |ready| {
+                let memo = &ready.inventory.retained().python_mutation_memo;
+                memo.0.get().unwrap().invalidate_all();
+                read_inventory(ready, scan, AMPLE).1
+            });
+            assert!(steps > 0);
+            with_operation(store, workspace, snapshots, |ready| {
+                assert_eq!(read_inventory(ready, scan, AMPLE).1, steps, "{scan:?}");
+                let short = read_inventory(ready, scan, steps - 1);
+                assert!(short.0.is_none(), "{scan:?}: one step short must stop");
+            });
+        }
+    }
+
+    #[test]
+    fn a_later_operation_keeps_what_a_replayed_scan_left_open() {
+        let (store, workspace, snapshots) = published_mutation_fixture();
+        // The write's receiver no longer resolves.
+        store.conn.execute_fixture(|connection| {
+            let removed = connection
+                .execute("DELETE FROM resolution_reference_lookup_identities", [])
+                .unwrap();
+            assert_eq!(removed, 1);
+        });
+        let [(first_rows, first), (second_rows, second)] = [(); 2].map(|()| {
+            with_operation(&store, &workspace, &snapshots, |ready| {
+                let cancellation = CancellationToken::new();
+                let session = ResolutionSession::unbounded();
+                let query = PythonMutationQuery::new(
+                    ready,
+                    9575,
+                    PythonBindingProfile::Runtime,
+                    &session,
+                    &cancellation,
+                )
+                .unwrap();
+                let obligation = query.dynamic_receiver_obligation().unwrap();
+                let rows = query.outcome.borrow().as_ref().unwrap().rows.clone();
+                (rows, obligation)
+            })
+        });
+        assert!(std::sync::Arc::ptr_eq(&first_rows, &second_rows));
+        assert_eq!(first, dynamic_receiver_query_obligation(&first_rows));
+        assert!(first.is_some());
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn a_later_operation_rescans_after_any_input_change() {
+        let fixture = parent_write_fixture();
+        // Create the probe before opening the reader. Main DDL restages
+        // the selection, but this test needs a data-only commit.
+        fixture.0.advance_data_version_for_test();
+        let reads = read_across_operations(
+            &fixture,
+            |_| {},
+            AnalyzerStore::advance_data_version_for_test,
+            |_| {},
+        );
+        assert_rescanned(&reads, "a commit to main");
+
+        let reads = read_across_operations(
+            &parent_write_fixture(),
+            |_| {},
+            |store| rename_write(store, "__mro_entries__"),
+            |_| {},
+        );
+        for [before, after] in reads {
+            assert_eq!(before[0].names, ["__bases__"]);
+            assert_eq!(after[0].names, ["__mro_entries__"], "an in-place repair");
+        }
+
+        // The definitions are what they were, so only the TEMP schema version
+        // tells that a guard could have been away meanwhile.
+        let reads = read_across_operations(
+            &parent_write_fixture(),
+            |ready| {
+                // Unaccounted TEMP DDL discards the selection itself. Model
+                // owned DDL, which preserves the selection and its scan memo.
+                let version = || {
+                    ready
+                        .inventory
+                        .connection()
+                        .query_row(crate::analyzer::store::TEMP_SCHEMA_VERSION_SQL, [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .unwrap()
+                };
+                let before = version();
+                write_temp(ready, "CREATE TEMP TABLE probe(x); DROP TABLE temp.probe");
+                let delta = version() - before;
+                assert!(delta > 0);
+                ready.inventory.account_committed_schema_changes(delta);
+            },
+            |_| {},
+            |_| {},
+        );
+        assert_rescanned(&reads, "a TEMP schema change after the scan");
+
+        for sql in [
+            "CREATE TEMP TABLE probe(x)",
+            "CREATE TEMP TABLE python_member_operations AS
+             SELECT * FROM main.python_member_operations;
+             CREATE INDEX temp.python_member_operations_inventory
+             ON python_member_operations(blob_id,name_kind,effect,site)",
+        ] {
+            let reads = read_across_operations(
+                &parent_write_fixture(),
+                |_| {},
+                |_| {},
+                |ready| write_temp(ready, sql),
+            );
+            assert_rescanned(&reads, sql);
+        }
+    }
+
+    #[test]
+    fn a_parent_inventory_is_not_reused_over_an_in_place_repair() {
+        let (store, workspace, snapshots) = parent_write_fixture();
+        with_operation(&store, &workspace, &snapshots, |ready| {
+            let read = || {
+                read_inventory(ready, MutationScan::Parent, AMPLE)
+                    .0
+                    .unwrap()
+            };
+            let before = read();
+            assert!(std::sync::Arc::ptr_eq(&before, &read()));
+            rename_write(&store, "__mro_entries__");
+            assert_eq!(read()[0].names, ["__mro_entries__"]);
+        });
+    }
+
+    /// The operation reuses its own scan of every write, and leaves nothing on
+    /// the reader, where no later operation could read it.
+    fn assert_scans_stay_in_the_operation(ready: &ReadySelectedResolution<'_, '_>) {
+        let read = |scan| read_inventory(ready, scan, AMPLE).0.unwrap();
+        let [all, parent] = SCANS.map(read);
+        assert!(!all.is_empty());
+        assert!(std::sync::Arc::ptr_eq(&all, &read(MutationScan::All)));
+        let again = read(MutationScan::Parent);
+        assert!(!std::sync::Arc::ptr_eq(&parent, &again));
+        assert_eq!(format!("{parent:?}"), format!("{again:?}"));
+        let (authority, _) =
+            MutationAuthority::current(&ready.inventory, 9575, PythonBindingProfile::Runtime)
+                .unwrap();
+        for scan in SCANS {
+            let retained = &ready.inventory.retained().python_mutation_memo;
+            assert!(retained.get(&(authority, scan)).is_none(), "{scan:?}");
+        }
+    }
+
+    #[test]
+    fn an_operation_that_staged_rows_shares_no_scan() {
+        let staged = |ready: &ReadySelectedResolution<'_, '_>| write_temp(ready, "");
+        let reads = read_across_operations(&parent_write_fixture(), |_| {}, |_| {}, staged);
+        assert_rescanned(&reads, "staged before the read");
+
+        let (store, workspace, snapshots) = parent_write_fixture();
+        for _ in 0..2 {
+            with_operation(&store, &workspace, &snapshots, |ready| {
+                staged(ready);
+                assert_scans_stay_in_the_operation(ready);
+            });
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test checks that the selected reader can write main"
+    )]
+    fn a_reader_that_can_write_main_shares_no_scan() {
+        let (store, workspace, snapshots) = parent_write_fixture();
+        // The pool hands this writable connection to both operations.
+        drop(
+            store
+                .read_conn_with_acquisition(
+                    &store.active_readers,
+                    brokk_bifrost_core::cache_db::open_unified_connection,
+                    || store.active_readers.acquire(),
+                )
+                .unwrap(),
+        );
+        for _ in 0..2 {
+            with_operation(&store, &workspace, &snapshots, |ready| {
+                let main = ready.inventory.connection().is_readonly(rusqlite::MAIN_DB);
+                assert!(!main.unwrap());
+                assert_scans_stay_in_the_operation(ready);
+            });
+        }
+    }
+
+    /// `RetainedReadWitness` covers TEMP rows only through the mount table's
+    /// guards. A scan that read another TEMP table would need more.
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: test reads the selected SQL trace connection directly"
+    )]
+    fn mutation_scans_read_no_temp_table_but_the_guarded_mounts() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        let (store, workspace, snapshots) = parent_write_fixture();
+        with_operation(&store, &workspace, &snapshots, |ready| {
+            let connection = ready.inventory.connection();
+            let temp_tables = connection
+                .prepare("SELECT name FROM temp.sqlite_schema WHERE type='table'")
+                .unwrap()
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<HashSet<_>>>()
+                .unwrap();
+            let read = std::sync::Arc::new(std::sync::Mutex::new(HashSet::default()));
+            let seen = read.clone();
+            connection
+                .authorizer(Some(move |context: AuthContext<'_>| {
+                    if let AuthAction::Read {
+                        table_name,
+                        column_name,
+                    } = context.action
+                        && context.database_name == Some("temp")
+                    {
+                        seen.lock().unwrap().insert((
+                            table_name.to_owned(),
+                            column_name.to_owned(),
+                            context.accessor.map(str::to_owned),
+                        ));
+                    }
+                    Authorization::Allow
+                }))
+                .unwrap();
+            for scan in SCANS {
+                assert!(!read_inventory(ready, scan, AMPLE).0.unwrap().is_empty());
+            }
+            connection
+                .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                .unwrap();
+            let read = read.lock().unwrap();
+            // SQLite authorizes every column in a view definition, even
+            // unused ones. The Go placement subquery in the member paths
+            // view's covered column mentions overlay masks. Prove that the
+            // scans do not request that column or use the Go view elsewhere.
+            let mut tables = HashSet::default();
+            for (table, column, accessor) in read.iter() {
+                match table.as_str() {
+                    "selected_unit_member_paths" => assert_ne!(column, "covered", "{read:?}"),
+                    "selected_go_transient_placements" => {
+                        assert_eq!(
+                            accessor.as_deref(),
+                            Some("selected_unit_member_paths"),
+                            "{read:?}"
+                        );
+                    }
+                    "selected_resolution_overlay_masks" => {
+                        assert_eq!(
+                            accessor.as_deref(),
+                            Some("selected_go_transient_placements"),
+                            "{read:?}"
+                        );
+                    }
+                    _ if temp_tables.contains(table) => {
+                        tables.insert(table.as_str());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                tables,
+                ["selected_resolution_mounts"]
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+                "{read:?}"
+            );
+        });
+    }
+
     #[test]
     #[hardwon(
         "#14715: another policy's publication failed Python mutation reads with StaleResolution"
@@ -3312,10 +4187,7 @@ mod tests {
             &cancellation,
         )
         .unwrap();
-        let old_main = selected
-            .ready
-            .python_mutation_memo
-            .get(&reuse.authority)
+        let old_main = held_scan(&selected.ready, &(reuse.authority, MutationScan::All))
             .unwrap()
             .main
             .lock()
@@ -3326,10 +4198,7 @@ mod tests {
             &mutations.outcome.borrow().as_ref().unwrap().rows,
             &reuse.outcome.borrow().as_ref().unwrap().rows
         ));
-        let new_main = selected
-            .ready
-            .python_mutation_memo
-            .get(&reuse.authority)
+        let new_main = held_scan(&selected.ready, &(reuse.authority, MutationScan::All))
             .unwrap()
             .main
             .lock()
@@ -3387,11 +4256,11 @@ mod tests {
         .unwrap();
         before_stale.dynamic_receiver_obligation().unwrap();
         assert!(
-            selected
-                .ready
-                .python_mutation_memo
-                .get(&before_stale.authority)
-                .is_some()
+            held_scan(
+                &selected.ready,
+                &(before_stale.authority, MutationScan::All)
+            )
+            .is_some()
         );
 
         // A commit that does change a selected input still fails closed, for

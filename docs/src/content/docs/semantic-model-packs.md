@@ -967,7 +967,10 @@ toolchain strings are retained in production provenance and cache identity
 rather than treated as semantic-version compatibility coordinates.
 
 Go discovery asks only the configured `go` executable for machine-readable
-`go env` and `go list` metadata. The child process has its ambient Go
+`go env` and `go list` metadata. It starts Go in the Go build cache directory
+and names the workspace with Go's `-C` flag, which needs Go 1.20 or newer. Files
+in the repository, such as `.tool-versions`, therefore do not select the Go
+version; the host does. The child process has its ambient Go
 configuration cleared, uses `GOTOOLCHAIN=local`, `GOPROXY=off`,
 `GOSUMDB=off`, `GOENV=off`, and `CGO_ENABLED=0`, and receives the configured
 GOOS, GOARCH, and build tags. When non-test files are excluded, a second

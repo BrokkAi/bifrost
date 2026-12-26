@@ -1404,6 +1404,7 @@ fn csharp_configuration_change_refuses_pooled_demand() {
         .build();
     let context = ephemeral_store_context(fixture.project_dyn().as_ref()).unwrap();
     let workspace_id = context.workspace_id.clone();
+    let fresh_context = context.clone();
     let store = std::sync::Arc::clone(&context.store);
     let workspace = super::build_resolution_workspace_for_test(
         fixture.project_dyn(),
@@ -1451,7 +1452,14 @@ fn csharp_configuration_change_refuses_pooled_demand() {
         .file("App/Caller.cs")
         .write("class Caller { Peer other; } class Peer {}")
         .expect("save changed caller source");
-    let source_analyzer = workspace.clone_with_project(fixture.project_dyn());
+    let mut source_context = fresh_context.clone();
+    source_context.workspace_id = brokk_bifrost_store::analyzer::store::WorkspaceId::for_session();
+    let source_analyzer = WorkspaceAnalyzer::build_with_store_context_for_test(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        source_context,
+    )
+    .unwrap();
     let source_services =
         brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
             brokk_bifrost_analysis::analyzer::resolve_analyzer::<
@@ -1485,7 +1493,14 @@ fn csharp_configuration_change_refuses_pooled_demand() {
         .file("App/App.csproj")
         .write("<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup /></Project>")
         .expect("save changed project configuration");
-    let config_analyzer = workspace.clone_with_project(fixture.project_dyn());
+    let mut config_context = fresh_context;
+    config_context.workspace_id = brokk_bifrost_store::analyzer::store::WorkspaceId::for_session();
+    let config_analyzer = WorkspaceAnalyzer::build_with_store_context_for_test(
+        fixture.project_dyn(),
+        AnalyzerConfig::default(),
+        config_context,
+    )
+    .unwrap();
     let config_services =
         brokk_bifrost_analysis::analyzer::native_points::selected_analyzer_services_for_test(
             brokk_bifrost_analysis::analyzer::resolve_analyzer::<
@@ -1550,7 +1565,7 @@ fn csharp_nested_selected_reads_on_pooled_store() {
         context,
     )
     .unwrap();
-    let request = workspace.clone_with_project(std::sync::Arc::clone(&disk));
+    let request = &workspace;
     let csharp = brokk_bifrost_analysis::analyzer::resolve_analyzer::<
         brokk_bifrost_csharp_analysis::analyzer::csharp::CSharpAnalyzer,
     >(request.analyzer())

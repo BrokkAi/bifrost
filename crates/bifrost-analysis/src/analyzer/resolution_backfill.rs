@@ -453,16 +453,42 @@ fn cache_verified(
     }
 }
 
-#[derive(Clone)]
-enum ResolutionView {
-    Workspace(WorkspaceAnalyzer),
+enum ResolutionView<'a> {
+    Workspace(&'a WorkspaceAnalyzer),
     Standalone {
         language: Language,
         provider: Arc<dyn ResolutionBackfillProvider>,
     },
 }
 
-impl ResolutionView {
+// Only a newly spawned flight can outlive the caller's workspace.
+enum OwnedResolutionView {
+    Workspace(WorkspaceAnalyzer),
+    Standalone(Language, Arc<dyn ResolutionBackfillProvider>),
+}
+
+impl OwnedResolutionView {
+    fn as_view(&self) -> ResolutionView<'_> {
+        match self {
+            Self::Workspace(workspace) => ResolutionView::Workspace(workspace),
+            Self::Standalone(language, provider) => ResolutionView::Standalone {
+                language: *language,
+                provider: Arc::clone(provider),
+            },
+        }
+    }
+}
+
+impl ResolutionView<'_> {
+    fn for_worker(&self) -> OwnedResolutionView {
+        match self {
+            Self::Workspace(workspace) => OwnedResolutionView::Workspace((*workspace).clone()),
+            Self::Standalone { language, provider } => {
+                OwnedResolutionView::Standalone(*language, Arc::clone(provider))
+            }
+        }
+    }
+
     fn store(&self) -> Option<&Arc<AnalyzerStore>> {
         match self {
             Self::Workspace(workspace) => workspace.store(),
@@ -734,7 +760,9 @@ type EnsureKey = (
     bool,
 );
 type Flight = super::backfill_flight::Flight<ResolutionEnsureOutcome>;
-use super::backfill_flight::{finish as flight_finish, join as flight_join, wait as flight_wait};
+use super::backfill_flight::{
+    finish as flight_finish, join as flight_join, run_to_finish as flight_run, wait as flight_wait,
+};
 impl super::backfill_flight::FlightOutcome for ResolutionEnsureOutcome {
     fn cancelled() -> Self {
         Self::Cancelled
@@ -786,7 +814,7 @@ fn wait_for_pending_stats(
                     .expect("resolution flight poisoned")
                     .flight_cancellation
                     .clone();
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                flight_run(&worker, "resolution statistics flight", || {
                     context.run(|| match refresh_pending_stats(&store, &cancel)? {
                         Some(refreshed) => {
                             Ok(ResolutionEnsureOutcome::Ready(ResolutionEnsureReport {
@@ -796,14 +824,7 @@ fn wait_for_pending_stats(
                         }
                         None => Ok(ResolutionEnsureOutcome::Cancelled),
                     })
-                }))
-                .unwrap_or_else(|panic| {
-                    Err(super::backfill_flight::handle_worker_panic(
-                        "resolution statistics flight",
-                        panic,
-                    ))
                 });
-                flight_finish(&worker, result);
             });
         if let Err(error) = spawned {
             flight_finish(
@@ -862,7 +883,7 @@ fn unfinished_progress(key: &EnsureKey) -> Option<(usize, usize)> {
 }
 
 fn run_language(
-    view: &ResolutionView,
+    owned: &Arc<OwnedResolutionView>,
     language: Language,
     plan: &LanguagePlan,
     flight: &Arc<Flight>,
@@ -871,6 +892,7 @@ fn run_language(
     use super::backfill_flight::ReservationTracker;
     use super::backfill_flight::{PipelineItem, estimate_prepared_bytes, run_bounded_pipeline};
     use crate::analyzer::store::{PersistBatchTargets, ResolutionPublicationOutcome};
+    let view = owned.as_view();
     let store = view.store().expect("flight has a store");
     let cancel = flight
         .0
@@ -968,7 +990,7 @@ fn run_language(
         .into_iter()
         .map(|(key, files, witness, bytes)| ((key, files, witness), bytes))
         .collect();
-    let worker_view = view.clone();
+    let worker_view = Arc::clone(owned);
     #[cfg(any(test, feature = "test-support"))]
     let hook_store = Arc::clone(store);
     #[cfg(any(test, feature = "test-support"))]
@@ -987,21 +1009,26 @@ fn run_language(
             if stop.is_cancelled() {
                 return Ok(None);
             }
-            let Some(provider) = worker_view.provider(language) else {
+            let view = worker_view.as_view();
+            let Some(provider) = view.provider(language) else {
                 return Ok(None);
             };
+            use brokk_bifrost_core::panic_report::{PanicSubject, attribute_panics};
             for file in files {
                 if stop.is_cancelled() {
                     break;
                 }
-                if let Some(rows) = provider.prepare_resolution(
-                    &file,
-                    &key,
-                    crate::analyzer::semantic::SemanticBudget::producer()
-                        .remaining()
-                        .source_bytes,
-                    stop,
-                )? {
+                let rows = attribute_panics(PanicSubject::File(&file), || {
+                    provider.prepare_resolution(
+                        &file,
+                        &key,
+                        crate::analyzer::semantic::SemanticBudget::producer()
+                            .remaining()
+                            .source_bytes,
+                        stop,
+                    )
+                })?;
+                if let Some(rows) = rows {
                     return Ok(Some((witness, rows)));
                 }
             }
@@ -1193,6 +1220,8 @@ fn verify_resolution_view(
         ));
     };
     let sorted = languages_sorted(languages);
+    #[cfg(test)]
+    observe_warm_ready_view(view);
     if warm_ready(view, store, &sorted, &cancel) {
         return Ok(ResolutionEnsureOutcome::Ready(
             ResolutionEnsureReport::default(),
@@ -1388,6 +1417,8 @@ fn ensure_resolution_view(
         }
     }
     let check_cancel = build.combined_with(wait);
+    #[cfg(test)]
+    observe_warm_ready_view(view);
     if warm_ready(view, store, &sorted, &check_cancel) {
         return Ok(ResolutionEnsureOutcome::Ready(report));
     }
@@ -1459,22 +1490,23 @@ fn ensure_resolution_view(
             assert!(flight_join(&flight, build));
             registry.push((key, Arc::downgrade(&flight)));
             let worker_flight = flight.clone();
-            let view = view.clone();
+            let owned = Arc::new(view.for_worker());
             let context = brokk_bifrost_core::analyzer::carried_context::CarriedContext::current();
             let spawned = std::thread::Builder::new()
                 .name("bifrost-resolution-ensure".into())
                 .spawn(move || {
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    flight_run(&worker_flight, "resolution ensure", || {
                         context.run(|| {
                             let _attribution =
                                 crate::analyzer::i_analyzer::ReadAttribution::for_build_phase()
                                     .install();
                             loop {
-                                match run_language(&view, language, &plan, &worker_flight) {
+                                match run_language(&owned, language, &plan, &worker_flight) {
                                     Err(error)
                                         if error.is_candidate_build_active()
                                             && !brokk_bifrost_core::analyzer::carried_context::has_candidate_publication() =>
                                     {
+                                        let view = owned.as_view();
                                         let Some(store) = view.store() else {
                                             break Err(error);
                                         };
@@ -1490,14 +1522,7 @@ fn ensure_resolution_view(
                                 }
                             }
                         })
-                    }))
-                    .unwrap_or_else(|panic| {
-                        Err(super::backfill_flight::handle_worker_panic(
-                            "resolution ensure",
-                            panic,
-                        ))
                     });
-                    flight_finish(&worker_flight, result);
                 });
             if let Err(error) = spawned {
                 flight_finish(
@@ -1579,7 +1604,7 @@ pub(crate) fn verify_resolution_for_languages(
     };
     let _tier_attribution = crate::analyzer::i_analyzer::install_tier_attribution(&registered);
     verify_resolution_view(
-        &ResolutionView::Workspace(workspace.clone()),
+        &ResolutionView::Workspace(workspace),
         languages,
         build,
         wait,
@@ -1598,7 +1623,7 @@ pub(crate) fn ensure_resolution_for_languages(
     };
     let _tier_attribution = crate::analyzer::i_analyzer::install_tier_attribution(&registered);
     ensure_resolution_view(
-        &ResolutionView::Workspace(workspace.clone()),
+        &ResolutionView::Workspace(workspace),
         languages,
         build,
         wait,
@@ -2642,5 +2667,52 @@ pub mod test_verify_gate {
         if let Some(gate) = gate {
             gate();
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static WARM_READY_OWNER: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn observe_warm_ready_view(view: &ResolutionView<'_>) {
+    if let ResolutionView::Workspace(workspace) = view {
+        WARM_READY_OWNER.set(Some(workspace.analyzer().request_memo_owner_id()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#21825: warm readiness cloned away the request memo registry"
+)]
+fn warm_ready_borrows_the_request_memo_owner() {
+    use crate::analyzer::multi_analyzer::WorkspaceBuildContext;
+    use crate::analyzer::{AnalyzerQueryScope, MultiAnalyzer};
+
+    let temp = tempfile::tempdir().unwrap();
+    let project: Arc<dyn crate::Project> =
+        Arc::new(crate::TestProject::new(temp.path(), Language::Go));
+    let store =
+        crate::analyzer::tree_sitter_analyzer::ephemeral_store_context(project.as_ref()).unwrap();
+    let context = WorkspaceBuildContext::new(project, Default::default(), store, None);
+    let workspace = WorkspaceAnalyzer::Multi(Box::new(MultiAnalyzer::new_for_workspace(
+        Default::default(),
+        Arc::new(context),
+    )));
+    let _scope = AnalyzerQueryScope::new(workspace.analyzer());
+    let owner = workspace.analyzer().request_memo_owner_id();
+    let token = CancellationToken::new();
+    for probe in [
+        verify_resolution_for_languages,
+        ensure_resolution_for_languages,
+    ] {
+        WARM_READY_OWNER.set(None);
+        assert!(matches!(
+            probe(&workspace, &[], &token, &token).unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        assert_eq!(WARM_READY_OWNER.take(), Some(owner));
     }
 }

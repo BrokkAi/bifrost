@@ -852,6 +852,11 @@ fn declared_type_of_uncached(
     if name.is_absolute() {
         return type_unit(graph, &name.path().join(".")).map(|owner| owner.fq_name());
     }
+    if brokk_bifrost_core::analyzer::common::language_for_file(unit.source())
+        == brokk_bifrost_core::analyzer::Language::Java
+    {
+        return None;
+    }
     let components = name.path();
     let byte = graph.index.ranges(unit).into_iter().min()?.start_byte;
     KotlinNameResolver::for_declaration(graph, token, unit)

@@ -7,7 +7,99 @@ use super::{
 use crate::analyzer::semantic_model::runtime::SemanticModelWorkerSlot;
 use crate::analyzer::workspace::VerifiedPythonRuntimeRecovery;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Condvar, Mutex, Weak};
+
+type SharedPinnedView = Arc<brokk_bifrost_analysis::analyzer::PinnedTreeView>;
+type RequestPinState = (bool, Option<SharedPinnedView>);
+
+/// One flight for the exact installed analyzer, replaced with the slot.
+pub(super) struct RequestPin {
+    owner: Weak<WorkspaceAnalyzer>,
+    state: Mutex<RequestPinState>,
+    changed: Condvar,
+}
+
+impl RequestPin {
+    fn new(owner: &Arc<WorkspaceAnalyzer>) -> Self {
+        Self {
+            owner: Arc::downgrade(owner),
+            state: Mutex::new((false, None)),
+            changed: Condvar::new(),
+        }
+    }
+
+    pub(super) fn matches(&self, source: &Arc<WorkspaceAnalyzer>) -> bool {
+        self.owner.ptr_eq(&Arc::downgrade(source))
+    }
+
+    pub(super) fn get<G>(
+        &self,
+        source: &Arc<WorkspaceAnalyzer>,
+        cancellation: &crate::CancellationToken,
+        validate: impl FnOnce() -> Option<G>,
+    ) -> Result<Option<SharedPinnedView>, crate::analyzer::store::StoreError> {
+        assert!(self.matches(source), "request pin owner changed (#22432)");
+        let mut state = self.state.lock().expect("request pin mutex poisoned");
+        loop {
+            drop(state);
+            if cancellation.is_cancelled() {
+                return Err(crate::analyzer::store::StoreError::cancelled(
+                    "pinning workspace view",
+                ));
+            }
+            state = self.state.lock().expect("request pin mutex poisoned");
+            if state.1.as_ref().is_some_and(|pin| {
+                pin.has_read_live_unindexed() || !source.has_same_selected_revisions(pin.analyzer())
+            }) {
+                state.1 = None;
+            }
+            if let Some(pin) = &state.1 {
+                return Ok(Some(Arc::clone(pin)));
+            }
+            if !state.0 {
+                state.0 = true;
+                break;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, std::time::Duration::from_millis(20))
+                .expect("request pin mutex poisoned")
+                .0;
+        }
+        drop(state);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            WorkspaceAnalyzer::pin_installed_request_view(source, cancellation).map(Arc::new)
+        }));
+        // Keep the caller's session and settlement guards through the cache
+        // publication. Neither guard was held while the pin was built.
+        let validation = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if matches!(result, Ok(Ok(_))) && !cancellation.is_cancelled() {
+                validate()
+            } else {
+                None
+            }
+        }));
+        let mut state = self.state.lock().expect("request pin mutex poisoned");
+        state.0 = false;
+        if let Ok(Ok(pin)) = &result
+            && !cancellation.cancellation_observed()
+            && matches!(&validation, Ok(Some(_)))
+        {
+            state.1 = Some(Arc::clone(pin));
+        }
+        self.changed.notify_all();
+        drop(state);
+        let validation = match validation {
+            Ok(validation) => validation,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        match result {
+            Ok(Ok(pin)) => Ok(validation.map(|_| pin)),
+            Ok(Err(error)) => Err(error),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+}
 
 pub(super) struct WorkspaceSession {
     /// The lineage this session installs epochs on: one per resident workspace,
@@ -257,6 +349,7 @@ impl std::ops::Deref for SessionBinding {
 
 pub(super) struct BoundSnapshot {
     current: Arc<WorkspaceAnalyzer>,
+    pub(super) request_pin: Arc<RequestPin>,
     /// Pre-activation / interim snapshots superseded by same-source pack
     /// settlement (`replace_pack_activated`), paired with their worker slot so
     /// a source fence or session teardown closes `warm.worker` even if the
@@ -267,6 +360,7 @@ pub(super) struct BoundSnapshot {
 impl BoundSnapshot {
     fn initial(snapshot: Arc<WorkspaceAnalyzer>) -> Self {
         Self {
+            request_pin: Arc::new(RequestPin::new(&snapshot)),
             current: snapshot,
             pack_predecessors: Vec::new(),
         }
@@ -294,6 +388,7 @@ impl BoundSnapshot {
                 }
             }
             self.current = next;
+            self.request_pin = Arc::new(RequestPin::new(&self.current));
         });
     }
 
@@ -320,6 +415,7 @@ impl BoundSnapshot {
                     }
                 }
                 self.current = next;
+                self.request_pin = Arc::new(RequestPin::new(&self.current));
             },
         );
     }
@@ -336,6 +432,7 @@ impl BoundSnapshot {
             ));
         }
         self.current = next;
+        self.request_pin = Arc::new(RequestPin::new(&self.current));
     }
 }
 

@@ -10703,6 +10703,37 @@ fn a_dropped_gap_table_leaves_every_row_open_with_a_budget_stop() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22745: a repeated receiver panicked every value-transfers query over the file"
+)]
+fn a_repeated_receiver_is_not_a_second_input_port() {
+    let (rows, _) = value_transfer_query(
+        "struct S; impl S { fn f(self, &self, x: u8) -> u8 { x } }",
+        r#"(value-transfers :port input :depth 0 (procedure-of (method :name "f")))"#,
+    );
+    let ports: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            (
+                row.selected_port.written_operand.as_str(),
+                row.selected_port.ordinal,
+            )
+        })
+        .collect();
+    assert_eq!(ports, [("self", None), ("x: u8", Some(0))]);
+    for row in &rows {
+        assert!(!row.complete, "{row:?}");
+        assert!(
+            row.open
+                .iter()
+                .any(|open| open.detail.contains("repeats its receiver")),
+            "{:?}",
+            row.open
+        );
+    }
+}
+
+#[test]
 fn a_callee_with_no_return_rows_keeps_its_route_open() {
     // Nothing proves `never` never returns, so the route through the call stays
     // open and says so; a gap in the callee's own summary is attached too,

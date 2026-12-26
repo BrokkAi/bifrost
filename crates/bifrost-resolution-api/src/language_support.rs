@@ -29,6 +29,19 @@ pub use crate::resolution::selected_type_reads::{
 };
 pub use brokk_bifrost_store_api::selection::{BinaryOperationTypeProof, SelectedTypeOwner};
 
+use brokk_bifrost_semantic_model::analyzer::semantic_model::DependencyFileEvidenceLimits;
+
+/// Bounded unavailable configuration inputs for dependency evidence.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SelectedUnavailableDependencyInputs<'a> {
+    pub paths: &'a [(
+        std::path::PathBuf,
+        brokk_bifrost_semantic_model::analyzer::semantic_model::DependencyEvidenceGapKind,
+    )],
+    /// Relevant unavailable paths exceeded the file cap.
+    pub truncated: bool,
+}
+
 pub trait StoreLanguageSupport: Send + Sync {
     /// Whether the producer publishes shared closure literal rows.
     fn publishes_closure_literals(&self) -> bool {
@@ -315,6 +328,34 @@ pub trait StoreLanguageSupport: Send + Sync {
         Ok(())
     }
 
+    /// Acquire request-owned configuration metadata for a complete capture.
+    fn acquire_configuration_inputs_for_capture(
+        &self,
+        project: &dyn brokk_bifrost_core::analyzer::project::Project,
+        capture: &mut crate::workspace_inputs::WorkspaceConfigurationCapture,
+    ) -> std::io::Result<()> {
+        self.acquire_configuration_inputs(project, &mut capture.inputs)
+    }
+
+    /// Select unavailable paths used as barriers by this language's producer.
+    fn tracks_dependency_evidence_unavailable_path(&self, _path: &std::path::Path) -> bool {
+        false
+    }
+
+    fn selected_dependency_file_evidence_with_unavailable(
+        &self,
+        root: &std::path::Path,
+        selected: &[(
+            ProjectFile,
+            brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot,
+            Option<bool>,
+        )],
+        _unavailable: SelectedUnavailableDependencyInputs<'_>,
+        limits: &DependencyFileEvidenceLimits,
+    ) -> brokk_bifrost_semantic_model::analyzer::semantic_model::DependencyFileEvidence {
+        self.selected_dependency_file_evidence(root, selected, limits)
+    }
+
     fn selected_dependency_file_evidence_with_rust_config(
         &self,
         root: &std::path::Path,
@@ -324,9 +365,10 @@ pub trait StoreLanguageSupport: Send + Sync {
             Option<bool>,
         )],
         _acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
+        unavailable: SelectedUnavailableDependencyInputs<'_>,
         limits: &brokk_bifrost_semantic_model::analyzer::semantic_model::DependencyFileEvidenceLimits,
     ) -> brokk_bifrost_semantic_model::analyzer::semantic_model::DependencyFileEvidence {
-        self.selected_dependency_file_evidence(root, selected, limits)
+        self.selected_dependency_file_evidence_with_unavailable(root, selected, unavailable, limits)
     }
 
     /// Prepare bounded static dependency evidence from already selected snapshots.
@@ -362,6 +404,36 @@ pub trait StoreLanguageSupport: Send + Sync {
         _inputs: &mut std::collections::BTreeSet<ProjectFile>,
     ) -> std::io::Result<()> {
         Ok(())
+    }
+    /// Whether capture records configuration inputs it cannot read or prove
+    /// absent (a refused, non-regular or indeterminate path) as typed
+    /// unavailable evidence at the selected revision. A language that does not
+    /// opt in keeps its strict capture errors and runs no SQL against the
+    /// unavailable-input relation.
+    fn captures_unavailable_configuration_inputs(&self) -> bool {
+        false
+    }
+    /// Maximum raw byte length admitted when capturing one workspace
+    /// configuration input for this language, or `None` when capture is
+    /// unbounded for `rel_path`.
+    fn configuration_input_max_bytes(&self, _rel_path: &std::path::Path) -> Option<usize> {
+        None
+    }
+    /// As [`Self::include_native_metadata_paths`] for a language that opts in
+    /// to [`Self::captures_unavailable_configuration_inputs`]: an unavailable
+    /// path is recorded in `unavailable`, keyed by its typed file, instead of
+    /// failing discovery.
+    fn include_native_metadata_paths_capturing_unavailable(
+        &self,
+        project: &dyn brokk_bifrost_core::analyzer::project::Project,
+        files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+        _unavailable: &mut std::collections::BTreeMap<
+            ProjectFile,
+            crate::workspace_inputs::UnavailableConfigurationCause,
+        >,
+    ) -> std::io::Result<()> {
+        self.include_native_metadata_paths(project, files, inputs)
     }
     /// Additional workspace-relative inputs selected from already retained bytes.
     fn configuration_paths_from_retained_inputs(

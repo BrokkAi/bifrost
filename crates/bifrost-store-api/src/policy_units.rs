@@ -5,6 +5,56 @@ use brokk_bifrost_core::{
 use brokk_bifrost_semantic_api::analyzer::semantic::read_ledger::{ReadKey, SelectionRead};
 use git2::Oid;
 
+/// Compact UTF-8 JSON length and number of arrays and objects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactJsonShape {
+    pub utf8_bytes: usize,
+    pub containers: usize,
+}
+
+/// Bound compact JSON and SQLite JSONB after replacing work subtrees by their
+/// maximal shapes. A JSONB element uses a payload plus a header; compact JSON
+/// provides at least one delimiter per element, while payload lengths at or
+/// beyond 12 bytes need at most one extra header byte per 12 input bytes.
+/// Container headers need at most three additional bytes per container. Thus
+/// n + 1 + n/12 + 3*c bounds both representations, including the root header.
+/// See the JSONB encoder in sqlite3.c:213756-214480.
+pub fn policy_unit_product_read_bytes(
+    actual_shape: CompactJsonShape,
+    actual_work_shapes: &[CompactJsonShape],
+    max_work_shapes: &[CompactJsonShape],
+) -> Option<usize> {
+    if actual_work_shapes.len() != max_work_shapes.len() {
+        return None;
+    }
+    let (mut actual_n, mut actual_c, mut max_n, mut max_c) = (0usize, 0usize, 0usize, 0usize);
+    for (actual, maximum) in actual_work_shapes.iter().zip(max_work_shapes) {
+        if actual.utf8_bytes > maximum.utf8_bytes || actual.containers > maximum.containers {
+            return None;
+        }
+        actual_n = actual_n.checked_add(actual.utf8_bytes)?;
+        actual_c = actual_c.checked_add(actual.containers)?;
+        max_n = max_n.checked_add(maximum.utf8_bytes)?;
+        max_c = max_c.checked_add(maximum.containers)?;
+    }
+    let n = actual_shape
+        .utf8_bytes
+        .checked_sub(actual_n)?
+        .checked_add(max_n)?;
+    let c = actual_shape
+        .containers
+        .checked_sub(actual_c)?
+        .checked_add(max_c)?;
+    n.checked_add(1)?
+        .checked_add(n / 12)?
+        .checked_add(c.checked_mul(3)?)
+}
+
+/// Ensure admission accounts for the full allocation, independent of spare capacity.
+pub fn normalize_exact_product_string(product: String) -> String {
+    product.into_boxed_str().into_string()
+}
+
 /// Which partition of a workspace one persisted unit covers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PolicyUnitPartitionRow {
@@ -109,6 +159,8 @@ pub struct PolicyUnitRow {
     pub product_kind: String,
     /// The product as canonical JSON.
     pub product: String,
+    /// Schedule-independent maximum read allocation for the stored product.
+    pub product_read_bytes: usize,
     pub peak_tracked_bytes: Option<u64>,
     pub read_set_digest: [u8; 32],
     pub reads: Vec<ReadKey>,
@@ -269,4 +321,133 @@ pub struct LoadedPolicyEvaluationPolicy {
     pub qualification_detail: String,
     pub diagnostics: Vec<String>,
     pub identities: Vec<[u8; 32]>,
+}
+
+pub fn policy_unit_row_allocated_bytes(unit: &PolicyUnitRow, min_snapshot_slots: usize) -> usize {
+    debug_assert!(unit.product.capacity() <= unit.product_read_bytes);
+    let mut heap = crate::cache_budget::RetainedHeap::allocated();
+    heap.add(std::mem::size_of::<PolicyUnitRow>());
+    match &unit.key.partition {
+        PolicyUnitPartitionRow::Whole | PolicyUnitPartitionRow::Operand { .. } => {}
+        PolicyUnitPartitionRow::Seed { rel_path, .. }
+        | PolicyUnitPartitionRow::Binding { rel_path, .. }
+        | PolicyUnitPartitionRow::AssertFile { rel_path, .. }
+        | PolicyUnitPartitionRow::Root { rel_path, .. }
+        | PolicyUnitPartitionRow::Selector { rel_path, .. }
+        | PolicyUnitPartitionRow::Prefix { rel_path, .. }
+        | PolicyUnitPartitionRow::Output { rel_path, .. } => {
+            heap.add_allocation(rel_path.capacity())
+        }
+    }
+    for text in [
+        &unit.key.policy_semantic_hash,
+        &unit.key.family,
+        &unit.key.configuration_fingerprint,
+        &unit.key.active_model_set_hash,
+        &unit.key.engine_epoch,
+        &unit.product_kind,
+    ] {
+        heap.add_allocation(text.capacity());
+    }
+    heap.add_allocation(unit.product_read_bytes);
+    match &unit.key.partition {
+        PolicyUnitPartitionRow::Binding { binding, .. } => heap.add_allocation(binding.capacity()),
+        PolicyUnitPartitionRow::AssertFile { subjects, .. } => {
+            heap.add_allocation(subjects.capacity())
+        }
+        PolicyUnitPartitionRow::Root {
+            locator,
+            compilation,
+            ..
+        } => {
+            heap.add_allocation(locator.capacity());
+            heap.add_allocation(compilation.capacity());
+        }
+        PolicyUnitPartitionRow::Selector { selector, .. } => {
+            heap.add_allocation(selector.capacity())
+        }
+        PolicyUnitPartitionRow::Prefix { cut, input, .. } => {
+            heap.add_allocation(cut.capacity());
+            heap.add_allocation(input.capacity());
+        }
+        PolicyUnitPartitionRow::Output {
+            anchor,
+            compilation,
+            ..
+        } => {
+            heap.add_allocation(anchor.capacity());
+            heap.add_allocation(compilation.capacity());
+        }
+        PolicyUnitPartitionRow::Operand { question } => heap.add_allocation(question.capacity()),
+        PolicyUnitPartitionRow::Whole | PolicyUnitPartitionRow::Seed { .. } => {}
+    }
+    heap.vec(&unit.reads);
+    for read in &unit.reads {
+        crate::cache_budget::retained_read_key(&mut heap, read);
+    }
+    // Account up front for the snapshot attestations populated right after the
+    // unit batch finishes (at most MAX_UNIT_SNAPSHOTS entries per unit).
+    let snapshot_slots = unit.snapshots.capacity().max(min_snapshot_slots);
+    heap.add_allocation(snapshot_slots.saturating_mul(std::mem::size_of::<[u8; 32]>()));
+    heap.total()
+}
+
+#[cfg(test)]
+mod product_read_bytes_tests {
+    use super::{CompactJsonShape, normalize_exact_product_string, policy_unit_product_read_bytes};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: reject overlapping or overflowing product shape debits"
+    )]
+    fn checked_product_shape_debit() {
+        let shape = |utf8_bytes, containers| CompactJsonShape {
+            utf8_bytes,
+            containers,
+        };
+        for n in [0, 11, 12, 255, 256, 65_535, 65_536] {
+            assert_eq!(
+                policy_unit_product_read_bytes(shape(n, 0), &[], &[]),
+                Some(n + 1 + n / 12)
+            );
+        }
+        assert_eq!(
+            policy_unit_product_read_bytes(
+                shape(4, 1),
+                &[shape(3, 1), shape(3, 0)],
+                &[shape(10, 1), shape(10, 0)]
+            ),
+            None
+        );
+        assert_eq!(
+            policy_unit_product_read_bytes(shape(3, 1), &[shape(3, 1)], &[shape(2, 1)]),
+            None
+        );
+        assert_eq!(
+            policy_unit_product_read_bytes(shape(usize::MAX, 0), &[], &[]),
+            None
+        );
+        assert_eq!(
+            policy_unit_product_read_bytes(shape(1, 0), &[shape(1, 0)], &[]),
+            None
+        );
+        let max_number = u64::MAX.to_string();
+        let n = max_number.len();
+        assert_eq!(
+            policy_unit_product_read_bytes(shape(n, 0), &[], &[]),
+            Some(n + 1 + n / 12)
+        );
+        assert_eq!(
+            policy_unit_product_read_bytes(shape(1, usize::MAX), &[], &[]),
+            None
+        );
+        assert_eq!(
+            policy_unit_product_read_bytes(shape(2, 1), &[shape(1, 1)], &[shape(usize::MAX, 1)]),
+            None
+        );
+        let mut text = String::with_capacity(1024);
+        text.push_str("é\\u0000");
+        let text = normalize_exact_product_string(text);
+        assert_eq!(text.capacity(), text.len());
+    }
 }

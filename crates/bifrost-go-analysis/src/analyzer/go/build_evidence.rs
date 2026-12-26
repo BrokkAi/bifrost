@@ -328,9 +328,17 @@ pub fn collect_go_build_evidence(
                 owner
             };
             let validated = document.complete()
-                && !document.modules.is_empty()
                 && document.workspace.is_none()
-                && declaring.is_some_and(|file| module_vendor_consistent(file, path, &document));
+                && declaring.is_some_and(|file| module_vendor_consistent(file, &document));
+            if !validated {
+                gap(
+                    &mut result,
+                    path,
+                    0..0,
+                    DependencyEvidenceGapKind::Unresolved,
+                    "Vendor snapshot selection is unvalidated against module/workspace declarations",
+                );
+            }
             for error in document.issues {
                 syntax_gap(&mut result, path, error.kind, error.range);
             }
@@ -417,15 +425,6 @@ pub fn collect_go_build_evidence(
                 };
                 if !push_row(&mut result, row, limits) {
                     return result;
-                }
-                if !validated {
-                    gap(
-                        &mut result,
-                        path,
-                        module.header_range,
-                        DependencyEvidenceGapKind::Unresolved,
-                        "Vendor snapshot selection is unvalidated against module/workspace declarations",
-                    );
                 }
             }
         } else {
@@ -577,6 +576,42 @@ fn declaration_row(
         source_digest: file.digest.clone(),
         byte_range: entry.range.clone(),
         complete: file.document.complete() && file.owner.is_some(),
+    })
+}
+
+/// A `replace` recorded by a declaration or a vendor listing row.
+pub(crate) struct GoReplacement<'a> {
+    /// The module whose source is replaced.
+    pub module: &'a str,
+    /// The replacement as `module:<path>` or `local:<path>`.
+    pub source: &'a str,
+    /// The version of `module` that is built instead, when the replacement is
+    /// another version of the same module. A fork or a directory has none.
+    pub version: Option<&'a str>,
+}
+
+pub(crate) fn row_replacement(row: &DependencyEvidence) -> Option<GoReplacement<'_>> {
+    let module = row
+        .conditions
+        .iter()
+        .find(|condition| condition.kind == "go_original_module")?
+        .value
+        .as_str();
+    let source = row
+        .source
+        .as_deref()
+        .expect("a replacement row names its source");
+    let version = (source.strip_prefix("module:") == Some(module))
+        .then_some(
+            row.exact_version
+                .as_deref()
+                .or(row.version_requirement.as_deref()),
+        )
+        .flatten();
+    Some(GoReplacement {
+        module,
+        source,
+        version,
     })
 }
 
@@ -752,15 +787,23 @@ fn apply_requirement_context(
 /// A mismatch retains the vendor observation and selection frontier.
 fn module_vendor_consistent(
     file: &DeclarationFile<'_>,
-    vendor_path: &Path,
     vendor: &brokk_bifrost_go::build_files::GoVendorDocument,
 ) -> bool {
     if !file.document.complete() || file.owner.is_none() {
         return false;
     }
-    if !file.document.entries.iter().any(|entry| matches!(&entry.directive, GoDirective::Go(version)
-        if version.value.strip_prefix("1.").and_then(|value| value.split('.').next()).and_then(|value| value.parse::<u64>().ok()).is_some_and(|minor| minor >= 14)))
-    { return false; }
+    // Older language versions list no `## explicit` markers to compare. Go
+    // reads `go 1.14` as 1.14.0, so its prereleases fall below the cutoff;
+    // they are the only versions between 1.14 and 1.14.0 in this ordering.
+    let language = GoToolchainVersion::parse("1.14").expect("valid Go version");
+    let release = GoToolchainVersion::parse("1.14.0").expect("valid Go version");
+    if file
+        .document
+        .go_language_version()
+        .is_none_or(|version| version != language && version < release)
+    {
+        return false;
+    }
     let required: HashMap<_, _> = file
         .document
         .entries
@@ -813,26 +856,13 @@ fn module_vendor_consistent(
                 }),
                 Some(actual),
             ) => {
+                // The go command copies the go.mod spelling into the listing
+                // and compares the two verbatim, local paths included.
                 if *local != actual.local
+                    || source.value != actual.source.value
                     || source_version.as_ref().map(|version| &version.value)
                         != actual.version.as_ref().map(|version| &version.value)
                 {
-                    return false;
-                }
-                if *local {
-                    let root = vendor_path
-                        .parent()
-                        .and_then(Path::parent)
-                        .expect("vendor path");
-                    let synthetic = root.join("go.mod");
-                    // Vendor replacement paths are relative to the module
-                    // root, not to the vendor/modules.txt directory.
-                    let expected = relative_reference(file.snapshot.path, &source.value);
-                    let actual = relative_reference(&synthetic, &actual.source.value);
-                    if expected.is_none() || expected != actual {
-                        return false;
-                    }
-                } else if source.value != actual.source.value {
                     return false;
                 }
             }

@@ -5199,6 +5199,13 @@ pub(super) fn member_surface_fingerprint(
     if let Some(fingerprint) = fingerprint {
         return Ok(Some(digest_from_row(fingerprint)?));
     }
+    if !conn.is_autocommit() {
+        // The set publishes in its own transaction. Retry the turn, whose inputs
+        // are read outside the caller's transaction.
+        return Err(StoreError::stale_resolution(format!(
+            "surface set for {language} blob {blob_id} is missing inside a transaction"
+        )));
+    }
     let mut _rust_write = None;
     let tx = conn.unchecked_transaction()?;
     if language == "rust" {

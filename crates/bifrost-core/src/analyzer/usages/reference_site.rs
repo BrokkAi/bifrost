@@ -297,6 +297,28 @@ fn expand_reference_expression(
     expand_reference_expression_bounded(source, start, end, language, 0, source.len())
 }
 
+/// Whether `::` joins a qualifier to a name in `language`.
+///
+/// Elsewhere two adjacent colons separate operands: a Python slice with no
+/// stop (`xs[lo::len(xs)]`) or the Scala list operator (`head::tail`).
+fn double_colon_joins_reference(language: Language) -> bool {
+    match language {
+        Language::Cpp
+        | Language::CSharp
+        | Language::Java
+        | Language::Kotlin
+        | Language::Php
+        | Language::Ruby
+        | Language::Rust => true,
+        Language::Go
+        | Language::JavaScript
+        | Language::None
+        | Language::Python
+        | Language::Scala
+        | Language::TypeScript => false,
+    }
+}
+
 fn expand_reference_expression_bounded(
     source: &str,
     start: usize,
@@ -305,11 +327,12 @@ fn expand_reference_expression_bounded(
     lower_bound: usize,
     upper_bound: usize,
 ) -> (usize, usize) {
+    let double_colon_joins = double_colon_joins_reference(language);
     let bytes = source.as_bytes();
     let mut left = start;
     let mut right = end;
     loop {
-        if left >= lower_bound + 2 && &bytes[left - 2..left] == b"::" {
+        if double_colon_joins && left >= lower_bound + 2 && &bytes[left - 2..left] == b"::" {
             left -= 2;
             while left > lower_bound {
                 let Some(len) = identifier_char_before(source, left, language) else {
@@ -338,7 +361,8 @@ fn expand_reference_expression_bounded(
         break;
     }
     loop {
-        if right + 2 < upper_bound
+        if double_colon_joins
+            && right + 2 < upper_bound
             && &bytes[right..right + 2] == b"::"
             && (identifier_char_at(&source[..upper_bound], right + 2, language).is_some()
                 || matches!(bytes[right + 2], b'{' | b'*'))

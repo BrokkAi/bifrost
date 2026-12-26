@@ -1745,9 +1745,7 @@ impl FactEvaluation<'_, '_> {
             .into_iter()
             .map(|argument| {
                 argument
-                    .filter(|argument| {
-                        argument.indirection_delta == 0 && argument.reference_indirection_delta == 0
-                    })
+                    .filter(|argument| argument.layers.is_empty())
                     .map(|argument| argument.slot)
             })
             .collect::<Option<Vec<_>>>()
@@ -1766,8 +1764,7 @@ impl FactEvaluation<'_, '_> {
             let transfer = row.get(self.session).row();
             let rule = transfer.rule();
             if transfer.kind() == super::ResolutionTypeTransferKind::DeclaredType
-                && rule.indirection_delta() == 0
-                && rule.reference_indirection_delta() == 0
+                && rule.change().is_empty()
                 && matches!(
                     rule.value_transform(),
                     super::TypeTransferValueTransform::ToRuntime { addressable: false }

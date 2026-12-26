@@ -622,12 +622,10 @@ fn selects_whole_target(
     }
 }
 
-fn receiver_proof_can_close_dispatch(
-    answer: &DispatchSiteAnswer,
-    proof: &super::type_flow::ExactReceiverDispatchProof,
-) -> bool {
-    let named_targets = !proof.targets.is_empty()
-        && !answer.arms.is_empty()
+/// Whether an exact receiver proof can close this dispatch answer at all. This
+/// reads only the answer, so a caller can skip a proof that could not be used.
+fn dispatch_accepts_receiver_proof(answer: &DispatchSiteAnswer) -> bool {
+    let named_targets = !answer.arms.is_empty()
         && answer
             .arms
             .iter()
@@ -641,8 +639,7 @@ fn receiver_proof_can_close_dispatch(
             answer.status,
             DispatchStatus::Resolved | DispatchStatus::Unproven
         );
-    let unresolved_targets = !proof.targets.is_empty()
-        && answer.arms.is_empty()
+    let unresolved_targets = answer.arms.is_empty()
         && answer.status == DispatchStatus::Unknown
         && answer.unnamed_boundaries.as_slice() == [DispatchBoundaryClass::Unresolved];
     answer.call_site_count == 1
@@ -654,6 +651,13 @@ fn receiver_proof_can_close_dispatch(
             || is_authored_override_residual(&answer.unnamed_boundaries))
         && answer.call_contexts.len() == 1
         && answer.call_contexts[0].unnamed_boundaries == answer.unnamed_boundaries
+}
+
+fn receiver_proof_can_close_dispatch(
+    answer: &DispatchSiteAnswer,
+    proof: &super::type_flow::ExactReceiverDispatchProof,
+) -> bool {
+    !proof.targets.is_empty() && dispatch_accepts_receiver_proof(answer)
 }
 
 fn receiver_proven_arms<'a>(
@@ -3352,9 +3356,18 @@ pub(super) fn call_binding_expansions(
     if incomplete_callee_diagnostics.is_some() && !selected_target_is_static {
         dispatch.keep_open_for_receiver_evidence();
     }
+    // Solve type flow only for a proof that can be used. An incomplete callee
+    // lookup withholds the binding unless a receiver proof closes the dispatch
+    // answer, so when the answer cannot accept a proof nothing below reads the
+    // assessment. Rotate the policy-substrate lever when this gate changes: a
+    // skipped solve also skips its diagnostics.
     let receiver_assessment = if crate::analyzer::common::language_for_file(&file)
         == Language::Python
         && shape.report.outcome.receiver_range.is_some()
+        && (!incomplete_lookup_withholds_binding
+            || dispatch_answer
+                .as_ref()
+                .is_some_and(dispatch_accepts_receiver_proof))
     {
         semantic
             .as_mut()

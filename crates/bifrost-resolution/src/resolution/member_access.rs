@@ -38,8 +38,17 @@ impl AccessAlternativeId {
         Self { root, world: 0 }
     }
 }
+/// The dictionary a candidate row lives in. Rows of one group compare by
+/// `within_group`; the survivors of different groups compare by `between_groups`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AccessGroupId(pub u32);
+pub enum AccessGroup {
+    /// An entry of some class in the selected order. Lookup reduces these by
+    /// order position before it asks whether the winner is a descriptor.
+    ClassDictionary,
+    InstanceDictionary,
+    /// A declaration that binds nothing at run time.
+    Annotation,
+}
 #[derive(Clone, Debug)]
 pub enum AccessKey {
     Fixed(u32),
@@ -84,7 +93,7 @@ pub struct AccessFacts {
     pub member_owner: Option<crate::resolution::answer_dto::FactMemberOwner>,
     pub ordered_range: Option<AccessOrderedRange>,
     pub alternative: AccessAlternativeId,
-    pub group: AccessGroupId,
+    pub group: AccessGroup,
     pub within_group: Box<[AccessKey]>,
     pub between_groups: Box<[AccessKey]>,
     pub provider: HierarchyProviderKey,
@@ -299,11 +308,7 @@ fn compare_keys(
                     owner: right,
                 },
             ) if lo == ro && lr == rr => {
-                let status = view.order_status(*lo);
-                if !status.complete
-                    || status.required_base.is_some()
-                    || *status.completion != ResolutionCompletion::Complete
-                {
+                if !view.order_status(*lo).is_merged() {
                     return Ok(KeyComparison::Incomparable(ResolutionCompletion::Complete));
                 }
                 let mut positions = (None, None);
@@ -311,10 +316,10 @@ fn compare_keys(
                 if !view.visit_order(*lo, cancelled, &mut |entry| {
                     if entry.root == *lr {
                         if entry.owner == *left {
-                            positions.0 = Some(index);
+                            positions.0 = Some((index, entry.exact));
                         }
                         if entry.owner == *right {
-                            positions.1 = Some(index);
+                            positions.1 = Some((index, entry.exact));
                         }
                         index += 1;
                     }
@@ -325,7 +330,11 @@ fn compare_keys(
                 let (Some(left), Some(right)) = positions else {
                     return Ok(KeyComparison::Incomparable(ResolutionCompletion::Complete));
                 };
-                left.cmp(&right)
+                // An unresolved base can put a later owner before an inexact one.
+                if left.0 != right.0 && !left.min(right).1 {
+                    return Ok(KeyComparison::Incomparable(ResolutionCompletion::Complete));
+                }
+                left.0.cmp(&right.0)
             }
             (AccessKey::Unproven(left), AccessKey::Unproven(right)) => {
                 return Ok(KeyComparison::Incomparable(left.combine(right)));
@@ -689,11 +698,7 @@ pub fn validate_member_access_certificate(
             .chain(row.facts.between_groups.iter())
         {
             if let AccessKey::Owner { order, root, owner } = key {
-                let status = context.provenance.order_status(*order);
-                if !status.complete
-                    || status.required_base.is_some()
-                    || *status.completion != ResolutionCompletion::Complete
-                {
+                if !context.provenance.order_status(*order).is_merged() {
                     return Ok(refused());
                 }
                 let mut found = false;
@@ -707,7 +712,12 @@ pub fn validate_member_access_certificate(
                         )
                     },
                     &mut |entry| {
-                        found |= entry.root == *root && entry.owner == *owner;
+                        // An unresolved base can hide the winner behind an entry
+                        // of its own, or be the base that would supply it. So
+                        // the winner needs a proven place, whatever its rank.
+                        found |= entry.root == *root
+                            && entry.owner == *owner
+                            && (row.id != certificate.winner || entry.exact);
                         Ok(())
                     },
                 )? {
@@ -814,6 +824,100 @@ impl MemberAccessReduction {
     }
 }
 
+/// Whether every occurrence of `owner` in the selected order follows a proven
+/// class-dictionary entry. A member that `owner` may declare is itself a class
+/// entry of unknown descriptor role, so only the within-group comparison can
+/// exclude it: an instance field loses to a data descriptor, and an annotation
+/// binds nothing. A class entry that later lost to instance data still hides
+/// `owner`, so callers pass every row, not just the retained ones.
+///
+/// One entry answers for all worlds of its root, because rules emit a class
+/// entry for every receiver value. Its binding is not consulted: hiding needs
+/// the entry to exist, not to be callable through this receiver, and a retained
+/// entry with an `Unknown` binding leaves the access open anyway.
+fn class_entries_hide_owner(
+    context: &MemberAccessContext<'_>,
+    order: HierarchyOrderOutcomeId,
+    complete: CompleteSelection,
+    rows: &[ProjectedAccessRow],
+    owner: SemanticId,
+    cancellation: &CancellationToken,
+) -> Result<Read<bool>> {
+    let mut poll = || {
+        !closer_step(
+            context.session,
+            cancellation,
+            CloserWork::CandidateClassification,
+        )
+    };
+    let mut roots = Vec::new();
+    if !context
+        .provenance
+        .visit_order(order, &mut poll, &mut |entry| {
+            if entry.owner == owner {
+                roots.push(entry.root);
+            }
+            Ok(())
+        })?
+    {
+        return Ok(Read::Cancelled(cancelled_completion()));
+    }
+    // Without a position in the order there is nothing to compare against.
+    if roots.is_empty() {
+        return Ok(Read::ready(false));
+    }
+    for &root in &roots {
+        let possible_member = [AccessKey::Owner { order, root, owner }];
+        let mut hidden = false;
+        for row in rows {
+            if row.facts.group != AccessGroup::ClassDictionary
+                || row.target.is_none()
+                || row.facts.completion != ResolutionCompletion::Complete
+            {
+                continue;
+            }
+            match compare_keys(
+                context.provenance,
+                &row.facts.within_group,
+                &possible_member,
+                &mut poll,
+            )? {
+                KeyComparison::Ordered(Ordering::Less) => {}
+                KeyComparison::Cancelled => {
+                    return Ok(Read::Cancelled(cancelled_completion()));
+                }
+                KeyComparison::Ordered(_) | KeyComparison::Incomparable(_) => continue,
+            }
+            let Some(coverage) = required_coverage(rows, row.facts.alternative, &mut poll) else {
+                return Ok(Read::Cancelled(cancelled_completion()));
+            };
+            match validate_access_provider_inputs(
+                context,
+                complete,
+                rows,
+                row.facts.alternative,
+                &coverage,
+                &[],
+                cancellation,
+            )? {
+                Read::Ready {
+                    completion: ResolutionCompletion::Complete,
+                    ..
+                } => {
+                    hidden = true;
+                    break;
+                }
+                Read::Cancelled(read) => return Ok(Read::Cancelled(read)),
+                Read::Ready { .. } | Read::Unavailable { .. } => {}
+            }
+        }
+        if !hidden {
+            return Ok(Read::ready(false));
+        }
+    }
+    Ok(Read::ready(true))
+}
+
 fn select_member_access(
     context: &MemberAccessContext<'_>,
     rows: &[ProjectedAccessRow],
@@ -917,9 +1021,7 @@ fn select_member_access(
                     // exclusion failure. Other refusals must keep this row open.
                     let status = context.provenance.order_status(range.order);
                     let scope_matches = context.selection.order == Some(range.order)
-                        && status.complete
-                        && status.required_base.is_none()
-                        && *status.completion == ResolutionCompletion::Complete
+                        && status.is_merged()
                         && status.cursor_scope.is_some_and(|scope| {
                             scope.start_after == range.start_after
                                 && scope.roots.contains(&range.root)
@@ -1053,120 +1155,25 @@ fn select_member_access(
     {
         return Ok(cancelled(completion.combine(&context.selection.completion)));
     }
-    // Presence in a later intrinsic dictionary cannot compete with a closed,
-    // unconditional earlier entry. Retain the exact obligation unless every
-    // occurrence in the selected order has such a winner. Other evidence is
-    // never removed from the completion box.
+    // An owner whose inventory may contain the name keeps its obligation unless
+    // an earlier class entry hides it. Other evidence never leaves the box.
     for (owner, obligation) in &member_presence {
-        let mut discharged = false;
-        if completion == ResolutionCompletion::Complete
+        let hidden = if completion == ResolutionCompletion::Complete
             && !open
             && let Some(order) = context.selection.order
             && let Some(complete) = complete_selection
         {
-            let mut entries = Vec::new();
-            if !context.provenance.visit_order(
-                order,
-                &mut || !closer_step(session, cancellation, CloserWork::CandidateClassification),
-                &mut |entry| {
-                    entries.push((entry.root, entry.owner));
-                    Ok(())
-                },
-            )? {
-                return Ok(cancelled(completion.combine(obligation)));
-            }
-            let mut occurrences = 0;
-            discharged = true;
-            for &(root, current) in &entries {
-                if current != *owner {
-                    continue;
+            match class_entries_hide_owner(context, order, complete, rows, *owner, cancellation)? {
+                Read::Ready { value, .. } => value,
+                Read::Cancelled(read) => {
+                    return Ok(cancelled(completion.combine(obligation).combine(&read)));
                 }
-                occurrences += 1;
-                let mut winner = false;
-                for (slot, row) in rows.iter().enumerate() {
-                    if !retained[slot]
-                        || row.target.is_none()
-                        || matches!(row.facts.binding, MemberBinding::Unknown)
-                        || row.facts.completion != ResolutionCompletion::Complete
-                    {
-                        continue;
-                    }
-                    let mut earlier = false;
-                    for key in row
-                        .facts
-                        .within_group
-                        .iter()
-                        .chain(row.facts.between_groups.iter())
-                    {
-                        if let AccessKey::Owner {
-                            order: candidate_order,
-                            root: candidate_root,
-                            ..
-                        } = key
-                            && *candidate_order == order
-                            && *candidate_root == root
-                        {
-                            match compare_keys(
-                                context.provenance,
-                                std::slice::from_ref(key),
-                                &[AccessKey::Owner {
-                                    order,
-                                    root,
-                                    owner: *owner,
-                                }],
-                                &mut || {
-                                    !closer_step(
-                                        session,
-                                        cancellation,
-                                        CloserWork::CandidateClassification,
-                                    )
-                                },
-                            )? {
-                                KeyComparison::Cancelled => {
-                                    return Ok(cancelled(completion.combine(obligation)));
-                                }
-                                KeyComparison::Ordered(Ordering::Less) => earlier = true,
-                                KeyComparison::Ordered(_) | KeyComparison::Incomparable(_) => {}
-                            }
-                        }
-                    }
-                    if !earlier {
-                        continue;
-                    }
-                    let Some(coverage) =
-                        required_coverage(rows, row.facts.alternative, &mut || {
-                            !closer_step(session, cancellation, CloserWork::CandidateClassification)
-                        })
-                    else {
-                        return Ok(cancelled(completion.combine(obligation)));
-                    };
-                    match validate_access_provider_inputs(
-                        context,
-                        complete,
-                        rows,
-                        row.facts.alternative,
-                        &coverage,
-                        &[],
-                        cancellation,
-                    )? {
-                        Read::Ready {
-                            completion: ResolutionCompletion::Complete,
-                            ..
-                        } => {
-                            winner = true;
-                            break;
-                        }
-                        Read::Cancelled(read) => {
-                            return Ok(cancelled(completion.combine(obligation).combine(&read)));
-                        }
-                        _ => {}
-                    }
-                }
-                discharged &= winner;
+                Read::Unavailable { .. } => false,
             }
-            discharged &= occurrences != 0;
-        }
-        if !discharged {
+        } else {
+            false
+        };
+        if !hidden {
             completion = completion.combine(obligation);
         }
     }
@@ -1208,12 +1215,10 @@ fn select_member_access(
             && completion == ResolutionCompletion::Complete
             && context.selection.completion == ResolutionCompletion::Complete
             && observed == &ResolutionCompletion::Complete
-            && context.selection.order.is_some_and(|order| {
-                let status = context.provenance.order_status(order);
-                status.complete
-                    && status.required_base.is_none()
-                    && *status.completion == ResolutionCompletion::Complete
-            }),
+            && context
+                .selection
+                .order
+                .is_some_and(|order| context.provenance.order_status(order).is_closed()),
         completion,
     }))
 }
@@ -1312,7 +1317,7 @@ pub fn poll_member_access<Row>(
         rows.order_completion_applied = true;
         if let Some(order) = site.selection.order {
             let status = site.provenance.order_status(order);
-            if !status.complete || *status.completion != ResolutionCompletion::Complete {
+            if !status.is_closed() {
                 let reason = if *status.completion == ResolutionCompletion::Complete
                     && site.selection.completion == ResolutionCompletion::Complete
                 {
@@ -2030,8 +2035,9 @@ impl ProjectedAccessRow {
 mod tests {
     use super::*;
     use crate::resolution::{
-        HierarchyOrderOutcome, HierarchyOrderedOwner, HierarchyProviderAuthority,
-        HierarchyProviderObservation, HierarchyProviderOperand, with_test_member_order,
+        HierarchyOrderCoverage, HierarchyOrderOutcome, HierarchyOrderedOwner,
+        HierarchyProviderAuthority, HierarchyProviderObservation, HierarchyProviderOperand,
+        with_test_member_order,
     };
     use brokk_bifrost_core::analyzer::Language;
     fn id(name: &str) -> SemanticId {
@@ -2048,7 +2054,7 @@ mod tests {
             |_| HierarchyOrderOutcome {
                 cursor_scope: None,
                 owners: Vec::new(),
-                complete: false,
+                coverage: HierarchyOrderCoverage::Unfinished,
                 required_base: None,
                 completion: ResolutionCompletion::incomplete([reason]),
             },
@@ -2123,9 +2129,10 @@ mod tests {
                         root: id("root"),
                         owner,
                         provenance,
+                        exact: true,
                     })
                     .collect(),
-                complete: true,
+                coverage: HierarchyOrderCoverage::Closed,
                 required_base: None,
                 completion: ResolutionCompletion::Complete,
             },
@@ -2175,7 +2182,11 @@ mod tests {
                 member_owner: None,
                 ordered_range: None,
                 alternative: AccessAlternativeId::root(id("receiver")),
-                group: AccessGroupId(group),
+                group: [
+                    AccessGroup::ClassDictionary,
+                    AccessGroup::InstanceDictionary,
+                    AccessGroup::Annotation,
+                ][group as usize],
                 within_group: Box::new([within]),
                 between_groups: Box::new([between]),
                 provider: provider(owner),
@@ -2209,8 +2220,7 @@ mod tests {
         }
     }
     fn cursor_fixture<T>(
-        complete: bool,
-        required_base: Option<SemanticId>,
+        coverage: HierarchyOrderCoverage,
         owners: &[SemanticId],
         run: impl FnOnce(HierarchyProvenanceView<'_>, DemandMemberSelection) -> T,
     ) -> T {
@@ -2232,10 +2242,11 @@ mod tests {
                         root: id("root"),
                         owner,
                         provenance,
+                        exact: true,
                     })
                     .collect(),
-                complete,
-                required_base,
+                coverage,
+                required_base: None,
                 completion: ResolutionCompletion::Complete,
                 cursor_scope: Some(Box::new(crate::resolution::HierarchyCursorScope {
                     start_after: id("first"),
@@ -2249,76 +2260,80 @@ mod tests {
     #[test]
     fn member_access_complete_cursor_excludes_before_cursor_and_preserves_empty_tail() {
         for tail in [vec![id("second"), id("third")], vec![]] {
-            cursor_fixture(true, None, &tail, |view, mut selection| {
-                selection.owners.insert(0, id("first"));
-                let original_owners = selection.owners.clone();
-                let providers = ProviderObservationStore::default();
-                let session = session();
-                let context = context(&session, &selection, view, &providers);
-                let range = AccessOrderedRange {
-                    order: selection.order.unwrap(),
-                    root: id("root"),
-                    start_after: id("first"),
-                };
-                let mut rows = vec![row(view, 0, 0, AccessKey::Unknown, AccessKey::Fixed(0))];
-                if !tail.is_empty() {
-                    rows.push(row(
-                        view,
-                        1,
-                        0,
-                        AccessKey::Owner {
-                            order: range.order,
-                            root: range.root,
-                            owner: id("second"),
-                        },
-                        AccessKey::Fixed(0),
-                    ));
-                    rows.push(row(
-                        view,
-                        2,
-                        0,
-                        AccessKey::Owner {
-                            order: range.order,
-                            root: range.root,
-                            owner: id("third"),
-                        },
-                        AccessKey::Fixed(0),
-                    ));
-                }
-                for row in &mut rows {
-                    row.facts.ordered_range = Some(range);
-                }
-                let Read::Ready { value, .. } =
-                    reduce_member_access(&context, rows, &session, &CancellationToken::new())
-                        .unwrap()
-                else {
-                    panic!("ready");
-                };
-                assert_eq!(value.evidence.range_certificates.len(), 1);
-                if tail.is_empty() {
-                    assert_eq!(value.evidence.outcome, AccessOutcome::Empty);
-                    assert!(value.targets.is_empty());
-                } else {
-                    assert_eq!(value.evidence.outcome, AccessOutcome::Unique);
-                    assert_eq!(
-                        value.targets[0].target.definition,
-                        BindingNodeId::for_test("access-definition-1")
-                    );
-                }
-                assert_eq!(selection.owners, original_owners);
-            });
+            cursor_fixture(
+                HierarchyOrderCoverage::Closed,
+                &tail,
+                |view, mut selection| {
+                    selection.owners.insert(0, id("first"));
+                    let original_owners = selection.owners.clone();
+                    let providers = ProviderObservationStore::default();
+                    let session = session();
+                    let context = context(&session, &selection, view, &providers);
+                    let range = AccessOrderedRange {
+                        order: selection.order.unwrap(),
+                        root: id("root"),
+                        start_after: id("first"),
+                    };
+                    let mut rows = vec![row(view, 0, 0, AccessKey::Unknown, AccessKey::Fixed(0))];
+                    if !tail.is_empty() {
+                        rows.push(row(
+                            view,
+                            1,
+                            0,
+                            AccessKey::Owner {
+                                order: range.order,
+                                root: range.root,
+                                owner: id("second"),
+                            },
+                            AccessKey::Fixed(0),
+                        ));
+                        rows.push(row(
+                            view,
+                            2,
+                            0,
+                            AccessKey::Owner {
+                                order: range.order,
+                                root: range.root,
+                                owner: id("third"),
+                            },
+                            AccessKey::Fixed(0),
+                        ));
+                    }
+                    for row in &mut rows {
+                        row.facts.ordered_range = Some(range);
+                    }
+                    let Read::Ready { value, .. } =
+                        reduce_member_access(&context, rows, &session, &CancellationToken::new())
+                            .unwrap()
+                    else {
+                        panic!("ready");
+                    };
+                    assert_eq!(value.evidence.range_certificates.len(), 1);
+                    if tail.is_empty() {
+                        assert_eq!(value.evidence.outcome, AccessOutcome::Empty);
+                        assert!(value.targets.is_empty());
+                    } else {
+                        assert_eq!(value.evidence.outcome, AccessOutcome::Unique);
+                        assert_eq!(
+                            value.targets[0].target.definition,
+                            BindingNodeId::for_test("access-definition-1")
+                        );
+                    }
+                    assert_eq!(selection.owners, original_owners);
+                },
+            );
         }
     }
 
     #[test]
     fn member_access_cursor_refuses_foreign_scope_partial_orders_and_input_reasons() {
-        for (complete, required_base, tail) in [
-            (true, None, vec![id("second")]),
-            (false, None, vec![id("second")]),
-            (false, None, vec![]),
-            (true, Some(id("unknown")), vec![]),
+        for (coverage, tail) in [
+            (HierarchyOrderCoverage::Closed, vec![id("second")]),
+            (HierarchyOrderCoverage::OpenBases, vec![id("second")]),
+            (HierarchyOrderCoverage::Unfinished, vec![id("second")]),
+            (HierarchyOrderCoverage::Unfinished, vec![]),
         ] {
-            cursor_fixture(complete, required_base, &tail, |view, selection| {
+            cursor_fixture(coverage, &tail, |view, selection| {
                 let providers = ProviderObservationStore::default();
                 let session = session();
                 let context = context(&session, &selection, view, &providers);
@@ -2361,8 +2376,7 @@ mod tests {
                         &CancellationToken::new(),
                     )
                     .unwrap();
-                    let valid = complete
-                        && required_base.is_none()
+                    let valid = coverage != HierarchyOrderCoverage::Unfinished
                         && root == id("root")
                         && start_after == id("first")
                         && !foreign_provider
@@ -2570,10 +2584,10 @@ mod tests {
     }
     #[test]
     fn member_access_refuses_incomplete_required_and_capped_order_certificates() {
-        for (complete, required_base, owners) in [
-            (false, None, vec![id("first"), id("second")]),
-            (false, Some(id("unknown")), vec![]),
-            (false, None, vec![]),
+        for (required_base, owners) in [
+            (None, vec![id("first"), id("second")]),
+            (Some(id("unknown")), vec![]),
+            (None, vec![]),
         ] {
             with_test_member_order(
                 Vec::new(),
@@ -2585,9 +2599,10 @@ mod tests {
                             root: id("root"),
                             owner,
                             provenance,
+                            exact: true,
                         })
                         .collect(),
-                    complete,
+                    coverage: HierarchyOrderCoverage::Unfinished,
                     required_base,
                     completion: ResolutionCompletion::Complete,
                 },
@@ -2622,6 +2637,102 @@ mod tests {
                 },
             );
         }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21643: an instance field discharged the member-presence obligation of a later owner"
+    )]
+    fn only_an_earlier_proven_class_entry_hides_a_later_owner() {
+        fixture(|view, selection| {
+            let mut providers = ProviderObservationStore::default();
+            // One provider of the last case has an incomplete inventory.
+            assert!(providers.retain(
+                HierarchyProviderObservation {
+                    provider: provider(id("open")),
+                    visit: HierarchyProviderVisit::Observed,
+                    completion: ResolutionCompletion::Complete,
+                    inventory_complete: Some(false),
+                },
+                &mut || false,
+            ));
+            let session = session();
+            let context = context(&session, &selection, view, &providers);
+            let order = selection.order.unwrap();
+            let entry = |slot: usize, group| {
+                row(
+                    view,
+                    slot,
+                    group,
+                    AccessKey::Owner {
+                        order,
+                        root: id("root"),
+                        owner: [id("first"), id("second"), id("third")][slot],
+                    },
+                    AccessKey::Unknown,
+                )
+            };
+            let altered = |change: fn(&mut ProjectedAccessRow)| {
+                let mut row = entry(0, 0);
+                change(&mut row);
+                vec![row]
+            };
+            for (label, rows, owner, hidden) in [
+                ("class entry", vec![entry(0, 0)], "third", true),
+                // The class entry loses to the field between groups, but it
+                // still precedes every later class entry.
+                (
+                    "class entry and field",
+                    vec![entry(0, 0), entry(1, 1)],
+                    "third",
+                    true,
+                ),
+                ("instance field", vec![entry(0, 1)], "third", false),
+                ("annotation", vec![entry(0, 2)], "third", false),
+                ("later class entry", vec![entry(1, 0)], "first", false),
+                ("owner's own entry", vec![entry(1, 0)], "second", false),
+                ("owner outside order", vec![entry(0, 0)], "absent", false),
+                ("no rows", Vec::new(), "third", false),
+                (
+                    "no target",
+                    altered(|row| row.target = None),
+                    "third",
+                    false,
+                ),
+                (
+                    "open entry",
+                    altered(|row| {
+                        row.facts.completion = ResolutionCompletion::incomplete([
+                            ResolutionIncompleteReason::UnsupportedSemantic(id("open")),
+                        ]);
+                    }),
+                    "third",
+                    false,
+                ),
+                (
+                    "incomplete provider inventory",
+                    altered(|row| {
+                        row.facts.coverage =
+                            Box::new([provider(id("first")), provider(id("open"))]);
+                    }),
+                    "third",
+                    false,
+                ),
+            ] {
+                let Read::Ready { value, completion } = class_entries_hide_owner(
+                    &context,
+                    order,
+                    view.complete_selection(&selection).unwrap(),
+                    &rows,
+                    id(owner),
+                    &CancellationToken::new(),
+                )
+                .unwrap() else {
+                    panic!("{label}: ready");
+                };
+                assert_eq!(value, hidden, "{label}");
+                assert_eq!(completion, ResolutionCompletion::Complete, "{label}");
+            }
+        });
     }
     #[test]
     fn member_access_refuses_foreign_provider_and_outside_reason() {
@@ -2875,7 +2986,7 @@ mod tests {
         fixture(|view, mut selection| {
             selection.owners = vec![id("first")];
             assert_eq!(selection.completion, ResolutionCompletion::Complete);
-            assert!(view.order_status(selection.order.unwrap()).complete);
+            assert!(view.order_status(selection.order.unwrap()).is_closed());
             let session = session();
             let mut state = MemberAccessState::<u32>::new(&selection);
             let site = MemberAccessSite {
@@ -3608,7 +3719,7 @@ pub mod bridge_contract {
                 let order = selection
                     .order
                     .expect("C3 order produced by MemberSelectionFrame");
-                assert!(provenance.order_status(order).complete);
+                assert!(provenance.order_status(order).is_closed());
                 provenance.visit_order(order, &mut || false, &mut |entry| {
                     self.written.push(entry.owner);
                     Ok(())
@@ -3726,7 +3837,7 @@ pub mod bridge_contract {
                 member_owner: None,
                 ordered_range: None,
                 alternative: AccessAlternativeId::root(self.expected_root),
-                group: AccessGroupId(0),
+                group: AccessGroup::ClassDictionary,
                 within_group: Box::new([AccessKey::Owner {
                     order: context.selection.order.unwrap(),
                     root: self.expected_root,

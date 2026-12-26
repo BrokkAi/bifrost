@@ -612,6 +612,7 @@ pub const DETERMINISTIC_PROOF_STOP_LABELS: &[&str] = &[
     CERTIFIED_GAP_ORIGIN_STOP,
     "candidate-access-denied",
     "resolution_unprojected_definition",
+    "resolution_workspace_method_rival",
     "resolution_unowned_caller",
     "fixed_limit",
     "resolution_cyclic_expansion",
@@ -1525,6 +1526,22 @@ impl QueryReadIncomplete {
     /// A construction site names it explicitly so no stop becomes per-site by
     /// omission.
     pub const GLOBAL_STOP: ProofStopScope = ProofStopScope::Global;
+
+    /// The analyzer generation's own bytes for `file` cannot be read now: the
+    /// working tree holds another revision and no retained or object-database
+    /// copy exists, or the generation's membership cannot prove whether it
+    /// selected the path at all. That is execution state, not a property of
+    /// the generation's content, so the gap carries a provider cause and an
+    /// answer that consumed it is never persisted under unchanged inputs.
+    pub fn generation_source_unavailable(file: &ProjectFile) -> Self {
+        Self::SemanticEvidenceUnavailable(
+            format!(
+                "generation source unavailable for {}",
+                file.rel_path().display()
+            )
+            .into(),
+        )
+    }
 
     /// Whether a read gap invalidates positive evidence as well as absence.
     pub fn invalidates_positive_evidence(&self) -> bool {

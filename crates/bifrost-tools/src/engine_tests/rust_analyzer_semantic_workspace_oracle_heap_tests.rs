@@ -305,4 +305,74 @@ fn caller() {
             1
         );
     }
+
+    #[test]
+    #[hardwon("#22811: one caller file that cannot be lowered ended every points-to query")]
+    fn a_caller_file_that_cannot_be_lowered_leaves_the_incoming_actuals_open() {
+        let bad = "src/bad_caller_22811.rs";
+        let [intact, refused] = [false, true].map(|refused| {
+            let _rejection = refused.then(|| {
+                brokk_bifrost_analysis::analyzer::semantic::reject_artifacts_at_path_for_test(bad)
+            });
+            let fixture = AnalyzerFixture::new_for_language(
+                Language::Rust,
+                &[
+                    (
+                        "src/lib.rs",
+                        "pub mod helper;\npub mod good;\npub mod bad_caller_22811;\n",
+                    ),
+                    (
+                        "src/helper.rs",
+                        "pub fn helper(payload: &u8) -> u8 { *payload }\n",
+                    ),
+                    (
+                        "src/good.rs",
+                        "pub fn good() -> u8 { crate::helper::helper(&1) }\n",
+                    ),
+                    (bad, "pub fn bad() -> u8 { crate::helper::helper(&2) }\n"),
+                ],
+            );
+            crate::engine_tests::prepare_rust_resolution(&fixture.analyzer);
+            let cancellation = CancellationToken::default();
+            let mut budget = SemanticBudget::default();
+            let artifact = fixture
+                .analyzer
+                .materialize_program_semantics(
+                    &ProjectFile::new(fixture.project_root(), "src/helper.rs"),
+                    &mut SemanticRequest::new(&mut budget, &cancellation),
+                )
+                .expect("the callee is intact")
+                .available_value()
+                .cloned()
+                .expect("the callee has an artifact");
+            let (procedure, formal) = artifact
+                .procedures()
+                .iter()
+                .find_map(|procedure| {
+                    procedure
+                        .values()
+                        .iter()
+                        .find(|value| {
+                            matches!(value.kind, SemanticValueKind::Parameter { ordinal: 0, .. })
+                        })
+                        .map(|value| (procedure.id(), value.id))
+                })
+                .expect("the helper has one formal");
+            let oracle = fixture.analyzer.semantic_oracle_provider();
+            let mut staged = WorkStager::new(&SemanticRequest::new(&mut budget, &cancellation));
+            let actuals = incoming_actual_queries(
+                &oracle,
+                &artifact.procedure_handle(procedure).expect("the helper"),
+                formal,
+                &OracleCallContext::empty(),
+                *oracle.limits(),
+                &mut staged,
+                &cancellation,
+            )
+            .unwrap_or_else(|_| panic!("a caller file must not end the query"));
+            (actuals.candidates.len(), actuals.open)
+        });
+        assert_eq!(intact, (2, false));
+        assert_eq!(refused, (1, true));
+    }
 }

@@ -22,11 +22,12 @@ pub use crate::analyzer::store::active_models::{
     ActivatedProcedureSummary, ActivatedSemanticModelRecord, ActiveSemanticModelShard,
     EffectiveProcedureClaims, MatcherIndexes, ProcedureSummaryMatch, ResolvedActiveSemanticModels,
     ReviewedObligationTarget, SemanticModelActivationExplanation, SemanticModelActivationReport,
-    SemanticModelMatch, absorb_procedure_posting, build_normal_continuation_absence_candidates,
-    empty_procedure_match, indexed_procedure_summary, insert_rule_trigger,
-    procedure_match_proves_normal_continuation_absent, procedure_summary_actual_to_formal,
-    python_artifact_applies_to_target, python_shard_requires_distribution_artifact,
-    resolve_applicable_procedure_postings, resolve_applicable_procedure_postings_where,
+    SemanticModelMatch, absorb_procedure_posting, activated_procedure_summary_flow_claims_agree,
+    build_normal_continuation_absence_candidates, empty_procedure_match, indexed_procedure_summary,
+    insert_rule_trigger, procedure_match_proves_normal_continuation_absent,
+    procedure_summary_actual_to_formal, python_artifact_applies_to_target,
+    python_shard_requires_distribution_artifact, resolve_applicable_procedure_postings,
+    resolve_applicable_procedure_postings_where,
     resolve_applicable_procedure_postings_where_for_counts, resolve_exact_procedure_postings,
     resolve_posting, resolve_procedure_postings, resolve_procedure_postings_where,
 };
@@ -8984,37 +8985,35 @@ pub(crate) fn overlay_build_outcome(
     limits: SemanticModelRuntimeLimits,
 ) -> SemanticModelRuntimeOutcome {
     let mut report = active.activation_report().clone();
-    match error {
-        SemanticModelOverlayBuildError::Cancelled | SemanticModelOverlayBuildError::Open(_) => {
-            SemanticModelRuntimeOutcome::Cancelled(report)
+    let reason = match error {
+        SemanticModelOverlayBuildError::Cancelled => {
+            return SemanticModelRuntimeOutcome::Cancelled(report);
         }
+        // `From<FamilyOpen>` maps a cancelled read to `Cancelled`, so an open
+        // family here is a read that failed or was refused.
+        SemanticModelOverlayBuildError::Open(open) => format!(
+            "semantic-model overlay build stopped on an incomplete read: {}",
+            open.reason
+        ),
         SemanticModelOverlayBuildError::RetainedBytesExceeded(measurements) => {
             report.overlay_budget_exceeded = Some(measurements);
-            push_request_explanation(
-                &mut report,
-                limits,
-                "semantic-model overlay exceeds the combined retained-byte budget".to_string(),
-            );
-            SemanticModelRuntimeOutcome::Unavailable(report)
+            "semantic-model overlay exceeds the combined retained-byte budget".to_owned()
         }
         SemanticModelOverlayBuildError::ReadIncomplete(label) => {
-            push_request_explanation(
-                &mut report,
-                limits,
-                format!("semantic-model generated declarations were not read completely: {label}"),
-            );
-            SemanticModelRuntimeOutcome::Unavailable(report)
+            format!("semantic-model generated declarations were not read completely: {label}")
         }
         SemanticModelOverlayBuildError::GoSurfaceTraversalExceeded => {
-            push_request_explanation(
-                &mut report,
-                limits,
-                "semantic-model Go promotion or interface traversal exceeds its bounded work limit"
-                    .to_string(),
-            );
-            SemanticModelRuntimeOutcome::Unavailable(report)
+            "semantic-model Go promotion or interface traversal exceeds its bounded work limit"
+                .to_owned()
         }
+    };
+    // The failure must not be the entry a full list drops. Selection keeps
+    // indices into its explanations, but it has finished with this report.
+    if report.explanations.len() >= limits.max_explanations && report.explanations.pop().is_some() {
+        report.suppressed_explanations = report.suppressed_explanations.saturating_add(1);
     }
+    push_request_explanation(&mut report, limits, reason);
+    SemanticModelRuntimeOutcome::Unavailable(report)
 }
 
 pub(crate) fn selected_catalog_read(
@@ -13902,6 +13901,37 @@ mod graph_identity_memo_tests {
         assert!(matches!(outcome, SemanticModelRuntimeOutcome::Cancelled(_)));
         assert!(before.same_activation(&owner.capture_activation_read()));
         assert_eq!(owner.activation_selections_for_test(), 0);
+    }
+
+    #[test]
+    #[hardwon(
+        "#22943: a failed JVM row read during the overlay build was reported as a cancellation and its reason was dropped"
+    )]
+    fn overlay_build_reports_a_failed_read_with_its_reason_and_only_cancellation_as_cancelled() {
+        let mut active = ResolvedActiveSemanticModels::default();
+        let limits = SemanticModelRuntimeLimits {
+            max_explanations: 1,
+            ..SemanticModelRuntimeLimits::default()
+        };
+        // The explanation list is already full, and still keeps the failure.
+        let mut full = SemanticModelActivationReport::default();
+        push_request_explanation(&mut full, limits, "earlier entry".to_owned());
+        active.set_report_for_test(full);
+
+        let SemanticModelRuntimeOutcome::Unavailable(report) =
+            overlay_build_outcome(&active, FamilyOpen::jvm("JVM catalog stale").into(), limits)
+        else {
+            panic!("a failed read is not a cancellation");
+        };
+        assert_eq!(
+            crate::analyzer::semantic_model::failed_reasons(&report),
+            ["semantic-model overlay build stopped on an incomplete read: JVM catalog stale"]
+        );
+        assert_eq!(report.suppressed_explanations, 1);
+        assert!(matches!(
+            overlay_build_outcome(&active, FamilyOpen::jvm_cancelled().into(), limits),
+            SemanticModelRuntimeOutcome::Cancelled(_)
+        ));
     }
 
     #[test]

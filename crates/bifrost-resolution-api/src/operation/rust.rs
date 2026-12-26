@@ -1221,10 +1221,22 @@ impl ReverseCandidateSet {
     }
 }
 
+/// One requested definition and its own answer. An error says why this
+/// definition has no source projection and nothing about the others in its
+/// request, so a caller chooses what a missing answer withdraws.
+#[doc(hidden)]
+pub type ProjectedRustSourceDefinition = (
+    SemanticId,
+    std::result::Result<
+        SelectedRustSourceDefinition,
+        brokk_bifrost_store_api::selection::MissingDefinitionReason,
+    >,
+);
+
 #[doc(hidden)]
 pub enum SelectedRustSourceDefinitionProjection {
-    Complete(Vec<(SemanticId, SelectedRustSourceDefinition)>),
-    Unavailable(brokk_bifrost_store_api::selection::MissingDefinitionReason),
+    /// One row for each requested definition, in request order.
+    Complete(Vec<ProjectedRustSourceDefinition>),
     Cancelled,
 }
 

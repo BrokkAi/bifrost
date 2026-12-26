@@ -47,6 +47,32 @@ impl std::ops::Deref for GoPathIndexHandle {
     }
 }
 
+pub(crate) struct ListingAbsenceContext {
+    pub(super) safe: bool,
+    pub(super) bounded: brokk_bifrost_go::packages::BoundedGoListing,
+    pub(super) roots: Option<(
+        Vec<brokk_bifrost_go::packages::GoModuleRoot>,
+        Vec<std::path::PathBuf>,
+    )>,
+}
+
+impl ListingAbsenceContext {
+    /// The heap this context retains, charged against the memo budget.
+    pub(super) fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_go::packages::GoModuleRoot;
+        let roots = self.roots.as_ref().map_or(0, |(roots, unnamed)| {
+            roots.capacity() * std::mem::size_of::<GoModuleRoot>()
+                + roots
+                    .iter()
+                    .map(|root| root.import_path.capacity() + root.workspace_dir.capacity())
+                    .sum::<usize>()
+                + unnamed.capacity() * std::mem::size_of::<std::path::PathBuf>()
+                + unnamed.iter().map(|path| path.capacity()).sum::<usize>()
+        });
+        std::mem::size_of::<Self>() + roots
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct GoMemoCaches {
     budget_bytes: u64,
@@ -54,6 +80,8 @@ pub(crate) struct GoMemoCaches {
     pub(crate) tree_cache: Arc<crate::analyzer::usages::get_definition::go::GoTreeCache>,
     pub(crate) source_facts: GoSourceMemo,
     pub(crate) referencing_files: BudgetedReplayingCache<ProjectFile, Arc<HashSet<ProjectFile>>>,
+    pub(crate) listing_omissions_absence_safe:
+        BudgetedReplayingCache<(), Arc<ListingAbsenceContext>>,
     pub(crate) reverse_import_index: WorkspaceAuthorityMemo<Arc<BudgetedArcCell<GoReverseImports>>>,
     pub(crate) workspace_indexes: WorkspaceAuthorityMemo<Arc<BudgetedArcCell<GoWorkspaceIndexes>>>,
     pub(crate) workspace_indexes_build_count: Arc<AtomicUsize>,
@@ -107,6 +135,12 @@ impl GoMemoCaches {
                     std::mem::size_of::<ProjectFile>() + file.allocated_heap_bytes()
                 },
             ),
+            listing_omissions_absence_safe: BudgetedReplayingCache::with_entry_cap(
+                budget,
+                "go.listing_omissions_absence_safe",
+                Some(1),
+                |()| 0,
+            ),
             reverse_import_index: WorkspaceAuthorityMemo::new(
                 WorkspaceFactFamily::GoReverseImports,
                 Arc::new(BudgetedArcCell::new(
@@ -145,6 +179,15 @@ impl GoMemoCaches {
             #[cfg(any(test, feature = "test-support"))]
             import_facts_build_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub(crate) fn renew_listing_omission_authority(&mut self) {
+        self.listing_omissions_absence_safe = BudgetedReplayingCache::with_entry_cap(
+            self.listing_omissions_absence_safe.budget(),
+            "go.listing_omissions_absence_safe",
+            Some(1),
+            |()| 0,
+        );
     }
 
     pub(crate) fn budget_bytes(&self) -> u64 {

@@ -34,7 +34,8 @@ use toml_edit::{ImDocument, Item};
 
 use super::build_scripts::{GradleTarget, read_gradle_build, read_sbt_build, scala_binary_version};
 use super::dependency_evidence::{
-    Input, JAVA, JVM_TOOLCHAIN_ECOSYSTEM, MAVEN_ECOSYSTEM, condition, gap, row, runtime_rows,
+    Input, JAVA, JVM_TOOLCHAIN_ECOSYSTEM, MAVEN_ECOSYSTEM, UnavailableEvidenceInputs, condition,
+    gap, row, runtime_rows,
 };
 use super::topology::{BuildSystem, DeclaredBuildProject, gradle_configuration_scope};
 
@@ -144,10 +145,35 @@ fn catalog_libraries(input: &Input<'_>) -> Result<Vec<CatalogLibrary>, String> {
 
 /// The version catalog of the build `directory` belongs to: the nearest
 /// `gradle/libs.versions.toml` from the directory upward.
-fn catalog_for<'a>(inputs: &'a [Input<'a>], directory: &Path) -> Option<&'a Input<'a>> {
-    directory
-        .ancestors()
-        .find_map(|level| named(inputs, &level.join(CATALOG)))
+enum CatalogLookup<'a> {
+    Found(&'a Input<'a>),
+    Unavailable(PathBuf),
+    Truncated,
+    Absent,
+}
+
+fn catalog_for<'a>(
+    inputs: &'a [Input<'a>],
+    directory: &Path,
+    unavailable: &UnavailableEvidenceInputs<'_>,
+) -> CatalogLookup<'a> {
+    for level in directory.ancestors() {
+        let candidate = level.join(CATALOG);
+        if unavailable.kind(&candidate).is_some() {
+            return CatalogLookup::Unavailable(candidate);
+        }
+        if let Some(input) = named(inputs, &candidate) {
+            if unavailable.truncated() && level != directory {
+                return CatalogLookup::Truncated;
+            }
+            return CatalogLookup::Found(input);
+        }
+    }
+    if unavailable.truncated() {
+        CatalogLookup::Truncated
+    } else {
+        CatalogLookup::Absent
+    }
 }
 
 /// The scope a set of resolution configurations implies.
@@ -178,6 +204,7 @@ pub(super) fn gradle_rows(
     inputs: &[Input<'_>],
     projects: &[DeclaredBuildProject],
     runtime_pins: &BTreeMap<&Path, &Input<'_>>,
+    unavailable: &UnavailableEvidenceInputs<'_>,
     rows: &mut Vec<DependencyEvidence>,
     gaps: &mut Vec<DependencyEvidenceGap>,
 ) {
@@ -185,6 +212,20 @@ pub(super) fn gradle_rows(
         .iter()
         .filter(|project| project.system == BuildSystem::Gradle)
         .collect::<Vec<_>>();
+    if !gradle.is_empty() && (unavailable.has_any_gradle_settings() || unavailable.truncated()) {
+        for project in gradle {
+            gaps.push(gap(
+                DependencyEvidenceGapKind::Unresolved,
+                &project.declaration,
+                0..0,
+                concat!(
+                    "a Gradle settings file is unavailable, so Gradle project ownership ",
+                    "and dependency evidence are unknown"
+                ),
+            ));
+        }
+        return;
+    }
     // Each catalog's libraries are constraints of the build root it serves.
     let mut catalogs = BTreeMap::<&Path, Vec<CatalogLibrary>>::new();
     for input in inputs.iter().filter(|input| input.path.ends_with(CATALOG)) {
@@ -252,6 +293,10 @@ pub(super) fn gradle_rows(
     for project in gradle {
         let owner = Some(project.id.as_str());
         let script = named(inputs, &project.directory.join("build.gradle.kts"));
+        let build_script_unavailable = unavailable
+            .is_unavailable(&project.directory.join("build.gradle.kts"))
+            || unavailable.is_unavailable(&project.directory.join("build.gradle"))
+            || (script.is_none() && unavailable.truncated());
         let mut requested_runtime = false;
         let mut declares = false;
         if let Some(script) = script {
@@ -272,8 +317,13 @@ pub(super) fn gradle_rows(
                     reason,
                 ));
             }
-            let catalog = catalog_for(inputs, &project.directory)
-                .and_then(|input| Some((input.path, catalogs.get(input.path)?)));
+            let catalog_lookup = catalog_for(inputs, &project.directory, unavailable);
+            let catalog = match &catalog_lookup {
+                CatalogLookup::Found(input) => (|| Some((input.path, catalogs.get(input.path)?)))(),
+                CatalogLookup::Unavailable(_)
+                | CatalogLookup::Truncated
+                | CatalogLookup::Absent => None,
+            };
             for declaration in &build.declarations {
                 let scope = gradle_configuration_scope(&declaration.configuration);
                 let (package, version, mut conditions) = match &declaration.target {
@@ -285,6 +335,41 @@ pub(super) fn gradle_rows(
                         ..
                     } => (format!("{group}:{name}"), version.clone(), Vec::new()),
                     GradleTarget::Catalog(accessor) => {
+                        match &catalog_lookup {
+                            CatalogLookup::Unavailable(path) => {
+                                gaps.push(gap(
+                                    DependencyEvidenceGapKind::Unresolved,
+                                    script.path,
+                                    declaration.range.clone(),
+                                    format!(
+                                        concat!(
+                                            "the build's version catalog at {} is unavailable, ",
+                                            "so libs.{accessor} cannot be resolved"
+                                        ),
+                                        path.display(),
+                                        accessor = accessor
+                                    ),
+                                ));
+                                continue;
+                            }
+                            CatalogLookup::Truncated => {
+                                gaps.push(gap(
+                                    DependencyEvidenceGapKind::Unresolved,
+                                    script.path,
+                                    declaration.range.clone(),
+                                    format!(
+                                        concat!(
+                                            "the build's version catalog could not be verified ",
+                                            "(unavailable inputs truncated), so libs.{accessor} ",
+                                            "cannot be resolved"
+                                        ),
+                                        accessor = accessor
+                                    ),
+                                ));
+                                continue;
+                            }
+                            CatalogLookup::Found(_) | CatalogLookup::Absent => {}
+                        }
                         let library = catalog.and_then(|(_, libraries)| {
                             libraries
                                 .iter()
@@ -353,9 +438,13 @@ pub(super) fn gradle_rows(
                 rows.push(toolchain);
             }
         }
-        match named(inputs, &project.directory.join(GRADLE_LOCKFILE)) {
+        let lock_path = project.directory.join(GRADLE_LOCKFILE);
+        let lock = named(inputs, &lock_path);
+        let lock_unavailable =
+            unavailable.is_unavailable(&lock_path) || (lock.is_none() && unavailable.truncated());
+        match lock {
             Some(lockfile) => gradle_lock_rows(lockfile, owner, rows, gaps),
-            None if declares => gaps.push(gap(
+            None if declares && !lock_unavailable => gaps.push(gap(
                 DependencyEvidenceGapKind::Missing,
                 script.map_or(project.declaration.as_path(), |script| script.path),
                 0..0,
@@ -363,8 +452,16 @@ pub(super) fn gradle_rows(
             )),
             None => {}
         }
-        if let Some(declaration) = named(inputs, &project.declaration) {
-            runtime_rows(declaration, owner, requested_runtime, runtime_pins, rows);
+        if !build_script_unavailable && let Some(declaration) = named(inputs, &project.declaration)
+        {
+            runtime_rows(
+                declaration,
+                owner,
+                requested_runtime,
+                runtime_pins,
+                unavailable,
+                rows,
+            );
         }
     }
 }
@@ -435,10 +532,25 @@ fn sbt_configuration_scope(configuration: Option<&str>) -> DependencyScope {
     }
 }
 
+fn has_unavailable_ancestor_sbt(
+    inputs: &[Input<'_>],
+    directory: &Path,
+    unavailable: &UnavailableEvidenceInputs<'_>,
+) -> bool {
+    let mut ancestors = directory.ancestors();
+    ancestors.next();
+    ancestors.any(|ancestor| {
+        let candidate = ancestor.join("build.sbt");
+        unavailable.is_unavailable(&candidate)
+            || (named(inputs, &candidate).is_none() && unavailable.truncated())
+    })
+}
+
 pub(super) fn sbt_rows(
     inputs: &[Input<'_>],
     projects: &[DeclaredBuildProject],
     runtime_pins: &BTreeMap<&Path, &Input<'_>>,
+    unavailable: &UnavailableEvidenceInputs<'_>,
     rows: &mut Vec<DependencyEvidence>,
     gaps: &mut Vec<DependencyEvidenceGap>,
 ) {
@@ -465,6 +577,18 @@ pub(super) fn sbt_rows(
         .filter(|input| input.path.ends_with("build.sbt"))
     {
         let directory = input.path.parent().unwrap_or(Path::new(""));
+        if has_unavailable_ancestor_sbt(inputs, directory, unavailable) {
+            gaps.push(gap(
+                DependencyEvidenceGapKind::Unresolved,
+                input.path,
+                0..0,
+                concat!(
+                    "an outer build.sbt is unavailable, so nested sbt ownership and ",
+                    "settings are unknown"
+                ),
+            ));
+            continue;
+        }
         let Some(build) = read_sbt_build(input.source) else {
             gaps.push(gap(
                 DependencyEvidenceGapKind::Malformed,
@@ -592,9 +716,22 @@ pub(super) fn sbt_rows(
     }
     for project in sbt {
         let owner = Some(project.id.as_str());
-        match named(inputs, &project.directory.join(SBT_LOCKFILE)) {
+        let declaration_dir = project.declaration.parent().unwrap_or(Path::new(""));
+        if has_unavailable_ancestor_sbt(inputs, &project.directory, unavailable)
+            || has_unavailable_ancestor_sbt(inputs, declaration_dir, unavailable)
+        {
+            continue;
+        }
+        let build_unavailable = unavailable.is_unavailable(&project.directory.join("build.sbt"))
+            || unavailable.is_unavailable(&project.declaration)
+            || unavailable.truncated();
+        let lock_path = project.directory.join(SBT_LOCKFILE);
+        let lock = named(inputs, &lock_path);
+        let lock_unavailable =
+            unavailable.is_unavailable(&lock_path) || (lock.is_none() && unavailable.truncated());
+        match lock {
             Some(lock) => sbt_lock_rows(lock, owner, rows, gaps),
-            None if declaring.contains(&project.directory) => gaps.push(gap(
+            None if declaring.contains(&project.directory) && !lock_unavailable => gaps.push(gap(
                 DependencyEvidenceGapKind::Missing,
                 &project.declaration,
                 0..0,
@@ -606,7 +743,14 @@ pub(super) fn sbt_rows(
             None => {}
         }
         if let Some(declaration) = named(inputs, &project.declaration) {
-            runtime_rows(declaration, owner, false, runtime_pins, rows);
+            runtime_rows(
+                declaration,
+                owner,
+                build_unavailable,
+                runtime_pins,
+                unavailable,
+                rows,
+            );
         }
     }
 }

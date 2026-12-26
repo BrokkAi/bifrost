@@ -140,6 +140,25 @@ mod fact_resolution {
         }
 
         #[test]
+        #[hardwon("#16378: mixed borrows in a loop grew exponentially during reverse lookup")]
+        fn growing_borrow_cycle_stays_incomplete_with_bounded_work() {
+            let fixture = parsed_rust_fixture(
+                "struct Item; impl Item { fn method(&self) {} }
+                 fn run() { let mut x = Item; loop { x.method(); x = &x; x = &mut x; } }",
+                b"growing-borrow-cycle",
+            );
+            let method = definition_after(&fixture, "fn method", "method");
+            // Bound the work even if the type frontier never stabilizes.
+            let token = CancellationToken::cancel_after_checks_for_test(100_000);
+            let answer = fixture.service.references_to(method, &token).unwrap();
+            assert!(!token.cancel_after_checks_tripped_for_test());
+            assert!(matches!(
+                answer.completion(),
+                ResolutionCompletion::Incomplete(_)
+            ));
+        }
+
+        #[test]
         #[hardwon(
             "5526963ec2a3: reproduced function-only macro uncertainty required a sound mixed closed/open invocation control"
         )]
@@ -1365,7 +1384,7 @@ impl Service {
                 transfer.input == receiver_type
                     && transfer.output == qualifier
                     && transfer.kind == ResolutionTypeTransferKind::Receiver
-                    && transfer.indirection_delta == 0
+                    && transfer.change.indirection_delta() == 0
                     && transfer.value_transform
                         == ResolutionTypeTransferValueTransform::ToRuntime { addressable: false }
             }));

@@ -426,6 +426,7 @@ mod tests {
                     product_kind: "rows".into(),
                     peak_tracked_bytes: None,
                     product: "{\"rows\":[]}".into(),
+                    product_read_bytes: 64,
                     read_set_digest: *read_set_digest(reads).digest().as_bytes(),
                     reads: reads.clone(),
                     snapshots: vec![[1; 32]],
@@ -586,6 +587,7 @@ mod tests {
             product_kind: "rows".into(),
             peak_tracked_bytes: None,
             product: "{\"rows\":[]}".into(),
+            product_read_bytes: 64,
             read_set_digest: *read_set_digest(std::slice::from_ref(&read))
                 .digest()
                 .as_bytes(),
@@ -641,6 +643,7 @@ mod tests {
                 product_kind: "rows".into(),
                 peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
+                product_read_bytes: 64,
                 read_set_digest: *read_set_digest(std::slice::from_ref(&old))
                     .digest()
                     .as_bytes(),
@@ -1052,6 +1055,7 @@ mod tests {
                 product_kind: "rows".into(),
                 peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
+                product_read_bytes: 64,
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads,
                 snapshots: vec![[1; 32]],
@@ -1430,6 +1434,7 @@ mod tests {
             product_kind: "rows".into(),
             peak_tracked_bytes: None,
             product: "{\"rows\":[]}".into(),
+            product_read_bytes: 64,
             read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
             reads: reads.clone(),
             snapshots: vec![[1; 32]],
@@ -1747,6 +1752,7 @@ mod tests {
                 product_kind: "rows".into(),
                 peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
+                product_read_bytes: 64,
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),
                 snapshots: vec![[2; 32]],
@@ -1978,6 +1984,7 @@ mod tests {
                 product_kind: "rows".into(),
                 peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
+                product_read_bytes: 64,
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),
                 snapshots: vec![[3; 32]],

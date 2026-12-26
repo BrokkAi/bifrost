@@ -165,7 +165,15 @@ impl UnitSlice for OperandSlice<'_> {
             .encode(&self.query.plan)
             .expect("publishable source has a native encoding");
         PolicyUnitProduct::Prefix(
-            json.to_string(),
+            crate::units::encode_with_shapes(
+                &json,
+                &[
+                    crate::units::compact_json_shape(&product.result.work)
+                        .expect("work serializes"),
+                ],
+                &[crate::units::max_code_query_execution_work_shape()],
+            )
+            .expect("reachability prefix shape"),
             product.result.budgeted_work.peak_tracked_bytes,
         )
     }

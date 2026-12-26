@@ -1,6 +1,9 @@
 //! File-local typed syntax. Candidate roles never prove builtin identity.
 use super::*;
+use crate::bindings::python_receiver_canonical_name;
+use crate::declarations::{python_method_name_receives_class, python_method_receives_instance};
 use crate::structural::python_unwrap_type;
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
 mod member_operations;
 
@@ -15,6 +18,13 @@ fn annotation_binder(node: Node<'_>) -> bool {
             | "named_expression"
     )
 }
+
+/// Every write that may reach an instance attribute, by class body and name.
+/// Only an admitted direct assignment has a known value.
+type InstanceWrites<'tree> = HashMap<
+    (ResolutionScopeId, ResolutionNameId),
+    Vec<(Node<'tree>, Option<ResolutionTypeSlotId>)>,
+>;
 
 struct Typed<'a, 'source, 'collector, 'tree> {
     p: &'a mut Producer<'source, 'collector>,
@@ -84,10 +94,62 @@ impl Typed<'_, '_, '_, '_> {
                 input,
                 output,
                 kind,
-                indirection_delta: 0,
-                reference_indirection_delta: 0,
+                change: LayerChange::NONE,
                 value_transform,
             });
+    }
+
+    /// Every alternative reaches `joined` with its own type and gaps.
+    fn join_values(
+        &mut self,
+        inputs: impl IntoIterator<Item = ResolutionTypeSlotId>,
+        joined: ResolutionTypeSlotId,
+    ) {
+        for input in inputs {
+            self.transfer(
+                input,
+                joined,
+                ResolutionTypeTransferKind::ValueJoin,
+                ResolutionTypeTransferValueTransform::Preserve,
+            );
+        }
+    }
+
+    /// Give an instance field one value: its annotation and every write in the
+    /// class that may reach it. A write whose value is not known contributes an
+    /// explicit unknown, as does a field that nothing binds.
+    fn initialize_field(
+        &mut self,
+        member: ResolutionSiteId,
+        token: Node<'_>,
+        annotation: Option<ResolutionTypeSlotId>,
+        instance_writes: &InstanceWrites<'_>,
+    ) {
+        let class = self.p.facts.sites[member.index()].scope;
+        let writes = self
+            .p
+            .semantic_name(token)
+            .and_then(|name| instance_writes.get(&(class, name)));
+        let mut inputs = annotation.into_iter().collect::<Vec<_>>();
+        for &(write, value) in writes.into_iter().flatten() {
+            inputs.push(value.unwrap_or_else(|| self.unknown(write)));
+        }
+        inputs.sort_unstable();
+        // `self.x = self.x = value` writes one input twice.
+        inputs.dedup();
+        let value = match inputs[..] {
+            [] => self.unknown(token),
+            [input] => input,
+            _ => {
+                let joined = self
+                    .p
+                    .facts
+                    .allocate_type_slot(member, ResolutionTypeSlotRole::ExpressionValue);
+                self.join_values(inputs, joined);
+                joined
+            }
+        };
+        self.initialize_value(member, value);
     }
 
     fn initialize_value(&mut self, owner: ResolutionSiteId, input: ResolutionTypeSlotId) {
@@ -162,12 +224,33 @@ impl Typed<'_, '_, '_, '_> {
         let token = *path
             .last()
             .expect("static value path contains an identifier");
+        // A route needs every segment, and its prefix must be read as a value.
+        // Error recovery can leave a segment without a name, and the prefix in
+        // `type T = getattr(A, "n")` is a type reference.
+        if path.iter().any(|segment| segment.is_missing()) || self.type_nodes.contains(&token.id())
+        {
+            return;
+        }
         let Some(&prefix_reference) = self.references.get(&(token.start_byte(), token.end_byte()))
         else {
             // A recovered operand without a structured reference retains
             // its expression gap; it cannot supply a module continuation.
             return;
         };
+        let scope = |site: ResolutionSiteId| self.p.facts.sites[site.index()].scope;
+        let root = path[0];
+        if self
+            .references
+            .get(&(root.start_byte(), root.end_byte()))
+            .is_some_and(|&root| scope(root) != scope(reference))
+        {
+            // Error recovery binds `T` in `def f[lambda: T.a](): pass` outside
+            // the lambda that contains the member.
+            self.p
+                .facts
+                .add_gap(reference, ResolutionGapKind::UnsupportedScopeOrBinder);
+            return;
+        }
         // The route's first segment is the prefix identifier's semantic
         // name, including Python's class-private name mangling.
         let Some(name) = self.p.semantic_name(token) else {
@@ -186,6 +269,22 @@ impl Typed<'_, '_, '_, '_> {
             },
             [name],
         );
+    }
+
+    fn is_binding_target(&self, token: Node<'_>) -> bool {
+        self.references
+            .get(&(token.start_byte(), token.end_byte()))
+            .is_some_and(|site| self.binding_targets.contains(site))
+    }
+
+    /// The unknown value of an expression whose required name is absent.
+    fn malformed(&mut self, node: Node<'_>) -> ResolutionTypeSlotId {
+        let slot = self.unknown(node);
+        self.p.facts.add_gap(
+            self.p.facts.type_slots[slot.index()].site,
+            ResolutionGapKind::MalformedSyntax,
+        );
+        slot
     }
 
     /// The member reference of `object.attribute`, qualified by the object's
@@ -230,12 +329,8 @@ impl Typed<'_, '_, '_, '_> {
                 ResolutionNamespace::Value,
             );
         } else {
-            let object = function
-                .child_by_field_name("object")
-                .expect("callee attribute object");
-            let attribute = function
-                .child_by_field_name("attribute")
-                .expect("callee attribute token");
+            let (object, attribute) =
+                named_attribute(function).expect("a callee attribute has a name");
             self.member_reference(function, object, attribute);
         }
     }
@@ -273,6 +368,28 @@ impl Typed<'_, '_, '_, '_> {
                 }
                 continue;
             }
+            let token = match node.kind() {
+                "identifier" => Some(node),
+                "attribute" => named_attribute(node).map(|(_, name)| name),
+                _ => None,
+            };
+            // `type T = getattr(A, "n")` also reads A, which is already a type
+            // reference, and `def f[lambda: T()]()` calls the name that error
+            // recovery binds. A token has one reference, so this second use
+            // stays unknown.
+            let bound_callee = python_call_callee(node)
+                && token.is_some_and(|token| self.is_binding_target(token));
+            if bound_callee || token.is_some_and(|token| self.type_nodes.contains(&token.id())) {
+                let slot = self.unknown(node);
+                if bound_callee {
+                    self.p.facts.add_gap(
+                        self.p.facts.type_slots[slot.index()].site,
+                        ResolutionGapKind::UnsupportedScopeOrBinder,
+                    );
+                }
+                self.values.insert(node.id(), slot);
+                continue;
+            }
             if python_call_callee(node) {
                 // A callee publishes only its call's callable-result
                 // projection (see call()), as Go and Rust do. It has no value
@@ -281,6 +398,7 @@ impl Typed<'_, '_, '_, '_> {
                 continue;
             }
             let slot = match node.kind() {
+                _ if node.is_missing() => self.malformed(node),
                 "identifier" => {
                     let site = self.reference(
                         node,
@@ -303,10 +421,7 @@ impl Typed<'_, '_, '_, '_> {
                 }
                 "none" => self.none_value(node),
                 "attribute" => {
-                    if let (Some(object), Some(attribute)) = (
-                        node.child_by_field_name("object"),
-                        node.child_by_field_name("attribute"),
-                    ) {
+                    if let Some((object, attribute)) = named_attribute(node) {
                         let site = self.member_reference(node, object, attribute);
                         let slot = self
                             .p
@@ -325,10 +440,20 @@ impl Typed<'_, '_, '_, '_> {
                             });
                         slot
                     } else {
-                        self.unknown(node)
+                        self.malformed(node)
                     }
                 }
                 "subscript" => self.subscript(node),
+                "call"
+                    if node
+                        .child_by_field_name("function")
+                        .is_some_and(|function| {
+                            python_call_callee(function) && self.values.contains_key(&function.id())
+                        }) =>
+                {
+                    // The callee above is a type reference, not a call target.
+                    self.unknown(node)
+                }
                 "call" => self.call(node),
                 "parenthesized_expression" => named_children_iter(node)
                     .next()
@@ -644,7 +769,7 @@ impl Typed<'_, '_, '_, '_> {
             self.type_nodes.insert(node.id());
             let slot = match node.kind() {
                 "string" => self.quoted_annotation(node),
-                "identifier" => {
+                "identifier" if !node.is_missing() && !self.is_binding_target(node) => {
                     let site = self.reference(
                         node,
                         ResolutionSiteKind::TypeReference,
@@ -665,13 +790,7 @@ impl Typed<'_, '_, '_, '_> {
                     }
                     slot
                 }
-                "attribute" => {
-                    let attribute = node
-                        .child_by_field_name("attribute")
-                        .expect("attribute token");
-                    let object = node
-                        .child_by_field_name("object")
-                        .expect("attribute object");
+                "attribute" if let Some((object, attribute)) = named_attribute(node) => {
                     let site = self.reference(
                         attribute,
                         ResolutionSiteKind::MemberReference,
@@ -689,18 +808,13 @@ impl Typed<'_, '_, '_, '_> {
                     // The terminal identifier already owns this type projection.
                     slots[&attribute.id()]
                 }
-                "member_type" => {
-                    let children = named_children_iter(node).collect::<Vec<_>>();
-                    let mut object = children
-                        .iter()
+                "member_type"
+                    if let Some(attribute) = named_children_iter(node)
+                        .find(|child| child.kind() == "identifier" && !child.is_missing()) =>
+                {
+                    let mut object = named_children_iter(node)
                         .find(|child| child.kind() == "type")
-                        .copied()
                         .expect("member type owner");
-                    let attribute = children
-                        .iter()
-                        .find(|child| child.kind() == "identifier")
-                        .copied()
-                        .expect("member type name");
                     let site = self.reference(
                         attribute,
                         ResolutionSiteKind::MemberReference,
@@ -741,8 +855,7 @@ impl Typed<'_, '_, '_, '_> {
                                 application,
                                 ordinal: ordinal as u32,
                                 argument: slots[&argument.id()],
-                                indirection_delta: 0,
-                                reference_indirection_delta: 0,
+                                layers: TypeLayers::NONE,
                             });
                     }
                     // An application names its outer class, never an argument.
@@ -811,6 +924,13 @@ impl Typed<'_, '_, '_, '_> {
                     self.p
                         .facts
                         .add_gap(site, ResolutionGapKind::UnsupportedExpressionType);
+                    if self.is_binding_target(node) {
+                        // `x: e as g` parses, and its annotation names the
+                        // target `g`. The binding event keeps the reference.
+                        self.p
+                            .facts
+                            .add_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+                    }
                     if annotation_binder(node) {
                         self.annotation_binder_sites.insert(site);
                         self.p.facts.add_reference_enumeration_gap(
@@ -940,6 +1060,86 @@ impl Typed<'_, '_, '_, '_> {
     }
 }
 
+/// The method receivers that code in each scope can name, with the class body
+/// scope of the class whose instance each one holds.
+///
+/// A name here says which field a write may reach, not that it does. A rebound
+/// receiver keeps its name, so only the declaration collector's admitted writes
+/// contribute their value; every other write through it is an unknown one.
+fn visible_receivers<'source>(
+    facts: &FileResolutionFacts,
+    lexical_scopes: &[Scope<'_>],
+    scope_nodes: &HashMap<usize, ResolutionScopeId>,
+    formal_lists: &HashSet<usize>,
+    source: &'source str,
+) -> Vec<Vec<(std::borrow::Cow<'source, str>, ResolutionScopeId)>> {
+    use brokk_bifrost_core::text_utils::nfkc_normalize;
+    let continuations = facts
+        .scope_continuations
+        .iter()
+        .map(|row| (row.scope, row.parent))
+        .collect::<HashMap<_, _>>();
+    let mut receivers = Vec::<Vec<(std::borrow::Cow<'source, str>, _)>>::new();
+    for (scope, lexical) in facts.scopes.iter().zip(lexical_scopes) {
+        let node = lexical.node;
+        let mut visible = continuations
+            .get(&scope.id)
+            .copied()
+            .unwrap_or(scope.parent)
+            .map(|outer| receivers[outer.index()].clone())
+            .unwrap_or_default();
+        // A name bound anywhere in a scope, or declared global there, never
+        // reaches an enclosing function's variable. This holds for class bodies.
+        if !visible.is_empty() {
+            let mut bound = lexical
+                .globals
+                .iter()
+                .map(|name| nfkc_normalize(name))
+                .collect::<HashSet<_>>();
+            bound.extend(
+                lexical
+                    .bindings
+                    .iter()
+                    .copied()
+                    .filter(|token| {
+                        // `(name): T` annotates without making the name local.
+                        let (kind, operation) = binding_operation(*token);
+                        kind != ResolutionBindingEventKind::Annotation
+                            || operation.child_by_field_name("left") == Some(*token)
+                    })
+                    .map(|token| python_receiver_canonical_name(token, source)),
+            );
+            if formal_lists.contains(&node.id()) {
+                bound.extend(
+                    named_children_iter(node)
+                        .filter_map(python_type_parameter_binder_node)
+                        .map(|token| python_receiver_canonical_name(token, source)),
+                );
+            }
+            for name in &lexical.nonlocals {
+                bound.remove(&nfkc_normalize(name));
+            }
+            visible.retain(|(name, _)| !bound.contains(name));
+        }
+        if node.kind() == "function_definition"
+            && let Some(class) = crate::syntax::python_method_owner(node)
+            && python_method_receives_instance(node, source)
+            && let Some(receiver) = node
+                .child_by_field_name("parameters")
+                .and_then(|parameters| {
+                    named_children_iter(parameters).find_map(python_parameter_node)
+                })
+        {
+            visible.push((
+                python_receiver_canonical_name(receiver, source),
+                scope_nodes[&class.id()],
+            ));
+        }
+        receivers.push(visible);
+    }
+    receivers
+}
+
 /// Whether an annotation node is a member of a PEP 604 union, through any
 /// `type` wrappers the grammar puts around union members.
 fn python_annotation_union_member(node: Node<'_>) -> bool {
@@ -965,15 +1165,20 @@ fn python_annotation_application_head(node: Node<'_>) -> Option<Node<'_>> {
     }
 }
 
+/// The object and member name of an attribute. Error recovery can supply a
+/// MISSING name, as in `a. = 1`, which selects no member.
+fn named_attribute(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
+    let object = node.child_by_field_name("object")?;
+    let attribute = node.child_by_field_name("attribute")?;
+    (!attribute.is_missing()).then_some((object, attribute))
+}
+
 /// A name or attribute that is the `function` of a call. Such a reference
 /// publishes the call's callable-result projection, not a value projection.
 fn python_call_callee(node: Node<'_>) -> bool {
     let named = match node.kind() {
-        "identifier" => true,
-        "attribute" => {
-            node.child_by_field_name("object").is_some()
-                && node.child_by_field_name("attribute").is_some()
-        }
+        "identifier" => !node.is_missing(),
+        "attribute" => named_attribute(node).is_some(),
         _ => false,
     };
     named
@@ -994,13 +1199,14 @@ fn argument_value(node: Node<'_>) -> Node<'_> {
 pub(super) fn produce(
     p: &mut Producer<'_, '_>,
     nodes: &[Node<'_>],
+    lexical_scopes: &[Scope<'_>],
     mut scopes: HashMap<usize, ResolutionScopeId>,
     scope_nodes: &HashMap<usize, ResolutionScopeId>,
     event_by_token: &HashMap<usize, u32>,
     formal_lists: &HashSet<usize>,
     units: &HashMap<SourceDeclarationId, &CodeUnit>,
     receiver_fields: &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
-    receiver_witnesses: &HashMap<CodeUnit, (CodeUnit, (usize, usize))>,
+    receiver_witnesses: &ReceiverFieldWrites,
     hazards: &crate::source_facts::PythonDynamicHazards,
 ) {
     // Retain each embedded tree for this file's typed production. Its node IDs
@@ -1083,23 +1289,46 @@ pub(super) fn produce(
         let authored = if let Some(owner) = t.p.facts.scopes[body_scope.index()].owner {
             owner
         } else {
-            assert_eq!(node.kind(), "lambda");
-            let site = t.p.site(
-                node,
-                t.scopes[&node.id()],
-                ResolutionSiteKind::CallableDeclaration,
-            );
-            let declaration = t.p.collector.declare_node(node, None);
-            t.p.declarations.push((site, declaration));
+            // A lambda needs identity, but has no lexical name. A class or
+            // function whose `nonlocal` name has no enclosing binding needs a
+            // body owner too, which must not bridge to the legacy CodeUnit.
+            let (kind, namespace) = if node.kind() == "class_definition" {
+                (
+                    ResolutionSiteKind::TypeDeclaration,
+                    ResolutionNamespace::Type,
+                )
+            } else {
+                (
+                    ResolutionSiteKind::CallableDeclaration,
+                    ResolutionNamespace::Callable,
+                )
+            };
+            let scope = t.scopes[&node.id()];
+            let site = if node.kind() == "lambda" {
+                let site = t.p.site(node, scope, kind);
+                let declaration = t.p.collector.declare_node(node, None);
+                t.p.declarations.push((site, declaration));
+                site
+            } else {
+                let role = ResolutionIdentifierRole::Declaration;
+                let site = match node.child_by_field_name("name") {
+                    Some(name) => t.p.identifier(name, scope, kind, role, namespace),
+                    None => t.p.site(node, scope, kind),
+                };
+                t.p.facts
+                    .add_gap(site, ResolutionGapKind::UnsupportedScopeOrBinder);
+                site
+            };
             t.p.facts.scopes[body_scope.index()].owner = Some(site);
-            // Anonymous callables need identity, but have no lexical name.
-            t.p.facts
-                .callable_signatures
-                .push(ResolutionCallableSignatureFact {
-                    callable: site,
-                    type_parameter_count: 0,
-                    result_types: Vec::new(),
-                });
+            if kind == ResolutionSiteKind::CallableDeclaration {
+                t.p.facts
+                    .callable_signatures
+                    .push(ResolutionCallableSignatureFact {
+                        callable: site,
+                        type_parameter_count: 0,
+                        result_types: Vec::new(),
+                    });
+            }
             site
         };
         declarations.insert(node.id(), authored);
@@ -1154,6 +1383,7 @@ pub(super) fn produce(
                 .add_gap(callable, ResolutionGapKind::UnsupportedCallApplicability);
         }
         let mut ordinal = 0;
+        let mut inventory_complete = true;
         if let Some(params) = node.child_by_field_name("parameters") {
             let mut keyword_only = false;
             let mut ordinary = Vec::<usize>::new();
@@ -1175,9 +1405,13 @@ pub(super) fn produce(
                 let Some(&event) = event_by_token.get(&token.id()) else {
                     continue;
                 };
-                let parameter = t.p.facts.binding_events[event as usize]
-                    .authored_declaration
-                    .expect("a parameter event owns its authored value declaration");
+                let Some(parameter) = t.p.facts.binding_events[event as usize].authored_declaration
+                else {
+                    // `global __x` in a method redirects the parameter `__x`
+                    // to a module name that has no source declaration.
+                    inventory_complete = false;
+                    continue;
+                };
                 let splat = named_children_iter(param)
                     .find(|child| {
                         matches!(
@@ -1266,6 +1500,15 @@ pub(super) fn produce(
                 ordinal += 1;
             }
         }
+        if !inventory_complete {
+            // Without one parameter the others have wrong positions, and its
+            // name would look absent. An empty inventory proves neither.
+            t.p.facts
+                .python_parameters
+                .retain(|row| row.callable != callable);
+            t.p.facts
+                .add_gap(callable, ResolutionGapKind::UnsupportedCallApplicability);
+        }
         // Shared repeated parameters must be terminal in their written list.
         // Python keyword-only/**kwargs shapes cannot be encoded as a curried
         // list or as fixed parameters. Keep their complete Python inventory and
@@ -1276,11 +1519,12 @@ pub(super) fn produce(
                 .iter()
                 .filter(|row| row.callable == callable)
                 .collect::<Vec<_>>();
-        let represented = parameters.iter().enumerate().all(|(i, row)| {
-            row.kind != PythonNativeParameterKind::VarKeyword
-                && (row.kind != PythonNativeParameterKind::VarPositional
-                    || i + 1 == parameters.len())
-        });
+        let represented = inventory_complete
+            && parameters.iter().enumerate().all(|(i, row)| {
+                row.kind != PythonNativeParameterKind::VarKeyword
+                    && (row.kind != PythonNativeParameterKind::VarPositional
+                        || i + 1 == parameters.len())
+            });
         if represented {
             for row in
                 t.p.facts
@@ -1337,6 +1581,19 @@ pub(super) fn produce(
             }
         }
     }
+    let admitted_writes = receiver_witnesses
+        .values()
+        .flat_map(|(_, writes)| writes.iter().copied())
+        .collect::<HashSet<_>>();
+    let mut instance_writes = InstanceWrites::default();
+    let receivers = visible_receivers(
+        &t.p.facts,
+        lexical_scopes,
+        scope_nodes,
+        formal_lists,
+        t.p.source,
+    );
+    let mut chained_values = HashMap::<usize, Option<Node<'_>>>::default();
     let mut return_inputs = HashMap::<ResolutionSiteId, Vec<_>>::default();
     for node in nodes.iter().copied() {
         if node.kind() == "future_import_statement" {
@@ -1461,7 +1718,8 @@ pub(super) fn produce(
                             });
                         continue;
                     }
-                    let plain = matches!(operand.kind(), "identifier" | "attribute");
+                    let plain =
+                        operand.kind() == "identifier" || named_attribute(operand).is_some();
                     hierarchy_incomplete |= !plain;
                     let slot = if plain {
                         t.type_expression(operand)
@@ -1525,29 +1783,61 @@ pub(super) fn produce(
             _ => None,
         };
         if let Some(left) = binding_target {
-            let targets = crate::structural::python_assignment_targets(left);
-            for target in targets
+            // Unpacking, loop, context-manager and augmented writes do not have a
+            // known replacement value equal to their input expression. Grouping
+            // parentheses around the target are not unpacking.
+            let direct = (node.kind() == "assignment")
+                .then(|| crate::structural::python_assignment_name_node(left))
+                .flatten();
+            for target in crate::structural::python_assignment_targets(left)
                 .into_iter()
                 .filter(|target| target.kind() == "attribute")
             {
+                let Some((object, token)) = named_attribute(target) else {
+                    t.malformed(target);
+                    continue;
+                };
                 let output = t.expression(target);
                 let site = t.p.facts.type_slots[output.index()].site;
-                let receiver =
-                    t.p.facts
+                let identifier =
+                    *t.p.facts
                         .identifiers
                         .iter()
                         .find(|row| row.site == site)
-                        .expect("attribute write target")
-                        .qualifier
-                        .expect("attribute receiver");
-                // Unpacking, loop, context-manager and augmented writes do not
-                // have a known replacement value equal to their input expression.
-                let value = if node.kind() == "assignment" && target.id() == left.id() {
-                    node.child_by_field_name("right")
-                        .map(|right| t.expression(right))
+                        .expect("attribute write target");
+                let receiver = identifier.qualifier.expect("attribute receiver");
+                let value = if direct == Some(token) {
+                    // `self.a = self.b = value` nests the second assignment.
+                    // Walk each chain once, for all of its targets.
+                    if !chained_values.contains_key(&left.id()) {
+                        let (targets, value) = crate::imports::python_assignment_chain(node);
+                        chained_values
+                            .extend(targets.into_iter().map(|target| (target.id(), value)));
+                    }
+                    chained_values[&left.id()].map(|right| t.expression(right))
                 } else {
                     None
                 };
+                let object = crate::syntax::python_static_value_path_bounded(object, || true)
+                    .expect("unbounded static value path completes");
+                if let Some([object]) = object.as_deref() {
+                    let name = python_receiver_canonical_name(*object, t.p.source);
+                    let class = receivers[t.scopes[&target.id()].index()]
+                        .iter()
+                        .find(|(receiver, _)| *receiver == name);
+                    if let Some(&(_, class)) = class {
+                        instance_writes
+                            .entry((class, identifier.name))
+                            .or_default()
+                            .push((
+                                token,
+                                value.filter(|_| {
+                                    admitted_writes
+                                        .contains(&(token.start_byte(), token.end_byte()))
+                                }),
+                            ));
+                    }
+                }
                 t.p.facts
                     .python_receiver_writes
                     .push(PythonNativeReceiverWriteFact {
@@ -1564,7 +1854,7 @@ pub(super) fn produce(
             && let Some(left) = node.child_by_field_name("left").map(python_unwrap_type)
             && !matches!(left.kind(), "identifier" | "generic_type")
         {
-            if left.kind() == "attribute" {
+            if left.kind() == "attribute" && named_attribute(left).is_some() {
                 let target = t.expression(left);
                 let site = t.p.facts.type_slots[target.index()].site;
                 let receiver = t.slot(node, ResolutionTypeSlotRole::Receiver);
@@ -1815,12 +2105,6 @@ pub(super) fn produce(
             annotation_fields.insert(event.slot, *unit);
         }
     }
-    let receiver_initializers =
-        t.p.facts
-            .python_receiver_writes
-            .iter()
-            .map(|write| (write.site, write.value))
-            .collect::<HashMap<_, _>>();
     let annotated_units = annotation_fields.values().copied().collect::<HashSet<_>>();
     // Preserve source order for deterministic definition and crosswalk keys.
     let mut receiver_fields = receiver_fields.values().collect::<Vec<_>>();
@@ -1836,7 +2120,11 @@ pub(super) fn produce(
             // Replacing a class can withdraw its public descendants.
             continue;
         };
-        let (owner, scope) = owner_definitions[owner_unit];
+        let Some(&(owner, scope)) = owner_definitions.get(owner_unit) else {
+            // A redirected class, such as `global __C` in a class body, has no
+            // definition that could own the field.
+            continue;
+        };
         let source = t.p.collector.declaration(*declaration);
         let range = t.p.collector.occurrence(source.occurrence).range;
         let token = by_range[&(range.start_byte, range.end_byte)];
@@ -1848,15 +2136,7 @@ pub(super) fn produce(
             ResolutionNamespace::Value,
         );
         t.p.declarations.push((member, *declaration));
-        // The retained direct write already selected the initializer. Patterns
-        // without an element projection retain an explicit unknown value.
-        let reference = t.references[&(range.start_byte, range.end_byte)];
-        let input = receiver_initializers
-            .get(&reference)
-            .copied()
-            .flatten()
-            .unwrap_or_else(|| t.unknown(token));
-        t.initialize_value(member, input);
+        t.initialize_field(member, token, None, &instance_writes);
 
         t.p.facts
             .definition_units
@@ -1876,12 +2156,16 @@ pub(super) fn produce(
             .push(PythonNativeMemberRoleFact {
                 owner,
                 member,
-                kind: PythonNativeMemberRole::OrdinaryValue,
+                kind: if receiver_witnesses.contains_key(*unit) {
+                    PythonNativeMemberRole::OrdinaryValue
+                } else {
+                    PythonNativeMemberRole::AnnotationOnly
+                },
                 callable: None,
                 receiver_parameter: None,
             });
     }
-    let mut annotated_initializers = Vec::new();
+    let mut annotated_fields = Vec::new();
     for event in events {
         let scope = t.p.facts.sites[event.slot.index()].scope;
         let Some(owner) = t.p.facts.scopes[scope.index()].owner else {
@@ -1938,9 +2222,8 @@ pub(super) fn produce(
             t.p.facts.binding_events[event.ordinal as usize].authored_declaration = Some(member);
             (member, ResolutionMemberKind::Field)
         };
-        if let Some(unit) = annotation_fields.get(&event.slot) {
-            let (_, range) = receiver_witnesses[*unit];
-            annotated_initializers.push((member, range));
+        if annotation_fields.contains_key(&event.slot) {
+            annotated_fields.push(member);
         }
         t.p.facts.member_owners.push(ResolutionMemberOwnerFact {
             member,
@@ -1964,6 +2247,18 @@ pub(super) fn produce(
                 .python_decorators
                 .iter()
                 .find(|row| row.declaration == member);
+        let method_name = || {
+            let identifier =
+                t.p.facts
+                    .identifiers
+                    .iter()
+                    .find(|id| id.site == member)
+                    .expect("method identifier");
+            t.p.facts.names[identifier.name.index()].spelling.as_str()
+        };
+        // Only receiver classification reads this stored code, so it must not
+        // say that a parameter holding the class is an instance receiver
+        // (#21936). `__new__` is static with or without `@staticmethod`.
         let role = match decorator.map(|row| row.role) {
             Some(
                 PythonNativeDecoratorRole::Property
@@ -1974,31 +2269,25 @@ pub(super) fn produce(
             Some(PythonNativeDecoratorRole::ClassMethod) => {
                 PythonNativeMemberRole::ClassMethodCandidate
             }
+            Some(PythonNativeDecoratorRole::StaticMethod) if method_name() == "__new__" => {
+                PythonNativeMemberRole::ClassMethodCandidate
+            }
             Some(PythonNativeDecoratorRole::StaticMethod) => {
                 PythonNativeMemberRole::StaticMethodCandidate
             }
             Some(_) => PythonNativeMemberRole::Unknown,
-            None if kind == ResolutionMemberKind::Method => {
-                let name =
-                    t.p.facts
-                        .identifiers
-                        .iter()
-                        .find(|id| id.site == member)
-                        .expect("method identifier")
-                        .name;
-                match t.p.facts.names[name.index()].spelling.as_str() {
-                    "__get__" | "__set__" | "__delete__" => {
-                        PythonNativeMemberRole::DescriptorCandidate
-                    }
-                    // Python gives these undecorated definitions class/static binding:
-                    // the first parameter is the class object, never an instance.
-                    // Only receiver classification reads this stored code, so it must
-                    // not say the parameter is an ordinary instance receiver (#21936).
-                    "__new__" | "__init_subclass__" | "__class_getitem__" => {
-                        PythonNativeMemberRole::ClassMethodCandidate
-                    }
-                    _ => PythonNativeMemberRole::OrdinaryFunction,
+            None if kind == ResolutionMemberKind::Method => match method_name() {
+                "__get__" | "__set__" | "__delete__" => PythonNativeMemberRole::DescriptorCandidate,
+                name if python_method_name_receives_class(name) => {
+                    PythonNativeMemberRole::ClassMethodCandidate
                 }
+                _ => PythonNativeMemberRole::OrdinaryFunction,
+            },
+            // A receiver write binds the annotated field at runtime.
+            None if event.kind == ResolutionBindingEventKind::Annotation
+                && !annotation_fields.contains_key(&event.slot) =>
+            {
+                PythonNativeMemberRole::AnnotationOnly
             }
             _ => PythonNativeMemberRole::OrdinaryValue,
         };
@@ -2098,14 +2387,7 @@ pub(super) fn produce(
             );
         } else {
             let joined = t.slot(body, ResolutionTypeSlotRole::ExpressionValue);
-            for input in inputs {
-                t.transfer(
-                    input,
-                    joined,
-                    ResolutionTypeTransferKind::ValueJoin,
-                    ResolutionTypeTransferValueTransform::Preserve,
-                );
-            }
+            t.join_values(inputs, joined);
             t.transfer(
                 joined,
                 result,
@@ -2132,6 +2414,7 @@ pub(super) fn produce(
                 value_type: result,
             });
     }
+    let mut field_annotations = HashMap::default();
     // Annotation-only fields acquire their authored member above. All Value
     // properties use that declaration identity, including initialized fields.
     for node in nodes
@@ -2177,6 +2460,20 @@ pub(super) fn produce(
                     ResolutionTypeTransferKind::DeclaredType,
                     ResolutionTypeTransferValueTransform::ToRuntime { addressable: false },
                 );
+                if annotation_fields.contains_key(&event.slot) {
+                    // The annotation is one input of the field's value.
+                    let annotated =
+                        t.p.facts
+                            .allocate_type_slot(owner, ResolutionTypeSlotRole::ExpressionValue);
+                    t.transfer(
+                        value,
+                        annotated,
+                        ResolutionTypeTransferKind::Contextual,
+                        ResolutionTypeTransferValueTransform::Preserve,
+                    );
+                    field_annotations.insert(owner, annotated);
+                    continue;
+                }
                 t.p.facts
                     .declaration_type_slots
                     .push(DeclarationTypeSlotFact {
@@ -2187,68 +2484,11 @@ pub(super) fn produce(
             }
         }
     }
-    // Preserve the collector's receiver initializer on the single annotation
-    // identity. The annotation and runtime write contribute to the same value.
-    if !annotated_initializers.is_empty() {
-        let declared_values =
-            t.p.facts
-                .declaration_type_slots
-                .iter()
-                .filter(|row| row.role == DeclarationTypeRole::Value)
-                .map(|row| (row.declaration, row.slot))
-                .collect::<HashMap<_, _>>();
-        let annotation_transfers =
-            t.p.facts
-                .type_transfers
-                .iter()
-                .enumerate()
-                .filter(|(_, transfer)| transfer.kind == ResolutionTypeTransferKind::DeclaredType)
-                .map(|(index, transfer)| (transfer.output, index))
-                .collect::<HashMap<_, _>>();
-        for (member, range) in annotated_initializers {
-            let token = by_range[&range];
-            let reference = t.references[&range];
-            let input = receiver_initializers
-                .get(&reference)
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| t.unknown(token));
-            if let Some(&value) = declared_values.get(&member) {
-                let annotation_value =
-                    t.p.facts
-                        .allocate_type_slot(member, ResolutionTypeSlotRole::DeclaredValue);
-                let transfer = annotation_transfers[&value];
-                t.p.facts.type_transfers[transfer].output = annotation_value;
-                let annotation_expression =
-                    t.p.facts
-                        .allocate_type_slot(member, ResolutionTypeSlotRole::ExpressionValue);
-                t.transfer(
-                    annotation_value,
-                    annotation_expression,
-                    ResolutionTypeTransferKind::Contextual,
-                    ResolutionTypeTransferValueTransform::Preserve,
-                );
-                let joined =
-                    t.p.facts
-                        .allocate_type_slot(member, ResolutionTypeSlotRole::ExpressionValue);
-                for source in [annotation_expression, input] {
-                    t.transfer(
-                        source,
-                        joined,
-                        ResolutionTypeTransferKind::ValueJoin,
-                        ResolutionTypeTransferValueTransform::Preserve,
-                    );
-                }
-                t.transfer(
-                    joined,
-                    value,
-                    ResolutionTypeTransferKind::Initialization,
-                    ResolutionTypeTransferValueTransform::Preserve,
-                );
-            } else {
-                t.initialize_value(member, input);
-            }
-        }
+    for member in annotated_fields {
+        let site = t.p.facts.sites[member.index()];
+        let token = by_range[&(site.start_byte, site.end_byte)];
+        let annotation = field_annotations.get(&member).copied();
+        t.initialize_field(member, token, annotation, &instance_writes);
     }
     // Computed assignment targets have no name-binder event. Their quoted
     // annotations still own structured type references without a binding event.
@@ -2366,10 +2606,7 @@ pub(super) fn produce(
         };
         let method_name = function.child_by_field_name("name").expect("method name");
         // Python gives these undecorated definitions class/static binding.
-        if matches!(
-            &t.p.source[method_name.byte_range()],
-            "__new__" | "__init_subclass__" | "__class_getitem__"
-        ) {
+        if python_method_name_receives_class(&t.p.source[method_name.byte_range()]) {
             continue;
         }
         let callable = declarations[&function.id()];

@@ -18,7 +18,19 @@ use brokk_bifrost_core::analyzer::model::ProjectFile;
 use brokk_bifrost_core::analyzer::model::Range;
 
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
-use brokk_bifrost_core::analyzer::tree_walk::node_range;
+use brokk_bifrost_core::analyzer::rust_facts::{RustCfgCondition, RustCfgInstruction};
+use brokk_bifrost_core::analyzer::structural::body_relations::{
+    BodyState, BodyStateAnswer, classify_body,
+};
+use brokk_bifrost_core::analyzer::structural::conditional_regions::{
+    Activation, ConditionalRegion, ConditionalRegions,
+};
+use brokk_bifrost_core::analyzer::tree_walk::{
+    first_named_child_of_kind, named_children_iter, node_range, unwrap_parenthesized_expression,
+};
+use brokk_bifrost_rust::cfg::{is_tautology, is_unsatisfiable};
+use brokk_bifrost_rust::lexical_scope::{rust_cfg_condition, rust_crate_cfg_condition};
+use brokk_bifrost_rust::syntax::unwrap_attributes;
 use std::collections::HashMap;
 use tree_sitter::Node;
 
@@ -147,6 +159,7 @@ pub fn rust_failure_handler_body_shapes(
     let Some(body) = callable_node.child_by_field_name("body") else {
         return Vec::new();
     };
+    let source = syntax.source();
     let body_range = node_range(body);
     let mut stack = vec![body];
     let mut branches = Vec::new();
@@ -169,9 +182,14 @@ pub fn rust_failure_handler_body_shapes(
                 .proofs
                 .get(&constructor.start_byte())
                 .expect("the file walk proves every failure-branch constructor");
-            if let Some(branch) =
-                failure_branch(identities, node, variant, identity, &later_fallbacks)
-            {
+            if let Some(branch) = failure_branch(
+                identities,
+                node,
+                source,
+                variant,
+                identity,
+                &later_fallbacks,
+            ) {
                 branches.push(branch);
             }
         }
@@ -218,6 +236,7 @@ fn failure_constructor<'tree>(
 fn failure_branch(
     identities: &RustFailureIdentities,
     node: Node<'_>,
+    source: &str,
     variant: RustResultVariant,
     identity: HandlerIdentityProof,
     later_fallbacks: &HashMap<usize, FailureSelection>,
@@ -229,7 +248,7 @@ fn failure_branch(
                 node.child_by_field_name("value").map(node_range),
             )
         } else {
-            classify_body(node.child_by_field_name("value"))
+            handler_shape(node.child_by_field_name("value"), source)
         };
         return Some(NativeFailureBranch {
             handler: node_range(node),
@@ -254,7 +273,7 @@ fn failure_branch(
     let shape = if has_syntax_recovery(node) {
         open_shape(HandlerBodyGap::SyntaxRecovery, body.map(node_range))
     } else {
-        classify_body(body)
+        handler_shape(body, source)
     };
     Some(NativeFailureBranch {
         // Keep the selector as the stable handler anchor, matching the
@@ -597,7 +616,7 @@ fn alternative_body(if_expression: Node<'_>) -> Option<Node<'_>> {
     brokk_bifrost_core::analyzer::structural::adapter_helpers::if_alternative_body(if_expression)
 }
 
-fn classify_body(body: Option<Node<'_>>) -> HandlerBodyShape {
+fn handler_shape(body: Option<Node<'_>>, source: &str) -> HandlerBodyShape {
     let Some(body) = body else {
         return open_shape(HandlerBodyGap::MissingBody, None);
     };
@@ -605,25 +624,148 @@ fn classify_body(body: Option<Node<'_>>) -> HandlerBodyShape {
     if has_syntax_recovery(body) {
         return open_shape(HandlerBodyGap::SyntaxRecovery, Some(range));
     }
-    let empty = match body.kind() {
-        "unit_expression" => true,
-        "block" => {
-            let mut cursor = body.walk();
-            !body
-                .named_children(&mut cursor)
-                .any(|child| !child.is_extra())
-        }
-        _ => false,
-    };
     HandlerBodyShape {
-        state: if empty {
-            HandlerBodyState::Empty
+        state: if body.kind() == "block" {
+            block_state(body, source)
         } else {
-            HandlerBodyState::Nonempty
+            match build_activation(&work_condition(body, source)) {
+                Activation::CertainActive => HandlerBodyState::Nonempty,
+                Activation::DecidedInactive => HandlerBodyState::Empty,
+                Activation::Uncertain => HandlerBodyState::Open(HandlerBodyGap::UnprovenActivation),
+            }
         },
         body: Some(range),
         try_body: None,
     }
+}
+
+/// Classify a handler block with the shared body rule, over the builds in which
+/// each direct statement does work. The cfg of an enclosing item is not a
+/// region here: it gates the handler, not the handler's work.
+fn block_state(block: Node<'_>, source: &str) -> HandlerBodyState {
+    let mut regions = Vec::new();
+    let mut conditions = Vec::new();
+    for statement in named_children_iter(block).filter(|child| !child.is_extra()) {
+        let condition = work_condition(statement, source);
+        regions.push(ConditionalRegion {
+            range: statement.byte_range(),
+            activation: build_activation(&condition),
+            omitted: false,
+        });
+        conditions.push(condition);
+    }
+    // A statement that does no work is inactive in `regions` already.
+    match classify_body(block, &ConditionalRegions::new(regions, source), |_| false) {
+        BodyStateAnswer::Decided(BodyState::Code) => HandlerBodyState::Nonempty,
+        BodyStateAnswer::Decided(_) => HandlerBodyState::Empty,
+        BodyStateAnswer::Undecided => {
+            // `#[cfg(a)] x(); #[cfg(not(a))] y();` does work in every build,
+            // although neither statement alone does.
+            let mut any = conditions
+                .iter()
+                .flat_map(RustCfgCondition::instructions)
+                .collect::<Vec<_>>();
+            any.push(RustCfgInstruction::Any(conditions.len()));
+            if is_tautology(&RustCfgCondition::Expression(any.into_boxed_slice())) {
+                HandlerBodyState::Nonempty
+            } else {
+                HandlerBodyState::Open(HandlerBodyGap::UnprovenActivation)
+            }
+        }
+    }
+}
+
+/// Only a predicate that holds in every build, or in none, is decided, so the
+/// answer depends on the file alone and not on the selected build.
+fn build_activation(condition: &RustCfgCondition) -> Activation {
+    if is_tautology(condition) {
+        Activation::CertainActive
+    } else if is_unsatisfiable(condition) {
+        Activation::DecidedInactive
+    } else {
+        Activation::Uncertain
+    }
+}
+
+/// The builds in which `statement` does work. `;` and `()` do none, and a
+/// nested block does work when one of its statements does.
+fn work_condition(statement: Node<'_>, source: &str) -> RustCfgCondition {
+    enum Step<'tree> {
+        Visit(Node<'tree>),
+        Emit(RustCfgInstruction),
+    }
+    let mut pending = vec![Step::Visit(statement)];
+    let mut program = Vec::new();
+    while let Some(step) = pending.pop() {
+        let statement = match step {
+            Step::Visit(statement) => statement,
+            Step::Emit(instruction) => {
+                program.push(instruction);
+                continue;
+            }
+        };
+        let expression = match statement.kind() {
+            "expression_statement" => first_child(statement).unwrap_or(statement),
+            _ => statement,
+        };
+        let expression = unwrap_parenthesized_expression(unwrap_attributes(expression));
+        let body = own_body(expression);
+        // `#![cfg(a)]` at the start of the body gates the whole expression. The
+        // crate reader takes any node's inner attributes.
+        let condition = RustCfgCondition::conjunction([
+            statement_cfg_condition(statement, source),
+            rust_crate_cfg_condition(body, source),
+        ]);
+        match expression.kind() {
+            "empty_statement" | "unit_expression" | "label" | "inner_attribute_item" => {
+                program.push(RustCfgInstruction::Any(0));
+            }
+            "block" | "unsafe_block" => {
+                program.extend(condition.instructions());
+                pending.push(Step::Emit(RustCfgInstruction::All(2)));
+                let statements = named_children_iter(body)
+                    .filter(|child| !child.is_extra())
+                    .collect::<Vec<_>>();
+                pending.push(Step::Emit(RustCfgInstruction::Any(statements.len())));
+                pending.extend(statements.into_iter().map(Step::Visit));
+            }
+            _ => program.extend(condition.instructions()),
+        }
+    }
+    RustCfgCondition::Expression(program.into_boxed_slice())
+}
+
+/// The cfg written on one statement. The grammar puts the attributes of
+/// `#[cfg(a)] x.y();` on the operand `x`, while rustc gates the whole
+/// statement, so follow the leading edge to the attribute wrapper.
+fn statement_cfg_condition(statement: Node<'_>, source: &str) -> RustCfgCondition {
+    let mut leading = statement;
+    while unwrap_attributes(leading) == leading {
+        let Some(child) = first_child(leading) else {
+            return RustCfgCondition::Always;
+        };
+        leading = child;
+    }
+    rust_cfg_condition(leading, source)
+}
+
+/// The node whose inner attributes belong to `expression`. Loops, `match`,
+/// `const { .. }` and items name it `body`; the grammar gives the block of these
+/// four kinds no field name.
+fn own_body(expression: Node<'_>) -> Node<'_> {
+    match expression.kind() {
+        "async_block" | "gen_block" | "try_block" | "unsafe_block" => {
+            first_named_child_of_kind(expression, "block")
+        }
+        _ => expression.child_by_field_name("body"),
+    }
+    .unwrap_or(expression)
+}
+
+/// The first child that is not a comment.
+fn first_child(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cursor = node.walk();
+    node.children(&mut cursor).find(|child| !child.is_extra())
 }
 
 fn open_shape(gap: HandlerBodyGap, body: Option<Range>) -> HandlerBodyShape {

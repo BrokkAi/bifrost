@@ -1,7 +1,8 @@
 //! Shared Match/Taint policy guard binding, without a second solver contract.
 use super::*;
 use crate::definition::{
-    TaintGuardBarrierSpec, TaintGuardOperand, TaintGuardPredicate, TaintGuardRelation,
+    TaintGuardBarrierSpec, TaintGuardOperand, TaintGuardOperandAssumption, TaintGuardPredicate,
+    TaintGuardRelation,
 };
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::{
     CompiledGuardBinding, CompiledGuardBindings, GuardBinding, GuardBindingCandidate,
@@ -9,8 +10,8 @@ use brokk_bifrost_analysis::analyzer::semantic::partial_flow::guard_bindings::{
     GuardRemovals, GuardSliceCallUse, GuardStorageExclusivity,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{
-    BarrierObservation, CallSiteId, GapKey, GuardFact, GuardPredicate, IntegerComparison,
-    SemanticRequest, SemanticValueKind, ValueTypeBarrierContext,
+    BarrierObservation, CallSiteId, GapKey, GuardConditionDigest, GuardFact, GuardPredicate,
+    IntegerComparison, SemanticRequest, SemanticValueKind, ValueTypeBarrierContext,
 };
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput;
 use brokk_bifrost_analysis::analyzer::semantic_model::{
@@ -887,13 +888,31 @@ impl TaintPolicyCompiler<'_> {
             .transpose()
             .map_err(|error| TaintPolicyCompileError::SemanticProvider(error.to_string()))?
             .flatten();
+        let knowledge = language
+            .and_then(brokk_bifrost_analysis::analyzer::semantic::languages::language_knowledge);
+        let not_comparisons = knowledge
+            .map(|knowledge| knowledge.conditions_without_comparison())
+            .unwrap_or_default()
+            .iter()
+            .copied()
+            .chain(knowledge.and_then(|knowledge| knowledge.opaque_call_condition()))
+            .map(GuardConditionDigest::from_syntax_kind)
+            .collect::<Vec<_>>();
+        let call_condition = knowledge
+            .and_then(|knowledge| knowledge.opaque_call_condition())
+            .map(GuardConditionDigest::from_syntax_kind);
         for authored in definitions {
             let definition = &authored.definition;
+            let operand_is_text = definition.assume_operand
+                == Some(TaintGuardOperandAssumption::Text)
+                && knowledge.is_some_and(|knowledge| knowledge.text_values_are_immutable());
             let mut candidates = Vec::new();
             match &definition.predicate {
                 TaintGuardPredicate::Comparison(_) => {
                     for guard in procedure.semantics().guard_facts() {
-                        if matches!(guard.predicate, GuardPredicate::Opaque { .. }) {
+                        if matches!(guard.predicate, GuardPredicate::Opaque { digest }
+                            if !not_comparisons.contains(&digest))
+                        {
                             compiled.declines.push(GuardBindingDecline {
                                 id: definition.id.as_str().into(),
                                 procedure: procedure.clone(),
@@ -905,16 +924,22 @@ impl TaintPolicyCompiler<'_> {
                         else {
                             continue;
                         };
-                        let admission = context
-                            .as_deref()
-                            .ok_or(GuardBindingReason::MissingCapability)
-                            .and_then(|context| {
-                                context.guard_comparison_semantics(
-                                    procedure,
-                                    guard,
-                                    &mut self.selectors.semantic_request(),
-                                )
-                            });
+                        // The author states that both compared values are
+                        // text, and comparing text runs no user code.
+                        let admission = if operand_is_text {
+                            Ok(())
+                        } else {
+                            context
+                                .as_deref()
+                                .ok_or(GuardBindingReason::MissingCapability)
+                                .and_then(|context| {
+                                    context.guard_comparison_semantics(
+                                        procedure,
+                                        guard,
+                                        &mut self.selectors.semantic_request(),
+                                    )
+                                })
+                        };
                         if let Err(reason) = admission {
                             if inverted
                                 && matches!(
@@ -988,7 +1013,8 @@ impl TaintPolicyCompiler<'_> {
                                             });
                                         }
                                     }
-                                    SelectedCallSites::Missing => {}
+                                    SelectedCallSites::Missing
+                                    | SelectedCallSites::FileNotLowered => {}
                                 }
                             }
                         }
@@ -1009,7 +1035,9 @@ impl TaintPolicyCompiler<'_> {
                                 }
                                 continue;
                             }
-                            SelectedCallSites::Missing => continue,
+                            SelectedCallSites::Missing | SelectedCallSites::FileNotLowered => {
+                                continue;
+                            }
                         };
                         for (owner, handle) in sites {
                             if owner.durable_key() != procedure.durable_key() {
@@ -1019,7 +1047,14 @@ impl TaintPolicyCompiler<'_> {
                                 .semantics()
                                 .call_site(handle.id())
                                 .expect("selected guard call");
-                            let admission = self.guard_call_resolves(&handle).and_then(|()| {
+                            // A method of a text receiver is the language's own.
+                            let resolves =
+                                if operand_is_text && *operand == TaintSanitizerOperand::Receiver {
+                                    Ok(())
+                                } else {
+                                    self.guard_call_resolves(&handle)
+                                };
+                            let admission = resolves.and_then(|()| {
                                 self.guard_call_requirements(
                                     procedure,
                                     &handle,
@@ -1091,8 +1126,14 @@ impl TaintPolicyCompiler<'_> {
                                         if matches.iter().filter(|matched| **matched).count()
                                             == 1 =>
                                     {
-                                        if matches!(guard.predicate, GuardPredicate::Truthy { .. })
-                                        {
+                                        let tests_truth = match guard.predicate {
+                                            GuardPredicate::Truthy { .. } => true,
+                                            GuardPredicate::Opaque { digest } => {
+                                                Some(digest) == call_condition
+                                            }
+                                            _ => false,
+                                        };
+                                        if tests_truth {
                                             candidates.push(GuardBindingCandidate {
                                                 guard: guard.id,
                                                 call: Some(call.id),
@@ -1119,14 +1160,19 @@ impl TaintPolicyCompiler<'_> {
                 }
             }
             for candidate in candidates {
-                let answer = self.prove_guard_candidate(
-                    procedure,
-                    &proof,
-                    candidate,
-                    observations,
-                    discharged_gaps,
-                    context.as_deref(),
-                );
+                let answer = if operand_is_text {
+                    proof
+                        .prove_immutable_referent(candidate, &mut self.selectors.semantic_request())
+                } else {
+                    self.prove_guard_candidate(
+                        procedure,
+                        &proof,
+                        candidate,
+                        observations,
+                        discharged_gaps,
+                        context.as_deref(),
+                    )
+                };
                 match answer {
                     Ok(binding) => compiled.bindings.push(CompiledGuardBinding {
                         id: definition.id.as_str().into(),
@@ -1866,38 +1912,37 @@ pub(super) fn edge_kills(
     sources: brokk_bifrost_flow_lib::value_flow::ValueFlowSourceListId,
     universe: &TaintUniverse,
 ) -> Result<Vec<ValueFlowEdgeKillSpec>, TaintPolicyCompileError> {
-    guards
-        .bindings
-        .iter()
-        .map(|guard| {
-            let labels = guard
-                .removes
-                .taint_labels()
-                .iter()
-                .map(|label| {
-                    SourceClassId::new(label.as_ref())
-                        .map_err(|error| TaintPolicyCompileError::Model(error.to_string()))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(ValueFlowEdgeKillSpec {
+    let mut specs = Vec::with_capacity(guards.bindings.len());
+    for guard in &guards.bindings {
+        let labels = guard
+            .removes
+            .taint_labels()
+            .iter()
+            .map(|label| {
+                SourceClassId::new(label.as_ref())
+                    .map_err(|error| TaintPolicyCompileError::Model(error.to_string()))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let labels = universe
+            .class_set(labels.iter())
+            .map_err(|error| TaintPolicyCompileError::Model(error.to_string()))?;
+        specs.extend(guard.binding.kills().map(|kill| {
+            ValueFlowEdgeKillSpec {
                 call_to_return: false,
                 point: guard
                     .binding
                     .procedure
-                    .point_handle(guard.binding.kill.point)
+                    .point_handle(kill.point)
                     .expect("proven guard point"),
-                target: guard.binding.kill.target_point,
-                kind: guard.binding.kill.kind,
-                carrier: ValueFlowCarrier::from(guard.binding.kill.carrier.clone()),
+                target: kill.target_point,
+                kind: kill.kind,
+                carrier: ValueFlowCarrier::from(kill.carrier.clone()),
                 sources,
-                labels: Some(
-                    universe
-                        .class_set(labels.iter())
-                        .map_err(|error| TaintPolicyCompileError::Model(error.to_string()))?,
-                ),
-            })
-        })
-        .collect()
+                labels: Some(labels.clone()),
+            }
+        }));
+    }
+    Ok(specs)
 }
 
 /// Only discovery and execution stops open selector completeness. All other

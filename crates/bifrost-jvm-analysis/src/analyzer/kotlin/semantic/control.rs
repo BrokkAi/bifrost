@@ -1,8 +1,11 @@
+use brokk_bifrost_jvm::kotlin::declarations::kotlin_identifier_text;
 use brokk_bifrost_semantic::analyzer::semantic::lowering::schedule_sequential_work;
 
 use crate::analyzer::kotlin::semantic::syntax::*;
 
-use crate::analyzer::kotlin::semantic::values::KotlinConstructionProof;
+use crate::analyzer::kotlin::semantic::values::{
+    KotlinConstructionProof, is_escaped_kotlin_identifier,
+};
 
 use crate::analyzer::kotlin::semantic::*;
 
@@ -72,6 +75,7 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
         captured_bindings: HashMap::default(),
         boundary_label: lambda_boundary_label(prepared.source(), spec.callable),
         is_lambda: spec.callable.kind() == "lambda_literal",
+        allow_top_level_constant_fallback: spec.properties.is_static,
         procedure_targets,
         cleanups: Vec::new(),
     };
@@ -227,6 +231,37 @@ pub(in crate::analyzer::kotlin::semantic) fn lower_procedure<'tree, 'targets>(
         cancellation,
         |builder, work, stack| context.step(builder, work, stack),
     )
+}
+
+impl<'tree, 'targets> DerivedValueHooks<'tree, 'targets, Vec<Work<'tree>>>
+    for LoweringContext<'tree, 'targets>
+{
+    type Error = KotlinLoweringError;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+        &mut self.session
+    }
+
+    fn derived_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<Option<ValueId>, KotlinLoweringError> {
+        self.expression_value(builder, node, expression_value_kind(node))
+            .map(Some)
+    }
+
+    fn schedule_operands(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        operands: &[Node<'tree>],
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), KotlinLoweringError> {
+        self.schedule_expressions(builder, entry, operands, next, scope, stack)
+    }
 }
 
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
@@ -629,11 +664,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
 
         // A scalar compared with itself has no user-defined dispatch. Double
         // and other floating-point values have no scalar binding fact here.
-        if let (Some(left_value), Some(right_value)) =
-            (self.bound_value(left), self.bound_value(right))
-            && left_value == right_value
-            && self.scalar_type(left).is_some()
-        {
+        if self.is_same_scalar_binding(left, right) {
             let value = match operator {
                 "<" | ">" => false,
                 "<=" | ">=" | "==" => true,
@@ -802,7 +833,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             "when_expression" => self.when_expression(builder, node, entry, next, scope, stack),
             "try_expression" => self.try_expression(builder, node, entry, next, scope, stack),
             "elvis_expression" => self.elvis(builder, node, entry, next, scope, stack),
-            "prefix_expression" if is_integer_update(node) => {
+            "prefix_expression" if is_integer_update_node(node) => {
                 self.integer_update(builder, node, entry, next, scope, stack)
             }
             "prefix_expression"
@@ -900,20 +931,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     return self.edge(builder, entry, next);
                 }
                 let terminal = self.point(builder, node, Vec::new())?;
-                let operands = interpolations
-                    .iter()
-                    .map(|child| {
-                        self.expression_value(builder, *child, expression_value_kind(*child))
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                self.session
-                    .append_language_defined_value_flows(builder, terminal, operands, result)?;
-                self.edge(builder, terminal, next)?;
-                self.schedule_expressions(
+                self.derive_from_operands(
                     builder,
-                    entry,
+                    result,
                     &interpolations,
-                    EdgeTarget::normal(terminal),
+                    entry,
+                    terminal,
+                    next,
                     scope,
                     stack,
                 )
@@ -1097,6 +1121,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
+    fn is_same_scalar_binding(&self, left: Node<'tree>, right: Node<'tree>) -> bool {
+        self.bound_value(left)
+            .zip(self.bound_value(right))
+            .is_some_and(|(left_value, right_value)| {
+                left_value == right_value
+                    && self.scalar_type(left).is_some()
+                    && self.scalar_type(right).is_some()
+            })
+    }
+
     fn is_supported_scalar_operation(&self, node: Node<'tree>) -> bool {
         if !matches!(node.kind(), "comparison_expression" | "equality_expression") {
             return false;
@@ -1112,13 +1146,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if !matches!(operator, "<" | "<=" | ">" | ">=" | "==" | "!=") {
             return false;
         }
-        if self
-            .bound_value(left)
-            .zip(self.bound_value(right))
-            .is_some_and(|(left_value, right_value)| {
-                left_value == right_value && self.scalar_type(left).is_some()
-            })
-        {
+        if self.is_same_scalar_binding(left, right) {
             return true;
         }
         let source = self.prepared.source();
@@ -1149,16 +1177,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
 
     fn compound_integer_offset(
         &self,
-        target: AssignmentTarget<'tree>,
+        target: &AssignmentTarget<'tree>,
         value_node: Node<'tree>,
         assignment: Node<'tree>,
     ) -> Option<SignedIntegerMagnitude> {
         let AssignmentTarget::Name(name) = target else {
             return None;
         };
-        let target = self.bound_value(name)?;
+        let target = self.bound_value(*name)?;
         if self.delegated_locals.contains(&target)
-            || !self.scalar_type(name).is_some_and(is_kotlin_integral_type)
+            || !self.scalar_type(*name).is_some_and(is_kotlin_integral_type)
         {
             return None;
         }
@@ -1166,7 +1194,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // UInt/ULong operations do not share the signed scalar offset contract.
         if suffix.is_unsigned()
             || (suffix == KotlinIntegerSuffix::Long
-                && self.scalar_type(name) != Some(KotlinScalarType::Long))
+                && self.scalar_type(*name) != Some(KotlinScalarType::Long))
         {
             return None;
         }
@@ -1221,15 +1249,27 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut Vec<Work<'tree>>,
         detail: &str,
     ) -> Result<ProgramPointId, KotlinLoweringError> {
+        let fault = self.store_fault_entry(builder, node, terminal, scope, stack)?;
         self.add_gap(
             builder,
-            terminal,
+            fault,
             SemanticGapSubject::Point,
             SemanticCapability::Calls,
             SemanticGapKind::Unsupported,
             detail,
         )?;
-        self.store_fault_entry(builder, node, terminal, scope, stack)
+        self.session.add_gap_with_impacts(
+            builder,
+            fault,
+            SemanticGapSubject::Point,
+            SemanticCapability::Assignments,
+            SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                .with(SemanticGapImpact::HeapWrite)
+                .with(SemanticGapImpact::Aliasing),
+            SemanticGapKind::Unknown,
+            "property setter side effects are unproven",
+        )?;
+        Ok(fault)
     }
 
     /// The store's own fault exit. A proven default setter is a known callee,
@@ -1305,38 +1345,542 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             SemanticGapSubject::Point,
             SemanticCapability::Assignments,
             SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
-                .with(SemanticGapImpact::HeapWrite),
+                .with(SemanticGapImpact::HeapWrite)
+                .with(SemanticGapImpact::Aliasing),
             SemanticGapKind::Unknown,
             write_detail,
         )?;
         Ok(fault)
     }
 
-    /// The assignable grammar keeps `!!` directly on the target rather than in
-    /// a postfix expression; check it on the receiver before indices, reads and
-    /// RHS evaluation.
-    fn receiver_assertion_check(
+    /// Branch on the actual receiver value, preserving the outer continuation.
+    fn assignment_safe_gate(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
-        target_node: Node<'tree>,
-        before_byte: Option<usize>,
-        next: ProgramPointId,
+        node: Node<'tree>,
+        receiver: ValueId,
+        non_null: ProgramPointId,
+        skip: ProgramPointId,
+    ) -> Result<ProgramPointId, KotlinLoweringError> {
+        let test = self.point(builder, node, Vec::new())?;
+        let yes = EdgeTarget::conditional_true(non_null);
+        let no = EdgeTarget::conditional_false(skip);
+        self.edge(builder, test, yes)?;
+        self.edge(builder, test, no)?;
+        self.session.add_guard_fact(
+            builder,
+            test,
+            GuardPredicate::NullComparison {
+                null_on_true: false,
+            },
+            Some(receiver),
+            Some(GuardArm {
+                target_point: yes.point,
+                kind: yes.kind,
+            }),
+            Some(GuardArm {
+                target_point: no.point,
+                kind: no.kind,
+            }),
+        )?;
+        Ok(test)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_property_load(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        suffix: Node<'tree>,
+        anchor: Option<Node<'tree>>,
+        receiver: ValueId,
+        member: Node<'tree>,
+        result: ValueId,
+        access: ProgramPointId,
+        property: Option<properties::PropertyFact<'tree>>,
+        next: EdgeTarget,
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<ProgramPointId, KotlinLoweringError> {
-        let assertion = {
-            let mut cursor = target_node.walk();
-            target_node.children(&mut cursor).find(|child| {
-                child.kind() == "!!" && before_byte.is_none_or(|limit| child.start_byte() < limit)
+        if let Some(outcome) = anchor
+            .and_then(kotlin_navigation_receiver)
+            .and_then(|receiver_node| self.underlying_projection(receiver_node, member))
+        {
+            self.append_carried_assignment(
+                builder,
+                access,
+                result,
+                receiver,
+                &outcome,
+                ValueFlowKind::Local,
+            )?;
+            self.edge(builder, access, next)?;
+            return Ok(access);
+        }
+        let proven = property.filter(|fact| fact.default_getter_eligible);
+        if proven.is_none()
+            && let Some(anchor) = anchor.filter(|anchor| {
+                brokk_bifrost_jvm::kotlin::syntax::kotlin_property_read_member(*anchor).is_some()
             })
+        {
+            self.call_with_evaluated(
+                builder,
+                anchor,
+                access,
+                next,
+                scope,
+                true,
+                stack,
+                Some((receiver, result)),
+            )?;
+            return Ok(access);
+        }
+        let (fault, access) = self.property_load_from_value(
+            builder,
+            suffix,
+            receiver,
+            member,
+            result,
+            proven.map(|fact| fact.anchor),
+            Some(access),
+            next,
+            scope,
+            stack,
+        )?;
+        if proven.is_none() {
+            self.add_gap(
+                builder,
+                fault,
+                SemanticGapSubject::Point,
+                SemanticCapability::Calls,
+                SemanticGapKind::Unsupported,
+                "property access may invoke a getter, which is not yet a call site",
+            )?;
+            self.session.add_gap_with_impacts(
+                builder,
+                fault,
+                SemanticGapSubject::Point,
+                SemanticCapability::Assignments,
+                SemanticGapImpacts::single(SemanticGapImpact::HeapRead)
+                    .with(SemanticGapImpact::HeapWrite)
+                    .with(SemanticGapImpact::Aliasing),
+                SemanticGapKind::Unknown,
+                "property getter side effects are unproven",
+            )?;
+            self.add_gap(
+                builder,
+                access,
+                SemanticGapSubject::Value(result),
+                SemanticCapability::Values,
+                SemanticGapKind::Unknown,
+                "property getter result is unproven",
+            )?;
+        }
+        Ok(fault)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn stepped_assignment(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        value_node: Node<'tree>,
+        target: SteppedAssignmentTarget<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), KotlinLoweringError> {
+        struct StepPlan<'tree> {
+            step: AssignmentAccessStep<'tree>,
+            anchor: Option<Node<'tree>>,
+            receiver: ValueId,
+            result: ValueId,
+            access: Option<ProgramPointId>,
+            property: Option<properties::PropertyFact<'tree>>,
+            direct: bool,
+            is_first: bool,
+        }
+        let compound = is_compound_assignment(node);
+        let terminal = self.point(builder, node, Vec::new())?;
+        let operand =
+            self.expression_value(builder, value_node, expression_value_kind(value_node))?;
+        let mut current =
+            self.expression_value(builder, target.base, expression_value_kind(target.base))?;
+        let mut owner = self.receiver_owner(target.base);
+        let mut direct = true;
+        let mut plans = Vec::new();
+        for (index, &step) in target.steps.iter().enumerate() {
+            let (source, property) = match step {
+                AssignmentAccessStep::Navigation { suffix, member, .. } => (
+                    suffix,
+                    owner.and_then(|owner| self.property_on_owner(owner, member).copied()),
+                ),
+                AssignmentAccessStep::Index { suffix } => (suffix, None),
+                AssignmentAccessStep::Assert { token }
+                | AssignmentAccessStep::PostfixUpdate { token } => (token, None),
+            };
+            let is_last = index + 1 == target.steps.len();
+            let needs_value = !matches!(
+                step,
+                AssignmentAccessStep::Assert { .. } | AssignmentAccessStep::PostfixUpdate { .. }
+            ) && (!is_last
+                || (compound && matches!(step, AssignmentAccessStep::Navigation { .. })));
+            let access = if needs_value {
+                Some(self.point(builder, source, Vec::new())?)
+            } else {
+                None
+            };
+            let result = match access {
+                Some(access) => self.value(builder, access, SemanticValueKind::Temporary)?,
+                None => current,
+            };
+            plans.push(StepPlan {
+                step,
+                anchor: target.anchors[index],
+                receiver: current,
+                result,
+                access,
+                property,
+                direct,
+                is_first: index == 0,
+            });
+            if !matches!(
+                step,
+                AssignmentAccessStep::Assert { .. } | AssignmentAccessStep::PostfixUpdate { .. }
+            ) {
+                owner = property.and_then(|fact| self.advance_property_owner(&fact));
+                direct = false;
+                current = result;
+            } else if matches!(step, AssignmentAccessStep::PostfixUpdate { .. }) {
+                direct = false;
+            }
+        }
+        let last = plans.pop().expect("stepped assignment has a final access");
+        let skip = if target
+            .steps
+            .iter()
+            .any(|step| matches!(step, AssignmentAccessStep::Navigation { safe: true, .. }))
+        {
+            let skip = self.point(builder, node, Vec::new())?;
+            self.edge(builder, skip, next)?;
+            Some(skip)
+        } else {
+            None
         };
-        let Some(assertion) = assertion else {
-            return Ok(next);
+        self.edge(builder, terminal, next)?;
+        let rhs = self.point(builder, value_node, Vec::new())?;
+        let mut continuation = match last.step {
+            AssignmentAccessStep::Navigation {
+                suffix,
+                member,
+                safe,
+            } => {
+                let default_setter = last
+                    .property
+                    .is_some_and(|fact| fact.default_setter_eligible(node));
+                let direct_field = last.direct
+                    && target.base.kind() == "this_expression"
+                    && !has_token(target.base, "@")
+                    && direct_backing_field_write(self.prepared.source(), member);
+                let after_rhs = if compound {
+                    let detail = if !direct_field && !default_setter {
+                        "property assignment may invoke a setter, which is not yet a call site; compound assignment also resolves through an operator convention (op or opAssign)"
+                    } else {
+                        "compound assignment resolves through an operator convention (op or opAssign), which is not yet a call site"
+                    };
+                    self.operator_write_fault_entry(
+                        builder,
+                        node,
+                        terminal,
+                        scope,
+                        stack,
+                        Some(detail),
+                        "compound property assignment operator or setter side effects are unproven",
+                    )?
+                } else {
+                    let write = if !direct_field && !default_setter {
+                        self.setter_entry(
+                            builder,
+                            node,
+                            terminal,
+                            scope,
+                            stack,
+                            "property assignment may invoke a setter, which is not yet a call site",
+                        )?
+                    } else if !direct_field {
+                        self.store_fault_entry(builder, node, terminal, scope, stack)?
+                    } else {
+                        terminal
+                    };
+                    let direct_type = last
+                        .direct
+                        .then(|| {
+                            self.member_written_type(
+                                self.bound_value(kotlin_unwrap_receiver(target.base)),
+                                member,
+                            )
+                        })
+                        .flatten();
+                    let outcome = if direct_type.is_some() {
+                        self.member_adaptation(target.base, member, value_node)
+                    } else {
+                        self.written_member_adaptation(
+                            last.property.and_then(|fact| fact.declared_type),
+                            value_node,
+                        )
+                    };
+                    let stored = self.adapted_value(builder, terminal, operand, &outcome)?;
+                    self.store_property_value(
+                        builder,
+                        terminal,
+                        last.receiver,
+                        member,
+                        stored,
+                        last.property
+                            .filter(|_| default_setter)
+                            .map(|fact| fact.anchor),
+                    )?;
+                    write
+                };
+                stack.push(Work::Expression {
+                    node: value_node,
+                    entry: rhs,
+                    next: EdgeTarget::normal(after_rhs),
+                    scope,
+                });
+                let before_rhs = if compound {
+                    let access = last.access.expect("compound property access");
+                    if let Some(outcome) = last
+                        .direct
+                        .then(|| self.underlying_projection(target.base, member))
+                        .flatten()
+                    {
+                        self.append_carried_assignment(
+                            builder,
+                            access,
+                            last.result,
+                            last.receiver,
+                            &outcome,
+                            ValueFlowKind::Local,
+                        )?;
+                        self.edge(builder, access, EdgeTarget::normal(rhs))?;
+                        access
+                    } else {
+                        self.step_property_load(
+                            builder,
+                            suffix,
+                            last.anchor,
+                            last.receiver,
+                            member,
+                            last.result,
+                            access,
+                            last.property,
+                            EdgeTarget::normal(rhs),
+                            scope,
+                            stack,
+                        )?
+                    }
+                } else {
+                    rhs
+                };
+                if safe {
+                    self.assignment_safe_gate(
+                        builder,
+                        suffix,
+                        last.receiver,
+                        before_rhs,
+                        skip.expect("safe assignment skip"),
+                    )?
+                } else {
+                    before_rhs
+                }
+            }
+            AssignmentAccessStep::Index { suffix } => {
+                let write = self.operator_write_fault_entry(builder, node, terminal, scope, stack,
+                    Some(if compound { "compound indexed assignment resolves through operator (op or opAssign) and possible `set` conventions, which are not yet call sites" } else { "indexed assignment resolves through the `set` operator convention, which is not yet a call site" }),
+                    if compound { "compound indexed assignment side effects are unproven" } else { "indexed setter side effects are unproven" })?;
+                stack.push(Work::Expression {
+                    node: value_node,
+                    entry: rhs,
+                    next: EdgeTarget::normal(write),
+                    scope,
+                });
+                let after_indices = if compound {
+                    let get =
+                        self.index_load(builder, suffix, EdgeTarget::normal(rhs), scope, stack)?;
+                    self.add_gap(builder, get, SemanticGapSubject::Point, SemanticCapability::Calls, SemanticGapKind::Unsupported,
+                        "compound indexed assignment resolves through the `get`, operator (op or opAssign), and possible `set` conventions, which are not yet call sites")?;
+                    get
+                } else {
+                    rhs
+                };
+                let indices = indexing_suffix_expressions(suffix);
+                let index_entry = self.point(builder, suffix, Vec::new())?;
+                self.schedule_expressions(
+                    builder,
+                    index_entry,
+                    &indices,
+                    EdgeTarget::normal(after_indices),
+                    scope,
+                    stack,
+                )?;
+                index_entry
+            }
+            AssignmentAccessStep::Assert { .. } | AssignmentAccessStep::PostfixUpdate { .. } => {
+                unreachable!()
+            }
         };
-        let check = self.point(builder, assertion, Vec::new())?;
-        self.implicit_abort_edge(builder, assertion, check, scope, stack)?;
-        self.edge(builder, check, EdgeTarget::normal(next))?;
-        Ok(check)
+        for plan in plans.into_iter().rev() {
+            continuation = match plan.step {
+                AssignmentAccessStep::PostfixUpdate { token } => {
+                    let identifier = plan
+                        .is_first
+                        .then(|| grouped_simple_identifier(target.base))
+                        .flatten();
+                    let binding = if plan.is_first {
+                        identifier.and_then(|base| {
+                            self.bound_value(base).map(|binding| {
+                                let name = kotlin_identifier_text(base, self.prepared.source());
+                                let flow = if self.local_at(name, base.start_byte()).is_some()
+                                    || self.captured_bindings.contains_key(name)
+                                {
+                                    ValueFlowKind::Local
+                                } else {
+                                    ValueFlowKind::Parameter
+                                };
+                                (binding, flow)
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    let integral = plan.is_first
+                        && self.literal_integral_update_binding(target.base).is_some();
+                    self.evaluated_update(builder, plan.anchor.unwrap_or(token), plan.receiver,
+                        binding, None, false, token.kind() == "--", integral,
+                        ("postfix update result is unproven", "postfix update resolves through `inc`/`dec` (and possible setter) conventions, which are not yet call sites", "postfix update side effects are unproven"),
+                        EdgeTarget::normal(continuation), scope, stack)?
+                }
+                AssignmentAccessStep::Assert { token } => {
+                    let check = self.point(builder, token, Vec::new())?;
+                    let Some((route, abort)) = self.session.implicit_abort_edge(
+                        builder,
+                        token,
+                        check,
+                        scope,
+                        None,
+                        |_| None,
+                    )?
+                    else {
+                        return Err(KotlinLoweringError::Invalid(
+                            "implicit abort has no matching structured continuation".into(),
+                        ));
+                    };
+                    self.route(builder, abort, &route, stack)?;
+                    let normal = EdgeTarget::normal(continuation);
+                    self.edge(builder, check, normal)?;
+                    self.session.add_guard_fact(
+                        builder,
+                        check,
+                        GuardPredicate::NullComparison {
+                            null_on_true: false,
+                        },
+                        Some(plan.receiver),
+                        Some(GuardArm {
+                            target_point: normal.point,
+                            kind: normal.kind,
+                        }),
+                        Some(GuardArm {
+                            target_point: abort,
+                            kind: ControlEdgeKind::Exceptional,
+                        }),
+                    )?;
+                    check
+                }
+                AssignmentAccessStep::Navigation {
+                    suffix,
+                    member,
+                    safe,
+                } => {
+                    let access = plan.access.expect("intermediate property access");
+                    let projection = plan
+                        .direct
+                        .then(|| self.underlying_projection(target.base, member))
+                        .flatten();
+                    let load = if let Some(outcome) = projection {
+                        self.append_carried_assignment(
+                            builder,
+                            access,
+                            plan.result,
+                            plan.receiver,
+                            &outcome,
+                            ValueFlowKind::Local,
+                        )?;
+                        self.edge(builder, access, EdgeTarget::normal(continuation))?;
+                        access
+                    } else {
+                        self.step_property_load(
+                            builder,
+                            suffix,
+                            plan.anchor,
+                            plan.receiver,
+                            member,
+                            plan.result,
+                            access,
+                            plan.property,
+                            EdgeTarget::normal(continuation),
+                            scope,
+                            stack,
+                        )?
+                    };
+                    if safe {
+                        self.assignment_safe_gate(
+                            builder,
+                            suffix,
+                            plan.receiver,
+                            load,
+                            skip.expect("safe assignment skip"),
+                        )?
+                    } else {
+                        load
+                    }
+                }
+                AssignmentAccessStep::Index { suffix } => {
+                    let access = plan.access.expect("intermediate indexed access");
+                    self.add_gap(
+                        builder,
+                        access,
+                        SemanticGapSubject::Value(plan.result),
+                        SemanticCapability::Values,
+                        SemanticGapKind::Unknown,
+                        "indexed getter result is unproven",
+                    )?;
+                    self.edge(builder, access, EdgeTarget::normal(continuation))?;
+                    let fault =
+                        self.index_get_fault_entry(builder, suffix, access, scope, stack)?;
+                    self.add_gap(builder, fault, SemanticGapSubject::Point, SemanticCapability::Calls, SemanticGapKind::Unsupported,
+                        "indexed access resolves through the `get` operator convention, which is not yet a call site")?;
+                    let index_entry = self.point(builder, suffix, Vec::new())?;
+                    self.schedule_expressions(
+                        builder,
+                        index_entry,
+                        &indexing_suffix_expressions(suffix),
+                        EdgeTarget::normal(fault),
+                        scope,
+                        stack,
+                    )?;
+                    index_entry
+                }
+            };
+        }
+        self.schedule_expressions(
+            builder,
+            entry,
+            &[target.base],
+            EdgeTarget::normal(continuation),
+            scope,
+            stack,
+        )
     }
 
     fn assignment(
@@ -1354,7 +1898,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(value_node) = value_node else {
             return self.edge(builder, entry, next);
         };
-        let target = assignment_target(target_node);
+        let target = match assignment_target(target_node) {
+            AssignmentTarget::Stepped(stepped) => {
+                return self.stepped_assignment(
+                    builder, node, value_node, stepped, entry, next, scope, stack,
+                );
+            }
+            target => target,
+        };
         let terminal = self.point(builder, node, Vec::new())?;
         let operand =
             self.expression_value(builder, value_node, expression_value_kind(value_node))?;
@@ -1365,7 +1916,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // read happens before the write whichever convention resolves.
         let compound = is_compound_assignment(node);
         let compound_offset = compound
-            .then(|| self.compound_integer_offset(target, value_node, node))
+            .then(|| self.compound_integer_offset(&target, value_node, node))
             .flatten();
         let compound_gap = compound && compound_offset.is_none();
         let setter_detail = if compound_gap {
@@ -1373,13 +1924,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         } else {
             "property assignment may invoke a setter, which is not yet a call site"
         };
-        let value = if compound && !matches!(target, AssignmentTarget::Index { .. }) {
+        let value = if compound {
             // A simple name is read as itself. Field reads are scheduled
             // after the receiver check below; indexed targets are unmodeled
             // operator conventions with no concrete store.
-            let read = match target {
-                AssignmentTarget::Name(name) => name,
-                _ => target_node,
+            let read = match &target {
+                AssignmentTarget::Name(name) => *name,
+                AssignmentTarget::Opaque(target) => *target,
+                AssignmentTarget::Stepped(_) => unreachable!(),
             };
             let current = self.expression_value(builder, read, expression_value_kind(read))?;
             let result = self.value(builder, terminal, SemanticValueKind::Temporary)?;
@@ -1401,22 +1953,18 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     result,
                 )?;
             }
-            if !matches!(
-                target,
-                AssignmentTarget::Field { .. }
-                    | AssignmentTarget::Index { .. }
-                    | AssignmentTarget::Chained(_)
-            ) {
-                evaluations.push(read);
-            }
+            evaluations.push(read);
             result
         } else {
             operand
         };
-        match target {
+        match &target {
             AssignmentTarget::Name(name) => {
                 let mut calls_gap_recorded = false;
+                let name = *name;
                 if let Some(text) = node_text(self.prepared.source(), name) {
+                    let text =
+                        brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(text);
                     let local = self.local_at(text, name.start_byte());
                     let target = local
                         .or_else(|| self.parameters.get(text).copied())
@@ -1504,231 +2052,32 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     )?;
                 }
             }
-            AssignmentTarget::Field { base, member } => {
-                let property = self.property_for(base, member).map(|(fact, _)| *fact);
-                let default_setter =
-                    property.is_some_and(|fact| fact.default_setter_eligible(node));
-                let direct = base.kind() == "this_expression"
-                    && !has_token(base, "@")
-                    && direct_backing_field_write(self.prepared.source(), member);
-                if !direct && !default_setter {
-                    access_entry =
-                        self.setter_entry(builder, node, terminal, scope, stack, setter_detail)?;
-                } else if !direct {
-                    access_entry = self.store_fault_entry(builder, node, terminal, scope, stack)?;
-                }
-                if (direct || default_setter) && compound_gap {
-                    self.add_gap(
-                        builder, terminal, SemanticGapSubject::Point,
-                        SemanticCapability::Calls, SemanticGapKind::Unsupported,
-                        "compound assignment resolves through an operator convention (op or opAssign), which is not yet a call site",
-                    )?;
-                }
-                let base_value =
-                    self.expression_value(builder, base, expression_value_kind(base))?;
-                let outcome = self.member_adaptation(base, member, value_node);
-                let stored = self.adapted_value(builder, terminal, value, &outcome)?;
-                self.store_property_value(
-                    builder,
-                    terminal,
-                    base_value,
-                    member,
-                    stored,
-                    // A custom or unproven setter need not store its argument,
-                    // so only a default setter's store is the property's own.
-                    property.filter(|_| default_setter).map(|fact| fact.anchor),
-                )?;
-                evaluations.push(base);
-            }
-            AssignmentTarget::Index { .. } => {
-                // Plain indexed writes record the unsupported `set` call site
-                // on the write attempt; compound indexed assignments place one
-                // combined Calls gap on the earlier `get` attempt so every
-                // normal and exceptional path sees it once.
-                let calls_detail = (!compound).then_some(
-                    "indexed assignment resolves through the `set` operator convention, which is not yet a call site",
-                );
-                let write_detail = if compound {
-                    "compound indexed assignment side effects are unproven"
-                } else {
-                    "indexed setter side effects are unproven"
-                };
-                access_entry = self.operator_write_fault_entry(
-                    builder,
-                    node,
-                    terminal,
-                    scope,
-                    stack,
-                    calls_detail,
-                    write_detail,
-                )?;
-            }
-            AssignmentTarget::Chained(target) => {
-                // The intermediate getters, index operators and the final
-                // setter are unmodeled calls that can also throw.
+            AssignmentTarget::Stepped(_) => unreachable!(),
+            AssignmentTarget::Opaque(target) => {
                 self.add_gap(
                     builder,
                     terminal,
                     SemanticGapSubject::Point,
-                    SemanticCapability::Calls,
-                    SemanticGapKind::Unsupported,
-                    "chained assignment target accessors are not yet call sites",
-                )?;
-                access_entry = self.store_fault_entry(builder, node, terminal, scope, stack)?;
-                self.session.add_gap_with_impacts(
-                    builder,
-                    terminal,
-                    SemanticGapSubject::Point,
                     SemanticCapability::Assignments,
-                    SemanticGapImpacts::single(SemanticGapImpact::HeapWrite)
-                        .with(SemanticGapImpact::Aliasing),
                     SemanticGapKind::Unknown,
-                    "chained assignment target is not resolved",
+                    "assignment target is not resolved",
                 )?;
-                if compound_gap {
-                    self.add_gap(
-                        builder,
-                        terminal,
-                        SemanticGapSubject::Point,
-                        SemanticCapability::Calls,
-                        SemanticGapKind::Unsupported,
-                        "compound assignment resolves through an operator convention (op or opAssign), which is not yet a call site",
-                    )?;
+                if !compound {
+                    evaluations.push(*target);
                 }
-                evaluations.push(target);
-            }
-            AssignmentTarget::Opaque(target) => {
-                if compound_gap {
-                    self.add_gap(
-                        builder,
-                        terminal,
-                        SemanticGapSubject::Point,
-                        SemanticCapability::Calls,
-                        SemanticGapKind::Unsupported,
-                        "compound assignment resolves through an operator convention (op or opAssign), which is not yet a call site",
-                    )?;
-                }
-                evaluations.push(target);
             }
         }
-        if compound_gap && !matches!(target, AssignmentTarget::Index { .. }) {
+        if compound_gap && matches!(target, AssignmentTarget::Opaque(_)) {
+            access_entry = self.operator_write_fault_entry(builder, node, access_entry, scope, stack,
+                Some("compound assignment resolves through an operator convention (op or opAssign), which is not yet a call site"),
+                "compound assignment side effects are unproven")?;
+        } else if compound_gap {
             // The unresolved op/opAssign call can throw independently of the
             // final store, including when that store bypasses a setter.
             let operation = self.point(builder, node, Vec::new())?;
             self.implicit_abort_edge(builder, node, operation, scope, stack)?;
             self.edge(builder, operation, EdgeTarget::normal(access_entry))?;
             access_entry = operation;
-        }
-        if let AssignmentTarget::Index { base, suffix } = target {
-            let rhs = self.point(builder, value_node, Vec::new())?;
-            stack.push(Work::Expression {
-                node: value_node,
-                entry: rhs,
-                next: EdgeTarget::normal(access_entry),
-                scope,
-            });
-            let after_indices = if compound {
-                let get_fault =
-                    self.index_load(builder, target_node, EdgeTarget::normal(rhs), scope, stack)?;
-                self.add_gap(
-                    builder,
-                    get_fault,
-                    SemanticGapSubject::Point,
-                    SemanticCapability::Calls,
-                    SemanticGapKind::Unsupported,
-                    "compound indexed assignment resolves through the `get`, operator (op or opAssign), and possible `set` conventions, which are not yet call sites",
-                )?;
-                get_fault
-            } else {
-                rhs
-            };
-            let indices = indexing_suffix_expressions(suffix);
-            let after_base = if indices.is_empty() {
-                after_indices
-            } else {
-                let indices_entry = self.point(builder, suffix, Vec::new())?;
-                self.schedule_expressions(
-                    builder,
-                    indices_entry,
-                    &indices,
-                    EdgeTarget::normal(after_indices),
-                    scope,
-                    stack,
-                )?;
-                indices_entry
-            };
-            let checked = self.receiver_assertion_check(
-                builder,
-                target_node,
-                Some(suffix.start_byte()),
-                after_base,
-                scope,
-                stack,
-            )?;
-            self.edge(builder, terminal, next)?;
-            return self.schedule_expressions(
-                builder,
-                entry,
-                &[base],
-                EdgeTarget::normal(checked),
-                scope,
-                stack,
-            );
-        }
-        if let AssignmentTarget::Field { base, member } = target {
-            let rhs = self.point(builder, value_node, Vec::new())?;
-            stack.push(Work::Expression {
-                node: value_node,
-                entry: rhs,
-                next: EdgeTarget::normal(access_entry),
-                scope,
-            });
-            // A compound read follows receiver evaluation (including !!),
-            // precedes the RHS, and reuses that receiver instead of evaluating
-            // the assignable expression and its receiver a second time.
-            let after_receiver = if compound {
-                self.property_load(
-                    builder,
-                    target_node,
-                    base,
-                    member,
-                    EdgeTarget::normal(rhs),
-                    scope,
-                    stack,
-                )?
-            } else {
-                rhs
-            };
-            if is_safe_navigation(target_node) {
-                let gate = self.null_gate(builder, target_node, next)?;
-                self.edge(builder, terminal, EdgeTarget::normal(gate.join))?;
-                self.edge(builder, gate.gated, EdgeTarget::normal(after_receiver))?;
-                return self.schedule_expressions(
-                    builder,
-                    entry,
-                    &evaluations,
-                    EdgeTarget::normal(gate.test),
-                    scope,
-                    stack,
-                );
-            }
-            self.edge(builder, terminal, next)?;
-            let checked = self.receiver_assertion_check(
-                builder,
-                target_node,
-                None,
-                after_receiver,
-                scope,
-                stack,
-            )?;
-            return self.schedule_expressions(
-                builder,
-                entry,
-                &evaluations,
-                EdgeTarget::normal(checked),
-                scope,
-                stack,
-            );
         }
         evaluations.push(value_node);
         self.edge(builder, terminal, next)?;
@@ -2460,9 +2809,124 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(())
     }
 
-    /// Lower `x++` and `x--` when the operand is a proven Kotlin integral
-    /// binding. The scalar consumer applies the offset in the binding domain,
-    /// so a JVM overflow becomes unknown instead of wrapping into a proof.
+    // Only a literal-inferred local establishes that `inc`/`dec` is the
+    // built-in operation. A written Int can name a user-defined class.
+    fn literal_integral_update_binding(&self, operand: Node<'tree>) -> Option<ValueId> {
+        if operand.kind() != "simple_identifier"
+            || is_escaped_kotlin_identifier(operand, self.prepared.source())
+        {
+            return None;
+        }
+        let name = node_text(self.prepared.source(), operand)?;
+        let value = self.local_at(name, operand.start_byte())?;
+        if self.delegated_locals.contains(&value) || !self.mutable_locals.contains(&value) {
+            return None;
+        }
+        let start = self
+            .locals
+            .get(name)?
+            .iter()
+            .find(|binding| binding.value == value)?
+            .declaration_start;
+        let name_node = self
+            .prepared
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(start, start.checked_add(1)?)?;
+        if is_escaped_kotlin_identifier(name_node, self.prepared.source()) {
+            return None;
+        }
+        let binding = name_node
+            .parent()
+            .filter(|parent| parent.kind() == "variable_declaration")?;
+        if kotlin_binding_type_node(binding).is_some() {
+            return None;
+        }
+        let declaration = binding
+            .parent()
+            .filter(|parent| parent.kind() == "property_declaration")?;
+        let literal = property_initializer(declaration)?;
+        kotlin_literal_scalar_type(literal, self.prepared.source())
+            .filter(|scalar| is_kotlin_integral_type(*scalar))?;
+        Some(value)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluated_update(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        old: ValueId,
+        binding: Option<(ValueId, ValueFlowKind)>,
+        result: Option<ValueId>,
+        prefix: bool,
+        decrement: bool,
+        integral: bool,
+        details: (&str, &str, &str),
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<ProgramPointId, KotlinLoweringError> {
+        let terminal = self.point(builder, node, Vec::new())?;
+        let updated = self.value(builder, terminal, SemanticValueKind::Temporary)?;
+        if integral {
+            self.append_effect(
+                builder,
+                terminal,
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::IntegerOffset {
+                        offset: SignedIntegerMagnitude::new(decrement, 1),
+                    },
+                    source: old,
+                    target: updated,
+                },
+            )?;
+        } else {
+            self.add_gap(
+                builder,
+                terminal,
+                SemanticGapSubject::Value(updated),
+                SemanticCapability::Values,
+                SemanticGapKind::Unknown,
+                details.0,
+            )?;
+        }
+        if let Some(result) = result {
+            self.append_effect(
+                builder,
+                terminal,
+                SemanticEffect::Assignment {
+                    target: result,
+                    value: if prefix { updated } else { old },
+                },
+            )?;
+        }
+        if let Some((binding, flow)) = binding {
+            self.append_carried_assignment(
+                builder,
+                terminal,
+                binding,
+                updated,
+                &KotlinAdaptationOutcome::Unchanged,
+                flow,
+            )?;
+        }
+        self.edge(builder, terminal, next)?;
+        if integral {
+            Ok(terminal)
+        } else {
+            self.operator_write_fault_entry(
+                builder,
+                node,
+                terminal,
+                scope,
+                stack,
+                Some(details.1),
+                details.2,
+            )
+        }
+    }
+
     fn integer_update(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -2475,174 +2939,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let Some(operand) = unary_operand(node) else {
             return self.opaque_operation(builder, node, entry, next, scope, stack);
         };
-        let mut unwrapped = operand;
-        while unwrapped.kind() == "parenthesized_expression" {
-            let Some(inner) = first_named_child(unwrapped) else {
-                break;
-            };
-            unwrapped = inner;
-        }
-        let bound_target = (unwrapped.kind() == "simple_identifier")
-            .then(|| self.bound_value(unwrapped))
-            .flatten();
-        let Some(target) = bound_target.filter(|_| {
-            self.scalar_type(operand)
-                .is_some_and(is_kotlin_integral_type)
-        }) else {
-            let terminal = self.point(builder, node, Vec::new())?;
-            let result = self.expression_value(builder, node, expression_value_kind(node))?;
-            if let Some(target) = bound_target {
-                let updated = self.value(builder, terminal, SemanticValueKind::Temporary)?;
-                self.add_gap(
-                    builder,
-                    terminal,
-                    SemanticGapSubject::Value(updated),
-                    SemanticCapability::Values,
-                    SemanticGapKind::Unknown,
-                    "update operator result is unproven",
-                )?;
-                let returned = if node.kind() == "prefix_expression" {
-                    updated
-                } else {
-                    self.expression_value(builder, operand, expression_value_kind(operand))?
-                };
-                self.append_effect(
-                    builder,
-                    terminal,
-                    SemanticEffect::Assignment {
-                        target: result,
-                        value: returned,
-                    },
-                )?;
-                self.append_effect(
-                    builder,
-                    terminal,
-                    SemanticEffect::Assignment {
-                        target,
-                        value: updated,
-                    },
-                )?;
-                self.append_effect(
-                    builder,
-                    terminal,
-                    SemanticEffect::ValueFlow {
-                        kind: ValueFlowKind::Local,
-                        source: updated,
-                        target,
-                    },
-                )?;
-                if let Some((location, kind)) = self.shared_binding_locations.get(&target).copied()
+        let identifier = grouped_simple_identifier(operand);
+        let binding = identifier
+            .and_then(|unwrapped| self.bound_value(unwrapped).map(|value| (unwrapped, value)))
+            .map(|(unwrapped, value)| {
+                let name = kotlin_identifier_text(unwrapped, self.prepared.source());
+                let flow = if self.local_at(name, unwrapped.start_byte()).is_some()
+                    || self.captured_bindings.contains_key(name)
                 {
-                    self.append_effect(
-                        builder,
-                        terminal,
-                        SemanticEffect::MemoryStore {
-                            kind,
-                            location,
-                            value: updated,
-                        },
-                    )?;
-                }
-            } else if node.kind() == "postfix_expression" {
-                let old =
-                    self.expression_value(builder, operand, expression_value_kind(operand))?;
-                self.append_effect(
-                    builder,
-                    terminal,
-                    SemanticEffect::Assignment {
-                        target: result,
-                        value: old,
-                    },
-                )?;
-            } else {
-                self.add_gap(
-                    builder,
-                    terminal,
-                    SemanticGapSubject::Value(result),
-                    SemanticCapability::Values,
-                    SemanticGapKind::Unknown,
-                    "update operator result is unproven",
-                )?;
-            }
-            self.edge(builder, terminal, next)?;
-            let writeback = self.operator_write_fault_entry(
-                builder,
-                node,
-                terminal,
-                scope,
-                stack,
-                Some(
-                    "update operator resolves through `inc`/`dec` and possible writeback conventions, which are not yet call sites",
-                ),
-                "update writeback is unmodeled",
-            )?;
-            return self.schedule_expressions(
-                builder,
-                entry,
-                &[operand],
-                EdgeTarget::normal(writeback),
-                scope,
-                stack,
-            );
-        };
-        let operation = self.point(builder, node, Vec::new())?;
-        let terminal = self.point(builder, node, Vec::new())?;
+                    ValueFlowKind::Local
+                } else {
+                    ValueFlowKind::Parameter
+                };
+                (value, flow)
+            });
         let old = self.expression_value(builder, operand, expression_value_kind(operand))?;
-        let computed = self.value(builder, terminal, SemanticValueKind::Temporary)?;
-        let offset = SignedIntegerMagnitude::new(has_token(node, "--"), 1);
-        self.append_effect(
-            builder,
-            terminal,
-            SemanticEffect::ValueFlow {
-                kind: ValueFlowKind::IntegerOffset { offset },
-                source: old,
-                target: computed,
-            },
-        )?;
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
-        let returned = if node.kind() == "prefix_expression" {
-            computed
-        } else {
-            old
-        };
-        self.append_effect(
-            builder,
-            terminal,
-            SemanticEffect::Assignment {
-                target: result,
-                value: returned,
-            },
-        )?;
-        self.append_effect(
-            builder,
-            terminal,
-            SemanticEffect::Assignment {
-                target,
-                value: computed,
-            },
-        )?;
-        self.append_effect(
-            builder,
-            terminal,
-            SemanticEffect::ValueFlow {
-                kind: ValueFlowKind::Local,
-                source: computed,
-                target,
-            },
-        )?;
-        if let Some((location, kind)) = self.shared_binding_locations.get(&target).copied() {
-            self.append_effect(
-                builder,
-                terminal,
-                SemanticEffect::MemoryStore {
-                    kind,
-                    location,
-                    value: computed,
-                },
-            )?;
-        }
-        self.edge(builder, operation, EdgeTarget::normal(terminal))?;
-        self.edge(builder, terminal, next)?;
+        let operation = self.evaluated_update(builder, node, old, binding, Some(result),
+            node.kind() == "prefix_expression", has_token(node, "--"),
+            self.literal_integral_update_binding(operand).is_some(),
+            ("update operator result is unproven", "update operator resolves through `inc`/`dec` and possible writeback conventions, which are not yet call sites", "update writeback is unmodeled"), next, scope, stack)?;
         self.schedule_expressions(
             builder,
             entry,
@@ -2664,7 +2980,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
-        if is_integer_update(node) {
+        if is_integer_update_node(node) {
             return self.integer_update(builder, node, entry, next, scope, stack);
         }
         if !has_token(node, "!!") {
@@ -2959,13 +3275,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<ProgramPointId, KotlinLoweringError> {
         let result = self.expression_value(builder, node, expression_value_kind(node))?;
-        let access = self.point(builder, node, Vec::new())?;
         let base = self.expression_value(builder, receiver, expression_value_kind(receiver))?;
         // Reading a value class's underlying property is not a heap field
         // access: the unboxed carrier *is* the underlying value, and the boxed
         // one hands it back. Either way the result depends on the carrier's
         // value without sharing its wrapper identity.
         if let Some(outcome) = self.underlying_projection(receiver, member) {
+            let access = self.point(builder, node, Vec::new())?;
             self.append_carried_assignment(
                 builder,
                 access,
@@ -2977,16 +3293,47 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.edge(builder, access, next)?;
             return Ok(access);
         }
-        self.record_source_point(builder, node, access)?;
-        let fault = self.point(builder, node, Vec::new())?;
-        self.implicit_abort_edge(builder, node, fault, scope, stack)?;
-        self.edge(builder, fault, EdgeTarget::normal(access))?;
-        // A compound read reaches here without the navigation read's
-        // default-getter check; a custom getter's result is not the field.
         let declaration = self
             .property_for(receiver, member)
             .filter(|(fact, _)| fact.default_getter_eligible)
             .map(|(fact, _)| fact.anchor);
+        self.property_load_from_value(
+            builder,
+            node,
+            base,
+            member,
+            result,
+            declaration,
+            None,
+            next,
+            scope,
+            stack,
+        )
+        .map(|(fault, _)| fault)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn property_load_from_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        base: ValueId,
+        member: Node<'tree>,
+        result: ValueId,
+        declaration: Option<SourceAnchor>,
+        access: Option<ProgramPointId>,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(ProgramPointId, ProgramPointId), KotlinLoweringError> {
+        let access = match access {
+            Some(access) => access,
+            None => self.point(builder, node, Vec::new())?,
+        };
+        self.record_source_point(builder, node, access)?;
+        let fault = self.point(builder, node, Vec::new())?;
+        self.implicit_abort_edge(builder, node, fault, scope, stack)?;
+        self.edge(builder, fault, EdgeTarget::normal(access))?;
         let (locator, resolved) = self.memory_member_locator(member, declaration)?;
         let location = self.session.add_memory_location(
             builder,
@@ -3009,7 +3356,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             },
         )?;
         self.edge(builder, access, next)?;
-        Ok(fault)
+        Ok((fault, access))
     }
 
     fn index_load(
@@ -3078,11 +3425,39 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         receiver_already_evaluated: bool,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), KotlinLoweringError> {
+        self.call_with_evaluated(
+            builder,
+            node,
+            entry,
+            next,
+            scope,
+            receiver_already_evaluated,
+            stack,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_with_evaluated(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        receiver_already_evaluated: bool,
+        stack: &mut Vec<Work<'tree>>,
+        evaluated: Option<(ValueId, ValueId)>,
+    ) -> Result<(), KotlinLoweringError> {
         let invoke = self.point(builder, node, Vec::new())?;
         let normal = self.point(builder, node, Vec::new())?;
         let exceptional = self.point(builder, node, Vec::new())?;
         let callee = self.value(builder, invoke, SemanticValueKind::Callable)?;
-        let result = self.expression_value(builder, node, SemanticValueKind::Temporary)?;
+        let result = if let Some((_, result)) = evaluated {
+            result
+        } else {
+            self.expression_value(builder, node, SemanticValueKind::Temporary)?
+        };
         let thrown = self.value(builder, invoke, SemanticValueKind::Exception)?;
         // A property-read call (see `navigation`) is its own callee.
         let callee_node = if node.kind() == "navigation_expression" {
@@ -3104,11 +3479,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         {
             self.record_source_point(builder, node, invoke)?;
         }
-        let receiver = receiver_node
-            .map(|receiver_node| {
-                self.expression_value(builder, receiver_node, expression_value_kind(receiver_node))
-            })
-            .transpose()?;
+        let receiver = if let Some((receiver, _)) = evaluated {
+            Some(receiver)
+        } else {
+            receiver_node
+                .map(|receiver_node| {
+                    self.expression_value(
+                        builder,
+                        receiver_node,
+                        expression_value_kind(receiver_node),
+                    )
+                })
+                .transpose()?
+        };
         // `Box(input)` is spelled as an ordinary call, so a construction is
         // recognised from the callee naming a class this file declares.
         let constructs_declared_class = node.kind() == "call_expression"
@@ -3345,12 +3728,16 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 },
             },
         )?;
-        if lambda_writes_mutable_local(
-            node,
-            &self.locals,
-            &self.mutable_locals,
-            self.prepared.source(),
-            target.as_ref().map(|target| target.captures.as_ref()),
+        if target.as_ref().map_or_else(
+            || {
+                self.locals.values().flatten().any(|binding| {
+                    binding.visible_from <= node.start_byte()
+                        && binding.scope_start <= node.start_byte()
+                        && node.start_byte() < binding.scope_end
+                        && self.mutable_locals.contains(&binding.value)
+                })
+            },
+            |target| target.writes_unmodeled_mutable_local,
         ) {
             self.add_gap(
                 builder,
@@ -3874,11 +4261,6 @@ fn is_operator_convention(node: Node<'_>, source: &str) -> bool {
     }
 }
 
-fn is_integer_update(node: Node<'_>) -> bool {
-    matches!(node.kind(), "prefix_expression" | "postfix_expression")
-        && (has_token(node, "++") || has_token(node, "--"))
-}
-
 // Signed primitive compareTo accepts other signed widths, while equality
 // with an explicit Long literal requires a Long subject. Unsigned inline
 // classes have a separate operator family and no signed scalar contract here.
@@ -3914,50 +4296,6 @@ fn is_kotlin_integral_type(scalar: KotlinScalarType) -> bool {
             | KotlinScalarType::Short
             | KotlinScalarType::Byte
     )
-}
-
-fn lambda_writes_mutable_local(
-    lambda: Node<'_>,
-    locals: &HashMap<Box<str>, Vec<LocalBinding>>,
-    mutable_locals: &HashSet<ValueId>,
-    source: &str,
-    published: Option<&[LexicalCaptureSource]>,
-) -> bool {
-    let mut stack = vec![lambda];
-    while let Some(node) = stack.pop() {
-        let written_name = if node.kind() == "assignment" {
-            assignment_parts(node).and_then(|(target, _)| match assignment_target(target) {
-                AssignmentTarget::Name(name) => node_text(source, name),
-                _ => None,
-            })
-        } else if is_integer_update(node) {
-            unary_operand(node).and_then(|operand| node_text(source, operand))
-        } else {
-            None
-        };
-        if let Some(name) = written_name
-            && locals.get(name).is_some_and(|bindings| {
-                bindings.iter().any(|binding| {
-                    binding.visible_from <= lambda.start_byte()
-                        && binding.scope_start <= lambda.start_byte()
-                        && lambda.start_byte() < binding.scope_end
-                        && mutable_locals.contains(&binding.value)
-                        && (is_integer_update(node)
-                            || is_compound_assignment(node)
-                            || !published.is_some_and(|captures| {
-                                captures.iter().any(|capture| {
-                                    capture.mutable
-                                        && capture.declaration_start == binding.declaration_start
-                                })
-                            }))
-                })
-            })
-        {
-            return true;
-        }
-        stack.extend(named_children(node));
-    }
-    false
 }
 
 /// Syntax the adapter evaluates opaquely on purpose, with no missing call

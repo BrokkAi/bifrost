@@ -480,13 +480,38 @@ impl<'a> ProcedureRows<'a> {
         }
     }
 
-    /// Bytes of the arrays and strings this procedure retains, without its
-    /// body allocation and without the derived indexes weighed beside it.
+    /// Conservative bytes of the three arrays allocated when freezing a CFG:
+    /// two point-indexed `u32` offset slices and the incoming edge-id slice.
+    pub(crate) fn frozen_cfg_index_bytes(points: usize, edges: usize) -> u64 {
+        let offsets = points.saturating_add(1);
+        array_with_capacity::<u32>(offsets)
+            .saturating_mul(2)
+            .saturating_add(array_with_capacity::<
+                crate::analyzer::semantic::ControlEdgeId,
+            >(edges))
+    }
+
+    /// Bytes of the arrays and strings this procedure retains, including the
+    /// frozen CFG offset and incoming edge-id arrays, without its body
+    /// allocation and without the derived indexes weighed beside it.
     /// `shared` is the walk's allocation ledger: shared locator pieces and gap
     /// details reached more than once are charged once. Returns the body's
     /// contribution to the enclosing weight and its standalone weight, which
     /// are equal when the ledger is fresh.
     pub(crate) fn heap_bytes(&self, shared: &mut SharedAllocations) -> (u64, u64) {
+        let frozen =
+            Self::frozen_cfg_index_bytes(self.points.slice.len(), self.control_edges.slice.len());
+        let (enclosing, standalone) = self.live_heap_bytes(shared);
+        (
+            enclosing.saturating_add(frozen),
+            standalone.saturating_add(frozen),
+        )
+    }
+
+    /// Live heap bytes of this procedure's arrays and strings before CFG
+    /// freeze, excluding the point-offset and incoming edge-id arrays that
+    /// `freeze_index_bytes` allocates when building the frozen body.
+    pub(crate) fn live_heap_bytes(&self, shared: &mut SharedAllocations) -> (u64, u64) {
         let mut inline = 0u64;
         let mut add = |more: u64| inline = inline.saturating_add(more);
         let mut shared_bytes = Weight::default();
@@ -532,13 +557,6 @@ impl<'a> ProcedureRows<'a> {
         add(self.guard_fact_bytes);
         add(self.switch_fact_bytes);
         add(self.parts_only_bytes);
-
-        // The frozen CFG keeps a point-indexed outgoing offset array and an
-        // incoming row table: one offset array and one edge id per edge.
-        let offsets = self.points.slice.len().saturating_add(1);
-        add(array_with_capacity::<u32>(offsets));
-        add(array_with_capacity::<u32>(offsets));
-        add(array_with_capacity::<u32>(self.control_edges.slice.len()));
 
         add_shared(self.cleanup_heap_bytes(shared));
 

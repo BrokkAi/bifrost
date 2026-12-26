@@ -14,26 +14,13 @@ pub enum RustInventoryIncomplete {
     WorkspaceSourceRefused,
     SummaryMembershipMissing,
     SummaryUnpublished,
-    TopologyUnpublished,
     SummaryInventoryIncomplete,
-    TopologyInventoryIncomplete,
-}
-
-/// One blob `AnalyzerStore::rust_macro_expansion_blobs` returns, with the
-/// macro and its defining blob when it is there by a macro's name.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[doc(hidden)]
-pub struct StoredMacroExpansionBlob {
-    #[doc(hidden)]
-    pub blob: Oid,
-    #[doc(hidden)]
-    pub via: Option<(String, Oid)>,
+    PackageTargetUnavailable,
 }
 
 #[doc(hidden)]
 pub enum RustInventoryRows {
     Bound(Vec<RustBoundImplRow>),
-    Macros(Vec<StoredMacroExpansionBlob>),
     Unresolved(Vec<(Oid, String, Option<u32>)>),
     Imports(Vec<Oid>),
     ImportCandidates {
@@ -52,7 +39,7 @@ pub struct RustInventoryAnswer {
 
 #[derive(Clone, Copy)]
 #[doc(hidden)]
-pub struct RustInventoryReadiness(pub [bool; 8]);
+pub struct RustInventoryReadiness(pub [bool; 7]);
 
 impl RustInventoryReadiness {
     pub fn reasons(self, kind: LookupKind) -> Vec<RustInventoryIncomplete> {
@@ -63,9 +50,8 @@ impl RustInventoryReadiness {
             WorkspaceSourceRefused,
             SummaryMembershipMissing,
             SummaryUnpublished,
-            TopologyUnpublished,
             SummaryInventoryIncomplete,
-            TopologyInventoryIncomplete,
+            PackageTargetUnavailable,
         ];
         let count = if matches!(
             kind,
@@ -73,7 +59,7 @@ impl RustInventoryReadiness {
                 | LookupKind::RustTraitsImplementedByInventory
                 | LookupKind::RustUnresolvedTraitImplInventory
         ) {
-            8
+            clauses.len()
         } else {
             3
         };
@@ -93,7 +79,7 @@ impl RustInventoryReadiness {
                 LookupKind::RustBoundTraitImplInventory
                     | LookupKind::RustTraitsImplementedByInventory
                     | LookupKind::RustUnresolvedTraitImplInventory
-            ) || (self.0[4] && self.0[5]))
+            ) || self.0[4])
     }
 
     pub fn answer(
@@ -119,7 +105,6 @@ impl RustInventoryReadiness {
         let rows = match kind {
             LookupKind::RustBoundTraitImplInventory
             | LookupKind::RustTraitsImplementedByInventory => RustInventoryRows::Bound(Vec::new()),
-            LookupKind::RustMacroExpansionInventory => RustInventoryRows::Macros(Vec::new()),
             LookupKind::RustUnresolvedTraitImplInventory => {
                 RustInventoryRows::Unresolved(Vec::new())
             }

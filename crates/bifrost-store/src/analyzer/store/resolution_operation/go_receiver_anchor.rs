@@ -1,5 +1,6 @@
 //! Keyed Go receiver anchors shared by point and reverse resolution.
 use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
+use brokk_bifrost_core::analyzer::type_layers::TypeLayers;
 pub use brokk_bifrost_resolution::operation::go::{
     GoReceiverAnchorMember, GoReceiverAnchorRole, GoReceiverAnchorTypes,
     GoReceiverReferenceBinding, GoReceiverTypeAnchor,
@@ -176,7 +177,7 @@ WITH RECURSIVE package_files(mount_ordinal,blob_id) AS (
   JOIN main.source_go_fields field ON field.blob_id=peer.blob_id
   JOIN main.source_go_type_declarations owner
     ON owner.blob_id=field.blob_id AND owner.type_id=field.owner_type_id
-  WHERE ?5=0 AND field.name=?7 AND owner.name=?6
+  WHERE ?5=0 AND field.name=?7 AND owner.name=?6 AND owner.file_scope=1
   UNION ALL
   SELECT peer.mount_ordinal,peer.blob_id,callable.declaration_id,2
   FROM package_files peer
@@ -190,7 +191,7 @@ WITH RECURSIVE package_files(mount_ordinal,blob_id) AS (
     ON receiver_name.blob_id=receiver.blob_id
    AND receiver_name.type_id=receiver.type_id
   JOIN main.source_go_type_declarations owner
-    ON owner.blob_id=peer.blob_id AND owner.name=?6
+    ON owner.blob_id=peer.blob_id AND owner.name=?6 AND owner.file_scope=1
   WHERE ?5=1 AND receiver_name.name=owner.name
 ), anchor_definitions(mount_ordinal,blob_id,definition,role) AS (
   SELECT anchor.mount_ordinal,anchor.blob_id,semantic.semantic_key,anchor.role
@@ -902,15 +903,19 @@ impl SelectedResolutionOperation<'_, '_> {
         reference: SemanticId,
         cancellation: &CancellationToken,
     ) -> Result<Option<(i64, String, GoReceiverTypeAnchor)>> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
         if cancellation.is_cancelled() {
-            return Ok(None);
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
         }
         let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
             return Ok(None);
         };
-        let Some(source_role) =
-            self.go_source_role_for_mount(context_id, caller.ordinal(), cancellation)?
-        else {
+        let Some(source_role) = go_read_or_error!(self.go_source_role_for_mount_read(
+            context_id,
+            caller.ordinal(),
+            cancellation
+        )) else {
             return Ok(None);
         };
         if source_role == "xtest" {
@@ -924,8 +929,12 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(None);
         };
-        let Some(package_id) = self.go_selected_package_id(context_id, version, &source_role)?
-        else {
+        let Some(package_id) = go_read_or_error!(self.go_selected_package_id(
+            context_id,
+            version,
+            &source_role,
+            cancellation
+        )) else {
             return Ok(None);
         };
         let Some(reference_key) = reference.local_key() else {
@@ -943,12 +952,24 @@ impl SelectedResolutionOperation<'_, '_> {
             caller.ordinal().get(),
             i64::from(reference_key)
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.go_point_post_read_cancel_probe();
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
+        }
+        let Some(row) = row else {
             return Ok(None);
         };
         let mount = SelectedResolutionMountOrdinal::new(row.get(0)?);
         let definition_key: i64 = row.get(1)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        #[cfg(any(test, feature = "test-support"))]
+        self.go_point_uniqueness_step_probe();
+        let ambiguous = rows.next()?.is_some();
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
+        }
+        if ambiguous {
             return Ok(None);
         }
         let definition = SemanticId::local(
@@ -959,20 +980,9 @@ impl SelectedResolutionOperation<'_, '_> {
         // A package spelling is only a candidate. The call's positioned lexical
         // path must select this declaration or reach package scope without a
         // local binding; parameters and earlier variable specs take precedence.
-        let Some(evidence) = self
-            .ready
-            .lexical_source()
-            .reference_local_path_evidence(reference, cancellation)?
-        else {
-            return Ok(None);
-        };
-        if !evidence.local_bindings_certified()
-            || match evidence.local_definitions() {
-                [] => !evidence.reaches_package_root_scope(),
-                [target] => *target != definition,
-                _ => true,
-            }
-        {
+        #[cfg(any(test, feature = "test-support"))]
+        self.go_point_post_read_cancel_probe();
+        if !self.go_reference_selects_package_definition(reference, definition, cancellation)? {
             return Ok(None);
         }
         Ok(Some((
@@ -1086,15 +1096,22 @@ impl SelectedResolutionOperation<'_, '_> {
         member_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<(i64, String, GoReceiverTypeAnchor)>> {
-        if cancellation.is_cancelled() || anchor_kind > 1 {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
+        }
+        if anchor_kind > 1 {
             return Ok(None);
         }
         let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
             return Ok(None);
         };
-        let Some(source_role) =
-            self.go_source_role_for_mount(context_id, caller.ordinal(), cancellation)?
-        else {
+        let Some(source_role) = go_read_or_error!(self.go_source_role_for_mount_read(
+            context_id,
+            caller.ordinal(),
+            cancellation
+        )) else {
             return Ok(None);
         };
         if source_role == "xtest" {
@@ -1108,8 +1125,12 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(None);
         };
-        let Some(package_id) = self.go_selected_package_id(context_id, version, &source_role)?
-        else {
+        let Some(package_id) = go_read_or_error!(self.go_selected_package_id(
+            context_id,
+            version,
+            &source_role,
+            cancellation
+        )) else {
             return Ok(None);
         };
         let key = GoPointReceiverAnchorReadKey {
@@ -1168,7 +1189,13 @@ impl SelectedResolutionOperation<'_, '_> {
                 owner_type_name,
                 anchor_name
             ])?;
-            let first = if let Some(row) = rows.next()? {
+            let row = rows.next()?;
+            #[cfg(any(test, feature = "test-support"))]
+            self.go_point_post_read_cancel_probe();
+            if cancellation.is_cancelled() {
+                return Err(StoreError::cancelled("Go point anchor cancelled"));
+            }
+            let first = if let Some(row) = row {
                 let mount = SelectedResolutionMountOrdinal::new(row.get(0)?);
                 let definition_key: i64 = row.get(1)?;
                 let role: i64 = row.get(2)?;
@@ -1177,7 +1204,13 @@ impl SelectedResolutionOperation<'_, '_> {
                 None
             };
             let answer = if let Some((mount, definition_key, role)) = first {
-                if rows.next()?.is_some() {
+                #[cfg(any(test, feature = "test-support"))]
+                self.go_point_uniqueness_step_probe();
+                let ambiguous = rows.next()?.is_some();
+                if cancellation.is_cancelled() {
+                    return Err(StoreError::cancelled("Go point anchor cancelled"));
+                }
+                if ambiguous {
                     None
                 } else {
                     Some((
@@ -1196,7 +1229,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 None
             };
             if cancellation.is_cancelled() {
-                return Ok(None);
+                return Err(StoreError::cancelled("Go point anchor cancelled"));
             }
             let bytes = std::mem::size_of::<GoPointReceiverAnchorReadKey>()
                 + std::mem::size_of::<
@@ -1219,7 +1252,7 @@ impl SelectedResolutionOperation<'_, '_> {
             answer
         };
         if cancellation.is_cancelled() {
-            return Ok(None);
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
         }
         let Some((mount, definition_key, role)) = answer else {
             return Ok(None);
@@ -1240,6 +1273,91 @@ impl SelectedResolutionOperation<'_, '_> {
         )))
     }
 
+    /// Whether a package-scope candidate is the declaration that a positioned
+    /// Go reference names. A package spelling or a package reference row is
+    /// only a lookup request: the reference's lexical path must either select
+    /// `definition` as its one local binding or reach package scope with no
+    /// local binding. A nearer local type, alias or type parameter, or an
+    /// uncertified path, rejects the candidate.
+    fn go_reference_selects_package_definition(
+        &self,
+        reference: SemanticId,
+        definition: SemanticId,
+        cancellation: &CancellationToken,
+    ) -> Result<bool> {
+        let evidence = self
+            .ready
+            .lexical_source()
+            .reference_local_path_evidence(reference, cancellation)?;
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
+        }
+        let Some(evidence) = evidence else {
+            return Ok(false);
+        };
+        Ok(evidence.local_bindings_certified()
+            && match evidence.local_definitions() {
+                [] => evidence.reaches_package_root_scope(),
+                [target] => *target == definition,
+                _ => false,
+            })
+    }
+
+    /// [`Self::go_point_receiver_type_anchor`] for an owner type that the
+    /// caller spelled at `type_start_byte..type_end_byte`. The keyed lookup
+    /// reads peer files only, so the spelling must be a package-scope type
+    /// reference at that position: a type, alias or type parameter declared
+    /// in an enclosing scope names something the peer lookup cannot see. The
+    /// check runs per site, outside the name-keyed anchor memo.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn go_point_spelled_receiver_type_anchor(
+        &self,
+        context_id: i64,
+        caller_path: &str,
+        anchor_kind: u8,
+        owner_type_name: &str,
+        type_start_byte: usize,
+        type_end_byte: usize,
+        anchor_name: &str,
+        member_name: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<(i64, String, GoReceiverTypeAnchor)>> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
+        let Some(answer) = self.go_point_receiver_type_anchor(
+            context_id,
+            caller_path,
+            anchor_kind,
+            owner_type_name,
+            anchor_name,
+            member_name,
+            cancellation,
+        )?
+        else {
+            return Ok(None);
+        };
+        let reference =
+            self.go_point_reference_at(caller_path, type_start_byte, type_end_byte, cancellation)?;
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
+        }
+        let Some(reference) = reference else {
+            return Ok(None);
+        };
+        // The peer anchor is never a definition in the caller's fragment, so
+        // only a path that reaches package scope with no local binding admits
+        // it.
+        if !self.go_reference_selects_package_definition(
+            reference,
+            answer.2.definition,
+            cancellation,
+        )? {
+            return Ok(None);
+        }
+        Ok(Some(answer))
+    }
+
     /// Select the exact local or parameter binding whose declared type
     /// anchors a Go receiver. The AST supplies the selected declaration-name
     /// range; each join stays within that caller blob.
@@ -1254,15 +1372,19 @@ impl SelectedResolutionOperation<'_, '_> {
         member_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<(i64, String, GoReceiverTypeAnchor)>> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
         if cancellation.is_cancelled() {
-            return Ok(None);
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
         }
         let Some(caller) = self.mount_table().mount_for_path("go", caller_path)? else {
             return Ok(None);
         };
-        let Some(source_role) =
-            self.go_source_role_for_mount(context_id, caller.ordinal(), cancellation)?
-        else {
+        let Some(source_role) = go_read_or_error!(self.go_source_role_for_mount_read(
+            context_id,
+            caller.ordinal(),
+            cancellation
+        )) else {
             return Ok(None);
         };
         if source_role == "xtest" {
@@ -1276,8 +1398,12 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(None);
         };
-        let Some(package_id) = self.go_selected_package_id(context_id, version, &source_role)?
-        else {
+        let Some(package_id) = go_read_or_error!(self.go_selected_package_id(
+            context_id,
+            version,
+            &source_role,
+            cancellation
+        )) else {
             return Ok(None);
         };
         let mut statement = self
@@ -1292,12 +1418,24 @@ impl SelectedResolutionOperation<'_, '_> {
             i64::try_from(declaration_end_byte)
                 .expect("Go declaration offsets fit SQLite integers")
         ])?;
-        let Some(row) = rows.next()? else {
+        let row = rows.next()?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.go_point_post_read_cancel_probe();
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
+        }
+        let Some(row) = row else {
             return Ok(None);
         };
         let definition_key: i64 = row.get(0)?;
         let role: i64 = row.get(1)?;
-        if rows.next()?.is_some() || cancellation.is_cancelled() {
+        #[cfg(any(test, feature = "test-support"))]
+        self.go_point_uniqueness_step_probe();
+        let ambiguous = rows.next()?.is_some();
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled("Go point anchor cancelled"));
+        }
+        if ambiguous {
             return Ok(None);
         }
         let role = match role {
@@ -1508,23 +1646,20 @@ impl SelectedResolutionOperation<'_, '_> {
                 u32::try_from(row.get::<_, i64>(7)?)
                     .expect("a Go declaration type slot has a nonnegative identity"),
             );
-            let (Ok(indirection), Ok(reference_indirection)) = (
-                u32::try_from(indirection),
-                u32::try_from(reference_indirection),
-            ) else {
+            let Ok(indirection) = u32::try_from(indirection) else {
                 return Ok(None);
             };
-            if reference_indirection > indirection {
+            if reference_indirection != 0 {
                 return Ok(None);
             }
+            let layers = TypeLayers::pointers(indirection);
             types.push((
                 SemanticId::local(
                     definition_mount.get(),
                     u32::try_from(definition_key)
                         .expect("a Go declared type definition has a nonnegative local identity"),
                 ),
-                indirection,
-                reference_indirection,
+                layers,
             ));
             let type_identity = SemanticId::local(
                 definition_mount.get(),
@@ -1547,11 +1682,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 // for a value or pointer variable. A BindingValue seed is an
                 // initializer's value, which is not addressable.
                 ResolutionSlotValue::runtime(
-                    ResolutionTypeRef::new_with_reference_indirection(
-                        type_identity,
-                        indirection,
-                        reference_indirection,
-                    ),
+                    ResolutionTypeRef::with_layers(type_identity, layers),
                     anchor.role == GoReceiverAnchorRole::FieldType,
                 ),
             ));
@@ -1570,16 +1701,24 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         types.sort_unstable();
         types.dedup();
-        let [(type_definition, indirection, reference_indirection)] = types.as_slice() else {
+        let [(type_definition, layers)] = types.as_slice() else {
             return Ok(None);
         };
-        let receiver_type = ResolutionTypeRef::new_with_reference_indirection(
-            *type_definition,
-            *indirection,
-            *reference_indirection,
-        );
+        let receiver_type = ResolutionTypeRef::with_layers(*type_definition, *layers);
         reference_bindings.sort_unstable();
         reference_bindings.dedup();
+        // Each row joined a package reference by spelling. Every reference on
+        // the chain must lexically select its package type, or a nearer local
+        // type, alias or type parameter owns the slot.
+        for binding in &reference_bindings {
+            if !self.go_reference_selects_package_definition(
+                binding.reference,
+                binding.definition,
+                cancellation,
+            )? {
+                return Ok(None);
+            }
+        }
         typed_slots.sort_unstable();
         typed_slots.dedup();
         Ok(Some(GoReceiverAnchorTypes {
@@ -1668,6 +1807,23 @@ impl SelectedResolutionOperation<'_, '_> {
                 None,
                 |operation| operation.go_static_type_member(receiver, lookup, receiver_addressable),
             )?
+        };
+        let result = match result {
+            std::ops::ControlFlow::Continue(value) => value,
+            std::ops::ControlFlow::Break(super::go_demand::GoForwardStop::Cancelled(_)) => {
+                return Ok(BoundedResolution::Cancelled {
+                    work: session.finish(()).work(),
+                });
+            }
+            std::ops::ControlFlow::Break(super::go_demand::GoForwardStop::Unavailable) => {
+                return Ok(
+                    session.finish(SelectedResolutionOperationOutcome::Unavailable(
+                        SelectedResolutionUnavailable::GoContextUnavailable {
+                            persisted_relative_path: caller_path.to_owned(),
+                        },
+                    )),
+                );
+            }
         };
         let completion = result.completion.clone();
         let result = self.finish_native(result, &completion, cancellation)?;

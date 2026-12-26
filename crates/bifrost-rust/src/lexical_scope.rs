@@ -7605,6 +7605,7 @@ pub fn enclosing_block_use_may_bind(mut node: Node<'_>, source: &str, name: &str
             "block" => {
                 let mut cursor = node.walk();
                 for child in node.named_children(&mut cursor) {
+                    let child = crate::syntax::unwrap_attributes(child);
                     if child.kind() == "use_declaration"
                         && rust_imports_from_use_declaration(child, source)
                             .iter()

@@ -1321,14 +1321,42 @@ pub(crate) fn memo_read_bytes(reads: &QueryMemoReads) -> usize {
 pub fn allocated_memo_read_bytes(reads: &QueryMemoReads) -> usize {
     reads.memo.account(|slot| {
         slot.as_ref().map_or(0, |entry| {
-            entry.value().receipt.allocated_heap_bytes()
-                + entry.allocated_retained_bytes(|key| {
-                    let mut heap = brokk_bifrost_store_api::cache_budget::RetainedHeap::allocated();
-                    brokk_bifrost_store_api::cache_budget::retained_read_key(&mut heap, key);
-                    heap.total()
-                })
+            brokk_bifrost_core::allocation_size::allocation_size(
+                std::mem::size_of_val(entry.as_ref()) + 2 * std::mem::size_of::<usize>(),
+            )
+            .saturating_add(
+                entry.allocated_read_bytes(crate::analyzer::common::allocated_read_key_bytes),
+            )
+            .saturating_add(entry.value().receipt.allocated_heap_bytes())
         })
     })
+}
+
+/// Allocated bytes of a shared request read wrapper and its owned receipt.
+#[doc(hidden)]
+pub fn allocated_shared_memo_read_bytes(reads: &std::sync::Arc<QueryMemoReads>) -> usize {
+    brokk_bifrost_core::allocation_size::allocation_size(
+        std::mem::size_of::<QueryMemoReads>() + 2 * std::mem::size_of::<usize>(),
+    )
+    .saturating_add(allocated_memo_read_bytes(reads))
+}
+
+#[cfg(test)]
+pub(crate) fn memo_read_allocation_parts_for_test(
+    reads: &QueryMemoReads,
+) -> (usize, usize, usize, usize) {
+    let mut parts = None;
+    reads.memo.account(|slot| {
+        let entry = slot.as_ref().expect("populated receipt");
+        parts = Some((
+            std::mem::size_of_val(entry.as_ref()),
+            entry.allocated_read_bytes(crate::analyzer::common::allocated_read_key_bytes),
+            entry.value().receipt.allocated_heap_bytes(),
+            entry.captured_reads().named_read_count(),
+        ));
+        0
+    });
+    parts.expect("memo visited")
 }
 
 #[cfg(test)]

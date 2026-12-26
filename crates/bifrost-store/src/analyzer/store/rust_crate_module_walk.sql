@@ -60,7 +60,7 @@ WITH RECURSIVE modules(module_path, blob_id, scope_ordinal, rel_path,
   SELECT parent.module_path || '::' || declarations.module_name, parent.blob_id,
          scopes.ordinal, parent.rel_path, 'inline',
          cr_module_candidate(parent.module_dir, parent.path_dir, declarations.module_name, declarations.path_attribute, ''),
-         cr_module_candidate(parent.module_dir, parent.path_dir, declarations.module_name, declarations.path_attribute, ''),
+         cr_module_candidate(parent.module_dir, parent.path_dir, declarations.module_name, declarations.path_attribute, '/'),
          CASE WHEN parent.activation = 0 THEN 0
               WHEN parent.activation = -1 THEN
                 CASE WHEN ({inline_item_activation}) = 0 THEN 0 ELSE -1 END

@@ -473,12 +473,9 @@ impl<'a> HierarchyProvenanceView<'a> {
         selection: &DemandMemberSelection,
     ) -> Option<CompleteSelection> {
         let status = self.order_status(selection.order?);
-        (status.complete
-            && status.required_base.is_none()
-            && *status.completion == ResolutionCompletion::Complete)
-            .then_some(CompleteSelection {
-                provenance: selection.provenance,
-            })
+        status.is_merged().then_some(CompleteSelection {
+            provenance: selection.provenance,
+        })
     }
     /// Visits the provider observations of a complete selection. Only a
     /// `CompleteSelection` is accepted, so the store's snapshot asserts hold by
@@ -758,7 +755,7 @@ mod tests {
             ],
             |_| HierarchyOrderOutcome {
                 owners: Vec::new(),
-                complete: false,
+                coverage: HierarchyOrderCoverage::Unfinished,
                 required_base: None,
                 completion: ResolutionCompletion::incomplete([gap]),
                 cursor_scope: None,

@@ -2,7 +2,6 @@
 pub use brokk_bifrost_store_api::rust_inventory::{
     RustBoundImplRow, RustInventoryAnswer, RustInventoryIncomplete, RustInventoryReadiness,
     RustInventoryReadinessMemo, RustInventoryRows, SelectedSnapshots, SelectedSnapshotsWitness,
-    StoredMacroExpansionBlob,
 };
 
 use super::resolution::with_resolution_read_progress_handler;
@@ -176,47 +175,6 @@ pub const ALIASES: &str = "SELECT DISTINCT b.blob_oid, live.rel_path, NULL
  CROSS JOIN live_workspace_files live ON live.blob_id=o.blob_id AND live.blob_oid=b.blob_oid
  WHERE o.lang='rust' AND o.identifier=?1 ORDER BY 1,2,3";
 
-#[doc(hidden)]
-pub const MACROS: &str = "WITH RECURSIVE
-     names(name) AS (
-       SELECT ?1
-       UNION
-       SELECT definition.macro_name
-       FROM names
-       CROSS JOIN rust_identifier_occurrences AS occurrence
-         ON occurrence.lang = 'rust' AND occurrence.identifier = names.name
-        AND (occurrence.context_mask & ?2) != 0
-        AND EXISTS(SELECT 1 FROM live_workspace_files live WHERE live.blob_id=occurrence.blob_id)
-       CROSS JOIN source_rust_item_macros AS definition
-         ON definition.blob_id = occurrence.blob_id
-     ),
-     writers(blob_id) AS (
-       SELECT occurrence.blob_id
-       FROM names
-       CROSS JOIN rust_identifier_occurrences AS occurrence
-         ON occurrence.lang = 'rust' AND occurrence.identifier = names.name
-        AND (occurrence.context_mask & ?2) != 0
-        AND EXISTS(SELECT 1 FROM live_workspace_files live WHERE live.blob_id=occurrence.blob_id)
-     ),
-     macros(name, blob_id) AS (
-       SELECT DISTINCT definition.macro_name, definition.blob_id
-       FROM writers
-       CROSS JOIN source_rust_item_macros AS definition
-         ON definition.blob_id = writers.blob_id
-     )
-     SELECT keys.blob_oid, live.rel_path, NULL, NULL
-     FROM writers CROSS JOIN blobs AS keys ON keys.id = writers.blob_id
-     CROSS JOIN live_workspace_files AS live ON live.blob_id = writers.blob_id
-     UNION
-     SELECT keys.blob_oid, live.rel_path, macros.name, defining.blob_oid
-     FROM macros
-     CROSS JOIN rust_identifier_occurrences AS occurrence
-       ON occurrence.lang = 'rust' AND occurrence.identifier = macros.name
-      AND (occurrence.context_mask & ?3) != 0
-     CROSS JOIN live_workspace_files AS live ON live.blob_id = occurrence.blob_id
-     CROSS JOIN blobs AS keys ON keys.id = occurrence.blob_id
-     CROSS JOIN blobs AS defining ON defining.id = macros.blob_id";
-
 /// The memo's SQL fill, kept beside the readiness query it runs.
 trait RustInventoryReadinessSql {
     fn readiness(
@@ -262,7 +220,6 @@ impl RustInventoryReadinessSql for RustInventoryReadinessMemo {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
-                        row.get(7)?,
                     ]))
                 },
             )
@@ -275,14 +232,6 @@ impl RustInventoryReadinessSql for RustInventoryReadinessMemo {
 // Require published summaries and complete file/unit inventories instead.
 // Look up the live parsed publication per selected file so SQLite does not
 // materialize the live workspace view to check for missing publications.
-// The Topology* bits keep their positions and labels, which receipts hash.
-// They now read the summary header and context that the trait rows come from.
-// The writer copies both flags from the topology it publishes (its
-// publication-flag differential), so on intact evidence each pair of reasons
-// appears together exactly as before and the receipt digests do not change.
-// The selected-publication fill admits only complete summaries, so the
-// TopologyUnpublished bit can no longer fire. Its slot stays because the
-// readiness layout is hashed into receipts; removing it is a digest change.
 const READINESS: &str = "SELECT
  EXISTS(SELECT 1 FROM selected_workspace_revisions WHERE lang='rust'),
  NOT EXISTS(SELECT 1 FROM selected_workspace_file_versions f
@@ -302,18 +251,12 @@ const READINESS: &str = "SELECT
  JOIN resolution_unit_summaries s ON s.summary_id=u.summary_id
  WHERE s.derivation_identity<>?1 OR s.publication_state<>'complete'),
  NOT EXISTS(SELECT 1 FROM selected_rust_unit_summaries u
- JOIN resolution_unit_summaries s ON s.summary_id=u.summary_id
- WHERE s.publication_state<>'complete'),
- NOT EXISTS(SELECT 1 FROM selected_rust_unit_summaries u
  LEFT JOIN rust_resolution_unit_summary_contexts c ON c.summary_id=u.summary_id
  WHERE c.inventory_complete IS NOT 1),
- NOT EXISTS(SELECT 1 FROM selected_rust_unit_summaries u
- LEFT JOIN rust_resolution_unit_summary_contexts c ON c.summary_id=u.summary_id
- WHERE c.inventory_complete IS NOT 1)
  -- An intentionally unavailable target publishes no topology, so no crate flag
  -- records its unseen placements. A workspace-wide inventory cannot name the
  -- affected files, so the target set fails it closed (#13400).
- AND NOT EXISTS(SELECT 1 FROM selected_workspace_revisions s
+ NOT EXISTS(SELECT 1 FROM selected_workspace_revisions s
  JOIN rust_package_route_versions p ON p.workspace_id=s.workspace_id AND p.generation=s.generation
   AND p.valid_from<=s.revision AND (p.valid_until IS NULL OR s.revision<p.valid_until)
  JOIN rust_package_unavailable_targets u ON u.route_set_id=p.route_set_id
@@ -352,8 +295,7 @@ impl AnalyzerStore {
                     | LookupKind::RustTraitsImplementedByInventory,
                 LookupQuestion::RustPlacedDeclaration { .. }
             ) | (
-                LookupKind::RustMacroExpansionInventory
-                    | LookupKind::RustUnresolvedTraitImplInventory
+                LookupKind::RustUnresolvedTraitImplInventory
                     | LookupKind::RustModuleImportCandidateInventory
                     | LookupKind::RustIdentifierOccurrenceInventory
                     | LookupKind::RustAliasBlobInventory,
@@ -486,72 +428,6 @@ pub(crate) fn rust_inventory_answer_on_connection(
     else {
         return Ok(None);
     };
-    if kind == LookupKind::RustMacroExpansionInventory {
-        let ready = readiness.readiness(conn, snapshots)?;
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        if !ready.allows_rows(kind) {
-            return Ok(Some(ready.empty(kind)));
-        }
-        let mut statement = conn.prepare_cached(MACROS)?;
-        brokk_bifrost_core::analyzer::carried_context::charge_rust_producer_work(
-            brokk_bifrost_core::analyzer::carried_context::RustProducerDimension::InventoryStatements,
-            1,
-        );
-        let mut stream = statement.query(params![
-            name.as_ref(),
-            super::RUST_OCCURRENCE_MACRO,
-            super::RUST_OCCURRENCE_CODE | super::RUST_OCCURRENCE_MACRO
-        ])?;
-        // Consumers expand each blob to every live path and read it
-        // there, so the answer identity covers each live placement.
-        let mut placed = Vec::new();
-        while let Some(row) = stream.next()? {
-            if cancellation.is_cancelled() || placed.len() >= row_budget {
-                return Ok(None);
-            }
-            let via = match (
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ) {
-                (Some(name), Some(blob)) => Some((name, Oid::from_str(&blob)?)),
-                (None, None) => None,
-                other => unreachable!("macro reason must include name and blob: {other:?}"),
-            };
-            placed.push((
-                super::StoredMacroExpansionBlob {
-                    blob: Oid::from_str(&row.get::<_, String>(0)?)?,
-                    via,
-                },
-                row.get::<_, String>(1)?,
-            ));
-        }
-        placed.sort();
-        placed.dedup();
-        let mut hash = CanonicalHasher::new(b"bifrost-rust-macro-expansion-inventory:v1");
-        hash.field("count", &(placed.len() as u64).to_be_bytes());
-        for (row, path) in &placed {
-            hash.field("blob", row.blob.as_bytes());
-            hash.field("path", path.as_bytes());
-            hash.field("via-present", &[u8::from(row.via.is_some())]);
-            if let Some((name, blob)) = &row.via {
-                hash.field("via-name", name.as_bytes());
-                hash.field("via-blob", blob.as_bytes());
-            }
-        }
-        let mut rows = placed.into_iter().map(|(row, _)| row).collect::<Vec<_>>();
-        rows.sort();
-        rows.dedup();
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        return Ok(Some(ready.answer(
-            kind,
-            RustInventoryRows::Macros(rows),
-            hash,
-        )));
-    }
     let (sql, domain): (&str, &[u8]) = match kind {
         LookupKind::RustUnresolvedTraitImplInventory => {
             (UNRESOLVED, b"bifrost-rust-unresolved-impl-inventory:v1")
@@ -585,7 +461,7 @@ pub(crate) fn rust_inventory_answer_on_connection(
         }
         let Some(row) = stream.next()? else { break };
         // An inventory of exactly row_budget rows fits; refuse only a
-        // row beyond it, as the bound and macro readers do.
+        // row beyond it, as the bound reader does.
         if rows.len() >= row_budget {
             return Ok(None);
         }
@@ -933,9 +809,7 @@ mod tests {
                 (imports.sql.as_str(), "idx_rust_identifier_occurrences"),
                 (aliases.sql.as_str(), "idx_rust_identifier_occurrences"),
                 (occurrences.sql.as_str(), "idx_rust_identifier_occurrences"),
-                (MACROS, "idx_rust_identifier_occurrences"),
             ] {
-                let sql = sql.replace("?2", "2").replace("?3", "3");
                 let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
                 let plan = statement
                     .query_map(["Clone"], |row| row.get::<_, String>(3))
@@ -975,7 +849,7 @@ mod tests {
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(
-                        inventory_rows(&conn, &sql),
+                        inventory_rows(&conn, sql),
                         expected,
                         "{state}: independently expected answers"
                     );
@@ -987,7 +861,7 @@ mod tests {
                             line.starts_with("SEARCH versions ") && line.contains("blob_oid=?")
                         })
                     {
-                        bad_plans.push((state, sql.clone(), plan.clone()));
+                        bad_plans.push((state, sql, plan.clone()));
                     }
                 }
                 assert!(

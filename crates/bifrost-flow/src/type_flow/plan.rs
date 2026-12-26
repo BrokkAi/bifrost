@@ -43,22 +43,24 @@ use crate::dataflow::{
 use crate::hash::{HashMap, HashSet};
 use crate::value_flow::{
     BindingCoverage, CallSiteCoverage, ClosureCutDecider, ClosureLimits, DiscoveredClosure,
-    DispatchReadCollector, DispatchStatus, DurableProcedureKey, ProcedureDispatchRead, SkipReason,
-    ValueFlowCarrier, ValueFlowEdgeKillSpec, ValueFlowEventKey, ValueFlowEventKind, ValueFlowInput,
-    ValueFlowObservationPhase, ValueFlowPlan, ValueFlowPlanError, ValueFlowSinkId,
-    ValueFlowSinkSpec, ValueFlowSourceId, ValueFlowSourceListId, ValueFlowSourceLists,
-    ValueFlowSourceSpec, ValueFlowSources, WorkspaceValueFlowProvider, discover_closure_with_cuts,
+    DispatchReadCollector, DispatchStatus, DurableProcedureKey, PlanLiveness,
+    ProcedureDispatchRead, SkipReason, ValueFlowCarrier, ValueFlowEdgeKillSpec, ValueFlowEventKey,
+    ValueFlowEventKind, ValueFlowInput, ValueFlowObservationPhase, ValueFlowPlan,
+    ValueFlowPlanError, ValueFlowSinkId, ValueFlowSinkSpec, ValueFlowSourceId,
+    ValueFlowSourceListId, ValueFlowSourceLists, ValueFlowSourceSpec, ValueFlowSources,
+    WorkspaceValueFlowProvider, discover_closure_with_cuts,
 };
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::file_for_locator;
 
 use super::binding_refinement::{self, GuardBindings};
 use super::class_seed_has_open_bound;
 use super::correlations::{
-    CorrelationAnalysis, CorrelationError, analyze_correlations_with_boolean_bindings,
+    CorrelationAnalysis, CorrelationError, DefinitionRecord,
+    analyze_correlations_with_boolean_bindings,
 };
 use super::field_refinement::{self, FieldLoadRefinement, FieldVersion};
 use super::field_slots::{FieldSlotIndex, MemberStoreEvidence, receiver_values};
-use super::refinement_sources::DefinitionSources;
+use super::refinement_sources::{DefinitionSources, EvidenceBoundary, EvidenceRead};
 use super::summary::{class_atom_fingerprint, class_set_local_structure_digest};
 
 /// Restrict the dependency relation to transfers that preserve runtime class.
@@ -179,6 +181,69 @@ struct FieldStoreReceiver {
     base: ValueId,
     origins: Vec<ValueId>,
     location: MemoryLocationId,
+}
+
+/// Whether nothing names the value `definition` writes, so no evidence can
+/// decide it.
+fn definition_is_opaque(definition: &DefinitionRecord) -> bool {
+    definition.rhs.is_none() && !definition.is_entry()
+}
+
+/// The evidence that decides one guarded definition: the value it writes, or
+/// the binding itself for the entry definition. An opaque write is never asked
+/// about; it names its binding so that its point is still indexed.
+fn definition_read(procedure: &ProcedureHandle, definition: &DefinitionRecord) -> EvidenceRead {
+    let event = if definition.is_entry() {
+        0
+    } else {
+        definition.event_index
+    };
+    EvidenceRead::of_value(
+        procedure,
+        definition.point,
+        EvidenceBoundary::Before(event),
+        definition.rhs.unwrap_or(definition.binding),
+    )
+}
+
+/// The evidence for the value a stored field version holds.
+fn stored_value_read(procedure: &ProcedureHandle, version: FieldVersion) -> Option<EvidenceRead> {
+    let FieldVersion::Store {
+        point,
+        event,
+        value,
+    } = version
+    else {
+        return None;
+    };
+    Some(EvidenceRead::of_value(
+        procedure,
+        point,
+        EvidenceBoundary::Before(event),
+        value,
+    ))
+}
+
+impl ClassClosedLoadRefinement {
+    fn base_read(&self, procedure: &ProcedureHandle) -> EvidenceRead {
+        EvidenceRead::of_value(
+            procedure,
+            self.point,
+            EvidenceBoundary::Before(self.event),
+            self.base,
+        )
+    }
+}
+
+impl FieldStoreReceiver {
+    fn receiver_read(&self) -> EvidenceRead {
+        EvidenceRead::of_value(
+            &self.procedure,
+            self.point.id(),
+            EvidenceBoundary::After,
+            self.base,
+        )
+    }
 }
 
 fn field_store_origin_values(
@@ -974,14 +1039,24 @@ fn guard_transfers(
                             // With no named candidate there is no completeness
                             // claim to weaken. Keep the existing unknown atoms;
                             // a conditional remainder needs a concrete trigger.
-                            if class_sources.is_empty() {
+                            let mut constrained = values
+                                .into_iter()
+                                .filter_map(|value| bindings.binding_at_point(guard.point, value))
+                                .collect::<Vec<_>>();
+                            // `p(x, x)` constrains one binding once.
+                            constrained.sort_unstable();
+                            constrained.dedup();
+                            if class_sources.is_empty() || constrained.is_empty() {
                                 continue;
                             }
-                            for value in values {
-                                let Some(binding) = bindings.binding_at_point(guard.point, value)
-                                else {
-                                    continue;
-                                };
+                            let join = guard_join(
+                                procedure,
+                                &mut joins,
+                                &mut cfg_budget,
+                                cancellation,
+                                guard,
+                            )?;
+                            for binding in constrained {
                                 let carrier = binding_carrier(procedure, binding);
                                 let point = procedure
                                     .point_handle(guard.point)
@@ -1007,13 +1082,7 @@ fn guard_transfers(
                                     ),
                                 );
                                 unknown_sources.push(id);
-                                if let Some(join) = guard_join(
-                                    procedure,
-                                    &mut joins,
-                                    &mut cfg_budget,
-                                    cancellation,
-                                    guard.point,
-                                )? {
+                                if let Some(join) = join {
                                     kill_at_predecessors(
                                         procedure,
                                         &mut kills,
@@ -1152,13 +1221,7 @@ fn guard_transfers(
             }
             if guard.true_edge.is_some() && !true_arm_sources.is_empty() {
                 let semantics = procedure.semantics();
-                let join = guard_join(
-                    procedure,
-                    &mut joins,
-                    &mut cfg_budget,
-                    cancellation,
-                    guard.point,
-                )?;
+                let join = guard_join(procedure, &mut joins, &mut cfg_budget, cancellation, guard)?;
                 let point = procedure
                     .point_handle(guard.point)
                     .expect("a retained guard point is live");
@@ -1382,28 +1445,36 @@ fn guard_transfers(
     Ok(kills)
 }
 
-/// The guard's immediate postdominator: the point where its arms reconverge
-/// and a conditional remainder stops applying. Postdominators are derived once
-/// per procedure and reused by every guard in it.
+/// The point where both of a guard's arms reconverge and a conditional
+/// remainder stops applying. Postdominators are derived once per procedure and
+/// reused by every guard in it.
 ///
-/// Only the ordinary flow reconverges. An abnormal exit inside one arm -- a
-/// lowered implicit abort, a throw, or a call's exceptional continuation that
-/// no handler catches -- ends that path at the procedure's exceptional exit
-/// without ever reaching the code after the guard, so it carries no value into
-/// the merge there. The exceptional exit therefore does not take part, which
-/// the request states by naming the normal exit as both exits: a point that can
-/// reach only the exceptional exit is not analyzable and the reconvergence
-/// intersection skips it. Counting that path would strip the arms' join of its
-/// postdominance, drop the kill that ends the remainder, and let an unmodeled
-/// guard keep weakening every later use of the binding (#3410).
+/// Only the ordinary flow reconverges. An abnormal exit on some path inside an
+/// arm -- a lowered implicit abort, a throw, or a call's exceptional
+/// continuation that no handler catches -- carries no value into the merge
+/// after the guard. The exceptional exit therefore does not take part, which
+/// the request states by naming the normal exit as both exits. Counting such a
+/// path would strip the arms' join of its postdominance, drop the kill that
+/// ends the remainder, and let an unmodeled guard keep weakening every later
+/// use of the binding (#3410).
+///
+/// The guard's immediate postdominator is the join only when each arm reaches
+/// it on its own. An arm that always throws or diverges never does, and an arm
+/// that always returns to the guard, as in `while True: if p(x): break`,
+/// reaches it only by taking the other arm. The code right after such a guard
+/// runs only when the other arm was taken, so what the guard says about the
+/// value still holds there and the remainder must not end (#3283). It then has
+/// no end at all: in `if flag: assert p(x)` it also covers the code after the
+/// outer `if`, which is conservative because `p` may not have run.
 fn guard_join(
     procedure: &ProcedureHandle,
     joins: &mut Option<Postdominators<ProgramPointId>>,
     cfg_budget: &mut CfgAlgorithmBudget,
     cancellation: &CancellationToken,
-    point: ProgramPointId,
+    guard: &GuardFact,
 ) -> Result<Option<ProgramPointId>, TypeFlowPlanError> {
     let semantics = procedure.semantics();
+    let mut request = CfgAlgorithmRequest::new(cfg_budget, cancellation);
     if joins.is_none() {
         let normal_exit = semantics.normal_exit_point();
         *joins = Some(
@@ -1412,15 +1483,32 @@ fn guard_join(
                 semantics.entry_point(),
                 normal_exit,
                 normal_exit,
-                &mut CfgAlgorithmRequest::new(cfg_budget, cancellation),
+                &mut request,
             )
             .map_err(TypeFlowPlanError::GuardControl)?,
         );
     }
-    Ok(joins
-        .as_ref()
-        .expect("guard postdominators were computed")
-        .immediate_postdominator(semantics, point))
+    let joins = joins.as_ref().expect("guard postdominators were computed");
+    let Some(join) = joins.immediate_postdominator(semantics, guard.point) else {
+        return Ok(None);
+    };
+    for edge in [guard.true_edge, guard.false_edge]
+        .into_iter()
+        .flatten()
+        .filter_map(|edge| semantics.control_edge(edge))
+    {
+        let mut point = edge.target_point;
+        while point != join {
+            request
+                .visit_node()
+                .map_err(TypeFlowPlanError::GuardControl)?;
+            match joins.immediate_postdominator(semantics, point) {
+                Some(next) if point != guard.point => point = next,
+                _ => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(join))
 }
 
 /// Seed an undecidable candidate on the guarded binding at the guard point.
@@ -2045,20 +2133,8 @@ impl TypeFlowPlan {
             .iter()
             .map(ProcedureHandle::durable_key)
             .collect();
-        let mut unmaterialized_external_targets = closure
-            .boundaries
-            .iter()
-            .flat_map(|boundary| {
-                [
-                    boundary.unmaterialized_external_target(),
-                    boundary.executed_external_target(),
-                ]
-            })
-            .flatten()
-            .cloned()
-            .collect::<Vec<_>>();
-        unmaterialized_external_targets.sort_unstable();
-        unmaterialized_external_targets.dedup();
+        let unmaterialized_external_targets =
+            crate::unmaterialized_external_call_occurrences(&closure.boundaries);
         let mut tables = SeedTables::new();
         let mut field_refinements = Vec::new();
         let mut class_closed_load_refinements = Vec::new();
@@ -2492,44 +2568,22 @@ impl TypeFlowPlan {
                     candidate
                         .all_reaching_data_defs
                         .iter()
-                        .filter_map(|definition| {
-                            if let Some(value) = definition.rhs {
-                                Some(ValueFlowCarrier::for_value(
-                                    procedure
-                                        .value_handle(value)
-                                        .expect("a definition source is live"),
-                                ))
-                            } else if definition.is_entry() {
-                                Some(binding_carrier(procedure, definition.binding))
-                            } else {
-                                None
-                            }
-                        }),
+                        .filter(|definition| !definition_is_opaque(definition))
+                        .map(|definition| definition_read(procedure, definition).carrier),
                 );
             }
         }
         demands.extend(field_refinements.iter().flat_map(|(procedure, field)| {
-            field.alternatives.iter().filter_map(|alternative| {
-                let FieldVersion::Store { value, .. } = alternative.version else {
-                    return None;
-                };
-                Some(ValueFlowCarrier::for_value(
-                    procedure
-                        .value_handle(value)
-                        .expect("a field store value is live"),
-                ))
-            })
+            field
+                .alternatives
+                .iter()
+                .filter_map(|alternative| stored_value_read(procedure, alternative.version))
+                .map(|read| read.carrier)
         }));
         demands.extend(
             class_closed_load_refinements
                 .iter()
-                .map(|(procedure, load)| {
-                    ValueFlowCarrier::for_value(
-                        procedure
-                            .value_handle(load.base)
-                            .expect("a class-refined load base is live"),
-                    )
-                }),
+                .map(|(procedure, load)| load.base_read(procedure).carrier),
         );
 
         // Class-set observations exist only at member receivers. Keep the full
@@ -2672,44 +2726,48 @@ impl TypeFlowPlan {
         self.refinement_exhaustion.exhausted()
     }
 
-    /// The points [`refine_sources`](Self::refine_sources) can ask evidence
-    /// about: the definition points of every correlated guard exclusion, and
-    /// the store point of every field version a load may still observe.
-    pub(super) fn source_refinement_points(&self) -> HashSet<ProgramPointHandle> {
-        let mut points = HashSet::default();
-        for (procedure, analysis) in &self.correlations {
-            for candidate in &analysis.guard_edge_exclusions {
-                for definition in &candidate.all_reaching_data_defs {
-                    points.insert(
-                        procedure
-                            .point_handle(definition.point)
-                            .expect("a definition point is live"),
-                    );
-                }
-            }
-        }
-        for (procedure, field) in &self.field_refinements {
-            for alternative in &field.alternatives {
-                if let FieldVersion::Store { point, .. } = alternative.version {
-                    points.insert(
-                        procedure
-                            .point_handle(point)
-                            .expect("a field store point is live"),
-                    );
-                }
-            }
-        }
-        for store in &self.field_store_receivers {
-            points.insert(store.point.clone());
-        }
-        for (procedure, load) in &self.class_closed_load_refinements {
-            points.insert(
-                procedure
-                    .point_handle(load.point)
-                    .expect("a class-refined load point is live"),
-            );
-        }
-        points
+    /// Every question [`refine_sources`](Self::refine_sources) can ask of the
+    /// preliminary solve: the reaching definitions of each correlated guard
+    /// exclusion, the value of each field version a load may still observe,
+    /// each field store's receiver, and each class-refined load's base.
+    pub(super) fn evidence_reads(&self) -> impl Iterator<Item = EvidenceRead> + '_ {
+        let definitions = self.correlations.iter().flat_map(|(procedure, analysis)| {
+            analysis
+                .guard_edge_exclusions
+                .iter()
+                .flat_map(|candidate| &candidate.all_reaching_data_defs)
+                .map(move |definition| definition_read(procedure, definition))
+        });
+        let stored_values = self
+            .field_refinements
+            .iter()
+            .flat_map(|(procedure, field)| {
+                field.alternatives.iter().filter_map(move |alternative| {
+                    stored_value_read(procedure, alternative.version)
+                })
+            });
+        let store_receivers = self
+            .field_store_receivers
+            .iter()
+            .map(FieldStoreReceiver::receiver_read);
+        let load_bases = self
+            .class_closed_load_refinements
+            .iter()
+            .map(|(procedure, load)| load.base_read(procedure));
+        definitions
+            .chain(stored_values)
+            .chain(store_receivers)
+            .chain(load_bases)
+    }
+
+    /// The value liveness every solve of this plan uses. The solves of one plan
+    /// must agree on it, because any of them can publish reusable summaries.
+    pub(super) fn liveness(&self, cancellation: &CancellationToken) -> PlanLiveness<'_> {
+        PlanLiveness::new(
+            &self.value_flow,
+            self.evidence_reads().map(|read| (read.point, read.carrier)),
+            cancellation,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2735,29 +2793,13 @@ impl TypeFlowPlan {
                 let mut sources = HashMap::<ValueFlowSourceId, bool>::default();
                 let mut complete = true;
                 for definition in &candidate.all_reaching_data_defs {
-                    let point = procedure
-                        .point_handle(definition.point)
-                        .expect("a definition point is live");
-                    let (event, carrier) = if let Some(value) = definition.rhs {
-                        (
-                            definition.event_index,
-                            ValueFlowCarrier::for_value(
-                                procedure
-                                    .value_handle(value)
-                                    .expect("a definition source is live"),
-                            ),
-                        )
-                    } else if definition.is_entry() {
-                        (0, binding_carrier(procedure, definition.binding))
-                    } else {
+                    if definition_is_opaque(definition) {
                         complete = false;
                         break;
-                    };
-                    let Some(reaching) = evidence.before(
+                    }
+                    let Some(reaching) = evidence.observe(
                         &self.value_flow,
-                        &point,
-                        event,
-                        &carrier,
+                        &definition_read(procedure, definition),
                         budget,
                         cancellation,
                     )?
@@ -2812,19 +2854,9 @@ impl TypeFlowPlan {
             if cancellation.is_cancelled() {
                 return Err(TypeFlowPlanError::Cancelled);
             }
-            let point = procedure
-                .point_handle(load.point)
-                .expect("a class-refined load point is live");
-            let base = ValueFlowCarrier::for_value(
-                procedure
-                    .value_handle(load.base)
-                    .expect("a class-refined load base is live"),
-            );
-            let Some(reaching) = evidence.before(
+            let Some(reaching) = evidence.observe(
                 &self.value_flow,
-                &point,
-                load.event,
-                &base,
+                &load.base_read(procedure),
                 budget,
                 cancellation,
             )?
@@ -2898,16 +2930,9 @@ impl TypeFlowPlan {
             if cancellation.is_cancelled() {
                 return Err(TypeFlowPlanError::Cancelled);
             }
-            let receiver = ValueFlowCarrier::for_value(
-                store
-                    .procedure
-                    .value_handle(store.base)
-                    .expect("a field store receiver is live"),
-            );
-            let sources = evidence.after(
+            let sources = evidence.observe(
                 &self.value_flow,
-                &store.point,
-                &receiver,
+                &store.receiver_read(),
                 budget,
                 cancellation,
             )?;
@@ -3129,27 +3154,12 @@ impl TypeFlowPlan {
                                 ));
                             }
                         }
-                        FieldVersion::Store {
-                            point: store,
-                            event,
-                            value,
-                        } => {
-                            let store = procedure
-                                .point_handle(store)
-                                .expect("a field store point is live");
-                            let carrier = ValueFlowCarrier::for_value(
-                                procedure
-                                    .value_handle(value)
-                                    .expect("a store value is live"),
-                            );
-                            if let Some(sources) = evidence.before(
-                                &self.value_flow,
-                                &store,
-                                event,
-                                &carrier,
-                                budget,
-                                cancellation,
-                            )? {
+                        FieldVersion::Store { .. } => {
+                            let read = stored_value_read(procedure, alternative.version)
+                                .expect("a store version holds a value");
+                            if let Some(sources) =
+                                evidence.observe(&self.value_flow, &read, budget, cancellation)?
+                            {
                                 for (source, uncertain) in sources {
                                     values.push((
                                         self.atom(source).clone(),
@@ -6030,7 +6040,7 @@ mod tests {
         .expect("preliminary plan solve succeeds");
         let evidence = DefinitionSources::new(
             &preliminary,
-            uncancelled.source_refinement_points(),
+            uncancelled.evidence_reads(),
             &mut semantic_budget,
             &control_token,
         )

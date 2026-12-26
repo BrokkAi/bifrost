@@ -25,7 +25,6 @@ pub enum SemanticIrLoweringOutcome {
         label: &'static str,
     },
     Error(String),
-    Panicked(String),
 }
 
 /// A valid head: complete and written under the language's active epoch.
@@ -50,7 +49,6 @@ pub enum SemanticIrPublicationOutcome {
     Unsupported(SemanticCapability),
     Incomplete(String),
     Error(String),
-    Panicked(String),
 }
 
 /// Unfiltered state of an exact stored publication key. A non-Present result

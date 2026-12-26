@@ -2406,9 +2406,45 @@ impl LiveValueSets {
 /// Backward may liveness, including every edge supplied by the graph (notably
 /// exceptional edges). Generated facts are upward-exposed uses; killed facts
 /// are definitions. All nodes are seeded, including non-terminating loops.
+///
+/// Nodes are visited from the last index down. That settles an acyclic graph in
+/// one pass only when its indices follow its edges; see
+/// [`live_values_successors_first`] for a graph of unknown numbering.
 pub fn live_values<G>(
     graph: &G,
     facts: &GenKillFacts,
+    request: &mut CfgAlgorithmRequest<'_>,
+) -> AlgorithmResult<LiveValueSets, G::Node>
+where
+    G: DenseBidirectionalGraph,
+{
+    let order = (0..graph.node_count()).rev().collect();
+    live_values_in_order(graph, facts, order, request)
+}
+
+/// [`live_values`], visiting successors first. That settles an acyclic graph in
+/// one pass however its nodes are numbered, for one more traversal.
+pub fn live_values_successors_first<G>(
+    graph: &G,
+    facts: &GenKillFacts,
+    request: &mut CfgAlgorithmRequest<'_>,
+) -> AlgorithmResult<LiveValueSets, G::Node>
+where
+    G: DenseBidirectionalGraph,
+{
+    let order = depth_first_order(graph, request)?
+        .postorder
+        .into_iter()
+        .map(|node| required_index(graph, node))
+        .collect::<Result<_, _>>()?;
+    live_values_in_order(graph, facts, order, request)
+}
+
+/// `worklist` holds every node index once, in the order of the first visits.
+fn live_values_in_order<G>(
+    graph: &G,
+    facts: &GenKillFacts,
+    mut worklist: VecDeque<usize>,
     request: &mut CfgAlgorithmRequest<'_>,
 ) -> AlgorithmResult<LiveValueSets, G::Node>
 where
@@ -2420,7 +2456,6 @@ where
     let stride = facts.words_per_node;
     let mut in_sets = vec![0_u64; graph.node_count() * stride];
     let mut queued = vec![true; graph.node_count()];
-    let mut worklist = (0..graph.node_count()).rev().collect::<VecDeque<_>>();
     let mut outgoing = vec![0_u64; stride];
     while let Some(index) = worklist.pop_front() {
         request.visit_node()?;
@@ -3983,5 +4018,61 @@ mod repeated_reachability_tests {
             scratch.reaches_avoiding(&graph, 1, 3, |_| false, &mut request),
             Err(CfgAlgorithmError::Cancelled { .. })
         ));
+    }
+
+    /// One value per node, read only there: every earlier node keeps growing
+    /// until all later ones are settled, so the visiting order decides whether
+    /// the work is linear or quadratic.
+    fn chain_reads(step: usize) -> (DenseUsizeGraph, GenKillFacts, impl Fn(usize) -> usize) {
+        let node = move |position: usize| position * step % CHAIN;
+        let graph = DenseUsizeGraph::new(
+            CHAIN,
+            (1..CHAIN).map(|position| (node(position - 1), node(position))),
+        );
+        let mut facts = GenKillFacts::new(CHAIN, CHAIN);
+        for position in 0..CHAIN {
+            facts.record_generated(node(position), position);
+        }
+        (graph, facts, node)
+    }
+
+    const CHAIN: usize = 64;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#3163: visiting nodes by number took quadratic visits and disabled pruning of large procedures"
+    )]
+    fn successors_first_liveness_is_linear_whatever_the_numbering() {
+        for step in [1, CHAIN - 1, 33] {
+            let (graph, facts, node) = chain_reads(step);
+            let cancellation = CancellationToken::default();
+            let mut budget = CfgAlgorithmBudget::uniform(4 * CHAIN);
+            let live = live_values_successors_first(
+                &graph,
+                &facts,
+                &mut CfgAlgorithmRequest::new(&mut budget, &cancellation),
+            )
+            .expect("a chain needs a constant number of visits per node");
+            for position in 0..CHAIN {
+                for read in 0..CHAIN {
+                    assert_eq!(live.live_in(node(position), read), position <= read);
+                }
+            }
+        }
+    }
+
+    /// Clients that pass a graph numbered along its edges pay no ordering pass.
+    #[test]
+    fn liveness_visits_a_forward_numbered_chain_once() {
+        let (graph, facts, _) = chain_reads(1);
+        let cancellation = CancellationToken::default();
+        let mut budget = CfgAlgorithmBudget::uniform(usize::MAX);
+        let live = live_values(
+            &graph,
+            &facts,
+            &mut CfgAlgorithmRequest::new(&mut budget, &cancellation),
+        )
+        .expect("the budget is unlimited");
+        assert_eq!(live.work().node_visits, CHAIN);
     }
 }

@@ -7,6 +7,16 @@ pub use crate::resolution::hierarchy_dto::{
 };
 
 impl FactResolutionOperation<'_> {
+    /// One owner's class header inputs, as selected before any base resolves.
+    pub fn implicit_base_inputs(
+        &self,
+        owner: SemanticId,
+    ) -> StoreResult<Option<crate::resolution::ImplicitBaseInputs>> {
+        self.session
+            .typed_source
+            .implicit_base_inputs(owner, self.session.cancellation)
+    }
+
     pub fn prove_guard_by_demand(
         &mut self,
         request: demand_scheduler::HierarchyDemandRequest,
@@ -52,7 +62,7 @@ impl FactResolutionOperation<'_> {
         let status = if let Some(order) = order {
             let view = HierarchyProvenanceView::new(&self.hierarchy);
             let status = view.order_status(order);
-            let (complete, completion) = (status.complete, status.completion.clone());
+            let (complete, completion) = (status.is_closed(), status.completion.clone());
             if !view.visit_order(order, &mut || cancellation.is_cancelled(), &mut |entry| {
                 debug_assert_eq!(entry.root, root);
                 owners.push(entry.owner);

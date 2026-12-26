@@ -105,7 +105,9 @@ mod python_extraction_tests {
         let live_id = brokk_bifrost_core::gitblob::workspace_cache_identity(fixture.root());
         assert!(files.iter().all(|(id, _)| id != &live_id));
 
-        let retained = first.clone_with_project(Arc::clone(&first_project));
+        let retained = first
+            .pin_current_view(&brokk_bifrost_analysis::CancellationToken::new())
+            .unwrap();
         drop(first);
         assert_eq!(
             projection_files(),
@@ -114,7 +116,7 @@ mod python_extraction_tests {
         );
         drop(second);
         assert_eq!(projection_files(), vec![files[1].clone()]);
-        let declarations = retained.analyzer().get_all_declarations();
+        let declarations = retained.analyzer().analyzer().get_all_declarations();
         let classes: Vec<_> = declarations
             .iter()
             .filter(|unit| unit.is_class())

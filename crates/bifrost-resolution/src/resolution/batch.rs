@@ -7,6 +7,8 @@
 //! identities; the store dies with the request.
 
 pub use super::batch_contracts::*;
+#[cfg(test)]
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14408,7 +14410,7 @@ mod tests {
                 TypeTransferRule::new(
                     semantic("batch-copy-rule"),
                     first_slot,
-                    0,
+                    LayerChange::NONE,
                     TypeTransferValueTransform::Preserve,
                     ResolutionCompletion::Complete,
                 ),
@@ -14418,7 +14420,7 @@ mod tests {
                 TypeTransferRule::new(
                     semantic("batch-address-rule"),
                     second_slot,
-                    2,
+                    LayerChange::push(TypeLayers::pointers(2)),
                     TypeTransferValueTransform::Preserve,
                     ResolutionCompletion::incomplete([
                         ResolutionIncompleteReason::UnsupportedSemantic(row_gap),
@@ -14513,7 +14515,7 @@ mod tests {
                     TypeTransferRule::new(
                         semantic(&format!("cancelled-rule-{ordinal}")),
                         semantic(&format!("cancelled-target-{ordinal}")),
-                        0,
+                        LayerChange::NONE,
                         TypeTransferValueTransform::Preserve,
                         if ordinal == 0 {
                             ResolutionCompletion::incomplete([

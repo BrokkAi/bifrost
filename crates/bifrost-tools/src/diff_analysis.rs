@@ -46,6 +46,15 @@ use brokk_bifrost_core::analyzer::query_token::QueryScope;
 
 use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::RevisionBlobIdentities;
 
+use brokk_bifrost_analysis::analyzer::packs_document::{
+    WorkspaceActivationSources, activate_workspace_semantic_sources,
+    load_workspace_packs_config_for_project, shipped_semantic_packs_pending,
+};
+
+use brokk_bifrost_analysis::analyzer::semantic_model::HostActivationContext;
+
+use brokk_bifrost_analysis::analyzer::workspace::PinnedTreeView;
+
 use brokk_bifrost_analysis::analyzer::workspace::SharedAnalyzerCache;
 
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceProjectionLease;
@@ -68,7 +77,13 @@ use crate::searchtools::scan_usages::UsageGraphResult;
 
 use crate::searchtools::scan_usages::UsageGraphTruncatedSymbol;
 
-use crate::searchtools::scan_usages::usage_graph_at_lines;
+use crate::searchtools::scan_usages::declaration_test_status;
+
+use crate::searchtools::scan_usages::is_test_like_file;
+
+use crate::searchtools::scan_usages::unavailable_graph;
+
+use crate::searchtools::scan_usages::{ensure_resolution_of_languages, usage_graph_at_lines};
 
 use crate::searchtools::scan_usages::usage_graph_with_cancellation;
 
@@ -83,8 +98,11 @@ use brokk_bifrost_core::analyzer::model::ImportInfo;
 use brokk_bifrost_core::analyzer::project::Project;
 
 use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
-use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+use brokk_bifrost_core::analyzer::tree_identity::{
+    HostExternalContext, LogicalRepoId, TreeLogicalRoot,
+};
 use brokk_bifrost_core::contained_read::ContainedRoot;
+use brokk_bifrost_core::text_utils::{compute_line_starts, find_line_index_for_offset};
 
 use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
 use brokk_bifrost_analysis::revision_input::image::EphemeralOdbDir;
@@ -223,9 +241,17 @@ impl From<&AnalyzeDiffParams> for DiffEndpointParams {
 ///
 /// This deliberately is not deserializable from tool arguments: the directory
 /// is a Git object database selected by the process host, not by an MCP caller.
+/// The same holds for the approval authority and the semantic model setting.
 #[derive(Debug, Clone, Default)]
 pub struct DiffAnalysisOptions {
     pub snapshot_object_dir: Option<PathBuf>,
+    /// The host's pack approval authority. `None` approves no first-party pack.
+    pub host_activation: Option<Arc<HostActivationContext>>,
+    /// Why no endpoint may activate semantic models, when the host's settings
+    /// select a source that a diff does not read.
+    pub semantic_models_refused: Option<String>,
+    /// Whether an endpoint activates its committed `.bifrost/semantic-models`.
+    pub workspace_semantic_models: bool,
 }
 
 fn default_include_tests() -> bool {
@@ -732,7 +758,8 @@ pub fn analyze_diff_at_root(
     if params.call_edges == DiffCallEdges::ChangedFiles {
         return analyze_prepared_diff(&prepared, params.include_tests);
     }
-    analyze_prepared_diff_scoped(&prepared, params.include_tests, params.call_edges)
+    let scope = CallScope::ChangedLines { root, options };
+    analyze_prepared_diff_scoped(&prepared, params.include_tests, &scope)
         .map(|analyzed| analyzed.result)
 }
 
@@ -762,6 +789,7 @@ pub(crate) struct PreparedDiff {
     /// For a working-tree target: its changes against the base tree, when they
     /// describe its listing exactly. `None` keeps the root Unknown omission.
     worktree_overlay: Option<WorktreeOverlay>,
+    pub(crate) worktree_directory_paths: Vec<String>,
 }
 
 /// Build the same bounded immutable target used by diff analysis, for integration tests.
@@ -790,6 +818,388 @@ pub fn bounded_target_project_for_test(
     }
 }
 
+/// A worktree request cannot join the patch to stale analyzer sources.
+#[derive(Debug)]
+pub enum WorktreeDiffError {
+    SourceMismatch(Vec<String>),
+    UnrepresentablePath(Vec<String>),
+    Cancelled,
+    Other(String),
+}
+impl From<String> for WorktreeDiffError {
+    fn from(value: String) -> Self {
+        Self::Other(value)
+    }
+}
+impl std::fmt::Display for WorktreeDiffError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SourceMismatch(paths) => write!(
+                f,
+                "source differs from workspace: {paths:?}; update_paths and retry"
+            ),
+            Self::UnrepresentablePath(paths) => write!(
+                f,
+                "unrepresentable worktree paths: {}; rename the files and retry",
+                paths.join(", ")
+            ),
+            Self::Cancelled => f.write_str("worktree source verification was cancelled"),
+            Self::Other(message) => f.write_str(message),
+        }
+    }
+}
+
+impl From<WorktreeDiffError> for String {
+    fn from(error: WorktreeDiffError) -> Self {
+        error.to_string()
+    }
+}
+
+fn representable_worktree_path(raw: &[u8]) -> Option<&str> {
+    let path = std::str::from_utf8(raw).ok()?;
+    // Git tree and index names never end with '/', so this can only be libgit2's directory marker.
+    let path = path.strip_suffix('/').unwrap_or(path);
+    safe_tree_entry_path(path).ok()?;
+    Some(path)
+}
+
+fn escaped_git_path(raw: &[u8]) -> String {
+    let escaped: String = raw
+        .iter()
+        .flat_map(|byte| std::ascii::escape_default(*byte))
+        .map(char::from)
+        .collect();
+    format!("b\"{escaped}\"")
+}
+
+/// Compares patch paths with the installed source selection around the diff.
+/// A change and restoration between observations is not detected. Configuration
+/// inputs and files outside the patch are not proven (#22537).
+pub(crate) struct WorktreeSourceFence<'a> {
+    root: brokk_bifrost_core::contained_read::ContainedRoot,
+    root_path: PathBuf,
+    before: BTreeMap<ProjectFile, SourceObservation>,
+    demand: brokk_bifrost_analysis::analyzer::read_verification::InstalledClaimDemand<'a>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceObservation {
+    Excluded,
+    Absent,
+    Matches,
+    Mismatch,
+}
+
+// Directory listings are request-local: a later phase must re-read them.
+#[derive(Default)]
+struct ExactWorktreeEntries {
+    parents: HashMap<PathBuf, Option<HashSet<std::ffi::OsString>>>,
+}
+
+impl ExactWorktreeEntries {
+    fn contains(&mut self, root: &ContainedRoot, path: &Path) -> Option<bool> {
+        let mut parent = PathBuf::new();
+        for component in path.components() {
+            let Component::Normal(name) = component else {
+                return None;
+            };
+            let entries = self.parents.entry(parent.clone()).or_insert_with(|| {
+                root.open_sub_dir(&parent)
+                    .and_then(|dir| {
+                        dir.read_dir_held()?
+                            .map(|entry| entry.map(|entry| entry.file_name()))
+                            .collect()
+                    })
+                    .ok()
+            });
+            if !entries.as_ref()?.contains(name) {
+                return Some(false);
+            }
+            parent.push(name);
+        }
+        Some(true)
+    }
+}
+
+impl<'a> WorktreeSourceFence<'a> {
+    pub(crate) fn capture(
+        root: &Path,
+        params: &DiffEndpointParams,
+        options: &DiffAnalysisOptions,
+        analyzer: &'a dyn IAnalyzer,
+        cancellation: &CancellationToken,
+    ) -> Result<Self, WorktreeDiffError> {
+        let repository = open_repository(root, options, false)?;
+        let (base, target) = resolve_endpoints(&repository.repo, params)?;
+        assert_eq!(target, Snapshot::Worktree);
+        let base_tree = snapshot_tree(&repository.repo, base)?;
+        let head = match repository.repo.head() {
+            Ok(head) => Some(head.peel_to_tree().map_err(|error| error.to_string())?),
+            Err(error)
+                if matches!(
+                    error.code(),
+                    git2::ErrorCode::UnbornBranch | git2::ErrorCode::NotFound
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(format!("unable to resolve HEAD tree: {error}").into()),
+        };
+        let diff = repository
+            .repo
+            .diff_tree_to_tree(Some(&base_tree), head.as_ref(), None)
+            .map_err(|error| format!("unable to enumerate committed changes: {error}"))?;
+        // An unrepresentable name seen only here (changed since base, then
+        // restored in the worktree) is absent from the final deltas, so the
+        // boundary check in `diff_metadata` would never see it.
+        let mut paths = BTreeSet::new();
+        let mut invalid = BTreeSet::new();
+        let mut admit = |raw: &[u8]| match representable_worktree_path(raw) {
+            Some(path) => {
+                paths.insert(PathBuf::from(path));
+            }
+            None => {
+                invalid.insert(escaped_git_path(raw));
+            }
+        };
+        for delta in diff.deltas() {
+            for raw in [delta.old_file().path_bytes(), delta.new_file().path_bytes()]
+                .into_iter()
+                .flatten()
+            {
+                admit(raw);
+            }
+        }
+        let mut opts = git2::StatusOptions::new();
+        opts.include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .no_refresh(true);
+        let statuses =
+            brokk_bifrost_core::gitblob::worktree_statuses(&repository.repo, Some(&mut opts))?;
+        for entry in statuses.iter() {
+            admit(entry.path_bytes());
+        }
+        if !invalid.is_empty() {
+            return Err(WorktreeDiffError::UnrepresentablePath(
+                invalid.into_iter().collect(),
+            ));
+        }
+        let held = brokk_bifrost_core::contained_read::ContainedRoot::open(root)
+            .map_err(|error| error.to_string())?;
+        let membership = brokk_bifrost_core::gitblob::WorkingTreeMembership::new(&repository.repo)?;
+        let demand = brokk_bifrost_analysis::analyzer::read_verification::InstalledClaimDemand::new(
+            analyzer,
+        );
+        let mut entries = ExactWorktreeEntries::default();
+        let mut fence = Self {
+            root: held,
+            root_path: root.to_path_buf(),
+            before: BTreeMap::new(),
+            demand,
+        };
+        for path in paths {
+            if cancellation.is_cancelled() {
+                return Err(WorktreeDiffError::Cancelled);
+            }
+            let file = ProjectFile::new(root, &path);
+            let observation =
+                fence.observe(&membership, analyzer, &file, cancellation, &mut entries)?;
+            fence.before.insert(file, observation);
+        }
+        Ok(fence)
+    }
+
+    fn observe(
+        &self,
+        membership: &brokk_bifrost_core::gitblob::WorkingTreeMembership,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        cancellation: &CancellationToken,
+        entries: &mut ExactWorktreeEntries,
+    ) -> Result<SourceObservation, WorktreeDiffError> {
+        use SourceObservation::*;
+        let selected = analyzer.indexed_blob_oid(file);
+        let language = brokk_bifrost_core::analyzer::common::workspace_language_for_file(file);
+        let ordinary = language != Language::None
+            && file.language() != Language::None
+            && !analyzer
+                .requested_languages()
+                .is_some_and(|allowed| !allowed.is_empty() && !allowed.contains(&language));
+        let relative =
+            brokk_bifrost_core::path_utils::workspace_relative_slash_path(file.rel_path());
+        let claim = if selected.is_none() && !ordinary && file.has_unclaimed_extension() {
+            self.demand.candidate_matches(&relative, false)
+        } else {
+            Some(None)
+        };
+        if selected.is_none() && !ordinary && claim == Some(None) {
+            return Ok(Excluded);
+        }
+        // The observation when no listed regular file exists at this path.
+        let missing = || {
+            if selected.is_some() {
+                Mismatch
+            } else if ordinary {
+                Absent
+            } else {
+                match claim {
+                    Some(Some(true)) => Matches,
+                    Some(None) => Excluded,
+                    _ => Mismatch,
+                }
+            }
+        };
+        if selected.is_none()
+            && analyzer.project().coverage().subset().is_some()
+            && analyzer
+                .project()
+                .probe_fixed_metadata_nonmember(file.rel_path())
+                == brokk_bifrost_core::analyzer::project::SelectedPathAbsence::Absent
+        {
+            return Ok(Excluded);
+        }
+        // A dangling or escaping symlink is not proof of absence.
+        match self.root.symlink_metadata(file.rel_path()) {
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(missing());
+            }
+            Err(_) => return Ok(Mismatch),
+        }
+        let metadata = match self.root.metadata(file.rel_path()) {
+            Ok(metadata) => metadata,
+            Err(_) => return Ok(Mismatch),
+        };
+        if !metadata.is_file() {
+            return Ok(missing());
+        }
+        match analyzer
+            .project()
+            .analyzer_owned_paths()
+            .live_path_class_in_root(&self.root, file.rel_path())
+        {
+            Ok(Some(_)) if selected.is_none() => return Ok(Excluded),
+            Ok(_) => {}
+            Err(_) => return Ok(Mismatch),
+        }
+        let listed = match membership.contains(file.rel_path()) {
+            Ok(value) => value,
+            Err(_) => return Ok(Mismatch),
+        };
+        if !listed {
+            return Ok(missing());
+        }
+        if selected.is_none() {
+            match entries.contains(&self.root, file.rel_path()) {
+                Some(true) => {}
+                Some(false) => return Ok(missing()),
+                None => return Ok(Mismatch),
+            }
+        }
+        if selected.is_none() && ordinary {
+            match analyzer.project().is_bifrostignored(file.rel_path()) {
+                Ok(true) => return Ok(Excluded),
+                Ok(false) => {}
+                Err(_) => return Ok(Mismatch),
+            }
+        }
+        // Even an unindexed candidate must pass the store guard before its
+        // presence is used. Its contents need not be read.
+        let scan = brokk_bifrost_core::gitblob::scan_working_file(
+            &self.root,
+            file.rel_path(),
+            |handle, len| {
+                if selected.is_some() {
+                    brokk_bifrost_core::gitblob::hash_blob_reader(handle, len, Some(cancellation))
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            },
+        );
+        let oid = match scan {
+            Ok(Some((oid, _))) => oid,
+            Ok(None) => return Err(WorktreeDiffError::SourceMismatch(vec![relative])),
+            Err(_) if cancellation.is_cancelled() => return Err(WorktreeDiffError::Cancelled),
+            Err(_) => return Ok(Mismatch),
+        };
+        if let Some(expected) = selected {
+            return Ok(if oid == Some(expected) {
+                Matches
+            } else {
+                Mismatch
+            });
+        }
+        if ordinary {
+            return Ok(Mismatch);
+        }
+        Ok(match self.demand.candidate_matches(&relative, true) {
+            Some(Some(true)) => Matches,
+            Some(None) => Excluded,
+            _ => Mismatch,
+        })
+    }
+
+    pub(crate) fn finish(
+        &self,
+        changes: &[FileChange],
+        directory_paths: &[String],
+        analyzer: &dyn IAnalyzer,
+        cancellation: &CancellationToken,
+    ) -> Result<(), WorktreeDiffError> {
+        let paths = changes
+            .iter()
+            .flat_map(|change| change.path.iter().chain(change.old_path.iter()))
+            .chain(directory_paths)
+            .collect::<BTreeSet<_>>();
+        let repository = Repository::open(&self.root_path).map_err(|error| error.to_string())?;
+        let membership = brokk_bifrost_core::gitblob::WorkingTreeMembership::new(&repository)?;
+        let mut mismatches = Vec::new();
+        let mut entries = ExactWorktreeEntries::default();
+        for path in paths {
+            if cancellation.is_cancelled() {
+                return Err(WorktreeDiffError::Cancelled);
+            }
+            let file = ProjectFile::new(&self.root_path, path);
+            let after = self.observe(&membership, analyzer, &file, cancellation, &mut entries)?;
+            let before = self.before.get(&file);
+            if after == SourceObservation::Excluded
+                && before.is_none_or(|x| *x == SourceObservation::Excluded)
+            {
+                continue;
+            }
+            if before.is_none_or(|x| *x == SourceObservation::Mismatch)
+                || after == SourceObservation::Mismatch
+                || before != Some(&after)
+            {
+                mismatches.push(path.clone());
+            }
+        }
+        // Git prepared the patch through the root's path, while every
+        // observation reads through the held root. A directory replaced at
+        // that path in between would join one directory's patch to the other
+        // directory's sources.
+        let current = brokk_bifrost_core::contained_read::ContainedRoot::open(&self.root_path)
+            .map_err(|error| error.to_string())?;
+        if current.directory_identity() != self.root.directory_identity() {
+            return Err(WorktreeDiffError::Other(format!(
+                "worktree root {} was replaced during the request; retry",
+                self.root_path.display()
+            )));
+        }
+        if mismatches.is_empty() {
+            Ok(())
+        } else {
+            Err(WorktreeDiffError::SourceMismatch(mismatches))
+        }
+    }
+}
+
 impl PreparedDiff {
     pub(crate) fn at_root(
         root: &Path,
@@ -797,7 +1207,7 @@ impl PreparedDiff {
         options: &DiffAnalysisOptions,
         cancellation: &CancellationToken,
         retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WorktreeDiffError> {
         let mut prepared =
             Self::at_root_without_cache(root, params, options, cancellation, retention_budget)?;
         prepared.open_shared_cache(root, cancellation)?;
@@ -831,7 +1241,7 @@ impl PreparedDiff {
         options: &DiffAnalysisOptions,
         cancellation: &CancellationToken,
         retention_budget: &brokk_bifrost_core::retention_budget::RetentionBudget,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, WorktreeDiffError> {
         // Opening the repository and resolving the endpoints both read the
         // repository from disk, and a request whose budget expired here used to
         // report only the tool it was running: on a loaded Windows runner a
@@ -861,8 +1271,12 @@ impl PreparedDiff {
         } else {
             resolution_repo
         };
-        let (file_changes, changed_lines, worktree_overlay) =
-            diff_metadata(&repository.repo, base, target)?;
+        let DiffMetadata {
+            file_changes,
+            changed_lines,
+            worktree_overlay,
+            worktree_directory_paths,
+        } = diff_metadata(&repository.repo, base, target)?;
         let immutable_repository = if base.is_immutable() != target.is_immutable() {
             Some(open_repository(root, options, true)?)
         } else {
@@ -879,6 +1293,7 @@ impl PreparedDiff {
             file_changes,
             changed_lines,
             worktree_overlay,
+            worktree_directory_paths,
         })
     }
 
@@ -1050,6 +1465,8 @@ struct SymbolChangesContext {
     _base_image: RevisionImage,
     _target_image: RevisionImage,
     after: BTreeMap<SymbolKey, SymbolSnapshot>,
+    base_tests: HashSet<CallerKey>,
+    target_tests: HashSet<CallerKey>,
     changed_paths: Vec<String>,
 }
 
@@ -1455,6 +1872,22 @@ fn endpoint_graph_paths(file_changes: &[FileChange]) -> (Vec<String>, Vec<String
     (base.into_iter().collect(), target.into_iter().collect())
 }
 
+/// Whether the endpoint file at `path` is proven to hold test code only. Its
+/// status is often unknown in a diff image, which omits the module file that
+/// declares it (#13186).
+fn is_proven_test_file(analyzer: &dyn IAnalyzer, path: &str) -> bool {
+    let path_ref = Path::new(path);
+    analyzer
+        .project()
+        .file_by_rel_path(path_ref)
+        .is_some_and(|file| {
+            matches!(
+                is_test_like_file(analyzer, &file, path, path_language(path_ref)),
+                Ok(true)
+            )
+        })
+}
+
 fn analyze_prepared_symbol_changes_from_images(
     prepared: &PreparedDiff,
     include_tests: bool,
@@ -1491,7 +1924,7 @@ fn analyze_prepared_symbol_changes_from_images(
     };
 
     // Keep each endpoint's request frame independent of the other's failures.
-    let (before, mut incomplete) = {
+    let ((before, base_tests), mut incomplete) = {
         let _scope = profiling::scope("diff_symbols.snapshot_base");
         let query = AnalyzerQueryScope::new(base_analyzer.analyzer());
         let symbols = symbol_snapshot_map_with_cancellation(
@@ -1504,7 +1937,7 @@ fn analyze_prepared_symbol_changes_from_images(
             crate::result_incomplete::query_read_incomplete(&query),
         )
     };
-    let (after, after_incomplete) = {
+    let ((after, target_tests), after_incomplete) = {
         let _scope = profiling::scope("diff_symbols.snapshot_target");
         let query = AnalyzerQueryScope::new(target_analyzer.analyzer());
         let symbols = symbol_snapshot_map_with_cancellation(
@@ -1528,6 +1961,8 @@ fn analyze_prepared_symbol_changes_from_images(
             _base_image: base_image,
             _target_image: target_image,
             after,
+            base_tests,
+            target_tests,
             changed_paths,
         },
     })
@@ -1692,13 +2127,32 @@ pub(crate) fn analyze_prepared_diff_with_endpoints(
     prepared: &PreparedDiff,
     include_tests: bool,
 ) -> Result<AnalyzedDiff, String> {
-    analyze_prepared_diff_scoped(prepared, include_tests, DiffCallEdges::ChangedFiles)
+    analyze_prepared_diff_scoped(prepared, include_tests, &CallScope::ChangedFiles)
+}
+
+/// The call facts a diff compares, with what reading them needs.
+enum CallScope<'a> {
+    ChangedLines {
+        /// The checkout both endpoints belong to.
+        root: &'a Path,
+        options: &'a DiffAnalysisOptions,
+    },
+    ChangedFiles,
+}
+
+impl CallScope<'_> {
+    fn edges(&self) -> DiffCallEdges {
+        match self {
+            Self::ChangedLines { .. } => DiffCallEdges::ChangedLines,
+            Self::ChangedFiles => DiffCallEdges::ChangedFiles,
+        }
+    }
 }
 
 fn analyze_prepared_diff_scoped(
     prepared: &PreparedDiff,
     include_tests: bool,
-    call_edges: DiffCallEdges,
+    scope: &CallScope<'_>,
 ) -> Result<AnalyzedDiff, String> {
     let PreparedDiffBase {
         changed_paths,
@@ -1715,7 +2169,7 @@ fn analyze_prepared_diff_scoped(
         base_image,
         target_image,
         changed_paths,
-        call_edges,
+        scope,
     )
 }
 
@@ -1739,7 +2193,7 @@ pub(crate) fn analyze_prepared_diff_with_target_image(
         base_image,
         target_image,
         changed_paths,
-        DiffCallEdges::ChangedFiles,
+        &CallScope::ChangedFiles,
     )
 }
 
@@ -1771,14 +2225,433 @@ fn materialize_prepared_diff_base(prepared: &PreparedDiff) -> Result<PreparedDif
     })
 }
 
+/// One-based lines per workspace-relative path.
+type SelectedLines = BTreeMap<String, BTreeSet<usize>>;
+
+fn is_go_path(path: &str) -> bool {
+    path_language(Path::new(path)) == Language::Go
+}
+
+fn selects_lines(selected: &SelectedLines) -> bool {
+    selected.values().any(|lines| !lines.is_empty())
+}
+
+/// Git ends a line at LF only, while the analyzer also ends one at a lone CR.
+/// Select every analyzer line that overlaps a selected Git line of `path`. A
+/// file the endpoint cannot read keeps its Git lines, and the graph then
+/// reports the file as unavailable.
+fn analyzer_lines(
+    analyzer: &dyn IAnalyzer,
+    path: &str,
+    lines: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    if lines.is_empty() {
+        return BTreeSet::new();
+    }
+    let source = analyzer
+        .project()
+        .file_by_rel_path(Path::new(path))
+        .and_then(|file| analyzer.indexed_source(&file));
+    match source {
+        Some(source) => analyzer_lines_of(&source, lines.clone()),
+        None => lines.clone(),
+    }
+}
+
+fn analyzer_lines_of(source: &str, lines: BTreeSet<usize>) -> BTreeSet<usize> {
+    if !source.as_bytes().contains(&b'\r') {
+        return lines;
+    }
+    let starts = compute_line_starts(source);
+    let mut selected = BTreeSet::new();
+    let mut start = 0;
+    for (index, text) in source.split_inclusive('\n').enumerate() {
+        let end = start + text.len();
+        if lines.contains(&(index + 1)) {
+            let first = find_line_index_for_offset(&starts, start);
+            let last = find_line_index_for_offset(&starts, end - 1);
+            selected.extend(first + 1..=last + 1);
+        }
+        start = end;
+    }
+    selected
+}
+
+/// Open every Go file of a committed endpoint, reusing the unchanged rows of
+/// `base` when it is given. An endpoint image holds the changed files and what
+/// they name, which cannot prove that a Go call has no second candidate; the
+/// whole tree can.
+fn open_committed_go_view(
+    prepared: &PreparedDiff,
+    snapshot: Snapshot,
+    root: &Path,
+    base: Option<&PinnedTreeView>,
+) -> Result<PinnedTreeView, String> {
+    let _phase = prepared
+        .cancellation
+        .enter_phase(format!("opening the Go files of {}", snapshot.label()));
+    let repository = prepared.repository_for(snapshot);
+    let tree = snapshot_tree(&repository.repo, snapshot)?.id().into();
+    let objects = Arc::new(RevisionObjectDatabase::new(
+        &repository.repo,
+        &repository.alternate_object_dirs,
+    ));
+    let logical_root = TreeLogicalRoot::for_repo(&LogicalRepoId::from_explicit_id(format!(
+        "analyze-diff:{}",
+        root.display()
+    )));
+    // The object database repository may be private to this request, so the
+    // checkout is what names the host context and the pack catalog.
+    let project = RevisionImageProject::from_revision_tree(
+        objects,
+        tree,
+        logical_root.as_path().to_path_buf(),
+        None,
+        HostExternalContext::for_committed_revision(Some(root.to_path_buf())),
+        Some(root.to_path_buf()),
+    )
+    .map_err(|error| format!("unable to inventory tree {tree}: {error}"))?;
+    if prepared.cancellation.is_cancelled() {
+        return Err(format!("cancelled after listing {}", snapshot.label()));
+    }
+    let blobs = Some(project.blob_identities());
+    let project: Arc<dyn Project> = Arc::new(project);
+    let cancellation = &prepared.cancellation;
+    match (base, prepared.shared_cache()) {
+        (Some(base), Some(cache)) => {
+            WorkspaceAnalyzer::open_tree_view_from_base(base, project, cache, blobs, cancellation)
+        }
+        (_, cache) => WorkspaceAnalyzer::open_tree_view(
+            project,
+            AnalyzerConfig::default(),
+            Some(&BTreeSet::from([Language::Go])),
+            cache,
+            blobs,
+            &prepared.retention_budget,
+            cancellation,
+        ),
+    }
+    .map_err(|error| format!("unable to open the Go files of tree {tree}: {error}"))
+}
+
+/// Activate the installed packs a committed endpoint selects.
+fn activate_installed_models(
+    workspace: &WorkspaceAnalyzer,
+    options: &DiffAnalysisOptions,
+    shipped_models: bool,
+    cancellation: &CancellationToken,
+) -> Result<(), String> {
+    if let Some(refusal) = &options.semantic_models_refused {
+        return Err(refusal.clone());
+    }
+    if let Some(host) = &options.host_activation {
+        workspace.bind_host_activation_context(Arc::clone(host))?;
+    }
+    let project = workspace.analyzer().project();
+    let config =
+        load_workspace_packs_config_for_project(project).map_err(|error| error.to_string())?;
+    activate_workspace_semantic_sources(
+        workspace,
+        &AnalyzerConfig::default(),
+        WorkspaceActivationSources {
+            catalog_root: project.root(),
+            workspace_model_root: options.workspace_semantic_models.then(|| project.root()),
+            config: config.as_ref(),
+            intrinsic_shipped_models: shipped_models,
+        },
+        cancellation,
+    )
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+fn graph_reason(code: &str, message: String) -> UsageGraphIncompleteReason {
+    UsageGraphIncompleteReason {
+        refused_ecosystem: None,
+        discovery_error: None,
+        path: None,
+        module_path: None,
+        code: code.into(),
+        message,
+    }
+}
+
+/// The declarations the graph's nodes stand for.
+fn graph_declarations(analyzer: &dyn IAnalyzer, graph: &UsageGraphResult) -> Vec<CodeUnit> {
+    let ids = graph
+        .nodes
+        .iter()
+        .map(|node| &node.id)
+        .collect::<BTreeSet<_>>();
+    graph
+        .nodes
+        .iter()
+        .filter_map(|node| analyzer.project().file_by_rel_path(Path::new(&node.path)))
+        .collect::<BTreeSet<_>>()
+        .iter()
+        .flat_map(|file| analyzer.declarations(file))
+        .filter(|unit| ids.contains(&unit.declaration_id()))
+        .collect()
+}
+
+/// The calls of the selected Go lines, attributed over the whole endpoint, with
+/// what `read` takes from the graph and its declarations. One scope covers every
+/// read, so a read that fails in `read` leaves the graph incomplete too.
+fn go_line_graph<T>(
+    workspace: &WorkspaceAnalyzer,
+    lines: &SelectedLines,
+    cancellation: &CancellationToken,
+    read: impl FnOnce(&dyn IAnalyzer, &UsageGraphResult, &[CodeUnit]) -> T,
+) -> (UsageGraphResult, T) {
+    let analyzer = workspace.analyzer();
+    let scope = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
+    let mut graph = usage_graph_at_lines(analyzer, lines, cancellation);
+    let named = graph_declarations(analyzer, &graph);
+    if named.len() < graph.nodes.len() {
+        graph.complete = false;
+        graph.edges.clear();
+        graph.incomplete_reasons.push(graph_reason(
+            "query_failed",
+            "a declaration of the selected calls is missing from the index".into(),
+        ));
+    }
+    // Only declarations that share a graph name can make it ambiguous.
+    let sharing = named
+        .iter()
+        .flat_map(|unit| analyzer.declarations_sharing_name(unit));
+    ensure_unambiguous_attribution_among(analyzer, sharing, &mut graph);
+    let answer = read(analyzer, &graph, &named);
+    if let Err(gap) = scope.read_completion() {
+        graph.complete = false;
+        graph
+            .incomplete_reasons
+            .push(graph_reason("read_incomplete", format!("{gap:?}")));
+    }
+    (graph, answer)
+}
+
+/// The `declarations` of the graph that its edges call. The endpoint image names
+/// only the symbols of its own files, and a whole view also calls into others.
+fn called_symbols(
+    analyzer: &dyn IAnalyzer,
+    graph: &UsageGraphResult,
+    declarations: &[CodeUnit],
+    include_tests: bool,
+) -> Vec<SymbolSnapshot> {
+    let called = graph
+        .edges
+        .iter()
+        .map(|edge| &edge.to_id)
+        .collect::<BTreeSet<_>>();
+    let mut symbols = Vec::new();
+    for unit in declarations {
+        if unit.is_synthetic() || !called.contains(&unit.declaration_id()) {
+            continue;
+        }
+        let path = brokk_bifrost_core::path_utils::rel_path_string(unit.source());
+        let is_test = declaration_test_status(analyzer, unit, &path, !include_tests);
+        if is_test == Some(true) && !include_tests {
+            continue;
+        }
+        let Some(range) = brokk_bifrost_analysis::analyzer::primary_range(&analyzer.ranges(unit))
+        else {
+            continue;
+        };
+        let key = SymbolKey {
+            fqn: unit.fq_name(),
+            kind: kind_name(unit.kind()).to_string(),
+            language: language_for_path(unit.source().rel_path()),
+        };
+        symbols.push(SymbolSnapshot {
+            symbol: CommitSymbol {
+                fqn: key.fqn.clone(),
+                name: unit.identifier().to_string(),
+                kind: key.kind.clone(),
+                signature: analyzer
+                    .signatures(unit)
+                    .first()
+                    .map(|signature| signature.to_string())
+                    .or_else(|| unit.signature().map(str::to_string))
+                    .unwrap_or_default(),
+                path,
+                start_line: range.start_line,
+                end_line: range.end_line,
+                language: key.language.clone(),
+                is_test,
+            },
+            key,
+            token_sig: None,
+        });
+    }
+    symbols
+}
+
+fn committed_go_graph<T: Default>(
+    view: &Result<PinnedTreeView, String>,
+    options: &DiffAnalysisOptions,
+    lines: &SelectedLines,
+    image: &dyn IAnalyzer,
+    cancellation: &CancellationToken,
+    read: impl FnOnce(&dyn IAnalyzer, &UsageGraphResult, &[CodeUnit]) -> T,
+) -> (UsageGraphResult, T) {
+    let view = match view {
+        Ok(view) => view.analyzer(),
+        Err(error) => {
+            let graph = unavailable_go_graph(image, cancellation, error.clone());
+            return (graph, T::default());
+        }
+    };
+    // A diff does not wait for a download the host has running.
+    let pending = shipped_semantic_packs_pending();
+    let activated = activate_installed_models(view, options, pending.is_none(), cancellation);
+    let (mut graph, answer) = go_line_graph(view, lines, cancellation, read);
+    if let Err(error) = activated {
+        graph.complete = false;
+        graph.incomplete_reasons.push(graph_reason(
+            "semantic_models_unavailable",
+            format!("the installed semantic models of this endpoint did not activate: {error}"),
+        ));
+    }
+    if let Some(pending) = pending.filter(|_| !graph.complete) {
+        graph.incomplete_reasons.push(graph_reason(
+            "semantic_models_pending",
+            format!("semantic models are still being installed: {pending}"),
+        ));
+    }
+    (graph, answer)
+}
+
+fn unavailable_go_graph(
+    image: &dyn IAnalyzer,
+    cancellation: &CancellationToken,
+    message: String,
+) -> UsageGraphResult {
+    let code = if cancellation.is_timed_out() {
+        "time_budget"
+    } else if cancellation.is_cancelled() {
+        "cancelled"
+    } else {
+        "unavailable_canonical_facts"
+    };
+    unavailable_graph(image, code, message)
+}
+
+/// The Go graphs of both endpoints, and the symbols the target graph calls.
+struct GoLineGraphs {
+    before: UsageGraphResult,
+    after: UsageGraphResult,
+    called: Vec<SymbolSnapshot>,
+}
+
+/// Read the Go graphs of both endpoints. `images` are the endpoint images, which
+/// only describe an endpoint whose Go files could not be read.
+///
+/// No whole view of a working tree is proven to match the disk yet (#22945), so
+/// Go lines selected there stay unresolved. The base is then not opened either:
+/// every change to report would need the target.
+fn go_line_graphs(
+    prepared: &PreparedDiff,
+    root: &Path,
+    options: &DiffAnalysisOptions,
+    before: &SelectedLines,
+    after: &SelectedLines,
+    images: [&dyn IAnalyzer; 2],
+    include_tests: bool,
+) -> GoLineGraphs {
+    assert!(prepared.base.is_immutable(), "a diff base is committed");
+    let open = |snapshot: Snapshot, base| {
+        if selects_lines(after) && !prepared.target.is_immutable() {
+            return Err(
+                "Go calls are not resolved when the target is the working tree; \
+                 commit the change and pass that commit as `target`"
+                    .to_string(),
+            );
+        }
+        // A started listing runs to its end (#22947), so start none too late.
+        if prepared.cancellation.is_cancelled() {
+            return Err(format!("cancelled before reading {}", snapshot.label()));
+        }
+        open_committed_go_view(prepared, snapshot, root, base)
+    };
+    // A target opened after the base starts from it and stores only what differs.
+    let base = selects_lines(before).then(|| open(prepared.base, None));
+    let target = selects_lines(after).then(|| {
+        let base = base.as_ref().and_then(|base| base.as_ref().ok());
+        open(prepared.target, base)
+    });
+    let context = brokk_bifrost_analysis::analyzer::CarriedContext::current();
+    let [image_before, image_after] = images;
+    let cancellation = &prepared.cancellation;
+    let (before, (after, called)) = rayon::join(
+        || {
+            context.run(|| {
+                let Some(view) = &base else {
+                    return usage_graph_at_lines(image_before, before, cancellation);
+                };
+                let read = |_: &_, _: &_, _: &_| ();
+                committed_go_graph(view, options, before, image_before, cancellation, read).0
+            })
+        },
+        || {
+            context.run(|| {
+                let Some(view) = &target else {
+                    let graph = usage_graph_at_lines(image_after, after, cancellation);
+                    return (graph, Vec::new());
+                };
+                let read = |analyzer: &_, graph: &_, declarations: &_| {
+                    called_symbols(analyzer, graph, declarations, include_tests)
+                };
+                committed_go_graph(view, options, after, image_after, cancellation, read)
+            })
+        },
+    );
+    GoLineGraphs {
+        before,
+        after,
+        called,
+    }
+}
+
+/// Add an endpoint's Go graph to the graph of its other languages, to report the
+/// endpoint as one. The changes are compared before, so that a gap in one of the
+/// two graphs withholds no change of the other.
+fn merge_go_graph(graph: &mut UsageGraphResult, go: UsageGraphResult) {
+    let UsageGraphResult {
+        scope_obligations,
+        withheld_references,
+        withheld_references_complete,
+        complete,
+        session_subset,
+        nodes,
+        edges,
+        truncated_symbols,
+        incomplete_reasons,
+        file_notes,
+        build_configurations,
+        csharp_compilations: _,
+    } = go;
+    graph.scope_obligations.extend(scope_obligations);
+    graph.withheld_references.extend(withheld_references);
+    graph.withheld_references_complete &= withheld_references_complete;
+    graph.complete &= complete;
+    graph.session_subset = graph.session_subset.take().or(session_subset);
+    graph.nodes.extend(nodes);
+    graph.edges.extend(edges);
+    graph.truncated_symbols.extend(truncated_symbols);
+    graph.incomplete_reasons.extend(incomplete_reasons);
+    graph.file_notes.extend(file_notes);
+    graph.build_configurations.extend(build_configurations);
+}
+
 fn analyze_prepared_diff_from_images(
     prepared: &PreparedDiff,
     include_tests: bool,
     base_image: RevisionImage,
     target_image: RevisionImage,
     changed_paths: Vec<String>,
-    call_edges: DiffCallEdges,
+    scope: &CallScope<'_>,
 ) -> Result<AnalyzedDiff, String> {
+    let call_edges = scope.edges();
     let PreparedSymbolChanges {
         symbol_changes,
         context,
@@ -1805,21 +2678,34 @@ fn analyze_prepared_diff_from_images(
         _target_image: target_image,
         base_analyzer,
         target_analyzer,
-        after,
+        mut after,
+        base_tests,
+        target_tests,
         changed_paths,
     } = context;
     let base = prepared.base;
     let target = prepared.target;
     let file_changes = &prepared.file_changes;
 
-    crate::result_incomplete::ensure_resolution_allowing_cancellation(
-        base_analyzer.analyzer(),
-        &prepared.cancellation,
-    )?;
-    crate::result_incomplete::ensure_resolution_allowing_cancellation(
-        target_analyzer.analyzer(),
-        &prepared.cancellation,
-    )?;
+    for analyzer in [base_analyzer.analyzer(), target_analyzer.analyzer()] {
+        if call_edges == DiffCallEdges::ChangedFiles {
+            crate::result_incomplete::ensure_resolution_allowing_cancellation(
+                analyzer,
+                &prepared.cancellation,
+            )?;
+            continue;
+        }
+        // Selected Go lines are read from whole views, never from these images,
+        // so Go is not prepared here and its preparation cannot fail the diff.
+        let mut languages = analyzer.languages();
+        languages.remove(&Language::Go);
+        let languages = languages.into_iter().collect::<Vec<_>>();
+        if let Err(crate::result_incomplete::ResolutionPrepStop::Unavailable(message)) =
+            ensure_resolution_of_languages(analyzer, &languages, &prepared.cancellation)
+        {
+            return Err(message);
+        }
+    }
     let base_scope = AnalyzerQueryScope::new(base_analyzer.analyzer());
     let target_scope = AnalyzerQueryScope::new(target_analyzer.analyzer());
     let import_changes = if prepared.cancellation.is_cancelled() {
@@ -1831,21 +2717,57 @@ fn analyze_prepared_diff_from_images(
             &changed_paths,
         )
     };
+    let (mut base_graph_paths, mut target_graph_paths) = endpoint_graph_paths(file_changes);
+    // A changed file proven to hold test code only roots no graph, so a
+    // reference it leaves unresolved does not open the calls that stay.
+    let test_files = |analyzer: &dyn IAnalyzer, paths: &mut Vec<String>| {
+        if include_tests {
+            return HashSet::new();
+        }
+        paths
+            .extract_if(.., |path| is_proven_test_file(analyzer, path))
+            .collect::<HashSet<_>>()
+    };
+    let base_test_files = test_files(base_analyzer.analyzer(), &mut base_graph_paths);
+    let target_test_files = test_files(target_analyzer.analyzer(), &mut target_graph_paths);
+    let (mut selected_before, mut selected_after) = (SelectedLines::new(), SelectedLines::new());
+    if call_edges == DiffCallEdges::ChangedLines {
+        for (path, lines) in &prepared.changed_lines {
+            if !is_parseable_path(path) {
+                continue;
+            }
+            if !base_test_files.contains(path) {
+                let lines = analyzer_lines(base_analyzer.analyzer(), path, &lines.old);
+                selected_before.insert(path.clone(), lines);
+            }
+            if !target_test_files.contains(path) {
+                let lines = analyzer_lines(target_analyzer.analyzer(), path, &lines.new);
+                selected_after.insert(path.clone(), lines);
+            }
+        }
+    }
+    let mut go_graphs = None;
+    if let CallScope::ChangedLines { root, options } = scope {
+        let go_before = selected_before
+            .extract_if(.., |path, _| is_go_path(path))
+            .collect();
+        let go_after = selected_after
+            .extract_if(.., |path, _| is_go_path(path))
+            .collect();
+        if selects_lines(&go_before) || selects_lines(&go_after) {
+            go_graphs = Some(go_line_graphs(
+                prepared,
+                root,
+                options,
+                &go_before,
+                &go_after,
+                [base_analyzer.analyzer(), target_analyzer.analyzer()],
+                include_tests,
+            ));
+        }
+    }
     // Parsing is serialized by the shared-store build lock. Once both
     // analyzers exist, their independent query work can share the query pool.
-    let selected_before = prepared
-        .changed_lines
-        .iter()
-        .filter(|(path, _)| is_parseable_path(path))
-        .map(|(path, lines)| (path.clone(), lines.old.clone()))
-        .collect();
-    let selected_after = prepared
-        .changed_lines
-        .iter()
-        .filter(|(path, _)| is_parseable_path(path))
-        .map(|(path, lines)| (path.clone(), lines.new.clone()))
-        .collect();
-    let (base_graph_paths, target_graph_paths) = endpoint_graph_paths(file_changes);
     let cancellation = &prepared.cancellation;
     let attribution = brokk_bifrost_analysis::analyzer::CarriedContext::current();
     let (mut graph_before, mut graph_after) = rayon::join(
@@ -1855,7 +2777,6 @@ fn analyze_prepared_diff_from_images(
                     return usage_graph_at_lines(
                         base_analyzer.analyzer(),
                         &selected_before,
-                        include_tests,
                         cancellation,
                     );
                 }
@@ -1863,7 +2784,7 @@ fn analyze_prepared_diff_from_images(
                     base_analyzer.analyzer(),
                     UsageGraphParams {
                         include_same_owner: false,
-                        include_tests,
+                        include_tests: true,
                         paths: Some(base_graph_paths),
                         depth: 1,
                     },
@@ -1877,7 +2798,6 @@ fn analyze_prepared_diff_from_images(
                     return usage_graph_at_lines(
                         target_analyzer.analyzer(),
                         &selected_after,
-                        include_tests,
                         cancellation,
                     );
                 }
@@ -1885,7 +2805,7 @@ fn analyze_prepared_diff_from_images(
                     target_analyzer.analyzer(),
                     UsageGraphParams {
                         include_same_owner: false,
-                        include_tests,
+                        include_tests: true,
                         paths: Some(target_graph_paths),
                         depth: 1,
                     },
@@ -1898,20 +2818,46 @@ fn analyze_prepared_diff_from_images(
         ensure_unambiguous_diff_attribution(base_analyzer.analyzer(), &mut graph_before);
         ensure_unambiguous_diff_attribution(target_analyzer.analyzer(), &mut graph_after);
     }
-    if call_edges == DiffCallEdges::ChangedLines {
-        refuse_uncertain_moved_correspondence(&mut graph_before, &mut graph_after, &moved);
+    let mut pairs = vec![(graph_before, graph_after)];
+    if let Some(go) = go_graphs {
+        for symbol in go.called {
+            after.entry(symbol.key.clone()).or_insert(symbol);
+        }
+        pairs.push((go.before, go.after));
     }
+    let renames = fqn_renames(&moved);
+    let mut deltas = HashMap::new();
+    let mut dependency_symbols = Vec::new();
+    for (before, after_graph) in &mut pairs {
+        // Test code is removed by its caller only. Production code cannot call
+        // code that exists only in tests, so its callee has a production
+        // declaration too, even when a `#[cfg(test)]` variant hides it.
+        for (graph, tests) in [
+            (&mut *before, &base_tests),
+            (&mut *after_graph, &target_tests),
+        ] {
+            graph
+                .edges
+                .retain(|edge| !tests.contains(&(edge.from.clone(), edge.language.clone())));
+        }
+        if call_edges == DiffCallEdges::ChangedLines {
+            refuse_uncertain_moved_correspondence(before, after_graph, &moved);
+        }
+        // Every key names its language, so the pairs share none.
+        let changes = diff_call_edges(before, after_graph, &renames, &after, call_edges);
+        deltas.extend(changes.deltas);
+        dependency_symbols.extend(changes.dependency_symbols);
+    }
+    sort_symbols(&mut dependency_symbols);
+    let (graph_before, graph_after) = pairs
+        .into_iter()
+        .reduce(|(mut before, mut after), go| {
+            merge_go_graph(&mut before, go.0);
+            merge_go_graph(&mut after, go.1);
+            (before, after)
+        })
+        .expect("the endpoint images always have a graph pair");
     let call_analysis = DiffCallAnalysis::from_graphs(call_edges, &graph_before, &graph_after);
-    let CallEdgeDiff {
-        deltas,
-        dependency_symbols,
-    } = diff_call_edges(
-        &graph_before,
-        &graph_after,
-        &fqn_renames(&moved),
-        &after,
-        call_edges,
-    );
 
     // Hand each patch symbol the callee delta recorded under its name, so the
     // consumer never has to join a flat edge list against the symbol lists. A
@@ -2093,17 +3039,21 @@ fn add_odb_alternate(repo: &Repository, path: &Path, description: &str) -> Resul
 
 /// A diff's file changes, changed lines, and, for a working-tree target, the
 /// overlay that describes its listing against the base tree.
-type DiffMetadata = (
-    Vec<FileChange>,
-    BTreeMap<String, ChangedLines>,
-    Option<WorktreeOverlay>,
-);
+#[derive(Debug)]
+struct DiffMetadata {
+    file_changes: Vec<FileChange>,
+    changed_lines: BTreeMap<String, ChangedLines>,
+    worktree_overlay: Option<WorktreeOverlay>,
+    // These paths still participate in source verification, including when a
+    // previously selected untracked file has turned into a nested repository.
+    worktree_directory_paths: Vec<String>,
+}
 
 fn diff_metadata(
     repo: &Repository,
     base: Snapshot,
     target: Snapshot,
-) -> Result<DiffMetadata, String> {
+) -> Result<DiffMetadata, WorktreeDiffError> {
     let base_tree = snapshot_tree(repo, base)?;
     let mut opts = DiffOptions::new();
     let mut diff = match target {
@@ -2140,6 +3090,24 @@ fn diff_metadata(
         }
     }?;
     let _ = diff.find_similar(None);
+    if target == Snapshot::Worktree {
+        let mut invalid = BTreeSet::new();
+        for delta in diff.deltas() {
+            for raw in [delta.old_file().path_bytes(), delta.new_file().path_bytes()]
+                .into_iter()
+                .flatten()
+            {
+                if representable_worktree_path(raw).is_none() {
+                    invalid.insert(escaped_git_path(raw));
+                }
+            }
+        }
+        if !invalid.is_empty() {
+            return Err(WorktreeDiffError::UnrepresentablePath(
+                invalid.into_iter().collect(),
+            ));
+        }
+    }
     // The same deltas describe the worktree endpoint's listing against the
     // base tree; no second status walk.
     let overlay = (target == Snapshot::Worktree)
@@ -2147,9 +3115,25 @@ fn diff_metadata(
         .flatten();
 
     let mut changes = Vec::new();
+    let mut worktree_directory_paths = Vec::new();
     for delta in diff.deltas() {
-        let old_path = delta.old_file().path().map(path_string);
-        let new_path = delta.new_file().path().map(path_string);
+        let old = delta.old_file();
+        let new = delta.new_file();
+        if target == Snapshot::Worktree
+            && delta.status() == Delta::Untracked
+            && new.exists()
+            && new.mode() == git2::FileMode::Tree
+            && !old.exists()
+        {
+            let path = new
+                .path_bytes()
+                .and_then(representable_worktree_path)
+                .expect("untracked directory has a validated worktree path");
+            worktree_directory_paths.push(path.to_owned());
+            continue;
+        }
+        let old_path = old.path().map(path_string);
+        let new_path = new.path().map(path_string);
         let display_path = new_path
             .clone()
             .or_else(|| old_path.clone())
@@ -2246,7 +3230,12 @@ fn diff_metadata(
             .or(a.old_path.as_deref())
             .cmp(&b.path.as_deref().or(b.old_path.as_deref()))
     });
-    Ok((changes, changed_lines, overlay))
+    Ok(DiffMetadata {
+        file_changes: changes,
+        changed_lines,
+        worktree_overlay: overlay,
+        worktree_directory_paths,
+    })
 }
 
 fn snapshot_tree(repo: &Repository, snapshot: Snapshot) -> Result<git2::Tree<'_>, String> {
@@ -2979,9 +3968,12 @@ fn select_target_scope_from_whole_image(
 /// its direct children, is correct for all of those without needing to know
 /// which shape a given language uses.
 ///
-/// A directory is entered only when `path_kind` says it is a directory, so a
-/// symlink refusal or a non-directory entry is never traversed.
+/// A directory is entered only when the enumeration classifies the entry as a
+/// directory without following links, so a symlink (including a loop such as
+/// `pkg/loop -> ..`) or a non-directory entry is never traversed, and a file is
+/// collected only under its own name.
 fn project_dir_file_paths(project: &dyn Project, dir: &Path) -> Vec<PathBuf> {
+    use brokk_bifrost_core::analyzer::project::DirectoryEntryKind;
     if project.path_kind(dir) != WorkspacePathKind::Directory {
         return Vec::new();
     }
@@ -2991,10 +3983,19 @@ fn project_dir_file_paths(project: &dyn Project, dir: &Path) -> Vec<PathBuf> {
         let Ok(entries) = project.directory_entries(&current) else {
             continue;
         };
-        for entry in entries {
-            match project.path_kind(entry.rel_path()) {
-                WorkspacePathKind::File => paths.push(entry.rel_path().to_path_buf()),
-                WorkspacePathKind::Directory => pending.push(entry.rel_path().to_path_buf()),
+        for (entry, kind) in entries {
+            // A link, gitlink or other entry is discarded without a target stat.
+            match kind {
+                DirectoryEntryKind::File
+                    if project.path_kind(entry.rel_path()) == WorkspacePathKind::File =>
+                {
+                    paths.push(entry.rel_path().to_path_buf());
+                }
+                DirectoryEntryKind::Directory
+                    if project.path_kind(entry.rel_path()) == WorkspacePathKind::Directory =>
+                {
+                    pending.push(entry.rel_path().to_path_buf());
+                }
                 _ => {}
             }
         }
@@ -3145,11 +4146,13 @@ fn symbol_identity_ancestor_paths_project(
     held: &ContainedRoot,
     paths: &[String],
 ) -> Vec<PathBuf> {
+    use brokk_bifrost_core::analyzer::project::DirectoryEntryKind;
     let mut ambient = Vec::new();
     for current in symbol_identity_ancestor_directories(paths) {
-        for entry in project.directory_entries(&current).unwrap_or_default() {
+        for (entry, kind) in project.directory_entries(&current).unwrap_or_default() {
             let rel = entry.rel_path();
-            if symbol_identity_file(rel)
+            if kind == DirectoryEntryKind::File
+                && symbol_identity_file(rel)
                 && project.path_kind(rel) == WorkspacePathKind::File
                 && is_contained_regular_file(held, rel)
             {
@@ -4198,6 +5201,12 @@ fn omit_endpoint(
             incomplete.push(unavailable("source package identity unavailable"));
             continue;
         }
+        if adapter.missing_path_module_is_unresolved()
+            && adapter.path_synthetic_module_unit(&file).is_none()
+        {
+            incomplete.push(unavailable("source module identity unavailable"));
+            continue;
+        }
         let parsed = {
             let _phase = profiling::scope("diff_omit.declaration_projection");
             brokk_bifrost_core::profile_count!("diff_omit.projection_calls", 1);
@@ -4306,11 +5315,12 @@ fn omit_endpoint(
                 .map_err(|error| format!("Failed to build diff endpoint analyzer: {error}"))?;
         ensure_omit_not_cancelled(cancellation)?;
         let query = AnalyzerQueryScope::new(analyzer.analyzer());
-        symbols.extend(symbol_snapshot_map_with_cancellation(
+        let (fallback_symbols, _) = symbol_snapshot_map_with_cancellation(
             analyzer.analyzer(),
             include_tests,
             Some(cancellation),
-        ));
+        );
+        symbols.extend(fallback_symbols);
         ensure_omit_not_cancelled(cancellation)?;
         for path in image.files() {
             ensure_omit_not_cancelled(cancellation)?;
@@ -4414,14 +5424,19 @@ fn symbol_snapshot_map(
     analyzer: &dyn IAnalyzer,
     include_tests: bool,
 ) -> BTreeMap<SymbolKey, SymbolSnapshot> {
-    symbol_snapshot_map_with_cancellation(analyzer, include_tests, None)
+    symbol_snapshot_map_with_cancellation(analyzer, include_tests, None).0
 }
 
+/// One endpoint's symbols, and the names that only the test code left out of
+/// them declares. This is the one place in a diff that decides which
+/// declarations are test code, so the call graphs are built with their tests
+/// and then lose the calls made by these names. Code whose status is unknown is a symbol like any other
+/// and keeps its calls (#13186).
 fn symbol_snapshot_map_with_cancellation(
     analyzer: &dyn IAnalyzer,
     include_tests: bool,
     cancellation: Option<&CancellationToken>,
-) -> BTreeMap<SymbolKey, SymbolSnapshot> {
+) -> (BTreeMap<SymbolKey, SymbolSnapshot>, HashSet<CallerKey>) {
     // File-local declarations can still name cancelled scans without starting
     // a Rust placement flight or suppressing their source-only symbols.
     if !analyzer.languages().contains(&Language::Rust) {
@@ -4438,9 +5453,10 @@ fn symbol_snapshot_map_with_cancellation(
 fn symbol_snapshot_map_once(
     analyzer: &dyn IAnalyzer,
     include_tests: bool,
-) -> BTreeMap<SymbolKey, SymbolSnapshot> {
+) -> (BTreeMap<SymbolKey, SymbolSnapshot>, HashSet<CallerKey>) {
     let _query_scope = AnalyzerQueryScope::new(analyzer);
-    let mut out = BTreeMap::new();
+    let mut out: BTreeMap<SymbolKey, SymbolSnapshot> = BTreeMap::new();
+    let mut tests = HashSet::new();
     // Read each file at most once: many declarations share a source, and the
     // body hash only needs the file's text sliced by byte range. The text is the
     // endpoint's selected source and must match the bytes its ranges were
@@ -4455,21 +5471,10 @@ fn symbol_snapshot_map_once(
         // Symbol-level test filtering (#1102): filter a declaration only when it
         // is itself in a structurally-evidenced test region or under a test-tree
         // path, so production symbols in a file with inline tests still surface.
-        let is_test =
-            if test_paths::is_test_like_path(&path, path_language(unit.source().rel_path())) {
-                Some(true)
-            } else {
-                match analyzer.in_test_region(&unit) {
-                    Ok(value) => Some(value),
-                    Err(reason) => {
-                        if !include_tests {
-                            analyzer.record_query_incomplete(reason);
-                        }
-                        None
-                    }
-                }
-            };
+        let is_test = declaration_test_status(analyzer, &unit, &path, !include_tests);
         if is_test == Some(true) && !include_tests {
+            let ecosystem = UsageEcosystem::of(path_language(unit.source().rel_path()));
+            tests.insert((unit.fq_name(), ecosystem.as_str().to_string()));
             continue;
         }
         let Some(range) = brokk_bifrost_analysis::analyzer::primary_range(&analyzer.ranges(&unit))
@@ -4529,7 +5534,10 @@ fn symbol_snapshot_map_once(
             },
         );
     }
-    out
+    for snapshot in out.values() {
+        tests.remove(&symbol_edge_key(&snapshot.symbol));
+    }
+    (out, tests)
 }
 
 /// How the two endpoints' symbols line up.
@@ -5173,13 +6181,23 @@ fn rename_edges<'e>(
 /// Do not attach exact selected-site deltas to such a group when it contains
 /// distinct declarations, even when only one overload was selected.
 fn ensure_unambiguous_diff_attribution(analyzer: &dyn IAnalyzer, graph: &mut UsageGraphResult) {
+    ensure_unambiguous_attribution_among(analyzer, analyzer.all_declarations(), graph);
+}
+
+/// [`ensure_unambiguous_diff_attribution`] over `declarations`, which hold at
+/// least every declaration that shares a name with a node of `graph`.
+fn ensure_unambiguous_attribution_among(
+    analyzer: &dyn IAnalyzer,
+    declarations: impl Iterator<Item = CodeUnit>,
+    graph: &mut UsageGraphResult,
+) {
     let query = AnalyzerQueryScope::new(analyzer);
     let mut identities = graph
         .nodes
         .iter()
         .map(|node| ((node.fqn.clone(), node.language.clone()), BTreeSet::new()))
         .collect::<HashMap<_, BTreeSet<DeclarationId>>>();
-    for unit in analyzer.all_declarations() {
+    for unit in declarations {
         let language = UsageEcosystem::of(path_language(unit.source().rel_path()))
             .as_str()
             .to_string();
@@ -5197,6 +6215,9 @@ fn ensure_unambiguous_diff_attribution(analyzer: &dyn IAnalyzer, graph: &mut Usa
             code: "query_failed".into(),
             message: error.to_string(),
         });
+        // The declarations read may not hold every group's members, so no
+        // edge's attribution is known to be unique.
+        graph.edges.clear();
     }
     let ambiguous = identities
         .into_iter()
@@ -5368,13 +6389,13 @@ fn diff_call_edges(
     // `score_diff` carries that into its own result (#17723).
     let absence = [GraphAbsence::of(before), GraphAbsence::of(after)];
     let absent = |edge: &UsageGraphEdge| absence.iter().any(|side| side.hides(edge));
+    // A line-scoped delta is a proven relation of one side that the opposite
+    // side is proven not to hold.
+    let unproven_delta = |edge: &UsageGraphEdge, opposite: &GraphAbsence| {
+        scope == DiffCallEdges::ChangedLines && (!edge.proven || opposite.may_miss_edges())
+    };
     for (key, edge) in &new {
-        // An added relation requires an absence proof on the before side;
-        // a proven positive after edge alone cannot establish that delta.
-        if absent(edge)
-            || old.contains_key(key)
-            || (scope == DiffCallEdges::ChangedLines && absence[0].may_miss_edges())
-        {
+        if absent(edge) || old.contains_key(key) || unproven_delta(edge, &absence[0]) {
             continue;
         }
         deltas
@@ -5394,10 +6415,7 @@ fn diff_call_edges(
         }
     }
     for (key, edge) in &old {
-        if absent(edge)
-            || new.contains_key(key)
-            || (scope == DiffCallEdges::ChangedLines && absence[1].may_miss_edges())
-        {
+        if absent(edge) || new.contains_key(key) || unproven_delta(edge, &absence[1]) {
             continue;
         }
         deltas
@@ -5672,6 +6690,161 @@ mod light_adapter_support_tests {
 #[path = "diff_analysis/revision_project_contract.rs"]
 mod revision_project_contract;
 
+#[cfg(test)]
+mod source_fence_case_tests {
+    use super::*;
+    use brokk_bifrost_core::gitblob::test_repo;
+    use std::fs;
+
+    fn workspace(root: &Path) -> WorkspaceAnalyzer {
+        WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn source_fence_accepts_a_case_only_rename_after_rebuild() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = test_repo::init_repo(root);
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", true)
+            .unwrap();
+        fs::create_dir(root.join("Src")).unwrap();
+        fs::write(root.join("Foo.ts"), "export const foo = 1;\n").unwrap();
+        fs::write(root.join("Src/a.ts"), "export const nested = 2;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        let stale = workspace(root);
+        fs::rename(root.join("Foo.ts"), root.join("temporary-file.ts")).unwrap();
+        fs::rename(root.join("temporary-file.ts"), root.join("foo.ts")).unwrap();
+        fs::rename(root.join("Src"), root.join("temporary-dir")).unwrap();
+        fs::rename(root.join("temporary-dir"), root.join("src")).unwrap();
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new("Foo.ts")).unwrap();
+        index.remove_path(Path::new("Src/a.ts")).unwrap();
+        index.add_path(Path::new("foo.ts")).unwrap();
+        index.add_path(Path::new("src/a.ts")).unwrap();
+        index.write().unwrap();
+        let cancellation = CancellationToken::default();
+        let params = DiffEndpointParams {
+            base: Some(base.to_string()),
+            target: None,
+        };
+        let options = DiffAnalysisOptions::default();
+        let stale_fence =
+            WorktreeSourceFence::capture(root, &params, &options, stale.analyzer(), &cancellation)
+                .unwrap();
+        let super::DiffMetadata {
+            file_changes: changes,
+            ..
+        } = diff_metadata(&repo, Snapshot::Commit(base), Snapshot::Worktree).unwrap();
+        for (old, new) in [("Foo.ts", "foo.ts"), ("Src/a.ts", "src/a.ts")] {
+            assert!(
+                changes
+                    .iter()
+                    .any(|change| change.old_path.as_deref() == Some(old)
+                        && change.path.as_deref() == Some(new)),
+                "{changes:?}"
+            );
+        }
+        assert!(matches!(
+            stale_fence.finish(&changes, &[], stale.analyzer(), &cancellation),
+            Err(WorktreeDiffError::SourceMismatch(_))
+        ));
+        let fresh = workspace(root);
+        let fence =
+            WorktreeSourceFence::capture(root, &params, &options, fresh.analyzer(), &cancellation)
+                .unwrap();
+        let mut entries = ExactWorktreeEntries::default();
+        for (path, expected) in [
+            ("Foo.ts", false),
+            ("foo.ts", true),
+            ("Src/a.ts", false),
+            ("src/a.ts", true),
+        ] {
+            assert_eq!(
+                entries.contains(&fence.root, Path::new(path)),
+                Some(expected),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            entries.parents.len(),
+            2,
+            "shared parent directories are cached"
+        );
+        if fs::metadata(root.join("FOO.TS")).is_ok() {
+            assert!(fence.root.metadata(Path::new("Foo.ts")).is_ok());
+            assert!(fence.root.metadata(Path::new("Src/a.ts")).is_ok());
+        }
+        fence
+            .finish(&changes, &[], fresh.analyzer(), &cancellation)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_fence_keeps_a_real_case_variant_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = test_repo::init_repo(root);
+        repo.config()
+            .unwrap()
+            .set_bool("core.ignorecase", true)
+            .unwrap();
+        fs::write(root.join("a.ts"), "export const value = 1;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        let workspace = workspace(root);
+        if fs::metadata(root.join("A.ts")).is_ok() {
+            return;
+        }
+        fs::hard_link(root.join("a.ts"), root.join("A.ts")).unwrap();
+        let cancellation = CancellationToken::default();
+        let params = DiffEndpointParams {
+            base: Some(base.to_string()),
+            target: None,
+        };
+        let fence = WorktreeSourceFence::capture(
+            root,
+            &params,
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &cancellation,
+        )
+        .unwrap();
+        let membership = brokk_bifrost_core::gitblob::WorkingTreeMembership::new(&repo).unwrap();
+        assert!(membership.contains(Path::new("A.ts")).unwrap());
+        let file = ProjectFile::new(root, "A.ts");
+        assert!(workspace.analyzer().indexed_blob_oid(&file).is_none());
+        assert!(matches!(
+            fence.observe(
+                &membership,
+                workspace.analyzer(),
+                &file,
+                &cancellation,
+                &mut ExactWorktreeEntries::default()
+            ),
+            Ok(SourceObservation::Mismatch)
+        ));
+        let changes = [FileChange {
+            old_path: None,
+            path: Some("A.ts".into()),
+            status: "added".into(),
+            insertions: 1,
+            deletions: 0,
+            is_binary: false,
+            is_test: false,
+            is_parseable: true,
+        }];
+        assert!(
+            matches!(fence.finish(&changes, &[], workspace.analyzer(), &cancellation), Err(WorktreeDiffError::SourceMismatch(paths)) if paths == ["A.ts"])
+        );
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
 
@@ -5781,6 +6954,461 @@ mod tests {
         )
         .expect("explicit-target analyze_diff failed");
         (sentinel, explicit)
+    }
+
+    #[test]
+    fn worktree_diff_admits_an_untracked_nested_repository() {
+        use super::{AnalyzerConfig, FilesystemProject, WorkspaceAnalyzer};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let repo = test_repo::init_repo(root);
+        fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        for name in ["vendor", "vendor.ts"] {
+            fs::create_dir(root.join(name)).unwrap();
+            let _nested = test_repo::init_repo(&root.join(name));
+            fs::write(root.join(name).join("lib.ts"), "export const lib = 1;\n").unwrap();
+        }
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let mut options = git2::StatusOptions::new();
+        options
+            .include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .no_refresh(true);
+        let statuses =
+            brokk_bifrost_core::gitblob::worktree_statuses(&repo, Some(&mut options)).unwrap();
+        let names = statuses
+            .iter()
+            .map(|entry| entry.path_bytes().to_vec())
+            .collect::<Vec<_>>();
+        assert!(names.iter().any(|path| path == b"vendor/"), "{names:?}");
+        assert!(names.iter().any(|path| path == b"vendor.ts/"), "{names:?}");
+        drop(statuses);
+        let cancellation = CancellationToken::default();
+        let fence = super::WorktreeSourceFence::capture(
+            root,
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &cancellation,
+        )
+        .unwrap();
+        let vendor = brokk_bifrost_core::analyzer::model::ProjectFile::new(root, "vendor");
+        let vendor_ts = brokk_bifrost_core::analyzer::model::ProjectFile::new(root, "vendor.ts");
+        assert!(matches!(
+            fence.before.get(&vendor),
+            Some(super::SourceObservation::Excluded)
+        ));
+        assert!(matches!(
+            fence.before.get(&vendor_ts),
+            Some(super::SourceObservation::Absent)
+        ));
+        let metadata =
+            super::diff_metadata(&repo, Snapshot::Commit(base), Snapshot::Worktree).unwrap();
+        assert!(metadata.file_changes.is_empty(), "{metadata:?}");
+        assert!(metadata.worktree_overlay.is_none());
+        assert_eq!(
+            metadata
+                .worktree_directory_paths
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from(["vendor", "vendor.ts"])
+        );
+        assert_eq!(
+            super::representable_worktree_path(b"vendor.ts/"),
+            Some("vendor.ts")
+        );
+        assert_eq!(super::representable_worktree_path(b"a//"), None);
+        fence
+            .finish(
+                &metadata.file_changes,
+                &metadata.worktree_directory_paths,
+                workspace.analyzer(),
+                &cancellation,
+            )
+            .unwrap();
+
+        fs::remove_dir_all(root.join("vendor.ts")).unwrap();
+        fs::write(root.join("vendor.ts"), "export const v = 1;\n").unwrap();
+        let stale = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        assert!(stale.analyzer().indexed_blob_oid(&vendor_ts).is_some());
+        fs::remove_file(root.join("vendor.ts")).unwrap();
+        test_repo::init_repo(&root.join("vendor.ts"));
+        fs::write(root.join("vendor.ts/lib.ts"), "export const lib = 1;\n").unwrap();
+        let fence = super::WorktreeSourceFence::capture(
+            root,
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            stale.analyzer(),
+            &cancellation,
+        )
+        .unwrap();
+        let metadata =
+            super::diff_metadata(&repo, Snapshot::Commit(base), Snapshot::Worktree).unwrap();
+        assert!(metadata.file_changes.is_empty(), "{metadata:?}");
+        assert!(matches!(
+            fence.finish(
+                &metadata.file_changes,
+                &metadata.worktree_directory_paths,
+                stale.analyzer(),
+                &cancellation,
+            ),
+            Err(super::WorktreeDiffError::SourceMismatch(paths)) if paths == ["vendor.ts"]
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_fence_refuses_unrepresentable_name_restored_to_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::write(dir.path().join("file.ts"), "export const value = 1;\n").unwrap();
+        fs::write(dir.path().join("a\\x.ts"), "export const bad = 1;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        fs::write(dir.path().join("a\\x.ts"), "export const bad = 2;\n").unwrap();
+        test_repo::commit_all(&repo, "head");
+        fs::write(dir.path().join("a\\x.ts"), "export const bad = 1;\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a\\x.ts")).unwrap();
+        index.write().unwrap();
+        let workspace = build_analyzer(
+            dir.path(),
+            &[PathBuf::from("file.ts")],
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let super::DiffMetadata {
+            file_changes: changes,
+            ..
+        } = super::diff_metadata(&repo, Snapshot::Commit(base), Snapshot::Worktree).unwrap();
+        assert!(changes.is_empty(), "{changes:?}");
+        let result = super::WorktreeSourceFence::capture(
+            dir.path(),
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &CancellationToken::default(),
+        );
+        assert!(
+            matches!(result, Err(super::WorktreeDiffError::UnrepresentablePath(paths)) if paths == [r#"b"a\\x.ts""#])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_diff_rejects_unrepresentable_old_rename_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::write(dir.path().join("old\\name.ts"), "export const value = 1;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        fs::rename(dir.path().join("old\\name.ts"), dir.path().join("new.ts")).unwrap();
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new("old\\name.ts")).unwrap();
+        index.add_path(Path::new("new.ts")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_commit(base).unwrap().tree().unwrap();
+        let mut diff =
+            brokk_bifrost_core::gitblob::diff_tree_to_workdir_with_index(&repo, Some(&tree), None)
+                .unwrap();
+        diff.find_similar(None).unwrap();
+        assert!(
+            diff.deltas()
+                .any(|delta| delta.status() == git2::Delta::Renamed
+                    && delta.old_file().path_bytes() == Some(b"old\\name.ts"))
+        );
+        let error =
+            super::diff_metadata(&repo, Snapshot::Commit(base), Snapshot::Worktree).unwrap_err();
+        assert!(
+            matches!(error, super::WorktreeDiffError::UnrepresentablePath(paths) if paths == [r#"b"old\\name.ts""#])
+        );
+    }
+
+    #[test]
+    fn source_fence_reports_an_ancestor_changed_to_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::create_dir(dir.path().join("nested")).unwrap();
+        fs::write(
+            dir.path().join("nested/file.js"),
+            "export const value = 1;\n",
+        )
+        .unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        let workspace = build_analyzer(
+            dir.path(),
+            &[PathBuf::from("nested/file.js")],
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let fence = super::WorktreeSourceFence::capture(
+            dir.path(),
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        fs::remove_file(dir.path().join("nested/file.js")).unwrap();
+        fs::remove_dir(dir.path().join("nested")).unwrap();
+        fs::write(dir.path().join("nested"), "replacement").unwrap();
+        let super::DiffMetadata {
+            file_changes: changes,
+            ..
+        } = super::diff_metadata(&repo, Snapshot::Commit(base), Snapshot::Worktree).unwrap();
+        assert!(
+            matches!(fence.finish(&changes, &[], workspace.analyzer(), &CancellationToken::default()), Err(super::WorktreeDiffError::SourceMismatch(paths)) if paths == ["nested/file.js"])
+        );
+    }
+
+    #[test]
+    fn source_fence_sees_index_removal_after_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::write(dir.path().join("file.js"), "export const value = 1;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        fs::write(dir.path().join("file.js"), "export const value = 2;\n").unwrap();
+        test_repo::commit_all(&repo, "second");
+        let workspace = build_analyzer(
+            dir.path(),
+            &[PathBuf::from("file.js")],
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let fence = super::WorktreeSourceFence::capture(
+            dir.path(),
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        fs::write(dir.path().join(".gitignore"), "file.js\n").unwrap();
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new("file.js")).unwrap();
+        index.write().unwrap();
+        let super::DiffMetadata {
+            file_changes: changes,
+            ..
+        } = super::diff_metadata(&repo, Snapshot::Commit(base), Snapshot::Worktree).unwrap();
+        assert!(
+            matches!(fence.finish(&changes, &[], workspace.analyzer(), &CancellationToken::default()), Err(super::WorktreeDiffError::SourceMismatch(paths)) if paths == ["file.js"])
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_fence_refuses_a_replaced_worktree_root() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("worktree");
+        fs::create_dir(&root).unwrap();
+        let repo = test_repo::init_repo(&root);
+        fs::write(root.join("file.js"), "export const value = 1;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        fs::write(root.join("file.js"), "export const value = 2;\n").unwrap();
+        test_repo::commit_all(&repo, "second");
+        let workspace = build_analyzer(
+            &root,
+            &[PathBuf::from("file.js")],
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let cancellation = CancellationToken::default();
+        let fence = super::WorktreeSourceFence::capture(
+            &root,
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &cancellation,
+        )
+        .unwrap();
+        let super::DiffMetadata {
+            file_changes: changes,
+            ..
+        } = super::diff_metadata(&repo, Snapshot::Commit(base), Snapshot::Worktree).unwrap();
+        assert!(
+            changes
+                .iter()
+                .any(|change| change.path.as_deref() == Some("file.js"))
+        );
+        fence
+            .finish(&changes, &[], workspace.analyzer(), &cancellation)
+            .unwrap();
+
+        fs::rename(&root, parent.path().join("original")).unwrap();
+        fs::create_dir(&root).unwrap();
+        let replacement = test_repo::init_repo(&root);
+        fs::write(root.join("file.js"), "export const value = 1;\n").unwrap();
+        let replacement_base = test_repo::commit_all(&replacement, "base");
+        fs::write(root.join("file.js"), "export const value = 2;\n").unwrap();
+        test_repo::commit_all(&replacement, "second");
+        let super::DiffMetadata {
+            file_changes: replacement_changes,
+            ..
+        } = super::diff_metadata(
+            &replacement,
+            Snapshot::Commit(replacement_base),
+            Snapshot::Worktree,
+        )
+        .unwrap();
+        assert!(
+            replacement_changes
+                .iter()
+                .any(|change| change.path.as_deref() == Some("file.js"))
+        );
+        let membership =
+            brokk_bifrost_core::gitblob::WorkingTreeMembership::new(&replacement).unwrap();
+        let file = brokk_bifrost_core::analyzer::model::ProjectFile::new(&root, "file.js");
+        assert!(matches!(
+            fence.before.get(&file),
+            Some(super::SourceObservation::Matches)
+        ));
+        assert!(matches!(
+            fence.observe(
+                &membership,
+                workspace.analyzer(),
+                &file,
+                &cancellation,
+                &mut super::ExactWorktreeEntries::default()
+            ),
+            Ok(super::SourceObservation::Matches)
+        ));
+        assert!(
+            matches!(fence.finish(&replacement_changes, &[], workspace.analyzer(), &cancellation), Err(super::WorktreeDiffError::Other(message)) if message.contains("was replaced"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#15494: a source alias must not open a live store inode")]
+    fn source_fence_refuses_live_store_hardlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::write(dir.path().join("file.js"), "export const value = 1;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        let workspace = build_analyzer(
+            dir.path(),
+            &[PathBuf::from("file.js")],
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let store = dir.path().join("live.sqlite");
+        let connection = brokk_bifrost_core::cache_db::open_owned_sqlite(
+            &store,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE,
+        )
+        .unwrap();
+        connection
+            .execute_batch("CREATE TABLE item(value); BEGIN IMMEDIATE; INSERT INTO item VALUES (1)")
+            .unwrap();
+        fs::remove_file(dir.path().join("file.js")).unwrap();
+        fs::hard_link(&store, dir.path().join("file.js")).unwrap();
+        let result = super::WorktreeSourceFence::capture(
+            dir.path(),
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &CancellationToken::default(),
+        );
+        assert!(
+            matches!(result, Err(super::WorktreeDiffError::SourceMismatch(paths)) if paths == ["file.js"])
+        );
+        connection.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22432: worktree source hashing observes cancellation between chunks"
+    )]
+    fn source_fence_cancels_during_hashing() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::write(
+            dir.path().join("file.js"),
+            format!("// {}\n", "a".repeat(100_000)),
+        )
+        .unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        let workspace = build_analyzer(
+            dir.path(),
+            &[PathBuf::from("file.js")],
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("file.js"),
+            format!("// {}\n", "b".repeat(100_000)),
+        )
+        .unwrap();
+        let token = CancellationToken::cancel_after_checks_for_test(2);
+        let result = super::WorktreeSourceFence::capture(
+            dir.path(),
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &token,
+        );
+        assert!(matches!(result, Err(super::WorktreeDiffError::Cancelled)));
+        assert!(token.cancel_after_checks_tripped_for_test());
+    }
+
+    #[test]
+    fn source_fence_accepts_explicit_base_with_unborn_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = test_repo::init_repo(dir.path());
+        fs::write(dir.path().join("file.js"), "export const value = 1;\n").unwrap();
+        let base = test_repo::commit_all(&repo, "base");
+        let workspace = build_analyzer(
+            dir.path(),
+            &[PathBuf::from("file.js")],
+            &brokk_bifrost_core::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        repo.set_head("refs/heads/unborn").unwrap();
+        let fence = super::WorktreeSourceFence::capture(
+            dir.path(),
+            &DiffEndpointParams {
+                base: Some(base.to_string()),
+                target: None,
+            },
+            &DiffAnalysisOptions::default(),
+            workspace.analyzer(),
+            &CancellationToken::default(),
+        );
+        assert!(fence.is_ok(), "{:?}", fence.err());
     }
 
     #[test]
@@ -9091,7 +10719,10 @@ mod tests {
         let db_path = root.join("arbitrary-store.db");
         let parent = brokk_bifrost_core::cache_db::open_unified_connection(&db_path).unwrap();
         insert_blob(&parent, "1111111111111111111111111111111111111111");
-        let (changes, _, _) = crate::diff_analysis::diff_metadata(
+        let super::DiffMetadata {
+            file_changes: changes,
+            ..
+        } = crate::diff_analysis::diff_metadata(
             &repo,
             crate::diff_analysis::Snapshot::Commit(head),
             crate::diff_analysis::Snapshot::Worktree,
@@ -9169,7 +10800,10 @@ mod tests {
                 .success()
         );
         fs::write(root.join("notes.txt"), "untracked\n").unwrap();
-        let (present_changes, _, _) = crate::diff_analysis::diff_metadata(
+        let super::DiffMetadata {
+            file_changes: present_changes,
+            ..
+        } = crate::diff_analysis::diff_metadata(
             &repo,
             crate::diff_analysis::Snapshot::Commit(head),
             crate::diff_analysis::Snapshot::Worktree,
@@ -9188,12 +10822,16 @@ mod tests {
             crate::diff_analysis::Snapshot::Commit(head),
             crate::diff_analysis::Snapshot::Worktree,
         )
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
         assert!(
             err.contains("absent skip-worktree entry `docs/lock.json`"),
             "{err}"
         );
-        let (commit_changes, _, _) = crate::diff_analysis::diff_metadata(
+        let super::DiffMetadata {
+            file_changes: commit_changes,
+            ..
+        } = crate::diff_analysis::diff_metadata(
             &repo,
             crate::diff_analysis::Snapshot::Commit(head),
             crate::diff_analysis::Snapshot::Commit(head),
@@ -9245,7 +10883,10 @@ mod tests {
                     .success()
             );
             fs::write(root.join("utf8.txt"), "ok\n").unwrap();
-            let (raw_changes, _, _) = crate::diff_analysis::diff_metadata(
+            let super::DiffMetadata {
+                file_changes: raw_changes,
+                ..
+            } = crate::diff_analysis::diff_metadata(
                 &repo,
                 crate::diff_analysis::Snapshot::Commit(raw_head),
                 crate::diff_analysis::Snapshot::Worktree,
@@ -9264,7 +10905,8 @@ mod tests {
                 crate::diff_analysis::Snapshot::Commit(raw_head),
                 crate::diff_analysis::Snapshot::Worktree,
             )
-            .unwrap_err();
+            .unwrap_err()
+            .to_string();
             assert!(
                 raw_err.contains("absent skip-worktree entry `docs/raw-"),
                 "{raw_err}"
@@ -9526,7 +11168,7 @@ mod tests {
                     );
                     if package_dir.is_empty() && layout == "tests" {
                         let adapter = brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter::for_tests();
-                        let inputs = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer::<brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter>::workspace_configuration_inputs(&*project, &adapter, None).unwrap();
+                        let inputs = brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::TreeSitterAnalyzer::<brokk_bifrost_rust_analysis::analyzer::rust::adapter::RustAdapter>::workspace_configuration_inputs(&*project, &adapter, None).unwrap().inputs;
                         let main_input = inputs
                             .iter()
                             .find(|input| input.relative_path() == "tests/foo/main.rs")
@@ -9798,7 +11440,16 @@ mod tests {
             let rendered = format!("{result:#?}");
             if matches!(variant, "symlink" | "directory") {
                 // A non-regular metadata entry stays unknown: fail closed.
-                assert!(result.is_err(), "{metadata} {variant}: {rendered}");
+                let result =
+                    result.unwrap_or_else(|error| panic!("{metadata} {variant}: {error:#?}"));
+                assert!(
+                    !result.incomplete.is_empty()
+                        && matches!(
+                            result.call_analysis.status,
+                            crate::diff_analysis::DiffCallStatus::Incomplete
+                        ),
+                    "{metadata} {variant}: {rendered}"
+                );
             } else {
                 let result =
                     result.unwrap_or_else(|error| panic!("{metadata} {variant}: {error:#?}"));
@@ -10426,6 +12077,7 @@ mod entry_point_tests {
         let base_tree = tree_builder.write().unwrap();
         let options = DiffAnalysisOptions {
             snapshot_object_dir: Some(snapshot_root.join("objects")),
+            ..Default::default()
         };
         let prepared = PreparedDiff::at_root(
             &root,
@@ -11346,5 +12998,195 @@ mod line_identity_tests {
             declaration_by_fqn_and_lines(analyzer, &file, &overloads[0].fq_name(), "absent", 1, 1),
             None
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod directory_link_walk_tests {
+    use super::project_dir_file_paths;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+    use std::path::PathBuf;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22544: a directory link back to an ancestor looped the import-expansion walk"
+    )]
+    fn import_expansion_walk_ignores_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        std::fs::write(root.join("pkg/a.go"), "package pkg\n").unwrap();
+        std::fs::write(root.join("pkg/sub/b.go"), "package sub\n").unwrap();
+        std::os::unix::fs::symlink("..", root.join("pkg/loop")).unwrap();
+        std::os::unix::fs::symlink("a.go", root.join("pkg/alias.go")).unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+
+        let mut found = project_dir_file_paths(&project, std::path::Path::new("pkg"));
+        found.sort();
+
+        assert_eq!(
+            found,
+            [PathBuf::from("pkg/a.go"), PathBuf::from("pkg/sub/b.go")]
+        );
+    }
+}
+
+#[cfg(test)]
+mod changed_lines_proof_tests {
+    use super::{
+        CallEdgeDiff, DiffCallEdges, build_analyzer, diff_call_edges,
+        ensure_unambiguous_diff_attribution,
+    };
+    use crate::searchtools::UsageGraphResult;
+    use crate::searchtools::scan_usages::usage_graph_at_lines;
+    use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+    use brokk_bifrost_core::cancellation::CancellationToken;
+    use brokk_bifrost_test_macros::hardwon;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    /// A workspace whose third line holds one proven call, with the graph of
+    /// that line and the empty, complete graph of no lines at all.
+    fn proven_call() -> (
+        tempfile::TempDir,
+        WorkspaceAnalyzer,
+        UsageGraphResult,
+        UsageGraphResult,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn callee() -> i32 { 1 }\npub fn caller() -> i32 {\n    callee()\n}\n",
+        )
+        .unwrap();
+        let workspace = build_analyzer(
+            &root,
+            &[PathBuf::from("Cargo.toml"), PathBuf::from("src/lib.rs")],
+            &brokk_bifrost_analysis::retention_budget::RetentionBudget::for_tests(),
+        )
+        .unwrap();
+        let graph = |lines: BTreeSet<usize>| {
+            usage_graph_at_lines(
+                workspace.analyzer(),
+                &BTreeMap::from([("src/lib.rs".to_string(), lines)]),
+                &CancellationToken::default(),
+            )
+        };
+        let called = graph(BTreeSet::from([3]));
+        assert_eq!(called.edges.len(), 1, "{called:?}");
+        assert!(called.complete && called.edges[0].proven, "{called:?}");
+        let empty = graph(BTreeSet::new());
+        assert!(empty.complete && empty.edges.is_empty(), "{empty:?}");
+        (dir, workspace, called, empty)
+    }
+
+    fn diff(
+        before: &UsageGraphResult,
+        after: &UsageGraphResult,
+        scope: DiffCallEdges,
+    ) -> CallEdgeDiff {
+        diff_call_edges(
+            before,
+            after,
+            &Default::default(),
+            &Default::default(),
+            scope,
+        )
+    }
+
+    /// The line scope requires the edge's own proof, whatever the graphs say of
+    /// their completeness; the full-file scope stays best effort.
+    #[test]
+    #[hardwon("#22653: line-scoped edge diffing never read an edge's proof")]
+    fn only_a_proven_edge_makes_a_line_scoped_delta() {
+        let (_dir, _workspace, mut called, empty) = proven_call();
+        let deltas = |called: &UsageGraphResult, scope| {
+            [
+                diff(&empty, called, scope).deltas.len(),
+                diff(called, &empty, scope).deltas.len(),
+            ]
+        };
+        assert_eq!(deltas(&called, DiffCallEdges::ChangedLines), [1, 1]);
+        called.edges[0].proven = false;
+        assert_eq!(deltas(&called, DiffCallEdges::ChangedLines), [0, 0]);
+        assert_eq!(deltas(&called, DiffCallEdges::ChangedFiles), [1, 1]);
+    }
+
+    #[test]
+    #[hardwon("#22653: edges kept a patch-symbol attribution whose uniqueness check had failed")]
+    fn a_failed_attribution_check_attributes_no_edge() {
+        let (_dir, workspace, mut called, empty) = proven_call();
+        ensure_unambiguous_diff_attribution(workspace.analyzer(), &mut called);
+        assert!(called.complete && called.edges.len() == 1, "{called:?}");
+
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .inject_declaration_read_failure_for_test("src/lib.rs");
+        ensure_unambiguous_diff_attribution(workspace.analyzer(), &mut called);
+        assert!(!called.complete);
+        assert!(
+            called.incomplete_reasons.iter().any(|reason| {
+                reason.code == "query_failed"
+                    && reason.message.contains("injected declaration read failure")
+            }),
+            "{called:?}"
+        );
+        assert!(called.edges.is_empty(), "{called:?}");
+        for (before, after) in [(&empty, &called), (&called, &empty)] {
+            let diff = diff(before, after, DiffCallEdges::ChangedLines);
+            assert!(diff.deltas.is_empty() && diff.dependency_symbols.is_empty());
+        }
+    }
+
+    /// The dependency symbols come from reads made after the graph is resolved.
+    #[test]
+    fn a_failed_symbol_read_leaves_the_line_graph_incomplete() {
+        let (_dir, workspace, ..) = proven_call();
+        for fails in [false, true] {
+            let (graph, ()) = super::go_line_graph(
+                &workspace,
+                &BTreeMap::new(),
+                &CancellationToken::default(),
+                |analyzer, _, _| {
+                    if fails {
+                        analyzer.record_query_incomplete(super::QueryReadIncomplete::Cancelled);
+                    }
+                },
+            );
+            let codes = graph.incomplete_reasons.iter().map(|reason| &reason.code);
+            assert!(codes.eq(fails.then_some("read_incomplete")), "{graph:?}");
+            assert_eq!(graph.complete, !fails, "{graph:?}");
+        }
+    }
+
+    #[test]
+    #[hardwon("#22851: a lone CR shifted the analyzer lines a changed Git line selected")]
+    fn a_git_line_selects_every_analyzer_line_it_overlaps() {
+        let selected = |source: &str, lines: &[usize]| {
+            super::analyzer_lines_of(source, lines.iter().copied().collect())
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        for (source, git, analyzer) in [
+            ("a\nb\nc\n", &[2, 3][..], &[2, 3][..]),
+            ("a\r\nb\r\nc", &[1, 3], &[1, 3]),
+            // One Git line, two analyzer lines, and every later line moves.
+            ("fn a() { \r b() }\nc\n", &[1], &[1, 2]),
+            ("fn a() { \r b() }\nc\n", &[2], &[3]),
+            ("func A() { \r lib.B() }\nc", &[2], &[3]),
+            // The CR that ends a Git line without its LF is a line of its own.
+            ("a\r\r\nb\n", &[1], &[1, 2]),
+            ("a\r\r\nb\n", &[2], &[3]),
+        ] {
+            assert_eq!(selected(source, git), analyzer, "{source:?} {git:?}");
+        }
     }
 }

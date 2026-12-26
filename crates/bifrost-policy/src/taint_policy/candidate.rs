@@ -1814,6 +1814,7 @@ fn compile_boundary(error: &TaintPolicyCompileError) -> CandidateBoundary {
         TaintPolicyCompileError::CandidateLocatorRefusal(_)
         | TaintPolicyCompileError::ProcedureLocalLocatorRefusal(_)
         | TaintPolicyCompileError::SemanticProvider(_)
+        | TaintPolicyCompileError::FileNotLowered(_)
         | TaintPolicyCompileError::SemanticUnavailable(_)
         | TaintPolicyCompileError::AmbiguousSemanticSite(_) => (
             CandidateBoundaryKind::SemanticUnavailable,

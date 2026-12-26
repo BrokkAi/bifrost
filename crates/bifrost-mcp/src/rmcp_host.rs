@@ -1183,18 +1183,13 @@ fn annotated_mcp_tool_descriptors(native: &[Value]) -> Vec<Value> {
             let object = descriptor
                 .as_object_mut()
                 .expect("query descriptor is an object");
-            let description = object
-                .get("description")
-                .and_then(Value::as_str)
-                .expect("query description")
-                .to_owned();
-            let note = "MCP results and profile page diagnostics; use query_code_diagnostics to continue. Explain is planning-only, with no diagnostic inventory.";
-            let updated = if description.contains(" Example: ") {
-                description.replacen(" Example: ", &format!(" {note} Example: "), 1)
-            } else {
-                format!("{description} {note}")
-            };
-            object.insert("description".to_owned(), Value::String(updated));
+            object.insert(
+                "description".to_owned(),
+                json!(crate::mcp_extended::MCP_QUERY_CODE_DESCRIPTION),
+            );
+            compact_query_code_input_schema(
+                object.get_mut("inputSchema").expect("query input schema"),
+            );
             object.insert(
                 "outputSchema".to_owned(),
                 crate::output_schemas::mcp_query_output_schema_for("query_code").unwrap(),
@@ -1203,6 +1198,73 @@ fn annotated_mcp_tool_descriptors(native: &[Value]) -> Vec<Value> {
         tools.push(descriptor);
     }
     tools
+}
+
+/// Shrink the native `query_code` input schema for the wire without changing
+/// what it accepts. The native schema repeats the root plan inside
+/// `$defs.queryPlan` and carries the generated step reference as prose; here
+/// each repeated schema becomes a `$ref` to one definition.
+///
+/// Every replacement asserts that the schema it removes equals the one it
+/// points at, so a native change that breaks the correspondence fails at
+/// startup instead of silently changing the accepted queries.
+fn compact_query_code_input_schema(schema: &mut Value) {
+    let mut plan = schema["$defs"]["queryPlan"].take();
+    let plan_object = plan.as_object_mut().expect("query plan is an object");
+
+    let sources = plan_object
+        .remove("oneOf")
+        .expect("query plan has source variants");
+    let not_query_file = json!({"not": {"required": ["query_file"]}});
+    let native_inline_variants = sources
+        .as_array()
+        .expect("source variants are an array")
+        .iter()
+        .map(|variant| json!({"allOf": [variant, not_query_file]}))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        schema["oneOf"][0],
+        json!({"oneOf": native_inline_variants}),
+        "root and nested query_code source variants differ"
+    );
+    let source_ref = json!({"$ref": "#/$defs/queryPlanSource"});
+    schema["oneOf"][0] = json!({"allOf": [source_ref, not_query_file]});
+    plan_object.insert("allOf".to_owned(), json!([source_ref]));
+
+    let root_properties = &mut schema["properties"];
+    for (field, nested) in plan_object["properties"]
+        .as_object_mut()
+        .expect("query plan properties are an object")
+    {
+        // The root and nested `steps` describe themselves differently, so only
+        // the large `items` schema is shared.
+        let (root, nested, pointer) = if field == "steps" {
+            nested["description"] = json!(crate::mcp_extended::MCP_BRANCH_QUERY_STEPS_DESCRIPTION);
+            (
+                &root_properties["steps"]["items"],
+                &mut nested["items"],
+                "#/properties/steps/items".to_owned(),
+            )
+        } else {
+            (
+                &root_properties[field.as_str()],
+                nested,
+                format!("#/properties/{field}"),
+            )
+        };
+        assert_eq!(
+            root, nested,
+            "root and nested query_code schemas differ at {pointer}"
+        );
+        *nested = json!({"$ref": pointer});
+    }
+    root_properties["steps"]["description"] =
+        json!(crate::mcp_extended::MCP_QUERY_STEPS_DESCRIPTION);
+
+    schema["$defs"] = json!({
+        "queryPlan": plan,
+        "queryPlanSource": {"oneOf": sources}
+    });
 }
 
 /// Bifrost's `ServerHandler`. One instance serves one stdio connection.
@@ -3261,8 +3323,7 @@ fn log_codex_workspace_event(event: &str, thread_id: Option<&str>) {
     }
 }
 
-/// The single resource Bifrost publishes: agent guidance compiled into the
-/// binary with `include_str!`.
+/// Agent guidance compiled into the binary with `include_str!`.
 fn agents_guidance_resource() -> Resource {
     Resource::new(AGENTS_GUIDANCE_URI, "bifrost-agents.md")
         .with_title("Bifrost AGENTS.md guidance")
@@ -3273,6 +3334,19 @@ fn agents_guidance_resource() -> Resource {
                 .with_audience(vec![Role::User, Role::Assistant])
                 .with_priority(0.8),
         )
+}
+
+/// The `query_code` step reference that the wire tool schema leaves out. It is
+/// generated from the RQL registry, so it is the same for every client.
+fn query_step_reference_resource() -> Resource {
+    Resource::new(
+        crate::mcp_common::QUERY_STEP_REFERENCE_URI,
+        "query-code-steps",
+    )
+    .with_title("query_code step reference")
+    .with_description("Every query_code step, one per line, as `name (input -> output): meaning`.")
+    .with_mime_type("text/plain")
+    .with_annotations(Annotations::default().with_audience(vec![Role::Assistant]))
 }
 
 impl BifrostMcpHandler {
@@ -3351,7 +3425,10 @@ impl ServerHandler for BifrostMcpHandler {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
-        let result = ListResourcesResult::with_all_items(vec![agents_guidance_resource()]);
+        let result = ListResourcesResult::with_all_items(vec![
+            agents_guidance_resource(),
+            query_step_reference_resource(),
+        ]);
         Ok(if speaks_2026_07_28(&_context) {
             result
                 .with_ttl_ms(AGENTS_GUIDANCE_CACHE_TTL_MS)
@@ -3390,16 +3467,22 @@ impl ServerHandler for BifrostMcpHandler {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResponse, ErrorData> {
-        if request.uri != AGENTS_GUIDANCE_URI {
-            return Err(ErrorData::resource_not_found(
-                format!("Resource not found: {}", request.uri),
-                None,
-            ));
-        }
-        let result = ReadResourceResult::new(vec![
-            ResourceContents::text(AGENTS_GUIDANCE_TEXT, AGENTS_GUIDANCE_URI)
+        let contents = match request.uri.as_str() {
+            AGENTS_GUIDANCE_URI => ResourceContents::text(AGENTS_GUIDANCE_TEXT, request.uri)
                 .with_mime_type(AGENTS_GUIDANCE_MIME_TYPE),
-        ]);
+            crate::mcp_common::QUERY_STEP_REFERENCE_URI => ResourceContents::text(
+                brokk_bifrost_rql_api::schema::query_step_reference(),
+                request.uri,
+            )
+            .with_mime_type("text/plain"),
+            _ => {
+                return Err(ErrorData::resource_not_found(
+                    format!("Resource not found: {}", request.uri),
+                    None,
+                ));
+            }
+        };
+        let result = ReadResourceResult::new(vec![contents]);
         Ok(if speaks_2026_07_28(&_context) {
             result
                 .with_ttl_ms(AGENTS_GUIDANCE_CACHE_TTL_MS)
@@ -4498,6 +4581,51 @@ mod named_workspace_tests {
             continuation["inputSchema"]["properties"]["workspace"]["enum"],
             json!(["api", "ui"])
         );
+    }
+
+    #[test]
+    fn named_query_code_wire_schema_accepts_the_same_queries_as_the_native_schema() {
+        let native = crate::mcp_extended::extended_tool_descriptors();
+        let validator = |descriptors: &[Value]| {
+            let routed = named_workspace_descriptors(descriptors, &schema_router()).unwrap();
+            let query = routed
+                .iter()
+                .find(|descriptor| descriptor["name"] == "query_code")
+                .unwrap();
+            jsonschema::draft202012::new(&query["inputSchema"]).expect("query_code input schema")
+        };
+        let native_validator = validator(&native);
+        let wire_validator = validator(&mcp_tool_descriptors(&native));
+        let call = json!({"match": {"kind": "call"}});
+        for (query, expected) in [
+            (json!({"workspace": "api", "match": {"kind": "call"}}), true),
+            (
+                json!({"workspace": "api", "union": [call, call], "steps": [{"op": "enclosing_decl"}]}),
+                true,
+            ),
+            (json!({"workspace": "ui", "query_file": "q.rql"}), true),
+            (call.clone(), false),
+            (json!({"query_file": "q.rql"}), false),
+            (
+                json!({"workspace": "other", "match": {"kind": "call"}}),
+                false,
+            ),
+            (
+                json!({"workspace": "api", "match": {}, "query_file": "q.rql"}),
+                false,
+            ),
+            (
+                json!({"workspace": "api", "union": [call, {"workspace": "api", "match": {}}]}),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                native_validator.is_valid(&query),
+                expected,
+                "native: {query}"
+            );
+            assert_eq!(wire_validator.is_valid(&query), expected, "wire: {query}");
+        }
     }
 
     #[test]

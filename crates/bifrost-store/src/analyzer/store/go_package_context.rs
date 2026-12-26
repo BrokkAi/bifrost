@@ -624,9 +624,7 @@ fn observe_recorded_input(
             Oid::hash_object(ObjectType::Blob, &bytes).expect("hashing Go configuration")
         })
     } else {
-        project
-            .read_source_snapshot(&selected)
-            .map(|source| source.oid())
+        project.read_file_snapshot(&selected).map(|file| file.oid())
     };
     let current_oid = match current {
         Ok(oid) => oid.to_string(),
@@ -1055,7 +1053,21 @@ impl AnalyzerStore {
                 publication.field("source-role", role.as_bytes());
                 publication.field("source-path", absolute.as_os_str().as_encoded_bytes());
             }
-            if members.iter().all(|(_, role)| *role == "ignored") && !source_less_provider {
+            // `go list -test` reports a directory that holds only tests as a
+            // base package with no compiled files. Its tests belong to the
+            // test variants, so an empty member list is the whole package. A
+            // failed or partial package still lacks its source.
+            let holds_only_tests = package.for_test.is_empty()
+                && package.go_files.is_empty()
+                && package.cgo_files.is_empty()
+                && !(package.test_go_files.is_empty() && package.x_test_go_files.is_empty())
+                && package.error.is_none()
+                && !package.incomplete
+                && !package.name.is_empty();
+            if members.iter().all(|(_, role)| *role == "ignored")
+                && !source_less_provider
+                && !holds_only_tests
+            {
                 gaps.push(json!({"code":"missing_selected_package_source", "evidence":package.import_path}));
             }
             // Keep dependency evidence, but consume its incompleteness only

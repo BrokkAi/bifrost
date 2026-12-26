@@ -2,9 +2,7 @@ use crate::analyzer::js_ts::analyzer::{JsTsAdapterKind, JsTsAnalyzer};
 use crate::analyzer::js_ts::providers;
 use brokk_bifrost_core::analyzer::capabilities::TypeAliasProvider;
 use brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex;
-use brokk_bifrost_core::analyzer::project::Project;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use brokk_bifrost_core::analyzer::common::language_for_file as file_language;
 
@@ -193,10 +191,6 @@ pub type JavascriptAnalyzer = crate::analyzer::js_ts::analyzer::JsTsAnalyzer<Jav
 brokk_bifrost_analysis::impl_forward_query_provider!(JavascriptAnalyzer);
 
 impl JavascriptAnalyzer {
-    pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        self.clone_with_project_impl(project)
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn usage_index_build_count_for_test(&self) -> usize {
@@ -208,13 +202,6 @@ impl JavascriptAnalyzer {
 
 impl JsTsAdapterKind for JavascriptAdapter {
     const LANGUAGE: Language = Language::JavaScript;
-
-    fn clone_with_project(
-        analyzer: &JsTsAnalyzer<Self>,
-        project: Arc<dyn Project>,
-    ) -> JsTsAnalyzer<Self> {
-        JavascriptAnalyzer::clone_with_project(analyzer, project)
-    }
 
     fn diagnostics(
         analyzer: &JsTsAnalyzer<Self>,

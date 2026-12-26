@@ -302,7 +302,7 @@ tree, a `vendor` directory that holds `modules.txt`, has the import path below
 `vendor/` as its identity: `vendor/github.com/x/y` declares `github.com/x/y`,
 as the go command builds it, not a subpackage of the enclosing module (#9052).
 When an active `go-module` model was selected for the module that
-`vendor/modules.txt` lists for that package, at the listed version, the
+`vendor/modules.txt` lists for that package, at the version it builds, the
 vendored declaration and the model's record are one callable: a qualified call
 locator resolves to the model's identity, and a call keeps its exact source
 binding while carrying the model record, as it would without vendored source
@@ -381,8 +381,50 @@ export halves. Python already reads `resolution_import_selectors` directly.
 
 Occurrence-target completion identifies a declaration; an annotation-only field
 with a collector-admitted receiver write has the same instance-field identity
-as its untyped counterpart. A type-level marker such as ClassVar describes intent
+as its untyped counterpart. Without such a write, `x: T` in a class body and
+`self.x: T` in a method are both annotation-only: they stay navigation
+candidates, never outrank a runtime binding, and leave a read that considers
+them incomplete. A type-level marker such as ClassVar describes intent
 to a type checker and is not runtime binding evidence.
+
+A Python instance field's value joins its class-body annotation, if any, with
+every write through the variable that holds the method's receiver. A direct
+assignment that the collector admits contributes its value. Any other such write
+contributes an explicit unknown: an augmented or unpacking write, a loop or
+`with` target, or a write in a closure, `match` arm or property setter, or after
+the receiver is rebound. The join has no order, so a read reports all
+alternatives, and an unknown one leaves it incomplete. Writes through another
+variable are not part of this join, even one with the same name in a nested
+scope.
+
+A Python class-body value has two answers. Its declaration is complete when the
+read provably finds that class-dictionary entry; its value stays unknown,
+because the object may be a descriptor. Definition lookup, occurrence targets and
+declaration identity (`resolved-value`) use the first answer. Call targets and
+type flow use the second: they keep the declaration as a candidate and report an
+incomplete binding. Python lookup marks such an answer in its call evidence
+(`member_value_unproven`), so a new reader of the value must apply that mark. The
+declaration is complete when:
+
+- the receiver is the declaring class or an instance of it, and the class is an
+  ordinary class with a proven resolution order, no explicit metaclass, no
+  unproven decorator and no `__getattribute__`;
+- the class body binds the name exactly once, unconditionally, and no code run
+  through `exec`, `locals()` or `vars()` can bind it;
+- no instance field has the same name, and the name is not a double-underscore
+  name;
+- no recorded write can replace the entry. A write to a class in the resolution
+  order counts when it names the attribute, has a computed name, or replaces
+  `__dict__`, `__class__` or `__getattribute__`. A write through an unknown
+  object counts only when it names the attribute exactly or by prefix. A
+  computed name on an unknown object is a query obligation, as it is for methods.
+
+A setter such as `x.__setattr__`, or a dictionary such as `x.__dict__`, that
+leaves its expression counts as a computed-name write to `x`. A call such as
+`x.__setattr__(a, b)` counts as a write to both `x` and `a`, because `x` may be
+an instance or a class; a string argument is never the written object. The
+receiver of `super().__setattr__` is unknown here. Values inherited from another
+class stay incomplete, because a subclass write can shadow them.
 
 ### Ordered root import pairing
 
@@ -643,6 +685,26 @@ handed it (#16588). #16117 closes that residual with reviewed emitted-name
 records; the current record for proptest 1.11.0 replaces it with a proof.
 The same residual covers value-namespace call-site names shadowed by an
 expansion-generated binding.
+
+A Rust method call whose receiver type is not proven may claim an external
+target only when the workspace declares no non-static method with that name. An
+unindexed function can return a workspace type, an external wrapper can
+dereference to one, and a workspace trait can be implemented for an external
+type. When such a method exists, the answer is incomplete, with a content stop
+rather than an operational one. A call that a receiver proof already assigns to
+an external member, such as a built-in derive on a known type, keeps its claim.
+The check reads the declaration name index, which holds names as written, while
+Rust compares them after NFC normalization. A name that has a second spelling
+(any non-ASCII name, or one with `K`, which U+212A also normalizes to) is
+therefore treated as declared. A search that is cancelled or does not finish
+never supports the claim, and its stop is operational. Authored methods with no
+declaration row are an accepted residual (#22838): the analyzer records no
+declaration for an `impl` inside a function body or a `const` or `static`
+initializer, or for one whose self type is an associated-type projection such
+as `<Tag as Resolve>::Output`. Two kinds of generated method are residuals for
+the same reason: methods emitted by an item macro in another module, and
+`clone` and similar methods from a built-in derive when the receiver type is
+unknown.
 
 For the macro namespace the reverse frontier proof assumes the analyzed crate
 compiles: rustc 1.99.1 rejects a macro-expanded definition or import that
@@ -1080,6 +1142,13 @@ before the witness is dropped, and the answer keeps its member owner. The
 call's own applicability obligation stays open while the verdicts prove no
 unique winner; it describes the selection, not a missing candidate.
 
+A Go type is a subtype of an interface when a value of the type or a pointer to
+it has all of the interface's methods. The hierarchy has one node for `T` and
+none for `*T`, so the edge says that at least one of the two forms implements
+the interface. It does not say that a plain `T` value can be assigned to it.
+Method families follow the same rule, so a pointer-receiver method and its type
+are related to the same interfaces.
+
 Go method satisfaction and overlapping interface methods compare signatures
 structurally, leaf by leaf. A leaf that names a type from a semantic model, such
 as a model-declared `io.Reader`, is an external owner, and it counts as equal
@@ -1096,7 +1165,29 @@ without a selected declaration they ask the same question, but they do not
 show that the member exists, that it is a type, or which provider declared it.
 A semantic model that declares only some members of a package certifies those
 declarations; it never proves that the package has no other member, and an
-inactive pack certifies nothing (#10106).
+inactive pack certifies nothing (#10106). A member of a package without indexed
+source therefore stays open unless the active packs uniquely declare it as a
+type or a function. A declared variable or constant stays open too, because no
+reader selects it inside a selector chain (#10184).
+
+A written Go type that no active pack declares still has a name: the import path
+followed by the type name, such as `bytes.Buffer`. Go records that name as an
+open external owner, as the JVM does for an unindexed import. A member selected
+on a value of the type, or on one pointer to it, is reported as
+`bytes.Buffer.Write` whether the receiver is a parameter, a field, a call result
+or an element. The name does not prove that the type or the member exists, so
+the answer stays open. The member gets no name when any of these is unsettled:
+
+- The packs disagree about the type, or are pending or unavailable.
+- The receiver has several possible types, or a gap other than the missing
+  provider. An unknown embedded type, for example, may promote a shallower field.
+- The workspace contains the package, or cannot prove that it does not.
+
+The owner has no certificate, so signature comparison does not treat it as equal
+to anything. An unknown package member used as a
+qualifier has no such name. For `bytes.NewBuffer(nil).Write`, the result type of
+`NewBuffer` is unknown, and `Write` stays unresolved instead of becoming a member
+of `bytes` (#8046).
 
 Rust inherent implementations can share a nominal head while specializing its
 written type arguments, as in typestate APIs. Candidate selection compares
@@ -1180,6 +1271,44 @@ in its own module, not in modules nested inside it. The proven answer names
 the glob's route in its diagnostic. A qualified call such as
 `std::io::stdout()` needs no enumeration, because its path names the module
 directly.
+
+The same rule finds the identity of a type, trait or module that only a glob
+binds, such as `Command` under `use std::process::*;` (#15860). Receiver types,
+static-call qualifiers and trait bounds all read that identity from one place.
+Three details differ from a call:
+
+- A pack records a type as a top-level symbol, not as a member of its module.
+  A module therefore lacks a type only when the qualified name has no
+  declaration and no re-export route, and the module's record is complete.
+- The store can prove that a workspace glob exports no type of the name, so
+  such a glob does not keep the type open.
+- An imported name that the resolver followed to its external path keeps that
+  path. When the resolver reports the boundary without a path, the one visible
+  named import of the name supplies it, if its root is an external crate. A
+  named import binds only in its own module and scope; it never decides the same
+  name in a sibling module.
+
+Both proofs read module-level imports only. When an enclosing block has its own
+`use` that may bind the name, they do not answer (#16629). The crate is the
+written root, unless a crate root renames one: `extern crate a as b;` makes
+`use b::*;` name crate `a`. When incomplete routes may hide a crate root, a glob
+proves nothing.
+
+A path root that names a standard crate, or a crate that a `use` in the same
+scope starts from, is that crate (#16741). No glob is asked about it, so an
+incomplete pack behind a glob does not make such a path incomplete.
+
+Three shapes stay open:
+
+- A glob through a renamed module, such as `use std::process as processes;` with
+  `use processes::*;`. The glob's written root must itself be an external crate.
+- A glob through `extern crate a as b;` in the same file, for the same reason.
+- A name that a named import also binds, even when that import may bind only a
+  value. One visible function does not prove that its module has no type of
+  that name.
+
+A facade can re-export the type from another crate. The proof then reports the
+crate that declares the type, for glob and named imports alike.
 
 ### Reverse search
 

@@ -38,10 +38,15 @@ mod python_extraction_tests {
         use brokk_bifrost_python_analysis::analyzer::PythonAnalyzer;
         use std::sync::Arc;
 
+        // Refuse the artifact instead of relying on source that a later lowering
+        // fix will accept, as #22745 did for `def broken(:`.
+        let bad = "bad_16277.py";
+        let rejection =
+            brokk_bifrost_analysis::analyzer::semantic::reject_artifacts_at_path_for_test(bad);
         let fixture = InlineTestProject::with_language(Language::Python)
-            .file("bad.py", "def broken(:\n    return 1\n")
+            .file(bad, "def broken():\n    return 0\n")
             .build();
-        let file = fixture.file("bad.py");
+        let file = fixture.file(bad);
         let analyzer = PythonAnalyzer::from_project(fixture.project().clone());
         let cancellation = CancellationToken::default();
         let mut first = None;
@@ -72,13 +77,14 @@ mod python_extraction_tests {
                 .test_hooks()
                 .semantic_materialization_census_for_test()
                 .into_iter()
-                .find(|(path, _)| path.as_str() == "bad.py")
+                .find(|(path, _)| path.as_str() == bad)
                 .unwrap()
                 .1
                 .lowerings
         };
         assert_eq!(lowerings(), 1);
 
+        drop(rejection);
         file.write("def broken():\n    return 1\n")
             .expect("save fixed Python source");
         let updated = analyzer.update(&std::collections::BTreeSet::from([file.clone()]));

@@ -2834,9 +2834,14 @@ fn implicit_root_candidate_and_declaration_modifier_schema_boundary() {
 fn selected_set_completeness_classifies_every_enumerating_trigger_column() {
     let conn = test_connection_through_migration(CURRENT_MIGRATION_VERSION);
     // Publication-only inventory refill; no ChangedFacts/census dependency.
+    // `recovered_words_candidate` is a monotone read hint for the name tools
+    // (#21856): marking a version does not change what the version selects.
     let exemptions = std::collections::BTreeMap::from([(
         "workspace_file_versions",
-        std::collections::BTreeSet::from(["definition_inventory_state".to_owned()]),
+        std::collections::BTreeSet::from([
+            "definition_inventory_state".to_owned(),
+            "recovered_words_candidate".to_owned(),
+        ]),
     )]);
     let triggers = conn
         .prepare(

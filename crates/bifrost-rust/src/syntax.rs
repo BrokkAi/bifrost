@@ -616,6 +616,25 @@ mod tests {
     }
 
     #[test]
+    #[hardwon("#22745: a file the parser recovers as one `ERROR` root panicked the prelude check")]
+    fn implicit_prelude_reads_an_error_root() {
+        for (attribute, retained) in [("", true), ("#![no_implicit_prelude]\n", false)] {
+            let source = format!("{attribute}fn f() -> bool {{");
+            let mut parser = Parser::new();
+            parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .unwrap();
+            let tree = parser.parse(&source, None).unwrap();
+            assert!(tree.root_node().is_error(), "{source}");
+            assert_eq!(
+                rust_implicit_prelude_contains_type(tree.root_node(), &source, "Vec"),
+                retained,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
     fn cfg_final_statement_attachment() {
         let source = "fn f() { #[cfg(any())] return; }";
         let tree = parse(source);
@@ -1330,11 +1349,26 @@ pub fn rust_conditional_macro_prelude_controls(root: Node<'_>, source: &str) -> 
     controls
 }
 
+pub(crate) fn rust_feature_attribute_names(
+    arguments: Node<'_>,
+    source: &str,
+    matches: impl Fn(&str) -> bool,
+) -> bool {
+    let mut stack = vec![arguments];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" && matches(crate::declarations::rust_node_text(node, source))
+        {
+            return true;
+        }
+        stack.extend(node.named_children(&mut node.walk()));
+    }
+    false
+}
+
 /// Whether a crate root's effective inner attributes retain a canonical
 /// standard type in its implicit prelude. Conditional disabling attributes
 /// conservatively disable the proof as well.
 pub fn rust_implicit_prelude_contains_type(root: Node<'_>, source: &str, name: &str) -> bool {
-    debug_assert!(matches!(root.kind(), "source_file" | "declaration_list"));
     let Some(attributes) = crate::resolution::rust_effective_attributes(
         root.named_children(&mut root.walk())
             .filter(|node| node.kind() == "inner_attribute_item"),

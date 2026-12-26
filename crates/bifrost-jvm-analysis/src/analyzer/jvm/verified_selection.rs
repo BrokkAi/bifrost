@@ -1582,6 +1582,153 @@ pub(super) mod tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "109e2b982c73: #22652 an archive's mutable metadata identity and racy aging changed the recorded dependency selection answer digest"
+    )]
+    fn rewritten_unchanged_jar_keeps_dependency_answer_digest() {
+        use super::super::catalog_reader::JvmSelectionAuthority;
+        use super::super::external::{
+            ExternalInventorySelection, JDK_IDENTITY_CLOCK, TestClassFile, test_class_file_bytes,
+            tests::write_zip_entries,
+        };
+        use brokk_bifrost_core::analyzer::external_selection::ExternalSelectionAuthority;
+        use brokk_bifrost_core::analyzer::outer_request::OuterRequest;
+        use std::time::{Duration, SystemTime};
+
+        struct ClockGuard;
+        impl Drop for ClockGuard {
+            fn drop(&mut self) {
+                JDK_IDENTITY_CLOCK.set(None);
+            }
+        }
+
+        let _clock = ClockGuard;
+        let now = SystemTime::now();
+        let jar_mtime = now - Duration::from_secs(10);
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let module = root.join("module");
+        let repository = root.join("repo");
+        let empty_gradle = root.join("empty-gradle");
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::create_dir_all(&empty_gradle).unwrap();
+        std::fs::write(
+            module.join("pom.xml"),
+            r#"<project><modelVersion>4.0.0</modelVersion><groupId>test</groupId><artifactId>module</artifactId><version>1</version><dependencies><dependency><groupId>org.example</groupId><artifactId>staged</artifactId><version>1.0</version></dependency></dependencies></project>"#,
+        )
+        .unwrap();
+        let jar = repository.join("org/example/staged/1.0/staged-1.0.jar");
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        let class = test_class_file_bytes(&TestClassFile {
+            internal_name: "example/Outer",
+            super_internal_name: "java/lang/Object",
+            methods: &[],
+            private_nested: false,
+        });
+        let entries = [("example/Outer.class", class.as_slice())];
+        let set_mtime = || {
+            std::fs::File::options()
+                .write(true)
+                .open(&jar)
+                .unwrap()
+                .set_modified(jar_mtime)
+                .unwrap();
+        };
+        let write_jar = || {
+            write_zip_entries(&jar, &entries);
+            set_mtime();
+        };
+        write_jar();
+
+        let mut config = JvmAnalyzerConfig::default();
+        config.external_dependencies.repository_roots = vec![repository];
+        config.external_dependencies.gradle_cache_roots = vec![empty_gradle];
+        config.standard_library_discovery.discover_java_home = false;
+        let authority = JvmSelectionAuthority {
+            config,
+            project: Arc::new(FilesystemProject::new(&module).unwrap()),
+            verifications: Arc::default(),
+            digests: test_digests(),
+        };
+        let question = authority.questions().remove(0);
+        let ask = || {
+            authority
+                .answer(
+                    &OuterRequest::new(),
+                    &question,
+                    &SelectionRetry::default(),
+                    &brokk_bifrost_core::cancellation::CancellationToken::new(),
+                )
+                .unwrap()
+        };
+        let source_identity = |answer: &VerifiedSelection| -> Option<String> {
+            let selection = answer
+                .records
+                .downcast_ref::<Option<ExternalInventorySelection>>()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            let dependencies = selection
+                .production_dependencies_for_test()
+                .collect::<Vec<_>>();
+            assert_eq!(dependencies.len(), 1);
+            assert_eq!(dependencies[0].artifacts.len(), 1);
+            dependencies[0].artifacts[0]
+                .source_identity
+                .as_ref()
+                .map(|identity| identity.as_str().to_owned())
+        };
+
+        // A clock before the fresh JAR makes its identity racy and withheld.
+        JDK_IDENTITY_CLOCK.set(Some(now - Duration::from_secs(30)));
+        let racy = ask();
+        assert!(racy.complete, "{racy:?}");
+        assert_eq!(source_identity(&racy), None);
+        let racy_digest = racy.answer_digest;
+
+        // Aging the same file gives it a read-free identity without changing
+        // its bytes; the persisted selection answer must not move.
+        JDK_IDENTITY_CLOCK.set(Some(now + Duration::from_secs(30)));
+        let aged = ask();
+        let aged_identity = source_identity(&aged).expect("the aged jar has a source identity");
+        assert_eq!(
+            aged.answer_digest, racy_digest,
+            "aging a racy identity into trust must not change the selection answer digest"
+        );
+
+        // Rewriting identical bytes and restoring the same modified time still
+        // changes the file's change time (or replacement index), and therefore
+        // its source identity. The selection answer must remain unchanged.
+        write_jar();
+        let rewritten = ask();
+        let rewritten_identity =
+            source_identity(&rewritten).expect("the rewritten jar has a source identity");
+        assert_ne!(rewritten_identity, aged_identity);
+        assert_eq!(
+            rewritten.answer_digest, racy_digest,
+            "rewriting identical JAR bytes must not change the selection answer digest"
+        );
+
+        // The negative complement: a content change must still move the answer.
+        let changed_class = test_class_file_bytes(&TestClassFile {
+            internal_name: "example/Changed",
+            super_internal_name: "java/lang/Object",
+            methods: &[],
+            private_nested: false,
+        });
+        let changed_entries = [("example/Changed.class", changed_class.as_slice())];
+        write_zip_entries(&jar, &changed_entries);
+        set_mtime();
+        let changed = ask();
+        assert!(changed.complete, "{changed:?}");
+        assert_ne!(
+            changed.answer_digest, racy_digest,
+            "changing the JAR content must change the selection answer digest"
+        );
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon("#9559: cancelled JDK selection was filled and memoized")]
     fn cancelled_jdk_fill_is_not_memoized() {
         use brokk_bifrost_core::analyzer::outer_request::OuterRequest;
@@ -2383,5 +2530,46 @@ pub(super) mod tests {
         assert!(retry.retry());
         // A second fill receives the same operation-owned allowance.
         assert!(!retry.retry());
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22118: a held construction listing must not hide live manifest drift"
+    )]
+    fn construction_listing_drift_is_not_certified() {
+        use brokk_bifrost_core::analyzer::project::FileSetProject;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("App.java"), "class App {}").unwrap();
+        let build = Arc::new(FilesystemProject::new(&root).unwrap());
+        let (_, guard) = build.capture_construction_listing().unwrap();
+        let subset = FileSetProject::new(&root, [std::path::PathBuf::from("App.java")])
+            .with_project_build(build);
+        let config = JvmAnalyzerConfig::default();
+        let question = ExternalSelectionQuestion::for_jvm(&config).remove(0);
+        let attempts = AtomicUsize::new(0);
+        let result = verify_dependencies_with(
+            &config,
+            &subset,
+            &question,
+            &SelectionRetry::default(),
+            || {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::fs::create_dir(root.join("module")).unwrap();
+                    std::fs::write(root.join("module/pom.xml"), "<project/>").unwrap();
+                }
+            },
+        );
+        let result = result.expect("retry must observe the new manifest");
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        drop(guard);
+        let fresh = verify_dependencies_with(
+            &config,
+            &subset,
+            &question,
+            &SelectionRetry::default(),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(result.answer_digest, fresh.answer_digest);
     }
 }

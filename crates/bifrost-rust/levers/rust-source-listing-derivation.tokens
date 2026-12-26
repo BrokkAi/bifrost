@@ -12,3 +12,8 @@
 13399-revision-symlink-targets
 14196-rust-listing-omission-attribution
 14869-owning-checkout-reads
+22101-portable-negative-path-equivalence
+20816-refuse-non-exact-live-paths
+22400-revision-image-path-equivalence
+22325-rust-non-exact-listing-omission
+16938-certified-directory-links

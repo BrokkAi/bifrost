@@ -612,13 +612,27 @@ use brokk_bifrost_core::analyzer::tree_walk::named_children;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Trigger {
     pub reach: Reach,
     pub location: String,
     pub name: String,
     /// Exact Java string operand for supported singular member lookups.
     pub member_name: Option<String>,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for Trigger {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+
+        size_of::<Self>()
+            + allocation_size(self.name.capacity())
+            + allocation_size(self.location.capacity())
+            + self
+                .member_name
+                .as_ref()
+                .map_or(0, |s| allocation_size(s.capacity()))
+    }
 }
 
 #[cfg(test)]

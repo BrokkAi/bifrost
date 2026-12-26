@@ -1408,7 +1408,8 @@ pub(crate) struct RustSource {
     _source_owner: brokk_bifrost_core::retention_budget::BudgetedValue<
         brokk_bifrost_analysis::analyzer::usages::rust_source::PreparedRustSource,
     >,
-    receiver_facts: std::cell::OnceCell<Arc<super::semantic::RustReceiverTypeFacts>>,
+    receiver_request: super::native_points::ReceiverFactsRequest,
+    receiver_facts: std::cell::OnceCell<super::native_points::ReceiverFacts>,
     prelude_module_chain: RefCell<Option<(bool, QueryReadReceipt)>>,
     root_prelude_enabled: std::cell::OnceCell<bool>,
     expression_classes: RustProofMemo<RustValueClass>,
@@ -1439,13 +1440,9 @@ impl RustSource {
         self.prepared.tree()
     }
 
-    fn receiver_facts(&self) -> &Arc<super::semantic::RustReceiverTypeFacts> {
-        self.receiver_facts.get_or_init(|| {
-            Arc::new(super::semantic::RustReceiverTypeFacts::from_tree(
-                self.text(),
-                self.tree(),
-            ))
-        })
+    fn receiver_facts(&self) -> &super::semantic::RustReceiverTypeFacts {
+        self.receiver_facts
+            .get_or_init(|| self.receiver_request.prepared(&self.file, &self.prepared))
     }
 
     // Only the retained source tree can supply stable IDs to these memos.
@@ -1502,6 +1499,17 @@ pub(crate) trait RustTypeProofResolver {
     fn with_drop_read_frame(&self, run: &mut dyn FnMut() -> bool) -> bool;
 
     fn absolute_external_components(
+        &self,
+        _file: &ProjectFile,
+        _name: &str,
+    ) -> Option<Vec<String>> {
+        None
+    }
+
+    fn builtin_derive_context(&self, file: &ProjectFile, oid: git2::Oid) -> bool;
+
+    /// The crate of a relative path root that is proven external.
+    fn relative_external_components(
         &self,
         _file: &ProjectFile,
         _name: &str,
@@ -1593,6 +1601,10 @@ impl<T: RustTypeProofResolver + ?Sized> RustTypeProofResolver for &T {
         (**self).with_drop_read_frame(run)
     }
 
+    fn builtin_derive_context(&self, file: &ProjectFile, oid: git2::Oid) -> bool {
+        (**self).builtin_derive_context(file, oid)
+    }
+
     fn glob_name_absent(
         &self,
         file: &ProjectFile,
@@ -1605,6 +1617,10 @@ impl<T: RustTypeProofResolver + ?Sized> RustTypeProofResolver for &T {
 
     fn absolute_external_components(&self, file: &ProjectFile, name: &str) -> Option<Vec<String>> {
         (**self).absolute_external_components(file, name)
+    }
+
+    fn relative_external_components(&self, file: &ProjectFile, name: &str) -> Option<Vec<String>> {
+        (**self).relative_external_components(file, name)
     }
 
     fn nominal_type_owner<'tree>(
@@ -2022,6 +2038,19 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
         )
     }
 
+    fn builtin_derive_context(&self, file: &ProjectFile, oid: git2::Oid) -> bool {
+        let Ok(op) = self.operation() else {
+            return false;
+        };
+        super::external_calls::builtin_derive_context(
+            self.analyzer,
+            &*op,
+            file,
+            oid,
+            self.cancellation(),
+        )
+    }
+
     fn glob_name_absent(
         &self,
         file: &ProjectFile,
@@ -2039,6 +2068,16 @@ impl RustTypeProofResolver for FactoryRustTypeProofResolver<'_> {
         // The operation opens lazily; a failed open has already recorded its
         // operational proof stop, so the root stays unproven.
         crate::analyzer::rust::external_calls::absolute_external_components(
+            self.analyzer,
+            &*self.operation().ok()?,
+            file,
+            name,
+            self.cancellation(),
+        )
+    }
+
+    fn relative_external_components(&self, file: &ProjectFile, name: &str) -> Option<Vec<String>> {
+        crate::analyzer::rust::external_calls::relative_external_components(
             self.analyzer,
             &*self.operation().ok()?,
             file,
@@ -2230,6 +2269,16 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
         )
     }
 
+    fn builtin_derive_context(&self, file: &ProjectFile, oid: git2::Oid) -> bool {
+        super::external_calls::builtin_derive_context(
+            self.analyzer,
+            &**self.operation.borrow(),
+            file,
+            oid,
+            self.cancellation(),
+        )
+    }
+
     fn glob_name_absent(
         &self,
         file: &ProjectFile,
@@ -2249,6 +2298,16 @@ impl RustTypeProofResolver for SelectedRustTypeProofResolver<'_, '_, '_, '_, '_>
 
     fn absolute_external_components(&self, file: &ProjectFile, name: &str) -> Option<Vec<String>> {
         crate::analyzer::rust::external_calls::absolute_external_components(
+            self.analyzer,
+            &**self.operation.borrow(),
+            file,
+            name,
+            self.cancellation,
+        )
+    }
+
+    fn relative_external_components(&self, file: &ProjectFile, name: &str) -> Option<Vec<String>> {
+        crate::analyzer::rust::external_calls::relative_external_components(
             self.analyzer,
             &**self.operation.borrow(),
             file,
@@ -3248,6 +3307,10 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             file: file.clone(),
             prepared,
             _source_owner: source,
+            receiver_request: super::native_points::ReceiverFactsRequest::new(
+                self.analyzer,
+                self.resolver.cancellation(),
+            ),
             receiver_facts: std::cell::OnceCell::new(),
             prelude_module_chain: RefCell::new(None),
             root_prelude_enabled: std::cell::OnceCell::new(),
@@ -4080,7 +4143,11 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
 
     /// Admit only unconditional bare derives with certified macro-prelude authority.
     fn workspace_attributes_preserve_drop(&self, source: &RustSource, item: Node<'_>) -> bool {
-        outer_attributes(item).all(|outer| {
+        let mut attributes = outer_attributes(item).peekable();
+        if attributes.peek().is_none() {
+            return true;
+        }
+        let derives_resolve = attributes.all(|outer| {
             if !brokk_bifrost_rust::syntax::attribute_item_has_path(outer, source.text(), "derive")
             {
                 return false;
@@ -4157,7 +4224,22 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
                 // inertness after this attribute check.
             }
             true
-        })
+        });
+        let scopes = brokk_bifrost_rust::lexical_scope::RustPlainScope::new(
+            &source.prepared,
+            self.rust.inner.adapter().lexical_caches(),
+        );
+        derives_resolve
+            && brokk_bifrost_rust::item_free::derive_names_are_builtin_bounded(
+                &scopes,
+                item,
+                source.text(),
+                &mut |_| Ok::<_, std::convert::Infallible>(()),
+            )
+            .unwrap_or_else(|never| match never {})
+            && self
+                .resolver
+                .builtin_derive_context(&source.file, source.source_oid())
     }
 
     /// Whether a workspace struct or enum's drop glue runs no user code.
@@ -4324,7 +4406,17 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             return RustValueClass::Unknown;
         }
         match expression.kind() {
-            "string_literal" | "raw_string_literal" => RustValueClass::Str,
+            // Byte and C strings share these node kinds but are shared
+            // references to a `[u8; N]` and a `CStr`: inert, never `str`.
+            "string_literal" | "raw_string_literal" => {
+                match brokk_bifrost_rust::syntax::rust_literal_type(expression, source.text()) {
+                    Some(brokk_bifrost_rust::syntax::RustLiteralType::Exact {
+                        primitive: "str",
+                        reference_layers: 1,
+                    }) => RustValueClass::Str,
+                    _ => RustValueClass::Inert,
+                }
+            }
             "char_literal" | "integer_literal" | "float_literal" | "boolean_literal"
             | "unit_expression" => RustValueClass::Inert,
             "parenthesized_expression" => named_children(expression)
@@ -8512,131 +8604,19 @@ impl<'a, R: RustTypeProofResolver> RustTypeProof<'a, R> {
             if !outcome.definitions.is_empty() || outcome.lexical_definition.is_some() {
                 return None;
             }
-            // The terminal's boundary claim names the binder its route stopped
-            // at, which for `use widget::sync;` then `sync::Lock` is the module
-            // `widget.sync`, not the type. A root that the selected resolver
-            // proves external carries the rest of the written path into that
-            // crate, as static calls through the same path do (#11324).
-            let canonical_root_path = matches!(ty.kind(), "scoped_type_identifier" | "scoped_identifier")
-                .then(|| rust_path_segments(ty))
-                .flatten()
-                .and_then(|segments| {
-                    let components = crate::analyzer::rust::external_calls::canonical_rust_external_owner_components_with_resolver(
-                        self.analyzer,
-                        &source.file,
-                        source.text(),
-                        source.tree(),
-                        &segments,
-                        self.resolver.cancellation(),
-                        |query| self.resolver.resolve(query),
-                    );
-                    let written = segments
-                        .iter()
-                        .map(|segment| source.node_text(*segment))
-                        .collect::<Option<Vec<_>>>()?;
-                    (!components.iter().map(String::as_str).eq(written))
-                        .then(|| components.join("."))
-                });
-            if let Some(path) = canonical_root_path {
-                path
-            } else if let Some(path) = standard_wrapper_owner(&outcome) {
-                path.join(".")
-            } else if let Some(prelude) = prelude_item_of(&outcome, "type") {
-                rust_std_type_fact(&prelude)?.path.join(".")
-            } else {
-                let subjects = outcome
-                    .diagnostics
-                    .iter()
-                    .filter_map(|diagnostic| diagnostic.claim.as_ref())
-                    .filter(|claim| claim.kind == UnindexedClaimKind::ExternalBoundary)
-                    .flat_map(|claim| claim.subjects.iter())
-                    .collect::<Vec<_>>();
-                match subjects.as_slice() {
-                    [subject]
-                        if outcome.status == DefinitionLookupStatus::UnresolvableImportBoundary =>
-                    {
-                        (*subject).clone()
-                    }
-                    [] if matches!(ty.kind(), "scoped_type_identifier" | "scoped_identifier") => {
-                        // A qualified type may have no terminal reference row. Prove
-                        // its root through the selected resolver instead; the model
-                        // below must still publish the complete nominal identity.
-                        let segments = rust_path_segments(ty)?;
-                        let root = *segments.first()?;
-                        if brokk_bifrost_rust::graph_support::rust_path_is_leading_absolute(root) {
-                            self.resolver
-                                .absolute_external_components(
-                                    &source.file,
-                                    source.node_text(root)?,
-                                )?
-                                .into_iter()
-                                .chain(segments.iter().skip(1).map(|segment| {
-                                    source
-                                        .node_text(*segment)
-                                        .expect("path segment has text")
-                                        .to_owned()
-                                }))
-                                .collect::<Vec<_>>()
-                                .join(".")
-                        } else {
-                            let scope = AnalyzerQueryScope::new(self.analyzer);
-                            let imports =
-                                self.resolver.import_infos(&source.file, scope.token())?;
-                            let root_name = source.node_text(root)?;
-                            if !crate::analyzer::rust::external_calls::native_external_root_with_resolver(
-                                self.analyzer,
-                                &source.file,
-                                source.text(),
-                                source.tree(),
-                                root,
-                                self.resolver.cancellation(),
-                                &imports,
-                                |import| {
-                                    self.resolver.glob_name_absent(
-                                        &source.file,
-                                        import,
-                                        brokk_bifrost_rust::graph_support::RustGlobNamespace::Type,
-                                        root_name,
-                                    )
-                                },
-                                |query| self.resolver.resolve(query),
-                            ) {
-                                return None;
-                            }
-                            segments
-                                .iter()
-                                .map(|segment| source.node_text(*segment))
-                                .collect::<Option<Vec<_>>>()?
-                                .join(".")
-                        }
-                    }
-                    [] if matches!(ty.kind(), "type_identifier" | "identifier") => {
-                        // A bare imported type has no terminal boundary subject.
-                        // Its structured `use` path still names the external
-                        // owner, and the model overlay must publish it.
-                        let name = source.node_text(ty)?;
-                        let scope = AnalyzerQueryScope::new(self.analyzer);
-                        let imports = self.resolver.import_infos(&source.file, scope.token())?;
-                        let mut paths = imports.iter().filter_map(|import| {
-                            if import.local_name() == Some(name) {
-                                import.path.as_ref()
-                            } else {
-                                None
-                            }
-                        });
-                        let path = paths.next()?.render_segments(".");
-                        if paths.next().is_some() {
-                            return None;
-                        }
-                        path
-                    }
-                    _ => return None,
-                }
-            }
+            crate::analyzer::rust::external_calls::external_type_path(
+                self.analyzer,
+                &source.file,
+                source.text(),
+                source.tree(),
+                ty,
+                &outcome,
+                &self.resolver,
+            )?
         };
         let overlay = self.analyzer.semantic_model_overlay_read().published()?;
         let symbol = crate::analyzer::rust::crate_identity::RustOverlayCrates::new(Some(&overlay))
-            .unique_symbol(&identity, brokk_bifrost_analysis::analyzer::semantic_model::overlay::RustReexportNamespace::TypeOrModule)?;
+            .declared_or_reexported_type(&identity)?;
         if symbol.provenance.ambiguous
             || !symbol.externally_visible()
             || symbol.language != Language::Rust.config_label()
@@ -9565,6 +9545,19 @@ pub(crate) fn prelude_item_evidence_of(
     }
     let evidence: serde_json::Value =
         serde_json::from_str(&reason.message).expect("a Rust prelude reason carries JSON evidence");
+    use brokk_bifrost_resolution::resolution::model::FrozenLabel;
+    // An unindexed module-level glob may silently shadow a prelude type or
+    // value, so the prelude is then only a candidate (#16739). Macro evidence
+    // covers only built-in derives, where rustc rejects the conflict (E0659).
+    // Block-local globs publish no such diagnostic yet (#22607, #22608).
+    if evidence["namespace"].as_str() != Some("macro")
+        && outcome
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == FrozenLabel::UncertifiedExternalGlob.label())
+    {
+        return None;
+    }
     matches!(evidence["crate"].as_str(), Some("std" | "core")).then_some(evidence)
 }
 
@@ -15250,6 +15243,74 @@ verified_raw_artifacts: (Some("a".repeat(64))).into_iter().map(|sha256: String| 
     }
 
     #[test]
+    #[hardwon("#22898: byte and C string literals were classified as str")]
+    fn prefixed_string_literals_are_inert_and_never_str() {
+        let literals = [
+            ("\"abc\"", RustValueClass::Str),
+            ("r\"abc\"", RustValueClass::Str),
+            ("r#\"abc\"#", RustValueClass::Str),
+            ("b\"abc\"", RustValueClass::Inert),
+            ("br\"abc\"", RustValueClass::Inert),
+            ("br#\"abc\"#", RustValueClass::Inert),
+            ("c\"abc\"", RustValueClass::Inert),
+            ("cr\"abc\"", RustValueClass::Inert),
+            ("cr#\"abc\"#", RustValueClass::Inert),
+            ("(b\"abc\")", RustValueClass::Inert),
+        ];
+        let statements = literals.map(|(literal, _)| format!("let _ = {literal}.to_owned();"));
+        let source = format!("fn probe() {{ {} }}", statements.join(" "));
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", &source)]);
+        let proof = RustTypeProof::new(fixture.analyzer.analyzer()).expect("Rust type proof");
+        let prepared = proof
+            .source(&ProjectFile::new(fixture.project_root(), "lib.rs"))
+            .expect("prepared Rust source");
+        for ((literal, expected), statement) in literals.into_iter().zip(&statements) {
+            let start = source.find(statement).expect(literal) + "let _ = ".len();
+            let node_at = |len: usize| {
+                prepared
+                    .tree()
+                    .root_node()
+                    .named_descendant_for_byte_range(start, start + len)
+                    .expect(literal)
+            };
+            assert_eq!(
+                proof.expression_class(&prepared, node_at(literal.len()), PROOF_DEPTH),
+                expected,
+                "{literal}"
+            );
+            assert_eq!(
+                proof
+                    .builtin_call(&prepared, node_at(literal.len() + ".to_owned()".len()))
+                    .map(|call| call.operation),
+                (expected == RustValueClass::Str).then(|| "std.primitive.str.to_owned".to_owned()),
+                "{literal}"
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22898: a byte string read as str proved a user-Drop call result inert")]
+    fn byte_string_receiver_does_not_prove_a_trait_result_inert() {
+        let source = "struct D; impl Drop for D { fn drop(&mut self) {} } trait Odd { fn len(&self) -> D; } impl Odd for [u8; 3] { fn len(&self) -> D { D } } fn probe() { let _x = b\"abc\".len(); }";
+        let call = "b\"abc\".len()";
+        let fixture = ready_type_fixture(Language::Rust, &[("lib.rs", source)]);
+        let proof = RustTypeProof::new(fixture.analyzer.analyzer()).expect("Rust type proof");
+        let prepared = proof
+            .source(&ProjectFile::new(fixture.project_root(), "lib.rs"))
+            .expect("prepared Rust source");
+        let start = source.find(call).unwrap();
+        let node = prepared
+            .tree()
+            .root_node()
+            .named_descendant_for_byte_range(start, start + call.len())
+            .unwrap();
+        assert_eq!(
+            proof.expression_class(&prepared, node, PROOF_DEPTH),
+            RustValueClass::Unknown
+        );
+    }
+
+    #[test]
     #[hardwon("#12074: reparsed vec! operand node ids collided in a node-keyed proof cache")]
     fn vec_operand_reparses_do_not_enter_source_memos() {
         let source = "struct Guard; impl Drop for Guard { fn drop(&mut self) {} } fn guard() -> Guard { Guard } fn run() { vec![Vec::<u8>::new()]; vec![guard()]; }";
@@ -16491,7 +16552,8 @@ fn probe(x: &dyn Returns) {
 
         let edited_text = "pub fn probe() { let _values = vec![1u8]; }";
         file.write(edited_text).unwrap();
-        let analyzer = base.clone_with_project(fixture.certified_project_dyn());
+        let (_edited_workspace, analyzer) =
+            crate::analyzer::rust::test_support::certified_analyzer(fixture.root());
         check(&analyzer, edited_text, "body-only edit");
     }
 
@@ -21098,6 +21160,27 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
     #[hardwon("#12450: a built-in derive(Debug) blocked the inertness proof of a no-Drop struct")]
     fn builtin_derive_inertness_requires_macro_authority_and_drop_absence() {
         for (prefix, attributes, drop_impl, inventory_absent, expected) in [
+            (
+                "#![cfg_attr(docsrs, feature(doc_cfg))]",
+                "#[derive(Debug)]",
+                "",
+                true,
+                true,
+            ),
+            (
+                "#![cfg_attr(not(test), no_std)]",
+                "#[derive(Debug)]",
+                "",
+                true,
+                true,
+            ),
+            (
+                "#![cfg_attr(x, some_macro)]",
+                "#[derive(Debug)]",
+                "",
+                true,
+                false,
+            ),
             ("", "#[derive(Debug)]", "", true, true),
             ("", "#[derive(Debug, Clone, Copy)]", "", true, true),
             (
@@ -21175,6 +21258,293 @@ fn probe() { concrete(); unresolved(); ambiguous(); generic::<bool>(); nested();
                 proof.type_class(&source, ty, PROOF_DEPTH).is_inert(),
                 expected,
                 "{text}"
+            );
+        }
+    }
+
+    fn derive_fixture(root: &str, other: &str) -> AnalyzerFixture {
+        derive_fixture_with_outer(root, other, "")
+    }
+
+    fn derive_fixture_with_outer(root: &str, other: &str, outer: &str) -> AnalyzerFixture {
+        // Use the filesystem project to prove absence of p/.cargo/config{,.toml}.
+        let fixture = AnalyzerFixture::new(&[
+            (
+                "Cargo.toml",
+                "[package]\nname='demo'\nversion='0.1.0'\nedition='2021'\n[dependencies]\np={path='p'}\n[workspace]\nmembers=['p']\n",
+            ),
+            (
+                "p/Cargo.toml",
+                "[package]\nname='p'\nversion='0.1.0'\nedition='2021'\n[lib]\nproc-macro=true\n",
+            ),
+            (
+                "p/src/lib.rs",
+                "use proc_macro::TokenStream; #[proc_macro_derive(Debug)] pub fn debug(_:TokenStream)->TokenStream { TokenStream::new() } #[proc_macro_derive(Clone)] pub fn clone(_:TokenStream)->TokenStream { TokenStream::new() }",
+            ),
+            ("src/lib.rs", root),
+            ("src/main.rs", other),
+            ("src/outer.rs", outer),
+            ("src/a.rs", "pub fn irrelevant()->i32{1}"),
+            (
+                "src/m.rs",
+                "#[derive(Debug)] pub struct D; #[derive(Clone)] pub struct C; #[derive(Clone, serde::Serialize)] pub struct Mixed;",
+            ),
+        ]);
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&fixture.analyzer);
+        fixture
+    }
+
+    fn derive_answers(fixture: &AnalyzerFixture) -> [bool; 3] {
+        activate_model_pack(
+            fixture,
+            clone_certificate_pack(),
+            "fixture.rust-clone-certificate",
+            "std",
+        );
+        let analyzer = fixture.analyzer.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let proof = RustTypeProof::new(analyzer).unwrap();
+        let file = ProjectFile::new(fixture.project_root(), "src/m.rs");
+        let source = proof.source(&file).unwrap();
+        let item = named_children(source.tree().root_node())
+            .into_iter()
+            .map(brokk_bifrost_rust::syntax::unwrap_attributes)
+            .find(|n| n.kind() == "struct_item")
+            .unwrap();
+        let overlay = analyzer.semantic_model_overlay().unwrap();
+        let active = analyzer.active_semantic_models().unwrap();
+        let model = crate::analyzer::rust::trait_applicability::ModelApplicability::new(
+            analyzer,
+            proof.rust,
+            &overlay,
+            &active,
+            &proof.resolver,
+        );
+        let clone = |name: &str| {
+            let unit =
+                brokk_bifrost_core::analyzer::code_unit_index::CodeUnitIndex::get_definitions(
+                    proof.rust, name,
+                )
+                .into_iter()
+                .next()
+                .unwrap();
+            model.test_workspace_clone(&unit)
+        };
+        [
+            proof.workspace_attributes_preserve_drop(&source, item),
+            clone("demo.m.C"),
+            clone("demo.m.Mixed"),
+        ]
+    }
+
+    #[test]
+    #[hardwon(
+        "#13443: cross-file macro_use replaced Debug and Clone but Drop and Clone trusted the prelude"
+    )]
+    fn cross_file_builtin_derive_authority() {
+        let plain = "mod m;";
+        let imported = "#[macro_use] extern crate p; mod m;";
+        let binary = "fn main() {}";
+        let mut warm = derive_fixture(plain, binary);
+        assert_eq!(derive_answers(&warm), [true; 3]);
+        for (root, expected) in [(imported, false), (plain, true)] {
+            let file = ProjectFile::new(warm.project_root(), "src/lib.rs");
+            file.write(root).unwrap();
+            warm.analyzer = warm
+                .analyzer
+                .update(&std::collections::BTreeSet::from([file]));
+            crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm.analyzer);
+            let fresh = derive_answers(&derive_fixture(root, binary));
+            assert_eq!(fresh, [expected; 3], "{root}");
+            assert_eq!(derive_answers(&warm), fresh, "warm {root}");
+        }
+        let context = |fixture: &AnalyzerFixture| {
+            let analyzer = fixture.analyzer.analyzer();
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let proof = RustTypeProof::new(analyzer).unwrap();
+            let file = ProjectFile::new(fixture.project_root(), "src/m.rs");
+            let source = proof.source(&file).unwrap();
+            brokk_bifrost_analysis::analyzer::i_analyzer::capture_query_reads(analyzer, || {
+                proof
+                    .resolver
+                    .builtin_derive_context(&file, source.source_oid())
+            })
+        };
+        let configured = |config: &str| {
+            ready_type_fixture(
+                Language::Rust,
+                &[
+                    (
+                        "Cargo.toml",
+                        "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\n",
+                    ),
+                    ("src/lib.rs", plain),
+                    ("src/m.rs", "#[derive(Clone)] pub struct C;"),
+                    (".cargo/config.toml", config),
+                    ("build.rs", "fn main() {}"),
+                ],
+            )
+        };
+        let flags = "[build]\nrustflags=['--extern=std=libfake.rlib']\n";
+        let mut configured_warm = configured("");
+        assert!(context(&configured_warm).0);
+        let config = ProjectFile::new(configured_warm.project_root(), ".cargo/config.toml");
+        config.write(flags).unwrap();
+        configured_warm.analyzer = configured_warm
+            .analyzer
+            .update(&std::collections::BTreeSet::from([config]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(
+            &configured_warm.analyzer,
+        );
+        let fresh = context(&configured(flags)).0;
+        assert_eq!(context(&configured_warm).0, fresh);
+        assert!(!fresh);
+        let mut siblings = derive_fixture("mod m; mod a;", binary);
+        let (before, before_reads) = context(&siblings);
+        let file = ProjectFile::new(siblings.project_root(), "src/a.rs");
+        file.write("pub fn irrelevant()->i32{2}").unwrap();
+        siblings.analyzer = siblings
+            .analyzer
+            .update(&std::collections::BTreeSet::from([file]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&siblings.analyzer);
+        let (after, after_reads) = context(&siblings);
+        assert!(before && after);
+        assert_eq!(before_reads.keys(), after_reads.keys());
+        for root in [
+            plain,
+            "#[cfg(test)] mod m;",
+            "#![cfg_attr(docsrs, feature(doc_cfg))] mod m;",
+        ] {
+            assert!(context(&derive_fixture(root, binary)).0, "{root}");
+        }
+        let manifest = |edition: &str, dependency: &str| {
+            format!(
+                "[package]\nname='consumer'\nversion='0.1.0'\nedition='{edition}'\n\
+                 [dependencies]\n{dependency}\n"
+            )
+        };
+        let consumer = |cargo: &str, root: &str| {
+            ready_type_fixture(
+                Language::Rust,
+                &[
+                    ("Cargo.toml", cargo),
+                    ("src/lib.rs", root),
+                    ("src/m.rs", "#[derive(Clone)] pub struct C;"),
+                    (
+                        "replacement/Cargo.toml",
+                        "[package]\nname='replacement'\nversion='0.1.0'\n",
+                    ),
+                    ("replacement/src/lib.rs", "pub mod prelude {}"),
+                ],
+            )
+        };
+        let no_std = "#![no_std] mod m;";
+        let extern_core = "extern crate core; mod m;";
+        let std_dep = "std={package='replacement',path='replacement'}";
+        let core_dep = "core={package='replacement',path='replacement'}";
+        for (edition, root, dependency) in [
+            ("2021", no_std, ""),
+            ("2021", "#![cfg_attr(not(test), no_std)] mod m;", ""),
+            ("2015", plain, ""),
+            ("2015", extern_core, ""),
+            ("2015", plain, std_dep),
+            ("2015", extern_core, std_dep),
+            ("2021", no_std, core_dep),
+            // Conservative even when std supplies the prelude.
+            ("2021", plain, core_dep),
+            ("2021", plain, "std={package='replacement',version='1'}"),
+        ] {
+            let fixture = consumer(&manifest(edition, dependency), root);
+            assert_eq!(
+                context(&fixture).0,
+                dependency.is_empty(),
+                "{edition} {root} {dependency}"
+            );
+        }
+        for dependency in ["", &format!("[dev_dependencies]\n{std_dep}")] {
+            let cargo = format!(
+                "[package]\nname='consumer'\nversion='0.1.0'\nedition='2021'\nautotests=false\n\
+                 [[test]]\nname='integration'\npath='src/integration.rs'\n\
+                 {dependency}\n"
+            );
+            let fixture = ready_type_fixture(
+                Language::Rust,
+                &[
+                    ("Cargo.toml", &cargo),
+                    ("src/lib.rs", ""),
+                    ("src/integration.rs", plain),
+                    ("src/m.rs", "#[derive(Clone)] pub struct C;"),
+                    (
+                        "replacement/Cargo.toml",
+                        "[package]\nname='replacement'\nversion='0.1.0'\n",
+                    ),
+                    ("replacement/src/lib.rs", "pub mod prelude {}"),
+                ],
+            );
+            assert_eq!(
+                context(&fixture).0,
+                dependency.is_empty(),
+                "dev {dependency}"
+            );
+        }
+        let mut warm = consumer(&manifest("2021", ""), plain);
+        assert!(context(&warm).0);
+        let renamed = manifest("2021", std_dep);
+        let cargo = ProjectFile::new(warm.project_root(), "Cargo.toml");
+        cargo.write(&renamed).unwrap();
+        warm.analyzer = warm
+            .analyzer
+            .update(&std::collections::BTreeSet::from([cargo]));
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&warm.analyzer);
+        let fresh = context(&consumer(&renamed, plain)).0;
+        assert!(!fresh);
+        assert_eq!(context(&warm).0, fresh);
+        for (root, other) in [
+            ("#![feature(prelude_import)] mod m;", binary),
+            ("#![feature(macro_derive)] mod m;", binary),
+            ("#![feature(no_core)] #![no_core] mod m;", binary),
+            ("#![cfg_attr(x,feature(r#prelude_import))] mod m;", binary),
+            ("#![cfg_attr(x,feature(macro_derive))] mod m;", binary),
+            ("#![cfg_attr(x,feature(no_core),no_core)] mod m;", binary),
+            ("#![feature(no_core)] mod m;", binary),
+            ("#![no_core] mod m;", binary),
+            ("#![custom] mod m;", binary),
+            ("#![cfg_attr(x, p::custom)] mod m;", binary),
+            ("#[macro_use(Clone)] extern crate p; mod m;", binary),
+            ("#[cfg(any())] #[macro_use] extern crate p; mod m;", binary),
+            (
+                "#[cfg_attr(all(),macro_use)] extern crate p; mod m;",
+                binary,
+            ),
+            ("#[macro_use] extern crate p as q; mod m;", binary),
+            ("mod m; #[macro_use] extern crate p;", binary),
+            (plain, "#[macro_use] extern crate p; mod m; fn main(){}"),
+            ("", binary),
+            ("include!(\"m.rs\");", binary),
+            ("fn f() { include!(\"m.rs\"); }", binary),
+            (
+                "mod m; fn f() { use p::Clone; include!(\"m.rs\"); }",
+                binary,
+            ),
+            ("mod inline { include!(\"m.rs\"); }", binary),
+            ("mod m; mod inline { include!(\"m.rs\"); }", binary),
+        ] {
+            assert!(!context(&derive_fixture(root, other)).0, "{root} {other}");
+        }
+        for (root, other) in [
+            (
+                plain,
+                "#[macro_use] extern crate p; include!(\"outer.rs\"); fn main(){}",
+            ),
+            ("include!(\"outer.rs\");", binary),
+            (
+                "#[macro_use] extern crate p; mod inline { include!(\"outer.rs\"); }",
+                binary,
+            ),
+        ] {
+            assert!(
+                !context(&derive_fixture_with_outer(root, other, "mod m;")).0,
+                "{root} {other}"
             );
         }
     }
@@ -27239,11 +27609,171 @@ mod imported { use other::Ok; fn f() { Ok(701); } }
         let file = ProjectFile::new(fixture.project_root(), "lib.rs");
         let analyzer = fixture.analyzer.analyzer();
         let cancellation = CancellationToken::new();
-        let factory = crate::analyzer::rust::native_points::RustDefinitionOperationFactory::new(
-            analyzer,
-            &cancellation,
-        )
-        .expect("Rust definition factory");
+        use crate::analyzer::rust::native_points::{
+            ReceiverFactsRequest, RustDefinitionOperationFactory, RustReceiverFactsMemo,
+        };
+        use crate::analyzer::usages::get_definition::rust::RustDefinitionState;
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLanguageState;
+        use brokk_bifrost_core::analyzer::prepared_syntax::{
+            PreparedSourceOrigin, PreparedSyntaxSource,
+        };
+        use brokk_bifrost_core::retention_budget::{
+            AllocationCharge, BudgetedValue, RetainedBytes,
+        };
+
+        let factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).unwrap();
+        let (old, old_memo) = {
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let memo = analyzer
+                .owned_lookup_memo()
+                .unwrap()
+                .memo::<RustReceiverFactsMemo>()
+                .unwrap();
+            let read = || rust.prepared_syntax(scope.token(), &file).unwrap();
+            let (prepared, baseline) = QueryReadReceipt::capture(analyzer, read);
+            let assert_reads = |actual: &QueryReadReceipt, expected: &QueryReadReceipt| {
+                assert_eq!(actual.digest(), expected.digest());
+                assert_eq!(actual.channels(), expected.channels());
+                assert_eq!(actual.incomplete_reasons(), expected.incomplete_reasons());
+            };
+            let (first, cold) = QueryReadReceipt::capture(analyzer, || {
+                factory.receiver_facts(&file, &read(), Some(&cancellation))
+            });
+            let other = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let (second, warm) = QueryReadReceipt::capture(analyzer, || {
+                other.receiver_facts_for_source(
+                    analyzer,
+                    &file,
+                    source,
+                    prepared.tree(),
+                    Some(&cancellation),
+                )
+            });
+            assert_reads(&cold, &baseline);
+            assert_reads(&warm, &baseline);
+            assert!(std::ptr::eq(&**first, &**second));
+            assert_eq!(memo.entries.stats().entries, 1);
+
+            // Source-only proofs must not acquire a selected-source dependency.
+            let (_, empty) = QueryReadReceipt::capture(analyzer, || ());
+            let proof = |path: &ProjectFile, text: &str, tree: &Tree| {
+                let (facts, receipt) = QueryReadReceipt::capture(analyzer, || {
+                    ReceiverFactsRequest::new(analyzer, None)
+                        .for_proof_source(analyzer, rust, path, text, tree)
+                });
+                assert_reads(&receipt, &empty);
+                facts
+            };
+            let hit = proof(&file, source, prepared.tree());
+            assert!(std::ptr::eq(&**first, &**hit));
+            // Batch-local state reuses the handle without re-validating source.
+            let mut batch_state = RustDefinitionState::default();
+            let mut state_fills = 0usize;
+            let batch_a = batch_state.rust_receiver_type_facts(&file, || {
+                state_fills += 1;
+                proof(&file, source, prepared.tree())
+            });
+            let batch_b = batch_state.rust_receiver_type_facts(&file, || {
+                state_fills += 1;
+                proof(&file, source, prepared.tree())
+            });
+            assert_eq!(state_fills, 1);
+            assert!(std::ptr::eq(&**first, &**batch_a));
+            assert!(std::ptr::eq(&**batch_a, &**batch_b));
+            let retained_state_bytes = batch_state.retention_bytes().unwrap();
+            let missing = ProjectFile::new(fixture.project_root(), "absent.rs");
+            let absent = proof(&missing, source, prepared.tree());
+            assert!(matches!(absent, BudgetedValue::RequestOwned { .. }));
+            let mut owned_state = RustDefinitionState::default();
+            let _ = owned_state.rust_receiver_type_facts(&file, || absent.clone());
+            let expected_owned = retained_state_bytes
+                + (**absent).retained_bytes()
+                + std::mem::size_of::<Option<AllocationCharge>>()
+                + 2 * std::mem::size_of::<usize>();
+            assert_eq!(owned_state.retention_bytes().unwrap(), expected_owned);
+            drop((batch_a, batch_b, batch_state, owned_state));
+
+            let text = "fn changed() {}";
+            let tree =
+                brokk_bifrost_analysis::analyzer::usages::get_definition::parse_tree_for_language(
+                    &file,
+                    Language::Rust,
+                    text,
+                )
+                .unwrap();
+            let overlay = proof(&file, text, &tree);
+            assert!(matches!(overlay, BudgetedValue::RequestOwned { .. }));
+            let changed = PreparedSyntaxTree::new(
+                PreparedSyntaxSource::Exact(Arc::from(text)),
+                tree,
+                brokk_bifrost_core::text_utils::compute_line_starts(text),
+                brokk_bifrost_analysis::analyzer::LanguageDialect::Standard(Language::Rust),
+                PreparedSourceOrigin::Disk,
+            );
+            let cancelled = CancellationToken::new();
+            cancelled.cancel();
+            let bypass = other.receiver_facts(&file, &changed, Some(&cancelled));
+            assert!(matches!(bypass, BudgetedValue::RequestOwned { .. }));
+            assert_eq!(memo.entries.stats().entries, 1);
+            // Single-entry factory slot reuses the completed handle on repeat calls.
+            let bypass_repeat = other.receiver_facts(&file, &changed, Some(&cancelled));
+            assert!(std::ptr::eq(&**bypass, &**bypass_repeat));
+            // A fresh factory without the cancelled slot admits the entry normally.
+            let admit_factory =
+                RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let replacement = admit_factory.receiver_facts(&file, &changed, Some(&cancellation));
+            assert!(!std::ptr::eq(&**first, &**replacement));
+            assert_eq!(memo.entries.stats().entries, 2);
+
+            drop((
+                hit,
+                second,
+                replacement,
+                admit_factory,
+                bypass,
+                bypass_repeat,
+            ));
+            memo.entries.evict_all_for_test();
+            assert_eq!(memo.entries.stats().entries, 0);
+            let deferred = memo.entries.stats().deferred_bytes;
+            assert!(deferred > 0);
+            // Factory's active-file slot keeps the evicted Retained handle charged
+            // after caller drop, and releases it as soon as another key replaces the slot.
+            drop(first);
+            assert_eq!(memo.entries.stats().deferred_bytes, deferred);
+            let _ = factory.receiver_facts(&file, &changed, Some(&cancelled));
+            assert_eq!(memo.entries.stats().deferred_bytes, 0);
+            let cancelled_source = other.receiver_facts_for_source(
+                analyzer,
+                &file,
+                source,
+                prepared.tree(),
+                Some(&cancelled),
+            );
+            assert!(matches!(
+                cancelled_source,
+                BudgetedValue::RequestOwned { .. }
+            ));
+            assert_eq!(memo.entries.stats().entries, 0);
+
+            // Under retention-budget refusal, one factory still reuses its active-file slot.
+            let pressure = AllocationCharge::acquire_required(
+                factory.retention_budget(),
+                usize::try_from(factory.retention_budget().capacity_bytes()).unwrap(),
+            );
+            let pressured = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+            let refused_a = pressured.receiver_facts(&file, &prepared, Some(&cancellation));
+            let refused_b = pressured.receiver_facts(&file, &prepared, Some(&cancellation));
+            assert!(matches!(refused_a, BudgetedValue::RequestOwned { .. }));
+            assert!(std::ptr::eq(&**refused_a, &**refused_b));
+            assert_eq!(memo.entries.stats().entries, 0);
+            drop((pressure, pressured, refused_a, refused_b));
+
+            let standalone_ready = factory.receiver_facts(&file, &prepared, Some(&cancellation));
+            (standalone_ready, memo)
+        };
+        assert!(old_memo.entries.is_closed());
         let mut operation = match factory
             .open_for_test(&cancellation)
             .expect("selected Rust opening")
@@ -27254,18 +27784,21 @@ mod imported { use other::Ok; fn f() { Ok(701); } }
             _ => panic!("selected Rust operation unavailable"),
         };
 
-        let rust = resolve_analyzer::<RustAnalyzer>(analyzer).expect("Rust analyzer");
+        // Same factory reuses its active-file slot; a fresh factory after closure builds fresh.
         let scope = AnalyzerQueryScope::new(analyzer);
-        let prepared = rust
-            .inner
-            .prepared_syntax(scope.token(), &file)
-            .expect("prepared syntax tree");
-        let facts_first = factory.receiver_facts(&file, &prepared);
-        let facts_second = factory.receiver_facts(&file, &prepared);
-        assert!(
-            Arc::ptr_eq(&facts_first, &facts_second),
-            "factory.receiver_facts must reuse cached Arc<RustReceiverTypeFacts> for the same prepared tree"
-        );
+        let prepared = rust.prepared_syntax(scope.token(), &file).unwrap();
+        let same_factory = factory.receiver_facts(&file, &prepared, Some(&cancellation));
+        assert!(std::ptr::eq(&**old, &**same_factory));
+        let fresh_factory = RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let fresh = fresh_factory.receiver_facts(&file, &prepared, Some(&cancellation));
+        assert!(!std::ptr::eq(&**old, &**fresh));
+        drop(scope);
+        let standalone_factory =
+            RustDefinitionOperationFactory::new(analyzer, &cancellation).unwrap();
+        let standalone_a = standalone_factory.receiver_facts(&file, &prepared, Some(&cancellation));
+        let standalone_b = standalone_factory.receiver_facts(&file, &prepared, Some(&cancellation));
+        assert!(std::ptr::eq(&**standalone_a, &**standalone_b));
+        let scope = AnalyzerQueryScope::new(analyzer);
 
         let call_start = source.find("Path::new").expect("Path::new");
         let site = ResolvedReferenceSite {

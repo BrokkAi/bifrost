@@ -1192,6 +1192,12 @@ impl Producer<'_, '_> {
             crate::syntax::csharp_lookup_identifier(csharp_identifier_text(name, self.source))
         };
         let Some(name_id) = self.facts.intern_name(&mut self.names, &spelling) else {
+            self.facts.add_unnamed_site(
+                site,
+                ResolutionIdentifierRole::Declaration,
+                namespace,
+                None,
+            );
             self.facts.add_gap(site, ResolutionGapKind::MalformedSyntax);
             return site;
         };

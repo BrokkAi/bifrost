@@ -276,9 +276,8 @@ pub struct TreeViewAuthority {
 }
 
 impl TreeViewAuthority {
-    /// The project this view reads. A live project is answered from the bytes
-    /// the view pinned, never from its working tree; an immutable tree project
-    /// answers from the Git object database.
+    /// The project this view reads. A live source is accepted only when its
+    /// bytes match the view's selected OID; immutable tree projects read Git.
     pub fn project(&self) -> &Arc<dyn Project> {
         &self.project
     }
@@ -331,6 +330,7 @@ pub type FrozenProjectionLease = Box<dyn brokk_bifrost_store_api::traits::Frozen
 pub struct PinnedTreeView {
     analyzer: WorkspaceAnalyzer,
     authority: Arc<TreeViewAuthority>,
+    paths: Option<Arc<super::PinnedPathIndex>>,
     _head_lease: Option<Arc<SessionHeadLease>>,
     _frozen_projection: Option<FrozenProjectionLease>,
     _revision_pins: Vec<crate::analyzer::store::RevisionPin>,
@@ -353,6 +353,13 @@ pub struct PinnedTreeViewParts {
 }
 
 impl PinnedTreeView {
+    /// Whether this view has begun a live read of an unidentified file.
+    pub fn has_read_live_unindexed(&self) -> bool {
+        self.paths
+            .as_ref()
+            .is_some_and(|paths| paths.has_read_live_unindexed())
+    }
+
     /// Construct the #15039 reconcile input for these changed paths.
     pub fn paired_reconcile_input(
         &self,
@@ -662,7 +669,19 @@ struct SelectedConfigurationPublication {
     _projection_lease: Option<Arc<WorkspaceProjectionLease>>,
 }
 
+enum BoundedConfigurationRead {
+    Missing,
+    TooLarge,
+    Bytes(Vec<u8>),
+}
+
 trait ConfigurationSource: Send + Sync {
+    fn selected_view(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_core::analyzer::project::SelectedConfigurationView + '_>>
+    {
+        None
+    }
     fn selected_failure_counter(
         &self,
     ) -> Option<&brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter> {
@@ -680,6 +699,36 @@ trait ConfigurationSource: Send + Sync {
     /// Whether this provider holds the file, without copying its bytes.
     fn presence(&self, path: &str) -> std::io::Result<bool> {
         self.bytes(path).map(|bytes| bytes.is_some())
+    }
+    /// One decision on a path's coordinate: held, absent, or selected as
+    /// unavailable. An unavailable path is never absent and is never decided
+    /// by a live disk read. An error proves neither presence nor absence.
+    fn coordinate_status(
+        &self,
+        path: &str,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus>
+    {
+        use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+        self.presence(path)
+            .map(|held| if held { Status::Held } else { Status::Absent })
+    }
+    /// The held bytes when they fit `max_bytes`, decided on the held length
+    /// before any copy of the body.
+    fn read_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> std::io::Result<BoundedConfigurationRead> {
+        let Some(len) = self.byte_len(path)? else {
+            return Ok(BoundedConfigurationRead::Missing);
+        };
+        if len > u64::try_from(max_bytes).unwrap_or(u64::MAX) {
+            return Ok(BoundedConfigurationRead::TooLarge);
+        }
+        Ok(self.bytes(path)?.map_or(
+            BoundedConfigurationRead::Missing,
+            BoundedConfigurationRead::Bytes,
+        ))
     }
     /// Whether a held file certifies its own coordinate without disk. Only a
     /// provider whose inputs were admitted by the typed selected-view
@@ -706,13 +755,87 @@ trait ConfigurationSource: Send + Sync {
 struct CapturedConfigurationSource {
     inputs: Arc<Vec<crate::analyzer::store::WorkspaceConfigurationInput>>,
     present: HashMap<String, usize>,
+    unavailable: HashMap<String, crate::analyzer::store::UnavailableConfigurationCause>,
     source_paths: std::collections::HashSet<String>,
 }
 
+struct CapturedConfigurationView<'a> {
+    source: &'a CapturedConfigurationSource,
+    unavailable: std::sync::atomic::AtomicBool,
+}
+
+impl brokk_bifrost_core::analyzer::project::SelectedConfigurationView
+    for CapturedConfigurationView<'_>
+{
+    fn observed_unavailable(&self) -> bool {
+        self.unavailable.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn lists_path(&self, path: &Path) -> bool {
+        if path.as_os_str().is_empty() {
+            return false;
+        }
+        let Some(key) = exact_coordinate_key(path) else {
+            self.unavailable
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        };
+        if self.source.unavailable_at_or_above(&key).is_some() {
+            self.unavailable
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return false;
+        }
+        self.source.source_paths.contains(&key) || self.source.present.contains_key(&key)
+    }
+
+    fn bytes(&self, path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+        let key = exact_configuration_key(path).inspect_err(|_| {
+            self.unavailable
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        })?;
+        if let Some((candidate, cause)) = self.source.unavailable_at_or_above(&key) {
+            self.unavailable
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            return Err(unavailable_configuration_io_error(candidate, Some(cause)));
+        }
+        Ok(self
+            .source
+            .present
+            .get(&key)
+            .map(|&index| self.source.inputs[index].source_bytes().to_vec()))
+    }
+}
+
 impl CapturedConfigurationSource {
+    fn view(&self) -> CapturedConfigurationView<'_> {
+        CapturedConfigurationView {
+            source: self,
+            unavailable: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+    fn unavailable_at_or_above<'a>(
+        &self,
+        path: &'a str,
+    ) -> Option<(
+        &'a str,
+        crate::analyzer::store::UnavailableConfigurationCause,
+    )> {
+        if self.unavailable.is_empty() {
+            return None;
+        }
+        for ancestor in Path::new(path).ancestors() {
+            let candidate = ancestor.to_str().unwrap_or("");
+            if let Some(&cause) = self.unavailable.get(candidate) {
+                return Some((candidate, cause));
+            }
+        }
+        None
+    }
+
     fn new(
         inputs: Arc<Vec<crate::analyzer::store::WorkspaceConfigurationInput>>,
         files: &[ProjectFile],
+        unavailable: &[brokk_bifrost_resolution_api::workspace_inputs::UnavailableConfigurationInput],
     ) -> Self {
         let present = inputs
             .iter()
@@ -723,15 +846,27 @@ impl CapturedConfigurationSource {
         Self {
             inputs,
             present,
+            unavailable: unavailable
+                .iter()
+                .map(|input| (input.rel_path.clone(), input.cause))
+                .collect(),
             source_paths: files
                 .iter()
-                .map(crate::path_utils::rel_path_string)
+                .filter_map(|file| {
+                    brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path())
+                })
                 .collect(),
         }
     }
 }
 
 impl ConfigurationSource for CapturedConfigurationSource {
+    fn selected_view(
+        &self,
+    ) -> Option<Box<dyn brokk_bifrost_core::analyzer::project::SelectedConfigurationView + '_>>
+    {
+        Some(Box::new(self.view()))
+    }
     fn retained_bytes(&self) -> usize {
         std::mem::size_of_val(&self.source_paths)
             + self.source_paths.capacity() * (std::mem::size_of::<String>() + 1)
@@ -740,32 +875,74 @@ impl ConfigurationSource for CapturedConfigurationSource {
                 .iter()
                 .map(String::capacity)
                 .sum::<usize>()
+            + std::mem::size_of_val(&self.unavailable)
+            + self.unavailable.capacity()
+                * (std::mem::size_of::<(
+                    String,
+                    crate::analyzer::store::UnavailableConfigurationCause,
+                )>() + 1)
+            + self.unavailable.keys().map(String::capacity).sum::<usize>()
     }
     fn lists_path(&self, path: &str) -> bool {
-        self.source_paths.contains(path) || self.present.contains_key(path)
+        self.unavailable_at_or_above(path).is_none()
+            && (self.source_paths.contains(path) || self.present.contains_key(path))
     }
     fn bytes(&self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+        if let Some((candidate, cause)) = self.unavailable_at_or_above(path) {
+            return Err(unavailable_configuration_io_error(candidate, Some(cause)));
+        }
         Ok(self
             .present
             .get(path)
             .map(|&index| self.inputs[index].source_bytes().to_vec()))
     }
     fn byte_len(&self, path: &str) -> std::io::Result<Option<u64>> {
+        if let Some((candidate, cause)) = self.unavailable_at_or_above(path) {
+            return Err(unavailable_configuration_io_error(candidate, Some(cause)));
+        }
         Ok(self
             .present
             .get(path)
             .map(|&index| self.inputs[index].source_bytes().len() as u64))
     }
     fn presence(&self, path: &str) -> std::io::Result<bool> {
+        if let Some((candidate, cause)) = self.unavailable_at_or_above(path) {
+            return Err(unavailable_configuration_io_error(candidate, Some(cause)));
+        }
         Ok(self.present.contains_key(path))
+    }
+    fn coordinate_status(
+        &self,
+        path: &str,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus>
+    {
+        use crate::analyzer::store::UnavailableConfigurationCause as Cause;
+        use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+        if let Some((candidate, cause)) = self.unavailable_at_or_above(path) {
+            let cause = if candidate == path || cause == Cause::Refused {
+                cause
+            } else {
+                Cause::Indeterminate
+            };
+            return Ok(Status::Unavailable(cause));
+        }
+        Ok(if self.present.contains_key(path) {
+            Status::Held
+        } else {
+            Status::Absent
+        })
     }
     fn admits_held_coordinates(&self) -> bool {
         true
     }
     fn holds_file_below(&self, directory: &str) -> bool {
+        if self.unavailable_at_or_above(directory).is_some() {
+            return false;
+        }
         self.present.keys().any(|path| {
             path.strip_prefix(directory)
                 .is_some_and(|rest| rest.starts_with('/'))
+                && self.unavailable_at_or_above(path).is_none()
         })
     }
 }
@@ -777,6 +954,9 @@ type ManifestError = brokk_bifrost_core::analyzer::store_error::StoreError;
 struct StoredManifestSource {
     manifests: Result<ManifestBytes, ManifestError>,
     target_roots: Result<ManifestRoots, ManifestError>,
+    /// The project's configuration source: it already holds and charges the
+    /// snapshot's unavailable map, so this source adds no retained state.
+    unavailable: Arc<StoredConfigurationSource>,
 }
 
 struct StoredManifestView<'a> {
@@ -799,6 +979,56 @@ impl StoredManifestView<'_> {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         selected_store_failure(error.clone())
     }
+
+    /// Why the snapshot holds `key` as unavailable, if it does. A language
+    /// that does not track unavailable inputs runs no statement.
+    fn unavailable_cause(
+        &self,
+        key: &str,
+    ) -> std::io::Result<Option<crate::analyzer::store::UnavailableConfigurationCause>> {
+        use brokk_bifrost_resolution_api::workspace_inputs::SelectedConfigurationLookup as Lookup;
+        let source = &self.source.unavailable;
+        if !source
+            .store
+            .tracks_unavailable_configuration(&source.snapshot.lang)
+        {
+            return Ok(None);
+        }
+        match source.unavailable_lookup(key)? {
+            UnavailableLookup::Covered(cause) => Ok(cause),
+            UnavailableLookup::Point => match source
+                .store
+                .selected_configuration_source_length_or_unavailable(&source.snapshot, key)
+                .map_err(selected_read_failure)?
+            {
+                Lookup::Unavailable(cause) => Ok(Some(cause)),
+                Lookup::Selected(_) => Ok(None),
+            },
+        }
+    }
+
+    /// Fail unless neither `key` nor any ancestor directory (up to the
+    /// workspace root) is held as unavailable: an unavailable manifest or
+    /// layout file makes everything it could route or own unknown.
+    fn require_available_at_or_above(&self, key: &str) -> std::io::Result<()> {
+        for ancestor in Path::new(key).ancestors() {
+            let candidate = ancestor.to_str().unwrap_or("");
+            match self.unavailable_cause(candidate) {
+                Ok(None) => {}
+                Ok(Some(cause)) => {
+                    self.unavailable
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(unavailable_configuration_io_error(candidate, Some(cause)));
+                }
+                Err(error) => {
+                    self.unavailable
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl StoredManifestView<'_> {
@@ -814,9 +1044,9 @@ impl StoredManifestView<'_> {
             .manifests
             .as_ref()
             .map_err(|error| self.unavailable(error))?;
-        Ok(manifests
-            .get(&brokk_bifrost_core::path_utils::workspace_relative_slash_path(path))
-            .map(|bytes| bytes.len() as u64))
+        let key = exact_configuration_key(path)?;
+        self.require_available_at_or_above(&key)?;
+        Ok(manifests.get(&key).map(|bytes| bytes.len() as u64))
     }
 }
 
@@ -827,7 +1057,22 @@ impl brokk_bifrost_core::analyzer::project::SelectedConfigurationView for Stored
     fn lists_path(&self, path: &Path) -> bool {
         match &self.source.target_roots {
             Ok(roots) => {
-                roots.contains(&brokk_bifrost_core::path_utils::workspace_relative_slash_path(path))
+                if path.as_os_str().is_empty() {
+                    return false;
+                }
+                match exact_coordinate_key(path) {
+                    Some(key) => {
+                        if self.require_available_at_or_above(&key).is_err() {
+                            return false;
+                        }
+                        roots.contains(&key)
+                    }
+                    None => {
+                        self.unavailable
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }
+                }
             }
             Err(error) => {
                 self.unavailable(error);
@@ -845,9 +1090,9 @@ impl brokk_bifrost_core::analyzer::project::SelectedConfigurationView for Stored
             .manifests
             .as_ref()
             .map_err(|error| self.unavailable(error))?;
-        Ok(manifests
-            .get(&brokk_bifrost_core::path_utils::workspace_relative_slash_path(path))
-            .cloned())
+        let key = exact_configuration_key(path)?;
+        self.require_available_at_or_above(&key)?;
+        Ok(manifests.get(&key).cloned())
     }
 }
 
@@ -896,37 +1141,355 @@ pub(super) fn selected_store_failure(
     std::io::Error::other(error)
 }
 
+/// A complete snapshot map and its precomputed heap charge.
+struct UnavailableConfigurationMap {
+    entries: brokk_bifrost_core::hash::HashMap<
+        String,
+        crate::analyzer::store::UnavailableConfigurationCause,
+    >,
+    heap_bytes: usize,
+}
+
+fn unavailable_configuration_map_bytes(map: &UnavailableConfigurationMap) -> usize {
+    map.heap_bytes
+}
+
 struct StoredConfigurationSource {
     store: Arc<crate::analyzer::store::AnalyzerStore>,
     snapshot: brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+    /// The paths the snapshot holds as unavailable. A published revision never
+    /// changes, so one read answers every later path question. The map is
+    /// loaded at most once per source and charged to the store's retention
+    /// budget. A concurrent cold racer, and any read after a refused, evicted
+    /// or failed load, uses the indexed per-path probe instead: it neither
+    /// waits for the load nor rescans the relation.
+    unavailable: crate::analyzer::common::BudgetedArcCell<UnavailableConfigurationMap>,
+    /// Set by the one reader that loads `unavailable`. A load that was
+    /// cancelled releases it so a later reader can still populate the map.
+    load_claimed: std::sync::atomic::AtomicBool,
 }
+
+/// How one path's unavailable evidence is decided.
+enum UnavailableLookup {
+    /// The snapshot's map answers: the path's cause, or `None` when the
+    /// snapshot does not hold it as unavailable.
+    Covered(Option<crate::analyzer::store::UnavailableConfigurationCause>),
+    /// No map covers this read: use the combined indexed point probe.
+    Point,
+}
+
+/// Stored configuration rows key a path by its slash-folded string. A caller
+/// may spell the same coordinate with a literal Unix backslash, so every
+/// lookup folds first and reaches the same row as the writer.
+fn fold_config_key(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('\\') {
+        std::borrow::Cow::Owned(path.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
+/// A selected read of a path the selected revision holds as unavailable.
+/// It is neither `NotFound` nor a store failure, so it never reads as absence
+/// and never counts against the selected failure counter.
+fn unavailable_configuration_io_error(
+    path: &str,
+    cause: Option<crate::analyzer::store::UnavailableConfigurationCause>,
+) -> std::io::Error {
+    use crate::analyzer::store::UnavailableConfigurationCause as Cause;
+    match cause {
+        Some(Cause::NonRegular) => brokk_bifrost_core::contained_read::NonRegularFile::error(),
+        Some(Cause::Refused) => std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            brokk_bifrost_core::contained_read::ContainedReadRefusal {
+                rel_path: PathBuf::from(path),
+                cause: brokk_bifrost_core::contained_read::ContainedReadRefusalCause::Containment,
+            },
+        ),
+        Some(Cause::Indeterminate | Cause::ReadUnavailable | Cause::Oversized) | None => {
+            std::io::Error::other(
+                brokk_bifrost_core::analyzer::project_reads::RevisionViewUnavailable::new(format!(
+                    "{path} is unavailable in selected configuration ({cause:?})"
+                )),
+            )
+        }
+    }
+}
+
+/// A selected read that stopped because its query was cancelled records
+/// cancellation, not a store failure; any other failure is recorded as one.
+fn selected_read_failure(
+    error: brokk_bifrost_core::analyzer::store_error::StoreError,
+) -> std::io::Error {
+    if error.is_cancelled() {
+        brokk_bifrost_core::analyzer::configuration::observe_selected_store_failure(&error);
+        crate::analyzer::i_analyzer::record_request_row_read_cancelled();
+        return std::io::Error::other(error);
+    }
+    selected_store_failure(error)
+}
+
+impl StoredConfigurationSource {
+    /// Decide how `folded` is checked for unavailable evidence. At most one
+    /// reader per source loads the snapshot's map; every other read, and every
+    /// read once that load was refused, evicted or failed, takes the point
+    /// probe. A language that does not track unavailable inputs never loads
+    /// or charges a map.
+    fn unavailable_lookup(&self, folded: &str) -> std::io::Result<UnavailableLookup> {
+        use brokk_bifrost_core::analyzer::store_error::StoreError;
+        use std::sync::atomic::Ordering;
+        if !self
+            .store
+            .tracks_unavailable_configuration(&self.snapshot.lang)
+        {
+            return Ok(UnavailableLookup::Point);
+        }
+        let token = crate::analyzer::i_analyzer::current_query_cancellation().unwrap_or_default();
+        let cancelled = || {
+            selected_read_failure(StoreError::cancelled(
+                "selected configuration read cancelled",
+            ))
+        };
+        if token.is_cancelled() {
+            return Err(cancelled());
+        }
+        if let Some(map) = self.unavailable.get() {
+            return Ok(UnavailableLookup::Covered(map.entries.get(folded).copied()));
+        }
+        if self
+            .load_claimed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(UnavailableLookup::Point);
+        }
+        let entries = match self
+            .store
+            .selected_unavailable_configuration_map(&self.snapshot, &token)
+        {
+            Ok(Some(entries)) => entries,
+            Ok(None) => return Ok(UnavailableLookup::Point),
+            Err(error) if error.is_cancelled() => {
+                self.load_claimed.store(false, Ordering::Release);
+                return Err(selected_read_failure(error));
+            }
+            Err(_) => return Ok(UnavailableLookup::Point),
+        };
+        let mut heap_bytes = brokk_bifrost_core::allocation_size::hash_table_heap_bytes(
+            entries.capacity(),
+            std::mem::size_of::<(
+                String,
+                crate::analyzer::store::UnavailableConfigurationCause,
+            )>(),
+        );
+        for (index, path) in entries.keys().enumerate() {
+            if brokk_bifrost_core::cancellation::is_cancelled_at_checkpoint(Some(&token), index) {
+                self.load_claimed.store(false, Ordering::Release);
+                return Err(cancelled());
+            }
+            heap_bytes = heap_bytes.saturating_add(path.capacity());
+        }
+        if token.is_cancelled() {
+            self.load_claimed.store(false, Ordering::Release);
+            return Err(cancelled());
+        }
+        let map = UnavailableConfigurationMap {
+            entries,
+            heap_bytes,
+        };
+        let accounted = self.unavailable.get_or_build_pool_independent(|| map);
+        if token.is_cancelled() {
+            return Err(cancelled());
+        }
+        Ok(UnavailableLookup::Covered(
+            accounted.entries.get(folded).copied(),
+        ))
+    }
+}
+
 impl ConfigurationSource for StoredConfigurationSource {
     fn selected_failure_counter(
         &self,
     ) -> Option<&brokk_bifrost_core::analyzer::configuration::SelectedFailureCounter> {
         Some(self.store.selected_failure_counter())
     }
+    fn coordinate_status(
+        &self,
+        path: &str,
+    ) -> std::io::Result<brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus>
+    {
+        use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+        use brokk_bifrost_resolution_api::workspace_inputs::SelectedConfigurationLookup as Lookup;
+        let folded = fold_config_key(path);
+        // The held length decides the status without a body copy.
+        let length = match self.unavailable_lookup(folded.as_ref())? {
+            UnavailableLookup::Covered(Some(cause)) => {
+                return Ok(Status::Unavailable(cause));
+            }
+            UnavailableLookup::Covered(None) => self
+                .store
+                .selected_configuration_source_length_for_revision(&self.snapshot, folded.as_ref())
+                .map_err(selected_read_failure)?,
+            UnavailableLookup::Point => match self
+                .store
+                .selected_configuration_source_length_or_unavailable(
+                    &self.snapshot,
+                    folded.as_ref(),
+                )
+                .map_err(selected_read_failure)?
+            {
+                Lookup::Unavailable(cause) => {
+                    return Ok(Status::Unavailable(cause));
+                }
+                Lookup::Selected(length) => length,
+            },
+        };
+        Ok(match length {
+            Some(_) => Status::Held,
+            None => Status::Absent,
+        })
+    }
     fn admits_held_coordinates(&self) -> bool {
         true
     }
     fn bytes(&self, path: &str) -> std::io::Result<Option<Vec<u8>>> {
-        self.store
-            .selected_configuration_source(&self.snapshot, path)
-            .map_err(selected_store_failure)
+        use brokk_bifrost_resolution_api::workspace_inputs::SelectedConfigurationLookup as Lookup;
+        let folded = fold_config_key(path);
+        match self.unavailable_lookup(folded.as_ref())? {
+            UnavailableLookup::Covered(Some(cause)) => {
+                Err(unavailable_configuration_io_error(path, Some(cause)))
+            }
+            UnavailableLookup::Covered(None) => self
+                .store
+                .selected_configuration_source_for_revision(&self.snapshot, folded.as_ref())
+                .map_err(selected_read_failure),
+            UnavailableLookup::Point => match self
+                .store
+                .selected_configuration_source_or_unavailable(&self.snapshot, folded.as_ref())
+                .map_err(selected_read_failure)?
+            {
+                Lookup::Unavailable(cause) => {
+                    Err(unavailable_configuration_io_error(path, Some(cause)))
+                }
+                Lookup::Selected(bytes) => Ok(bytes),
+            },
+        }
     }
     fn byte_len(&self, path: &str) -> std::io::Result<Option<u64>> {
-        self.store
-            .selected_configuration_source_length(&self.snapshot, path)
-            .map_err(selected_store_failure)
+        use brokk_bifrost_resolution_api::workspace_inputs::SelectedConfigurationLookup as Lookup;
+        let folded = fold_config_key(path);
+        match self.unavailable_lookup(folded.as_ref())? {
+            UnavailableLookup::Covered(Some(cause)) => {
+                Err(unavailable_configuration_io_error(path, Some(cause)))
+            }
+            UnavailableLookup::Covered(None) => self
+                .store
+                .selected_configuration_source_length_for_revision(&self.snapshot, folded.as_ref())
+                .map_err(selected_read_failure),
+            UnavailableLookup::Point => match self
+                .store
+                .selected_configuration_source_length_or_unavailable(
+                    &self.snapshot,
+                    folded.as_ref(),
+                )
+                .map_err(selected_read_failure)?
+            {
+                Lookup::Unavailable(cause) => {
+                    Err(unavailable_configuration_io_error(path, Some(cause)))
+                }
+                Lookup::Selected(length) => Ok(length),
+            },
+        }
+    }
+    fn read_bounded(
+        &self,
+        path: &str,
+        max_bytes: usize,
+    ) -> std::io::Result<BoundedConfigurationRead> {
+        use brokk_bifrost_resolution_api::workspace_inputs::SelectedConfigurationBoundedRead as Read;
+        let folded = fold_config_key(path);
+        let read = match self.unavailable_lookup(folded.as_ref())? {
+            UnavailableLookup::Covered(Some(cause)) => Read::Unavailable(cause),
+            UnavailableLookup::Covered(None) => self
+                .store
+                .selected_configuration_source_bounded_for_revision(
+                    &self.snapshot,
+                    folded.as_ref(),
+                    max_bytes,
+                )
+                .map_err(selected_read_failure)?,
+            UnavailableLookup::Point => self
+                .store
+                .selected_configuration_source_bounded_or_unavailable(
+                    &self.snapshot,
+                    folded.as_ref(),
+                    max_bytes,
+                )
+                .map_err(selected_read_failure)?,
+        };
+        match read {
+            Read::Unavailable(cause) => Err(unavailable_configuration_io_error(path, Some(cause))),
+            Read::TooLarge(_) => Ok(BoundedConfigurationRead::TooLarge),
+            Read::Selected(Some(bytes)) => Ok(BoundedConfigurationRead::Bytes(bytes)),
+            Read::Selected(None) => Ok(BoundedConfigurationRead::Missing),
+        }
     }
     fn bytes_with_conn(
         &self,
         conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
         path: &str,
     ) -> std::io::Result<Option<Vec<u8>>> {
-        conn.selected_configuration_source(self.snapshot.as_pinned_ref(), path)
-            .map_err(selected_store_failure)
+        let folded = fold_config_key(path);
+        // The borrowed connection answers from the pinned transaction; the
+        // pool is never re-entered while it is held.
+        if let Some(kind) = conn
+            .selected_configuration_unavailable_kind(self.snapshot.as_pinned_ref(), folded.as_ref())
+            .map_err(selected_read_failure)?
+        {
+            return Err(match kind {
+                WorkspacePathKind::Other => {
+                    brokk_bifrost_core::contained_read::NonRegularFile::error()
+                }
+                WorkspacePathKind::Refused => unavailable_configuration_io_error(
+                    path,
+                    Some(crate::analyzer::store::UnavailableConfigurationCause::Refused),
+                ),
+                _ => unavailable_configuration_io_error(path, None),
+            });
+        }
+        conn.selected_configuration_source(self.snapshot.as_pinned_ref(), folded.as_ref())
+            .map_err(selected_read_failure)
     }
+}
+
+/// The exact portable key of a coordinate, tolerating component-equivalent
+/// separator spellings (`a//b`, `a/b/`, `a/./b`) while rejecting literal Unix
+/// backslashes, non-UTF-8 bytes, NUL, leading `./`, `..`, absolute roots, and
+/// empty paths. Canonical paths return immediately on the fast path; the
+/// fallback appends literal components without reparsing drive-shaped interior
+/// names on Windows.
+fn exact_coordinate_key(path: &Path) -> Option<String> {
+    use brokk_bifrost_core::{
+        path_normalization::push_literal_component, path_utils::exact_rel_path_key,
+    };
+    exact_rel_path_key(path).or_else(|| {
+        let mut canonical = PathBuf::new();
+        for component in path.components() {
+            let std::path::Component::Normal(part) = component else {
+                return None;
+            };
+            push_literal_component(&mut canonical, part);
+        }
+        exact_rel_path_key(&canonical)
+    })
+}
+
+/// The exact portable key of a configuration or selected-module coordinate.
+/// A coordinate with no exact key (a Unix literal backslash, non-UTF-8 bytes)
+/// is refused rather than folded onto an exact twin or answered as absent.
+pub(super) fn exact_configuration_key(path: &Path) -> std::io::Result<String> {
+    exact_coordinate_key(path)
+        .ok_or_else(|| brokk_bifrost_core::contained_read::refuse_non_exact_path(path))
 }
 
 /// The wrapper is the outer getter for configuration reads, so it records on
@@ -948,19 +1511,27 @@ impl SelectedConfigurationProject {
         snapshot: brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         projection_lease: Option<Arc<WorkspaceProjectionLease>>,
     ) -> Self {
+        let config_source = Arc::new(StoredConfigurationSource {
+            store: Arc::clone(&store),
+            snapshot: snapshot.clone(),
+            unavailable: crate::analyzer::common::BudgetedArcCell::new(
+                store.retention_budget(),
+                "analysis.selected_unavailable_configuration",
+                unavailable_configuration_map_bytes,
+            ),
+            load_claimed: std::sync::atomic::AtomicBool::new(false),
+        });
         let naming_source = (language == Language::Rust).then(|| StoredManifestSource {
             target_roots: store.selected_rust_target_roots(&snapshot),
             manifests: store.selected_cargo_manifests(&snapshot),
+            unavailable: Arc::clone(&config_source),
         });
         let project_reads = delegate_read_slot(project.as_ref());
         Self {
             project_reads,
             project,
             language,
-            source: Arc::new(StoredConfigurationSource {
-                store: Arc::clone(&store),
-                snapshot: snapshot.clone(),
-            }),
+            source: config_source,
             naming_source,
             publication: Some(SelectedConfigurationPublication {
                 store,
@@ -970,18 +1541,29 @@ impl SelectedConfigurationProject {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn captured(
         project: Arc<dyn Project>,
         language: Language,
         inputs: Arc<Vec<crate::analyzer::store::WorkspaceConfigurationInput>>,
         files: &[ProjectFile],
     ) -> Self {
+        Self::captured_with_unavailable(project, language, inputs, files, &[])
+    }
+
+    pub(crate) fn captured_with_unavailable(
+        project: Arc<dyn Project>,
+        language: Language,
+        inputs: Arc<Vec<crate::analyzer::store::WorkspaceConfigurationInput>>,
+        files: &[ProjectFile],
+        unavailable: &[brokk_bifrost_resolution_api::workspace_inputs::UnavailableConfigurationInput],
+    ) -> Self {
         let project_reads = delegate_read_slot(project.as_ref());
         Self {
             project_reads,
             project,
             language,
-            source: Arc::new(CapturedConfigurationSource::new(inputs, files)),
+            source: Arc::new(CapturedConfigurationSource::new(inputs, files, unavailable)),
             naming_source: None,
             publication: None,
         }
@@ -992,7 +1574,8 @@ impl SelectedConfigurationProject {
     }
 
     fn configuration_source(&self, file: &ProjectFile) -> std::io::Result<Option<Vec<u8>>> {
-        self.source.bytes(&crate::path_utils::rel_path_string(file))
+        let key = exact_configuration_key(file.rel_path())?;
+        self.source.bytes(&key)
     }
 
     /// The selected raw bytes with their raw content identity. Every string,
@@ -1004,15 +1587,48 @@ impl SelectedConfigurationProject {
     ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
         self.configuration_source(file)?
             .map(brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk)
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "{} is absent from selected configuration",
-                        file.rel_path().display()
-                    ),
-                )
-            })
+            .ok_or_else(|| self.missing_configuration_error(file.rel_path()))
+    }
+
+    fn missing_configuration_error(&self, path: &Path) -> std::io::Error {
+        use brokk_bifrost_core::contained_read::{ContainedReadRefusal, ContainedReadRefusalCause};
+
+        let refusal = || {
+            std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                ContainedReadRefusal {
+                    rel_path: path.to_path_buf(),
+                    cause: ContainedReadRefusalCause::Containment,
+                },
+            )
+        };
+        match self.project.source_path_refusal(path) {
+            Some(brokk_bifrost_core::analyzer::project::SourcePathRefusal::Owned(class)) => {
+                return brokk_bifrost_core::analyzer_owned_paths::AnalyzerOwnedRefusal::error(
+                    path, class,
+                );
+            }
+            Some(brokk_bifrost_core::analyzer::project::SourcePathRefusal::Unresolvable) => {
+                return refusal();
+            }
+            None => {}
+        }
+        match self.project.observe_rel_path(path).kind {
+            WorkspacePathKind::File | WorkspacePathKind::Absent => std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{} is absent from selected configuration", path.display()),
+            ),
+            WorkspacePathKind::Refused => refusal(),
+            WorkspacePathKind::Other | WorkspacePathKind::Directory => {
+                brokk_bifrost_core::contained_read::NonRegularFile::error()
+            }
+            WorkspacePathKind::Indeterminate => std::io::Error::other(
+                brokk_bifrost_core::analyzer::project_reads::RevisionViewUnavailable::new(format!(
+                    "{} is indeterminate in selected configuration",
+                    path.display()
+                )),
+            ),
+        }
     }
 
     /// The one decision for a configuration coordinate. The project view
@@ -1020,9 +1636,23 @@ impl SelectedConfigurationProject {
     /// presence. A live absent leaf does not erase captured bytes, and a live
     /// file does not override captured absence.
     fn select_configuration(&self, mut observed: PathObservation) -> PathObservation {
-        let path = crate::path_utils::workspace_relative_slash_path(&observed.workspace_rel);
+        // A non-exact coordinate has no held key: the delegate's refusal stands,
+        // and neither a held twin nor an absent answer may replace it.
+        let Some(path) = exact_coordinate_key(&observed.workspace_rel) else {
+            observed.kind = WorkspacePathKind::Refused;
+            return observed;
+        };
         // An unreadable provider proves neither presence nor absence.
-        let held = self.source.presence(&path).ok();
+        use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+        let held = match self.source.coordinate_status(&path) {
+            Ok(Status::Unavailable(cause)) => {
+                observed.kind = cause.path_kind();
+                return observed;
+            }
+            Ok(Status::Held) => Some(true),
+            Ok(Status::Absent) => Some(false),
+            Err(_) => None,
+        };
         observed.kind = match (held, observed.kind) {
             (Some(true), WorkspacePathKind::File | WorkspacePathKind::Absent) => {
                 WorkspacePathKind::File
@@ -1089,6 +1719,10 @@ impl SelectedConfigurationProject {
 }
 
 impl Project for SelectedConfigurationProject {
+    fn parent_lookup_policy(&self) -> brokk_bifrost_core::contained_read::ParentLookupPolicy {
+        self.project.parent_lookup_policy()
+    }
+
     fn listing_covered_prefixes(&self) -> Option<Arc<[PathBuf]>> {
         self.project.listing_covered_prefixes()
     }
@@ -1113,10 +1747,17 @@ impl Project for SelectedConfigurationProject {
         &self,
     ) -> Option<Box<dyn brokk_bifrost_core::analyzer::project::SelectedConfigurationView + '_>>
     {
-        self.naming_source.as_ref().map(|source| {
-            Box::new(source.view())
-                as Box<dyn brokk_bifrost_core::analyzer::project::SelectedConfigurationView>
-        })
+        self.naming_source
+            .as_ref()
+            .map(|source| {
+                Box::new(source.view())
+                    as Box<dyn brokk_bifrost_core::analyzer::project::SelectedConfigurationView>
+            })
+            .or_else(|| {
+                (self.language == Language::Rust)
+                    .then(|| self.source.selected_view())
+                    .flatten()
+            })
     }
 
     fn selected_failure_counter(
@@ -1238,7 +1879,12 @@ impl Project for SelectedConfigurationProject {
         self.project.update_cached_listing_for_resolved_path(file)
     }
 
-    fn directory_entries(&self, parent: &Path) -> std::io::Result<BTreeSet<ProjectFile>> {
+    fn directory_entries(
+        &self,
+        parent: &Path,
+    ) -> std::io::Result<
+        BTreeMap<ProjectFile, brokk_bifrost_core::analyzer::project::DirectoryEntryKind>,
+    > {
         self.project.directory_entries(parent)
     }
 
@@ -1263,7 +1909,11 @@ impl Project for SelectedConfigurationProject {
     }
     fn selected_module_name(&self, file: &ProjectFile) -> std::io::Result<Option<String>> {
         let Some(publication) = &self.publication else {
-            return self.project.selected_module_name(file);
+            return if self.language == Language::Python {
+                Ok(None)
+            } else {
+                self.project.selected_module_name(file)
+            };
         };
         if !crate::analyzer::store::store_language_support(self.language)
             .expect("selected language has store support")
@@ -1271,12 +1921,10 @@ impl Project for SelectedConfigurationProject {
         {
             return self.project.selected_module_name(file);
         }
+        let key = exact_configuration_key(file.rel_path())?;
         publication
             .store
-            .selected_module_name(
-                &publication.snapshot,
-                &crate::path_utils::rel_path_string(file),
-            )
+            .selected_module_name(&publication.snapshot, &key)
             .map_err(selected_store_failure)
     }
     fn selected_module_name_with_conn(
@@ -1285,7 +1933,11 @@ impl Project for SelectedConfigurationProject {
         file: &ProjectFile,
     ) -> std::io::Result<Option<String>> {
         let Some(publication) = &self.publication else {
-            return self.project.selected_module_name_with_conn(conn, file);
+            return if self.language == Language::Python {
+                Ok(None)
+            } else {
+                self.project.selected_module_name_with_conn(conn, file)
+            };
         };
         if !crate::analyzer::store::store_language_support(self.language)
             .expect("selected language has store support")
@@ -1293,18 +1945,16 @@ impl Project for SelectedConfigurationProject {
         {
             return self.project.selected_module_name_with_conn(conn, file);
         }
-        conn.selected_module_name(
-            publication.snapshot.as_pinned_ref(),
-            &crate::path_utils::rel_path_string(file),
-        )
-        .map_err(selected_store_failure)
+        let key = exact_configuration_key(file.rel_path())?;
+        conn.selected_module_name(publication.snapshot.as_pinned_ref(), &key)
+            .map_err(selected_store_failure)
     }
     fn selected_configuration_lists_path(&self, path: &Path) -> bool {
         let source: &dyn ConfigurationSource = self
             .naming_source
             .as_ref()
             .map_or(self.source.as_ref(), |source| source);
-        source.lists_path(&brokk_bifrost_core::path_utils::workspace_relative_slash_path(path))
+        exact_coordinate_key(path).is_some_and(|key| source.lists_path(&key))
     }
     fn selected_configuration_retained_bytes(&self) -> usize {
         self.naming_source.as_ref().map_or_else(
@@ -1318,8 +1968,127 @@ impl Project for SelectedConfigurationProject {
             .naming_source
             .as_ref()
             .map_or(self.source.as_ref(), |source| source);
-        source.bytes(&brokk_bifrost_core::path_utils::workspace_relative_slash_path(path))
+        let key = exact_configuration_key(path)?;
+        source.bytes(&key)
     }
+
+    fn selected_configuration_unavailable_kind_with_conn(
+        &self,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
+        path: &Path,
+    ) -> std::io::Result<Option<WorkspacePathKind>> {
+        if !self.is_configuration(path) {
+            return self
+                .project
+                .selected_configuration_unavailable_kind_with_conn(conn, path);
+        }
+        let key = exact_configuration_key(path)?;
+        let kind = if let Some(publication) = &self.publication {
+            conn.selected_configuration_unavailable_kind(publication.snapshot.as_pinned_ref(), &key)
+                .map_err(selected_read_failure)?
+        } else {
+            match self.source.coordinate_status(&key)? {
+                brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus::Unavailable(
+                    cause,
+                ) => Some(cause.path_kind()),
+                _ => None,
+            }
+        };
+        if let Some(kind) = kind {
+            let _project_read = self
+                .project_read_slot()
+                .map(|slot| slot.path(self.as_project(), path));
+            let mut observed = self.project.observe_rel_path(path);
+            observed.kind = kind;
+            publish_path_observation(self.root(), &observed, false);
+        }
+        Ok(kind)
+    }
+
+    fn selected_configuration_coordinate_status(
+        &self,
+        path: &Path,
+    ) -> std::io::Result<
+        Option<brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus>,
+    > {
+        let key = exact_configuration_key(path)?;
+        self.source.coordinate_status(&key).map(Some)
+    }
+
+    fn selected_configuration_bytes_with_conn(
+        &self,
+        conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
+        path: &Path,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        let target_main = brokk_bifrost_core::analyzer::project::is_rust_target_layout_main(path);
+        if let Some(naming) = &self.naming_source
+            && (target_main || path.file_name().is_some_and(|name| name == "Cargo.toml"))
+        {
+            let key = exact_configuration_key(path)?;
+            let view = naming.view();
+            let source = &naming.unavailable;
+            let held = source.unavailable.get();
+            for ancestor in Path::new(&key).ancestors() {
+                let coordinate = ancestor.to_str().expect("exact configuration coordinate");
+                if let Some(map) = &held {
+                    if let Some(&cause) = map.entries.get(coordinate) {
+                        return Err(unavailable_configuration_io_error(coordinate, Some(cause)));
+                    }
+                } else if conn
+                    .selected_configuration_unavailable_kind(
+                        source.snapshot.as_pinned_ref(),
+                        coordinate,
+                    )
+                    .map_err(selected_read_failure)?
+                    .is_some()
+                {
+                    return Err(unavailable_configuration_io_error(coordinate, None));
+                }
+            }
+            let roots = naming
+                .target_roots
+                .as_ref()
+                .map_err(|error| view.unavailable(error))?;
+            if target_main {
+                // This probe needs only presence, after the availability check above.
+                return Ok(roots.contains(&key).then(Vec::new));
+            }
+            let manifests = naming
+                .manifests
+                .as_ref()
+                .map_err(|error| view.unavailable(error))?;
+            return Ok(manifests.get(&key).cloned());
+        }
+        if target_main {
+            let key = exact_configuration_key(path)?;
+            let bytes = self.source.bytes_with_conn(conn, &key)?;
+            return Ok(bytes.or_else(|| self.source.lists_path(&key).then(Vec::new)));
+        }
+        if !self.is_configuration(path) {
+            return self
+                .project
+                .selected_configuration_bytes_with_conn(conn, path);
+        }
+        let file = ProjectFile::new(self.root(), path);
+        let read = self.project_reads.source(
+            self.as_project(),
+            &file,
+            || {
+                let key = exact_configuration_key(path)?;
+                self.source
+                    .bytes_with_conn(conn, &key)?
+                    .map(brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk)
+                    .ok_or_else(|| self.missing_configuration_error(path))
+            },
+            |snapshot| Some(snapshot.oid()),
+        );
+        match read {
+            Ok(snapshot) => Ok(Some(snapshot.bytes().to_vec())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn configuration_source_with_conn(
         &self,
         conn: &dyn brokk_bifrost_core::analyzer::pinned_reads::PinnedSelectionReads,
@@ -1336,18 +2105,11 @@ impl Project for SelectedConfigurationProject {
             self.as_project(),
             &file,
             || {
+                let key = exact_configuration_key(path)?;
                 self.source
-                    .bytes_with_conn(
-                        conn,
-                        &brokk_bifrost_core::path_utils::workspace_relative_slash_path(path),
-                    )?
+                    .bytes_with_conn(conn, &key)?
                     .map(brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk)
-                    .ok_or_else(|| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            format!("{} is absent from selected configuration", path.display()),
-                        )
-                    })?
+                    .ok_or_else(|| self.missing_configuration_error(path))?
                     .decode()
             },
             |source| Some(source.oid()),
@@ -1478,9 +2240,21 @@ impl Project for SelectedConfigurationProject {
         {
             return evidence;
         }
-        match self.configuration_source(&ProjectFile::new(self.root(), path)) {
+        let Ok(key) = exact_configuration_key(path) else {
+            return SelectedPathAbsence::Unavailable;
+        };
+        match self.source.bytes(&key) {
             Ok(Some(_)) => SelectedPathAbsence::Present,
-            Ok(None) => SelectedPathAbsence::Absent,
+            Ok(None)
+                if self.project.source_path_refusal(path).is_none()
+                    && matches!(
+                        self.project.observe_rel_path(path).kind,
+                        WorkspacePathKind::File | WorkspacePathKind::Absent
+                    ) =>
+            {
+                SelectedPathAbsence::Absent
+            }
+            Ok(None) => SelectedPathAbsence::Unavailable,
             Err(_) => SelectedPathAbsence::Unavailable,
         }
     }
@@ -1556,17 +2330,21 @@ impl Project for SelectedConfigurationProject {
         // below the prefix makes it a directory only where the delegate
         // proves the coordinate absent.
         let kind = self.project.observe_directory(path);
-        if kind != WorkspacePathKind::Absent
-            || !self
-                .source
-                .holds_file_below(&crate::path_utils::workspace_relative_slash_path(path))
-        {
+        if kind != WorkspacePathKind::Absent || path.as_os_str().is_empty() {
             return kind;
         }
-        let observed = PathObservation {
-            workspace_rel: path.to_owned(),
-            observed_root: self.project.observe_rel_path(path).observed_root,
-            kind: WorkspacePathKind::Directory,
+        let observed = match exact_coordinate_key(path) {
+            Some(key) if self.source.holds_file_below(&key) => PathObservation {
+                workspace_rel: path.to_owned(),
+                observed_root: self.project.observe_rel_path(path).observed_root,
+                kind: WorkspacePathKind::Directory,
+            },
+            Some(_) => return kind,
+            None => PathObservation {
+                workspace_rel: path.to_owned(),
+                observed_root: None,
+                kind: WorkspacePathKind::Refused,
+            },
         };
         publish_path_observation(self.root(), &observed, false);
         publish_directory_kind(observed.kind);
@@ -1580,6 +2358,13 @@ impl Project for SelectedConfigurationProject {
     }
     fn read_disk_bytes(&self, file: &ProjectFile) -> std::io::Result<Vec<u8>> {
         self.project.read_disk_bytes(file)
+    }
+    fn read_disk_bytes_limited(
+        &self,
+        file: &ProjectFile,
+        max_bytes: usize,
+    ) -> std::io::Result<Option<Vec<u8>>> {
+        self.project.read_disk_bytes_limited(file, max_bytes)
     }
     fn persistence_root(&self) -> Option<&Path> {
         self.project.persistence_root()
@@ -1740,23 +2525,17 @@ impl Project for SelectedConfigurationProject {
                 // Unlike the text route, the raw bound applies to the raw bytes,
                 // and the held length refuses an oversized value before any
                 // copy or hash of its body.
-                let Some(len) = self
-                    .source
-                    .byte_len(&crate::path_utils::rel_path_string(file))?
-                else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!(
-                            "{} is absent from selected configuration",
-                            file.rel_path().display()
-                        ),
-                    ));
-                };
-                if len > u64::try_from(max).unwrap_or(u64::MAX) {
-                    return Ok(None);
+                let key = exact_configuration_key(file.rel_path())?;
+                match self.source.read_bounded(&key, max)? {
+                    BoundedConfigurationRead::Missing => {
+                        Err(self.missing_configuration_error(file.rel_path()))
+                    }
+                    BoundedConfigurationRead::TooLarge => Ok(None),
+                    BoundedConfigurationRead::Bytes(bytes) => Ok(Some(
+                        brokk_bifrost_core::analyzer::project::ProjectFileSnapshot::disk(bytes),
+                    )
+                    .filter(|snapshot| snapshot.bytes().len() <= max)),
                 }
-                Ok(Some(self.configuration_snapshot(file)?)
-                    .filter(|snapshot| snapshot.bytes().len() <= max))
             },
             |snapshot| snapshot.as_ref().map(|snapshot| snapshot.oid()),
         )
@@ -1865,20 +2644,6 @@ impl EmptyAnalyzer {
         analyzer.build_context = Some(build_context);
         analyzer
     }
-    fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        let mut analyzer = Self::new(Arc::clone(&project));
-        analyzer.generation_snapshot = self.generation_snapshot.clone();
-        analyzer.snapshot_caches =
-            Arc::new(self.snapshot_caches.carry_content_keyed_values_forward());
-        analyzer.pending_updates = self.pending_updates.clone();
-        analyzer.full_refresh_pending = self.full_refresh_pending;
-        analyzer.update_error = self.update_error.clone();
-        analyzer.build_context = self
-            .build_context
-            .as_ref()
-            .map(|context| Arc::new(context.clone_with_project(project)));
-        analyzer
-    }
     pub(crate) fn clone_for_read_attribution(&self) -> Self {
         Self {
             generation_snapshot: self.generation_snapshot.clone(),
@@ -1899,6 +2664,12 @@ impl EmptyAnalyzer {
 use crate::analyzer::CodeUnitIndex;
 
 impl CodeUnitIndex for EmptyAnalyzer {
+    fn requested_languages(&self) -> Option<&std::collections::BTreeSet<Language>> {
+        self.build_context
+            .as_deref()
+            .and_then(WorkspaceBuildContext::requested_languages)
+    }
+
     fn enclosing_code_unit(
         &self,
         _file: &crate::analyzer::ProjectFile,
@@ -7466,13 +8237,6 @@ impl WorkspaceAnalyzer {
             );
         }
     }
-    pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        let project = super::project_read_facade::with_project_read_slot(project);
-        match self {
-            Self::Empty(analyzer) => Self::Empty(analyzer.clone_with_project(project)),
-            Self::Multi(analyzer) => Self::Multi(Box::new(analyzer.clone_with_project(project))),
-        }
-    }
 
     /// Activation may advance persisted selections through the candidate.
     /// Keep those writes out of the source snapshot and its session lease.
@@ -7492,23 +8256,6 @@ impl WorkspaceAnalyzer {
                 left.delegate_selected_snapshots() == right.delegate_selected_snapshots()
             }
             _ => false,
-        }
-    }
-
-    /// Clone this analyzer onto a frozen view of the same source generation for
-    /// background index warming. Unlike a request overlay clone, the result
-    /// shares the generation-owned cells that the warmer is expected to fill.
-    #[doc(hidden)]
-    pub fn clone_for_index_warm(&self, project: Arc<dyn Project>) -> Self {
-        debug_assert_eq!(self.analyzer().project().root(), project.root());
-        debug_assert_eq!(
-            self.analyzer().project().analysis_generation(),
-            project.analysis_generation(),
-            "an index-warm project must describe the analyzer's source generation"
-        );
-        match self {
-            Self::Empty(analyzer) => Self::Empty(analyzer.clone_with_project(project)),
-            Self::Multi(analyzer) => Self::Multi(Box::new(analyzer.clone_for_index_warm(project))),
         }
     }
 
@@ -7965,19 +8712,16 @@ impl WorkspaceAnalyzer {
     /// A caller that must hold one answer set still across those updates pins
     /// the current generation instead: the result shares only content-keyed
     /// products with the live analyzer, so a later `update_paths` cannot
-    /// redirect its selected revisions, its listings or its source bytes. On a
-    /// live project the view also retains the source bytes of every file the
-    /// Git object database cannot reproduce (modified, untracked or outside
-    /// Git) and stops reading the working tree, because those bytes may be
-    /// overwritten the moment the caller returns.
+    /// redirect its selected revisions, listings or source identities. Overlay
+    /// bytes are captured at pin time. Other live bytes are filled on demand
+    /// only when they match the selected OID; an edit before that read or after
+    /// eviction can make the selected source unavailable.
     ///
     /// The selected revisions are pinned against cache collection for the
     /// lifetime of the returned view, and a session projection lease, when the
     /// workspace has one, moves to the view.
     ///
-    /// `cancellation` is the caller's own operation token: pinning a live
-    /// project's dirty sources can take time proportional to the checkout, and
-    /// that work must stop when the operation that asked for the view does.
+    /// `cancellation` stops pinning when the caller's operation is cancelled.
     pub fn pin_current_view(
         &self,
         cancellation: &crate::CancellationToken,
@@ -7989,7 +8733,20 @@ impl WorkspaceAnalyzer {
             .finalize_pinned_view(cancellation, false)
     }
 
-    /// Whether this analyzer is a pinned view that refuses live-disk source.
+    /// Pin a request view bound to the installed analyzer that owns preparation.
+    #[doc(hidden)]
+    pub fn pin_installed_request_view(
+        owner: &Arc<Self>,
+        cancellation: &crate::CancellationToken,
+    ) -> Result<PinnedTreeView, StoreError> {
+        let mut view = owner.pin_current_view(cancellation)?;
+        if let Self::Multi(analyzer) = &mut view.analyzer {
+            analyzer.preparation_owner = Some(Arc::downgrade(owner));
+        }
+        Ok(view)
+    }
+
+    /// Whether source reads are verified against a pinned generation.
     pub fn pins_source_against_live_disk(&self) -> bool {
         match self {
             Self::Empty(_) => false,
@@ -8100,21 +8857,28 @@ impl WorkspaceAnalyzer {
         // ambient working tree (and must pin bytes) or an immutable tree (and
         // must not). Asking here would duplicate that decision.
         let budget = self.retention_budget().clone();
+        let mut paths = None;
         if let Self::Multi(analyzer) = &mut self {
-            analyzer.pin_source_bytes_for_view(&budget, cancellation)?;
+            paths = Some(analyzer.pin_source_bytes_for_view(&budget, cancellation)?);
         }
         if let Self::Empty(analyzer) = &mut self
             && analyzer.project.host_external_context().is_none()
         {
-            analyzer.project =
-                super::project_read_facade::with_live_empty_pinned_sources_with_contract(
+            let (project, index) =
+                super::project_read_facade::with_live_empty_pinned_sources_with_membership(
                     Arc::clone(&analyzer.project),
-                    analyzer.generation_membership().listing().cloned(),
+                    analyzer.generation_membership(),
                     &budget,
                     analyzer
                         .generation_membership()
                         .configuration_omissions_complete(),
                 );
+            analyzer.build_context = analyzer
+                .build_context
+                .as_ref()
+                .map(|context| Arc::new(context.with_pinned_source_facade(Arc::clone(&project))));
+            analyzer.project = project;
+            paths = Some(index);
         }
         if cancellation.is_cancelled() {
             return Err(StoreError::cancelled("pinning workspace view"));
@@ -8156,6 +8920,7 @@ impl WorkspaceAnalyzer {
         Ok(PinnedTreeView {
             analyzer: self,
             authority,
+            paths,
             _head_lease: None,
             _revision_pins: revision_pins,
             _projection_lease: projection_lease,
@@ -8655,6 +9420,19 @@ impl WorkspaceAnalyzer {
 
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
+    pub fn clear_retained_file_states_for_test(&mut self, language: crate::analyzer::Language) {
+        let Self::Multi(analyzer) = self else {
+            panic!("workspace has no language delegates")
+        };
+        analyzer
+            .delegates_mut()
+            .get_mut(&language)
+            .expect("language delegate")
+            .clear_retained_file_states_for_test();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
     pub fn python_runtime_recovery_pending_for_test(&self) -> bool {
         self.analyzer().snapshot_caches().is_some_and(|caches| {
             caches
@@ -8798,9 +9576,12 @@ impl WorkspaceAnalyzer {
         }
         .ok_or_else(|| StoreError::new("a workspace without a build context cannot be rebuilt"))?;
         let project = Arc::clone(context.project());
-        let store_context = context
+        let mut store_context = context
             .store_context()
             .for_read_only_second_build(project.as_ref());
+        if let Self::Multi(analyzer) = self {
+            store_context.revision_blobs = analyzer.pinned_revision_blobs().map(Arc::new);
+        }
         Self::build_filtered(
             project,
             config,
@@ -9023,12 +9804,62 @@ impl WorkspaceAnalyzer {
         let can_write = self.resolution_can_write();
 
         if !can_write {
-            return super::resolution_backfill::verify_resolution_for_languages(
+            if let Self::Multi(analyzer) = self
+                && let Some(owner) = &analyzer.preparation_owner
+            {
+                use super::resolution_backfill::ResolutionEnsureOutcome as Outcome;
+                let Some(owner) = owner.upgrade() else {
+                    return Ok(Outcome::StillPreparing {
+                        completed: 0,
+                        total: 1,
+                    });
+                };
+                if !owner.has_same_selected_revisions(self) {
+                    return Ok(Outcome::StillPreparing {
+                        completed: 0,
+                        total: 1,
+                    });
+                }
+                let result = owner.ensure_resolution_for_languages(
+                    languages,
+                    build_cancellation,
+                    wait_cancellation,
+                )?;
+                if !matches!(result, Outcome::Ready(_)) {
+                    return Ok(result);
+                }
+                if !owner.has_same_selected_revisions(self) {
+                    return Ok(Outcome::StillPreparing {
+                        completed: 0,
+                        total: 1,
+                    });
+                }
+                if build_cancellation.is_cancelled() || wait_cancellation.is_cancelled() {
+                    return Ok(Outcome::Cancelled);
+                }
+                if let Self::Multi(owner_analyzer) = owner.as_ref() {
+                    // A request pin is cloned from this exact preparation
+                    // owner. Pair only delegates included in the ensure above;
+                    // another analyzer at the same revision proves nothing.
+                    for (language, delegate) in analyzer.delegates() {
+                        if languages.contains(language)
+                            && let Some(owner_delegate) = owner_analyzer.delegates().get(language)
+                        {
+                            delegate.inherit_owner_preparation(owner_delegate);
+                        }
+                    }
+                }
+            }
+            let result = super::resolution_backfill::verify_resolution_for_languages(
                 self,
                 languages,
                 build_cancellation,
                 wait_cancellation,
-            );
+            )?;
+            if build_cancellation.is_cancelled() || wait_cancellation.is_cancelled() {
+                return Ok(super::resolution_backfill::ResolutionEnsureOutcome::Cancelled);
+            }
+            return Ok(result);
         }
         super::resolution_backfill::ensure_resolution_for_languages(
             self,
@@ -9110,7 +9941,46 @@ impl WorkspaceAnalyzer {
         wait_cancellation: &crate::CancellationToken,
     ) -> Result<super::semantic_ir_backfill::SemanticIrEnsureOutcome, StoreError> {
         if self.semantic_ir_cannot_write() {
-            return super::semantic_ir_backfill::verify_semantic_ir_for_languages(self, languages);
+            use super::semantic_ir_backfill::SemanticIrEnsureOutcome as Outcome;
+            if let Self::Multi(analyzer) = self
+                && let Some(owner) = &analyzer.preparation_owner
+            {
+                let Some(owner) = owner.upgrade() else {
+                    return Ok(Outcome::StillPreparing {
+                        completed: 0,
+                        total: 1,
+                    });
+                };
+                if !owner.has_same_selected_revisions(self) {
+                    return Ok(Outcome::StillPreparing {
+                        completed: 0,
+                        total: 1,
+                    });
+                }
+                let result = owner.ensure_semantic_ir_for_languages(
+                    languages,
+                    build_cancellation,
+                    wait_cancellation,
+                )?;
+                if !matches!(result, Outcome::Ready(_)) {
+                    return Ok(result);
+                }
+                if !owner.has_same_selected_revisions(self) {
+                    return Ok(Outcome::StillPreparing {
+                        completed: 0,
+                        total: 1,
+                    });
+                }
+                if build_cancellation.is_cancelled() || wait_cancellation.is_cancelled() {
+                    return Ok(Outcome::Cancelled);
+                }
+            }
+            let result =
+                super::semantic_ir_backfill::verify_semantic_ir_for_languages(self, languages)?;
+            if build_cancellation.is_cancelled() || wait_cancellation.is_cancelled() {
+                return Ok(Outcome::Cancelled);
+            }
+            return Ok(result);
         }
         super::semantic_ir_backfill::ensure_semantic_ir_for_languages(
             self,
@@ -10962,6 +11832,7 @@ impl WorkspaceAnalyzer {
                         &previous,
                         &mut observed,
                         &is_configuration_input,
+                        &|| super::retained_configuration_inputs(self.analyzer()),
                     )?;
                 Ok((resolved, observed, before_points))
             })
@@ -11819,6 +12690,229 @@ mod pinned_view_tests {
     use brokk_bifrost_core::analyzer::project::FilesystemProject;
     use std::time::Duration;
 
+    struct CountingSourceProject {
+        delegate: FilesystemProject,
+        reads: Arc<std::sync::Mutex<Vec<Option<usize>>>>,
+    }
+
+    impl Project for CountingSourceProject {
+        fn root(&self) -> &std::path::Path {
+            self.delegate.root()
+        }
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.delegate.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.all_files()
+        }
+        fn all_files_with_omissions(
+            &self,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+        {
+            self.delegate.all_files_with_omissions()
+        }
+        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.delegate.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, rel: &std::path::Path) -> Option<ProjectFile> {
+            self.delegate.file_by_rel_path(rel)
+        }
+        fn read_file_snapshot(
+            &self,
+            file: &ProjectFile,
+        ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot> {
+            self.reads.lock().unwrap().push(None);
+            self.delegate.read_file_snapshot(file)
+        }
+        fn read_file_snapshot_limited(
+            &self,
+            file: &ProjectFile,
+            max: usize,
+        ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>>
+        {
+            self.reads.lock().unwrap().push(Some(max));
+            self.delegate.read_file_snapshot_limited(file, max)
+        }
+    }
+
+    #[test]
+    fn pinned_request_owner_prepares_and_refuses_dead_or_moved_owner() {
+        use super::super::{ResolutionEnsureOutcome as Resolution, SemanticIrEnsureOutcome as Ir};
+        let _fixture = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(&root, "app.rb");
+        std::fs::write(root.join("app.rb"), "def first; end\n").unwrap();
+        let owner = Arc::new(
+            WorkspaceAnalyzer::build_persisted_with_budget(
+                Arc::new(FilesystemProject::new(&root).unwrap()),
+                AnalyzerConfig::default(),
+                &workspace_test_budget(),
+            )
+            .unwrap(),
+        );
+        let token = crate::CancellationToken::new();
+        let bare = owner.pin_current_view(&token).unwrap();
+        let view = WorkspaceAnalyzer::pin_installed_request_view(&owner, &token).unwrap();
+        let languages = [Language::Ruby];
+        let bare_result = bare
+            .analyzer()
+            .ensure_resolution_for_languages(&languages, &token, &token)
+            .unwrap();
+        // This analysis-only fixture has no production Ruby backfill rows to
+        // prepare. A real Go fixture checks the cold bare-view refusal at the
+        // MCP boundary.
+        assert!(
+            matches!(bare_result, Resolution::Ready(_)),
+            "{bare_result:?}"
+        );
+        assert!(matches!(
+            view.analyzer()
+                .ensure_resolution_for_languages(&languages, &token, &token)
+                .unwrap(),
+            Resolution::Ready(_)
+        ));
+        assert!(matches!(
+            view.analyzer()
+                .ensure_semantic_ir_for_languages(&languages, &token, &token)
+                .unwrap(),
+            Ir::Ready(_)
+        ));
+        std::fs::write(root.join("app.rb"), "def second; end\n").unwrap();
+        let replacement = Arc::new(owner.update(&BTreeSet::from([file])));
+        assert!(!replacement.has_same_selected_revisions(view.analyzer()));
+        let mut moved = view.analyzer().clone();
+        if let WorkspaceAnalyzer::Multi(analyzer) = &mut moved {
+            analyzer.preparation_owner = Some(Arc::downgrade(&replacement));
+        }
+        let assert_pinned_rebuild = |workspace: &WorkspaceAnalyzer| {
+            let rebuilt = workspace
+                .rebuild_with_config_read_only(AnalyzerConfig::default())
+                .unwrap();
+            assert_eq!(
+                rebuilt
+                    .analyzer()
+                    .project()
+                    .read_source(&ProjectFile::new(&root, "app.rb"))
+                    .unwrap(),
+                "def first; end\n"
+            );
+        };
+        assert_pinned_rebuild(&moved);
+        assert!(matches!(
+            moved
+                .ensure_resolution_for_languages(&languages, &token, &token)
+                .unwrap(),
+            Resolution::StillPreparing { .. }
+        ));
+        assert!(matches!(
+            moved
+                .ensure_semantic_ir_for_languages(&languages, &token, &token)
+                .unwrap(),
+            Ir::StillPreparing { .. }
+        ));
+        drop(owner);
+        assert_pinned_rebuild(view.analyzer());
+        assert!(matches!(
+            view.analyzer()
+                .ensure_resolution_for_languages(&languages, &token, &token)
+                .unwrap(),
+            Resolution::StillPreparing { .. }
+        ));
+        assert!(matches!(
+            view.analyzer()
+                .ensure_semantic_ir_for_languages(&languages, &token, &token)
+                .unwrap(),
+            Ir::StillPreparing { .. }
+        ));
+    }
+
+    #[test]
+    fn pinned_rebuild_missing_identity_never_hashes_disk() {
+        let _fixture = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.rb"), "def present; end\n").unwrap();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &workspace_test_budget(),
+        )
+        .unwrap();
+        let WorkspaceAnalyzer::Multi(analyzer) = &workspace else {
+            panic!("expected Ruby delegate")
+        };
+        let context = analyzer.build_context().unwrap();
+        let mut store = context
+            .store_context()
+            .for_read_only_second_build(context.project().as_ref());
+        store.revision_blobs = Some(Arc::new(RevisionBlobIdentities::closed_selection(
+            Vec::new(),
+        )));
+        let file = ProjectFile::new(&root, "app.rb");
+        let plan = super::super::tree_sitter_analyzer::TreeSitterAnalyzerCore::resolve_live_oids(
+            context.project().as_ref(),
+            std::slice::from_ref(&file),
+            &store,
+            false,
+        )
+        .unwrap();
+        assert!(plan.oids.is_empty());
+        assert!(plan.incomplete.contains(&file));
+        assert!(plan.refused.is_empty());
+    }
+
+    #[test]
+    fn pinned_selected_length_survives_same_oid_refresh() {
+        use brokk_bifrost_store_api::liveness::{LivePathEntry, LivePathMap};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rb"), b"abcdef").unwrap();
+        let file = ProjectFile::new(&root, "a.rb");
+        let contained = brokk_bifrost_core::contained_read::ContainedRoot::open(&root).unwrap();
+        let resolved = brokk_bifrost_core::gitblob::hash_working_file(&contained, file.rel_path())
+            .unwrap()
+            .unwrap();
+        let map = LivePathMap::trust_filesystem_generation();
+        map.refresh([LivePathEntry::filesystem_hashed(file.clone(), resolved.oid)]);
+        assert_eq!(map.snapshot().selected_byte_len(&file, resolved.oid), None);
+        map.refresh([LivePathEntry::filesystem_hashed_with_stat(
+            file.clone(),
+            resolved.oid,
+            resolved.stat.clone(),
+        )]);
+        assert_eq!(
+            map.snapshot().selected_byte_len(&file, resolved.oid),
+            Some(6)
+        );
+        map.refresh([LivePathEntry::filesystem_hashed(file.clone(), resolved.oid)]);
+        assert_eq!(
+            map.snapshot().selected_byte_len(&file, resolved.oid),
+            Some(6)
+        );
+        map.replace_all([LivePathEntry::filesystem_hashed(file.clone(), resolved.oid)]);
+        assert_eq!(
+            map.snapshot().selected_byte_len(&file, resolved.oid),
+            Some(6)
+        );
+        let git_index_map = LivePathMap::trust_filesystem_generation();
+        git_index_map.refresh([LivePathEntry::filesystem_with_stat(
+            file.clone(),
+            resolved.oid,
+            resolved.stat,
+        )]);
+        assert_eq!(
+            git_index_map
+                .snapshot()
+                .selected_byte_len(&file, resolved.oid),
+            Some(6)
+        );
+        let other = git2::Oid::hash_object(git2::ObjectType::Blob, b"other").unwrap();
+        assert_eq!(map.snapshot().selected_byte_len(&file, other), None);
+        map.refresh([LivePathEntry::filesystem_hashed(file.clone(), other)]);
+        assert_eq!(map.snapshot().selected_byte_len(&file, other), None);
+    }
+
     #[test]
     fn policy_rebuild_uses_an_isolated_workspace_projection() {
         let _fixture = pinned_view_fixture::install();
@@ -12031,13 +13125,19 @@ mod pinned_view_tests {
         let mut analyzer = pinned_view_fixture::pinned_analyzer(&workspace)
             .unwrap()
             .clone_pinned_view();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let oid = analyzer.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        analyzer.store_context.live_paths.refresh([
+            crate::analyzer::store::liveness::LivePathEntry::overlay(file, oid),
+        ]);
+        analyzer.indexed_live_snapshot = analyzer.store_context.live_paths.snapshot();
         let token = crate::CancellationToken::cancel_after_checks_for_test(2);
         let listing = analyzer.generation_membership().listing().cloned();
         let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
         let error = analyzer
             .pin_source_bytes_for_view(&budget, &paths, &token)
             .unwrap_err();
-        assert!(error.to_string().contains("cancelled"));
+        assert!(error.is_cancelled(), "{error}");
         assert!(token.cancel_after_checks_tripped_for_test());
     }
 
@@ -12078,21 +13178,18 @@ mod pinned_view_tests {
             .pin_current_view(&crate::CancellationToken::new())
             .expect("the resident view pins");
         let fallbacks_before = read_attribution_fallback_count();
-        let pinned_bytes = pinned
-            .pinned_source_bytes()
-            .expect("a live project pins the source it cannot re-read");
-        assert_eq!(
-            pinned_bytes.len(),
-            1,
-            "only the dirty file is retained: {pinned_bytes:?}"
-        );
-        assert_eq!(pinned_bytes.oid_for(&app), before_oid);
+        let pinned_bytes = pinned.pinned_source_bytes().expect("live view");
         assert!(
-            pinned_bytes.oid_for(&committed).is_none(),
-            "a clean tracked file is already readable from the object database"
+            pinned_bytes.is_empty(),
+            "disk source is filled on first read"
         );
-        assert!(pinned_bytes.retained_bytes() > 0);
+        assert!(pinned_bytes.oid_for(&committed).is_none());
+        assert_eq!(pinned_bytes.retained_bytes(), 0);
         assert!(pinned.analyzer().pins_source_against_live_disk());
+        assert_eq!(
+            indexed_source_of(pinned.analyzer(), &app).as_deref(),
+            Some("def before_edit\n  1\nend\n")
+        );
 
         // The working tree moves on while the view is held.
         std::fs::write(root.join("app.rb"), "def after_edit\n  2\nend\n").unwrap();
@@ -12133,7 +13230,7 @@ mod pinned_view_tests {
         assert_eq!(
             pinned_delegate.file_source(&app).as_deref(),
             Some("def before_edit\n  1\nend\n"),
-            "the pinned source read must never fall back to the working tree"
+            "the pinned source read must keep the selected identity"
         );
         let live_delegate = pinned_view_fixture::pinned_analyzer(&updated)
             .expect("the fixture built a python delegate");
@@ -12171,7 +13268,7 @@ mod pinned_view_tests {
             clean_pinned
                 .pinned_source_bytes()
                 .is_some_and(PinnedSourceBytes::is_empty),
-            "a clean Git checkout retains no source bytes"
+            "a clean Git checkout captures no overlay source bytes"
         );
         assert!(clean_pinned.analyzer().pins_source_against_live_disk());
         assert_eq!(
@@ -12203,8 +13300,8 @@ mod pinned_view_tests {
         )
         .unwrap();
         crate::test_support::commit_all(&repo, "clean base");
-        // Written after the commit: generation 1 exists only on disk, so the
-        // pin has to retain these exact bytes.
+        // Written after the commit: the first read must verify and share the
+        // generation's exact bytes before the working tree changes.
         std::fs::write(root.join("app.rb"), BEFORE).unwrap();
         let project = Arc::new(FilesystemProject::new(&root).unwrap());
         let budget = workspace_test_budget();
@@ -12224,21 +13321,16 @@ mod pinned_view_tests {
         assert!(before_oid.is_some(), "the dirty file is indexed");
 
         // Pin without running any structural or prepared-syntax query first.
+        // The first source read fills the shared cache before the edit.
         let pinned = workspace
             .pin_current_view(&crate::CancellationToken::new())
             .expect("the resident view pins");
         let delegate = pinned_view_fixture::pinned_analyzer(pinned.analyzer())
             .expect("the fixture built a python delegate");
         assert!(delegate.pins_source_against_live_disk());
-        let retained = delegate
-            .pinned_source_bytes()
-            .expect("the live project pins its dirty source");
-        assert_eq!(
-            retained.len(),
-            1,
-            "only the dirty file is retained: {retained:?}"
-        );
-        assert_eq!(retained.oid_for(&app), before_oid);
+        let retained = delegate.pinned_source_bytes().expect("live view");
+        assert!(retained.is_empty(), "disk source is filled on first read");
+        assert_eq!(delegate.project().read_source(&app).unwrap(), BEFORE);
 
         // The successor generation overwrites the very file this view indexed.
         std::fs::write(root.join("app.rb"), AFTER).unwrap();
@@ -12327,7 +13419,7 @@ mod pinned_view_tests {
             clean_pinned
                 .pinned_source_bytes()
                 .is_some_and(PinnedSourceBytes::is_empty),
-            "a clean Git checkout retains no source bytes"
+            "a clean Git checkout captures no overlay source bytes"
         );
     }
 
@@ -12418,7 +13510,7 @@ mod pinned_view_tests {
             project
                 .directory_entries(Path::new("src"))
                 .expect("the frozen listing names the directory")
-                .contains(&target)
+                .contains_key(&target)
         );
         assert_eq!(
             project.read_source_snapshot(&file).unwrap().source(),
@@ -12447,6 +13539,916 @@ mod pinned_view_tests {
         );
         assert_eq!(reads.unattributed_reads(), 0);
         assert_eq!(read_attribution_fallback_count() - fallbacks_before, 0);
+    }
+
+    #[test]
+    fn pinned_lazy_missing_source_refuses_ledger_publication() {
+        use crate::analyzer::IAnalyzer;
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.rb"), "def old_name\nend\n").unwrap();
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut pin = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        let oid = pin.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        let unlisted = ProjectFile::new(root.clone(), "unlisted.rb");
+        let unlisted_oid =
+            git2::Oid::hash_object(git2::ObjectType::Blob, b"def unlisted\nend\n").unwrap();
+        pin.store_context.live_paths.refresh([
+            crate::analyzer::store::liveness::LivePathEntry::overlay(
+                unlisted.clone(),
+                unlisted_oid,
+            ),
+        ]);
+        pin.indexed_live_snapshot = pin.store_context.live_paths.snapshot();
+        pin.clear_retained_file_states_for_test();
+        let listing = pin.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        pin.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        let error = pin.project().read_source(&unlisted).unwrap_err();
+        assert!(
+            brokk_bifrost_core::analyzer::project_reads::pinned_bytes_unavailable(&error),
+            "{error}"
+        );
+        std::fs::write(root.join("app.rb"), "def new_name\nend\n").unwrap();
+        let (completion, ledger) =
+            super::super::i_analyzer::capture_with_read_ledger_scope(&pin, None, || {
+                assert!(pin.file_source(&file).is_none());
+                pin.current_query_read_completion()
+            });
+        let reason = completion.expect_err("unavailable source reports a reason");
+        assert!(matches!(
+            reason,
+            crate::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(_)
+        ));
+        assert!(reason.execution_cause().is_some());
+        assert!(
+            ledger.publishable_keys().is_none(),
+            "execution-dependent reads cannot be persisted"
+        );
+        assert!(!pin.pinned_source_cache_contains_for_test(oid));
+    }
+
+    #[test]
+    fn pinned_git_blob_source_limit_matches_captured_source() {
+        use crate::analyzer::tree_sitter_analyzer::PreparedSourceFailure;
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let source = "def oversized_source\n  1234567890\nend\n";
+        std::fs::write(root.join("app.rb"), source).unwrap();
+        crate::test_support::commit_all(&repo, "base");
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut pin = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        pin.clear_retained_file_states_for_test();
+        let oid = pin.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        let listing = pin.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        pin.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        assert!(pin.pinned_source_bytes().unwrap().is_empty());
+        assert!(!pin.pinned_source_cache_contains_for_test(oid));
+        let limit = source.len() - 1;
+        assert!(matches!(
+            pin.source_snapshot_limited(&file, limit),
+            Err(PreparedSourceFailure::Exceeded(_))
+        ));
+        assert!(!pin.pinned_source_cache_contains_for_test(oid));
+        let resolved = pin
+            .pinned_source_bytes()
+            .unwrap()
+            .resolve(&file, oid, None)
+            .unwrap();
+        let super::super::tree_sitter_analyzer::PinnedResolve::Loaded(resolved) = resolved else {
+            panic!("source must load")
+        };
+        assert_eq!(resolved.snapshot.source(), source);
+        assert!(matches!(
+            pin.source_snapshot_limited(&file, limit),
+            Err(PreparedSourceFailure::Exceeded(_))
+        ));
+
+        let mut captured = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        captured.store_context.live_paths.refresh([
+            crate::analyzer::store::liveness::LivePathEntry::overlay(file.clone(), oid),
+        ]);
+        captured.indexed_live_snapshot = captured.store_context.live_paths.snapshot();
+        captured
+            .pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        assert_eq!(captured.pinned_source_bytes().unwrap().len(), 1);
+        assert!(matches!(
+            captured.source_snapshot_limited(&file, limit),
+            Err(PreparedSourceFailure::Exceeded(_))
+        ));
+    }
+
+    #[test]
+    fn pinned_large_non_git_source_limit_is_consistent() {
+        use crate::analyzer::tree_sitter_analyzer::PreparedSourceFailure;
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = format!(
+            "# {}\ndef app\nend\n",
+            "a".repeat(super::super::source_admission::MAX_SOURCE_BYTES + 1)
+        );
+        std::fs::write(root.join("app.rb"), &source).unwrap();
+        let budget = workspace_test_budget();
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(CountingSourceProject {
+                delegate: FilesystemProject::new(&root).unwrap(),
+                reads: Arc::clone(&reads),
+            }),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut pin = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        pin.clear_retained_file_states_for_test();
+        let oid = pin
+            .indexed_live_snapshot
+            .oid_for_path(&file)
+            .expect("file indexed");
+        let listing = pin.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        pin.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        assert!(pin.pinned_source_bytes().unwrap().is_empty());
+        assert!(!pin.pinned_source_cache_contains_for_test(oid));
+        assert_eq!(
+            pin.indexed_live_snapshot.selected_byte_len(&file, oid),
+            Some(source.len() as u64)
+        );
+        reads.lock().unwrap().clear();
+        assert!(matches!(
+            pin.source_snapshot_limited(&file, 1),
+            Err(PreparedSourceFailure::Exceeded(_))
+        ));
+        assert!(
+            reads.lock().unwrap().is_empty(),
+            "known oversize must not read the body"
+        );
+        assert!(!pin.pinned_source_cache_contains_for_test(oid));
+        assert!(matches!(
+            pin.source_snapshot_limited(&file, source.len() - 1),
+            Err(PreparedSourceFailure::Exceeded(_))
+        ));
+        let loaded = pin
+            .pinned_source_bytes()
+            .unwrap()
+            .resolve(&file, oid, None)
+            .unwrap();
+        let super::super::tree_sitter_analyzer::PinnedResolve::Loaded(record) = loaded else {
+            panic!("unbounded source must load")
+        };
+        assert_eq!(record.snapshot.source(), source);
+        for limit in [usize::MAX, source.len()] {
+            assert!(matches!(
+                pin.source_snapshot_limited(&file, limit),
+                Ok(Some(_))
+            ));
+        }
+        assert!(matches!(
+            pin.source_snapshot_limited(&file, source.len() - 1),
+            Err(PreparedSourceFailure::Exceeded(_))
+        ));
+    }
+
+    #[test]
+    fn pinned_source_len_and_stale_live_read_fail_closed() {
+        use brokk_bifrost_store_api::liveness::{LivePathEntry, LivePathMap};
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = "def a; end\n";
+        std::fs::write(root.join("app.rb"), source).unwrap();
+        let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(CountingSourceProject {
+                delegate: FilesystemProject::new(&root).unwrap(),
+                reads: Arc::clone(&reads),
+            }),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut pin = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        pin.clear_retained_file_states_for_test();
+        let oid = pin.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        assert_eq!(
+            pin.indexed_live_snapshot.selected_byte_len(&file, oid),
+            Some(source.len() as u64)
+        );
+        let listing = pin.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        pin.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        std::fs::write(root.join("app.rb"), "x".repeat(4096)).unwrap();
+        reads.lock().unwrap().clear();
+        assert_eq!(
+            pin.project().source_len(&file).unwrap(),
+            Some(source.len() as u64)
+        );
+        assert!(reads.lock().unwrap().is_empty());
+        assert!(matches!(
+            pin.source_snapshot_limited(&file, source.len()),
+            Ok(None)
+        ));
+        let outcome = pin
+            .pinned_source_bytes()
+            .unwrap()
+            .resolve(&file, oid, None)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            super::super::tree_sitter_analyzer::PinnedResolve::Unavailable
+        ));
+        assert_eq!(
+            *reads.lock().unwrap(),
+            vec![Some(source.len()), Some(source.len())]
+        );
+        assert!(!pin.pinned_source_cache_contains_for_test(oid));
+
+        let map = LivePathMap::trust_filesystem_generation();
+        map.refresh([LivePathEntry::filesystem_hashed(file.clone(), oid)]);
+        let mut unknown = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        unknown.clear_retained_file_states_for_test();
+        unknown.indexed_live_snapshot = map.snapshot();
+        unknown
+            .pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        reads.lock().unwrap().clear();
+        let before = unknown.pinned_git_probes_for_test();
+        assert!(matches!(
+            unknown
+                .pinned_source_bytes()
+                .unwrap()
+                .resolve(&file, oid, None)
+                .unwrap(),
+            super::super::tree_sitter_analyzer::PinnedResolve::Unavailable
+        ));
+        assert_eq!(unknown.pinned_git_probes_for_test() - before, 1);
+        reads.lock().unwrap().clear();
+        assert_eq!(
+            unknown.project().source_len(&file).unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
+        assert!(reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pinned_verified_binary_raw_readers() {
+        use super::super::tree_sitter_analyzer::PinnedResolve;
+        let _rules = pinned_view_fixture::install();
+        for git in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let binary = b"\xff\xfea\0\n";
+            std::fs::write(root.join("app.rb"), binary).unwrap();
+            if git {
+                let repo = git2::Repository::init(&root).unwrap();
+                crate::test_support::commit_all(&repo, "binary");
+            }
+            let reads = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let budget = workspace_test_budget();
+            let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+                Arc::new(CountingSourceProject {
+                    delegate: FilesystemProject::new(&root).unwrap(),
+                    reads: Arc::clone(&reads),
+                }),
+                AnalyzerConfig::default(),
+                &budget,
+            )
+            .unwrap();
+            let pinned = workspace
+                .pin_current_view(&crate::CancellationToken::new())
+                .unwrap();
+            let delegate = pinned_view_fixture::pinned_analyzer(pinned.analyzer()).unwrap();
+            let file = ProjectFile::new(root.clone(), "app.rb");
+            let oid = delegate.indexed_live_snapshot.oid_for_path(&file).unwrap();
+            let resolved = delegate
+                .pinned_source_bytes()
+                .unwrap()
+                .resolve(&file, oid, None)
+                .unwrap();
+            assert!(
+                matches!(resolved, PinnedResolve::Binary(raw) if raw.oid() == oid && raw.bytes() == binary)
+            );
+            reads.lock().unwrap().clear();
+            assert_eq!(
+                delegate
+                    .project()
+                    .read_file_snapshot(&file)
+                    .unwrap()
+                    .bytes(),
+                binary
+            );
+            if !git {
+                assert_eq!(reads.lock().unwrap().len(), 1);
+            }
+            reads.lock().unwrap().clear();
+            assert_eq!(
+                delegate
+                    .project()
+                    .read_file_snapshot_limited(&file, binary.len())
+                    .unwrap()
+                    .unwrap()
+                    .bytes(),
+                binary
+            );
+            if !git {
+                assert_eq!(reads.lock().unwrap().len(), 1);
+            }
+            reads.lock().unwrap().clear();
+            assert_eq!(delegate.project().read_disk_bytes(&file).unwrap(), binary);
+            if !git {
+                assert_eq!(reads.lock().unwrap().len(), 1);
+            }
+            assert!(matches!(
+                delegate.source_snapshot_limited(&file, binary.len()),
+                Err(
+                    super::super::tree_sitter_analyzer::PreparedSourceFailure::Refused(
+                        crate::analyzer::semantic::source_admission::SourceAdmissionRefusal::Binary
+                    )
+                )
+            ));
+            let error = delegate.project().read_source_snapshot(&file).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert!(!delegate.pinned_source_cache_contains_for_test(oid));
+            if !git {
+                std::fs::write(root.join("app.rb"), b"newer").unwrap();
+                reads.lock().unwrap().clear();
+                assert!(delegate.project().read_file_snapshot(&file).is_err());
+                assert_eq!(reads.lock().unwrap().len(), 1);
+                assert!(delegate.project().read_disk_bytes(&file).is_err());
+                assert!(
+                    delegate
+                        .project()
+                        .read_file_snapshot_limited(&file, binary.len())
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_live_fill_treats_an_unverified_binary_error_as_unavailable() {
+        // A provider with the default raw reads decodes the file, so a binary
+        // replacement is rejected before the fill can verify its bytes.
+        struct DefaultRawProject(FilesystemProject);
+        impl Project for DefaultRawProject {
+            fn root(&self) -> &std::path::Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.0.all_files_with_omissions()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, rel: &std::path::Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(rel)
+            }
+        }
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = "def a; end\n";
+        std::fs::write(root.join("app.rb"), source).unwrap();
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(DefaultRawProject(FilesystemProject::new(&root).unwrap())),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut pin = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        pin.clear_retained_file_states_for_test();
+        let oid = pin.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        let listing = pin.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        pin.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        let binary = b"\xff\0\xff\0\xff\0\xff\0\xff\0\n";
+        assert_eq!(binary.len(), source.len());
+        std::fs::write(root.join("app.rb"), binary).unwrap();
+        // The pinned revision is text; only the unverified successor is binary.
+        assert!(matches!(
+            pin.source_snapshot_limited(&file, source.len()),
+            Ok(None)
+        ));
+        let outcome = pin
+            .pinned_source_bytes()
+            .unwrap()
+            .resolve(&file, oid, None)
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            super::super::tree_sitter_analyzer::PinnedResolve::Unavailable
+        ));
+        assert!(!pin.pinned_source_cache_contains_for_test(oid));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22512: an unverified binary successor was blamed on selected text"
+    )]
+    fn unpinned_unverified_binary_replacement_is_unavailable() {
+        // A provider with the default raw reads decodes the file, so a binary
+        // replacement is rejected before the fill can verify its bytes.
+        struct DefaultRawProject(FilesystemProject);
+        impl Project for DefaultRawProject {
+            fn root(&self) -> &std::path::Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.0.all_files_with_omissions()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.0.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, rel: &std::path::Path) -> Option<ProjectFile> {
+                self.0.file_by_rel_path(rel)
+            }
+        }
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = "def a; end\n";
+        std::fs::write(root.join("app.rb"), source).unwrap();
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(DefaultRawProject(FilesystemProject::new(&root).unwrap())),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut pin = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        pin.clear_retained_file_states_for_test();
+        let binary = b"\xff\0\xff\0\xff\0\xff\0\xff\0\n";
+        assert_eq!(binary.len(), source.len());
+        std::fs::write(root.join("app.rb"), binary).unwrap();
+        // The pinned revision is text; only the unverified successor is binary.
+        assert!(matches!(
+            pin.source_snapshot_limited(&file, source.len()),
+            Ok(None)
+        ));
+        let scope = crate::analyzer::AnalyzerQueryScope::capturing_read_incompleteness(&pin);
+        assert!(pin.file_source(&file).is_none());
+        assert!(scope.captured_read_incompleteness().iter().any(|reason|
+            reason.base_cause() == &brokk_bifrost_core::analyzer::query_read_incomplete::QueryReadIncomplete::generation_source_unavailable(&file)));
+        assert!(scope.store_error().is_none());
+    }
+
+    #[test]
+    fn pinned_view_of_pin_reads_cold_source_without_deadlock() {
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let source = "def cold_source\nend\n";
+        std::fs::write(root.join("app.rb"), source).unwrap();
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut cold = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        cold.clear_retained_file_states_for_test();
+        let oid = cold
+            .indexed_live_snapshot
+            .oid_for_path(&file)
+            .expect("file indexed");
+        let mut cold_workspace = workspace.clone_pinned_view(false).unwrap();
+        let WorkspaceAnalyzer::Multi(multi) = &mut cold_workspace else {
+            panic!("fixture has delegate")
+        };
+        multi.delegates_mut().insert(
+            pinned_view_fixture::FIXTURE_LANGUAGE,
+            crate::analyzer::multi_analyzer::AnalyzerDelegate::new(cold),
+        );
+        let first = cold_workspace
+            .pin_current_view(&crate::CancellationToken::new())
+            .unwrap();
+        let second = first
+            .analyzer()
+            .pin_current_view(&crate::CancellationToken::new())
+            .unwrap();
+        let first_delegate = pinned_view_fixture::pinned_analyzer(first.analyzer()).unwrap();
+        let second_delegate = pinned_view_fixture::pinned_analyzer(second.analyzer()).unwrap();
+        assert!(first_delegate.pinned_source_bytes().unwrap().is_empty());
+        assert!(second_delegate.pinned_source_bytes().unwrap().is_empty());
+        assert!(!second_delegate.pinned_source_cache_contains_for_test(oid));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second_file = file.clone();
+        std::thread::spawn(move || {
+            let delegate = pinned_view_fixture::pinned_analyzer(second.analyzer()).unwrap();
+            tx.send(delegate.file_source(&second_file)).unwrap();
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("nested pin read must finish")
+                .as_deref(),
+            Some(source)
+        );
+        assert_eq!(first_delegate.file_source(&file).as_deref(), Some(source));
+    }
+
+    #[test]
+    fn pinned_lazy_sources_are_shared_and_eviction_fails_closed() {
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.rb"), "def old_name\nend\n").unwrap();
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut overlay = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        let overlay_oid = overlay.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        overlay.store_context.live_paths.refresh([
+            crate::analyzer::store::liveness::LivePathEntry::overlay(file.clone(), overlay_oid),
+        ]);
+        overlay.indexed_live_snapshot = overlay.store_context.live_paths.snapshot();
+        let overlay_listing = overlay.generation_membership().listing().cloned();
+        let overlay_paths = crate::analyzer::PinnedPathIndex::new(&root, &overlay_listing, &budget);
+        overlay
+            .pin_source_bytes_for_view(&budget, &overlay_paths, &crate::CancellationToken::new())
+            .unwrap();
+        assert_eq!(overlay.pinned_source_bytes().unwrap().len(), 1);
+        let mut first = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        first.clear_retained_file_states_for_test();
+        let mut second = first.clone_pinned_view();
+        let oid = first.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        let listing = first.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        first
+            .pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        second
+            .pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        assert!(first.pinned_source_bytes().unwrap().is_empty());
+        assert_eq!(
+            first.file_source(&file).as_deref(),
+            Some("def old_name\nend\n")
+        );
+        assert!(second.pinned_source_cache_contains_for_test(oid));
+        assert_eq!(second.pinned_source_cache_entries_for_test(), 1);
+        std::fs::write(root.join("app.rb"), "def new_name\nend\n").unwrap();
+        assert_eq!(
+            second.file_source(&file).as_deref(),
+            Some("def old_name\nend\n")
+        );
+        let held = first
+            .pinned_source_bytes()
+            .unwrap()
+            .resolve(&file, oid, None)
+            .unwrap();
+        let super::super::tree_sitter_analyzer::PinnedResolve::Loaded(held) = held else {
+            panic!("source must load")
+        };
+        first.evict_pinned_sources_for_test();
+        assert_eq!(
+            second.file_source(&file).as_deref(),
+            Some("def old_name\nend\n")
+        );
+        assert_eq!(
+            second.pinned_source_cache_entries_for_test(),
+            1,
+            "held allocation revives after eviction"
+        );
+        drop(held);
+        first.evict_pinned_sources_for_test();
+        assert!(second.file_source(&file).is_none());
+        assert!(!second.pinned_source_cache_contains_for_test(oid));
+        overlay.clear_transient_file_states_for_test();
+        assert_eq!(
+            overlay.file_source(&file).as_deref(),
+            Some("def old_name\nend\n")
+        );
+    }
+
+    #[test]
+    fn pinned_lazy_lossy_source_keeps_exact_raw_bytes() {
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let before = b"def old_name\n  # \xff\nend\n";
+        std::fs::write(root.join("app.rb"), before).unwrap();
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        // A retained lossy text may be longer than the raw selected bytes.
+        // It cannot answer the bounded request, but must not suppress the
+        // bounded read of the matching raw source.
+        let mut cold = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        cold.clear_retained_file_states_for_test();
+        let oid = cold.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        let text = String::from_utf8_lossy(before).into_owned();
+        assert!(text.len() > before.len());
+        let state = Arc::new(
+            super::super::tree_sitter_analyzer::TreeSitterAnalyzerCore::file_state_from_parsed(
+                text.clone(),
+                brokk_bifrost_core::analyzer::parsed_file::ParsedFile::new(String::new()),
+                false,
+                None,
+                true,
+            ),
+        );
+        let key = super::super::tree_sitter_analyzer::TreeSitterAnalyzerCore::transient_cache_key(
+            oid, &file,
+        );
+        cold.source_snapshot_file_states =
+            Arc::new([(key.clone(), Arc::clone(&state))].into_iter().collect());
+        let listing = cold.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        cold.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        assert!(cold.pinned_source_bytes().unwrap().is_empty());
+        assert!(!cold.pinned_source_cache_contains_for_test(oid));
+        assert_eq!(cold.source_snapshot_file_state(&file).unwrap().source, text);
+        let loaded = cold
+            .source_snapshot_limited(&file, before.len())
+            .unwrap()
+            .expect("raw bytes fit");
+        assert_eq!(loaded.0, oid);
+        assert_eq!(loaded.1.source(), text);
+        assert!(cold.pinned_source_cache_contains_for_test(oid));
+        let pinned = workspace
+            .pin_current_view(&crate::CancellationToken::new())
+            .unwrap();
+        let delegate = pinned_view_fixture::pinned_analyzer(pinned.analyzer()).unwrap();
+        let expected_oid = delegate.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        let raw = delegate.project().read_file_snapshot(&file).unwrap();
+        assert_eq!(raw.bytes(), before);
+        assert_eq!(raw.oid(), expected_oid);
+        std::fs::write(root.join("app.rb"), "def new_name\nend\n").unwrap();
+        assert_eq!(delegate.project().read_disk_bytes(&file).unwrap(), before);
+        let text = delegate.project().read_source_snapshot(&file).unwrap();
+        assert_eq!(text.oid(), expected_oid);
+        assert!(text.source().contains('\u{fffd}'));
+        assert!(
+            delegate
+                .project()
+                .read_file_snapshot_limited(&file, before.len() - 1)
+                .unwrap()
+                .is_none()
+        );
+        let lossy = String::from_utf8_lossy(before).into_owned();
+        // The edit leaves no raw bytes for the selected OID outside Git, but a
+        // text reader still answers from the retained lossy text.
+        let mut edited = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        edited.clear_retained_file_states_for_test();
+        edited.source_snapshot_file_states =
+            Arc::new([(key, Arc::clone(&state))].into_iter().collect());
+        edited
+            .pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        edited.evict_pinned_sources_for_test();
+        assert!(!edited.pinned_source_cache_contains_for_test(oid));
+        assert_eq!(edited.file_source(&file).as_deref(), Some(lossy.as_str()));
+        assert!(
+            edited
+                .source_snapshot_limited(&file, before.len())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn pinned_cache_refusal_keeps_source_request_owned() {
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("app.rb"), "def source\nend\n").unwrap();
+        let budget = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(4096);
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root, "app.rb");
+        let pinned = workspace
+            .pin_current_view(&crate::CancellationToken::new())
+            .unwrap();
+        let delegate = pinned_view_fixture::pinned_analyzer(pinned.analyzer()).unwrap();
+        let oid = delegate.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        assert_eq!(
+            delegate.file_source(&file).as_deref(),
+            Some("def source\nend\n")
+        );
+        assert!(!delegate.pinned_source_cache_contains_for_test(oid));
+        assert_eq!(delegate.pinned_source_cache_entries_for_test(), 0);
+    }
+
+    #[test]
+    fn pinned_resolve_probes_git_once() {
+        use super::super::tree_sitter_analyzer::PinnedResolve;
+        use brokk_bifrost_store_api::liveness::{LivePathEntry, LivePathMap};
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let source = "def app\nend\n";
+        std::fs::write(root.join("app.rb"), source).unwrap();
+        crate::test_support::commit_all(&repo, "base");
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut pin = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        let oid = pin.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        let listing = pin.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        pin.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        let before = pin.pinned_git_probes_for_test();
+        assert!(matches!(
+            pin.pinned_source_bytes()
+                .unwrap()
+                .resolve(&file, oid, Some(source.len() - 1))
+                .unwrap(),
+            PinnedResolve::Exceeded
+        ));
+        assert_eq!(pin.pinned_git_probes_for_test(), before);
+
+        let map = LivePathMap::trust_filesystem_generation();
+        map.refresh([LivePathEntry::filesystem_hashed(file.clone(), oid)]);
+        let mut cold = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        cold.indexed_live_snapshot = map.snapshot();
+        cold.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        let before = cold.pinned_git_probes_for_test();
+        assert!(matches!(
+            cold.pinned_source_bytes()
+                .unwrap()
+                .resolve(&file, oid, Some(source.len()))
+                .unwrap(),
+            PinnedResolve::Loaded(_)
+        ));
+        assert_eq!(cold.pinned_git_probes_for_test() - before, 1);
+        assert!(matches!(
+            cold.pinned_source_bytes()
+                .unwrap()
+                .resolve(&file, oid, Some(source.len()))
+                .unwrap(),
+            PinnedResolve::Loaded(_)
+        ));
+        assert_eq!(cold.pinned_git_probes_for_test() - before, 1);
+    }
+
+    #[test]
+    fn pinned_census_reuses_object_headers_without_worktree_reads() {
+        use crate::analyzer::structural::provider::StructuralFactProvider;
+        let _rules = pinned_view_fixture::install();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        std::fs::write(root.join("app.rb"), "def app\nend\n").unwrap();
+        crate::test_support::commit_all(&repo, "base");
+        let budget = workspace_test_budget();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &budget,
+        )
+        .unwrap();
+        let file = ProjectFile::new(root.clone(), "app.rb");
+        let mut pin = pinned_view_fixture::pinned_analyzer(&workspace)
+            .unwrap()
+            .clone_pinned_view();
+        // Exercise the Git-header fallback when the selected identity has no
+        // recorded length, even though normal disk observations now carry one.
+        let oid = pin.indexed_live_snapshot.oid_for_path(&file).unwrap();
+        let map = crate::analyzer::store::liveness::LivePathMap::trust_filesystem_generation();
+        map.refresh([
+            crate::analyzer::store::liveness::LivePathEntry::filesystem_hashed(file.clone(), oid),
+        ]);
+        pin.indexed_live_snapshot = map.snapshot();
+        assert_eq!(
+            pin.indexed_live_snapshot.selected_byte_len(&file, oid),
+            None
+        );
+        let listing = pin.generation_membership().listing().cloned();
+        let paths = crate::analyzer::PinnedPathIndex::new(&root, &listing, &budget);
+        pin.pin_source_bytes_for_view(&budget, &paths, &crate::CancellationToken::new())
+            .unwrap();
+        let before = pin.pinned_git_probes_for_test();
+        let (first, io) = brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+            pin.structural_index_census(std::slice::from_ref(&file))
+        });
+        assert!(first.is_some());
+        assert_eq!(io.source_reads, 0, "{io:?}");
+        assert_eq!(paths.disk_open_attempts_for_test(), 0);
+        let after_first = pin.pinned_git_probes_for_test();
+        assert!(after_first > before, "the first census probes a Git header");
+        let (second, io) = brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+            pin.structural_index_census(std::slice::from_ref(&file))
+        });
+        assert_eq!(first, second);
+        assert_eq!(io.source_reads, 0, "{io:?}");
+        assert_eq!(pin.pinned_git_probes_for_test(), after_first);
+        assert_eq!(paths.disk_open_attempts_for_test(), 0);
+        assert!(pin.project().open_disk_file(&file).is_err());
+        assert_eq!(
+            paths.disk_open_attempts_for_test(),
+            1,
+            "the open-attempt counter observes the production facade"
+        );
     }
 
     #[test]
@@ -13854,7 +15856,7 @@ verified_raw_artifacts: Vec::new(),
         assert!(observed.configuration_omissions_complete);
         let source_listing = selected.project.all_files_with_omissions().unwrap();
         assert_eq!(observed.listing, source_listing);
-        let pinned =
+        let (pinned, _) =
             super::super::project_read_facade::with_live_empty_pinned_sources_with_contract(
                 Arc::clone(&selected) as Arc<dyn Project>,
                 Ok(observed.listing.clone()),
@@ -14181,5 +16183,2746 @@ verified_raw_artifacts: Vec::new(),
                 .is_some()
         );
         assert_eq!(loads.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: each selected configuration read queried the unavailable relation per path"
+    )]
+    fn selected_configuration_reads_load_the_unavailable_map_once_per_snapshot() {
+        use crate::analyzer::store::{
+            StoreLanguageSupport, UnavailableConfigurationCause, UnavailableConfigurationInput,
+            WorkspaceConfigurationInput, WorkspaceId,
+        };
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::attribution::{StatementObserver, observe_statements};
+        use brokk_bifrost_resolution::store_api::AnalyzerStoreApi;
+        use std::sync::Mutex;
+
+        struct Support {
+            opt_in: bool,
+            file_name: &'static str,
+        }
+        impl StoreLanguageSupport for Support {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                self.opt_in
+            }
+            fn is_configuration_input_path(&self, path: &Path) -> bool {
+                path.file_name().is_some_and(|name| name == self.file_name)
+            }
+        }
+
+        /// Run the mixed reads on one project and return every statement they issued.
+        fn drive(
+            language: Language,
+            label: &str,
+            support: &'static Support,
+            gaps: &[UnavailableConfigurationInput],
+            check_answers: bool,
+        ) -> Vec<String> {
+            let corrupt_path = format!("corrupt/{}", support.file_name);
+            use brokk_bifrost_resolution::language_support::neutral_fixture;
+            let _language = neutral_fixture::demand_installer_fixture(language, support);
+            let name = support.file_name;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+            let store =
+                Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+            let generation = store.ensure_language_epoch_value(label, "test").unwrap();
+            let snapshot = store
+                .sync_workspace_inputs_with_unavailable_configuration(
+                    &WorkspaceId("9".repeat(64)),
+                    label,
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[WorkspaceConfigurationInput::new(
+                        name.to_owned(),
+                        b"[project]".to_vec().into_boxed_slice(),
+                    )],
+                    gaps,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            if check_answers {
+                // A row whose cause does not decode, in the same snapshot.
+                let planted = snapshot.clone();
+                let path = corrupt_path.clone();
+                store.execute_selection_publication(move |conn| {
+                    conn.execute(
+                        "INSERT INTO workspace_unavailable_configuration_inputs(
+                             workspace_id, lang, generation, rel_path, cause, valid_from)
+                         VALUES(?1, ?2, ?3, ?4, 'not-a-cause', ?5)",
+                        rusqlite::params![
+                            planted.workspace_id.as_str(),
+                            planted.lang,
+                            planted.generation.0,
+                            path,
+                            planted.revision
+                        ],
+                    )
+                    .unwrap();
+                });
+            }
+            let selected =
+                SelectedConfigurationProject::new(project, language, store.clone(), snapshot, None);
+            struct Seen(Mutex<Vec<String>>);
+            impl StatementObserver for Seen {
+                fn statement(&self, sql: &str) {
+                    self.0.lock().unwrap().push(sql.to_owned());
+                }
+            }
+            let seen = Arc::new(Seen(Mutex::new(Vec::new())));
+            let _subscription = observe_statements(seen.clone());
+
+            let file = |path: String| ProjectFile::new(root.clone(), path);
+            let held = file(name.to_owned());
+            let oversized = file(format!("sub/{name}"));
+            let refused = file(format!("bad/{name}"));
+            let missing = file(format!("missing/{name}"));
+            let kind = |file: &ProjectFile| selected.lookup_literal(file.rel_path()).1;
+            let kinds = [&held, &oversized, &refused, &missing].map(kind);
+            let reads = [
+                selected.read_file_snapshot_limited(&held, 64).map(drop),
+                selected
+                    .read_file_snapshot_limited(&oversized, 64)
+                    .map(drop),
+                selected.read_file_snapshot_limited(&refused, 64).map(drop),
+                selected.read_file_snapshot_limited(&missing, 64).map(drop),
+                selected.read_source_snapshot_limited(&held, 64).map(drop),
+                selected
+                    .read_source_snapshot_limited(&refused, 64)
+                    .map(drop),
+                selected.read_source(&held).map(drop),
+                selected.read_source(&oversized).map(drop),
+            ];
+            if check_answers {
+                assert_eq!(
+                    kinds,
+                    [
+                        WorkspacePathKind::File,
+                        WorkspacePathKind::File,
+                        WorkspacePathKind::Refused,
+                        WorkspacePathKind::Absent,
+                    ]
+                );
+                assert!(reads[0].is_ok(), "{reads:?}");
+                assert!(reads[1].is_err() && reads[2].is_err(), "{reads:?}");
+                assert_eq!(
+                    reads[3].as_ref().unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound,
+                    "an unselected path is absent"
+                );
+                assert!(reads[4].is_ok() && reads[5].is_err(), "{reads:?}");
+                assert!(reads[6].is_ok() && reads[7].is_err(), "{reads:?}");
+
+                // The undecodable row fails its own path as a store failure,
+                // and no other path.
+                let failures = store.selected_failure_counter().current();
+                let error = selected.read_source(&file(corrupt_path)).unwrap_err();
+                assert!(error.to_string().contains("not-a-cause"), "{error}");
+                assert_eq!(store.selected_failure_counter().current(), failures + 1);
+                assert!(selected.read_source(&held).is_ok());
+                assert_eq!(store.selected_failure_counter().current(), failures + 1);
+            }
+            seen.0.lock().unwrap().clone()
+        }
+
+        let touching = |statements: &[String]| {
+            statements
+                .iter()
+                .filter(|sql| sql.contains("workspace_unavailable_configuration_inputs"))
+                .count()
+        };
+        let begins = |statements: &[String]| {
+            statements
+                .iter()
+                .filter(|sql| sql.trim_start().to_ascii_uppercase().starts_with("BEGIN"))
+                .count()
+        };
+
+        let python = drive(
+            Language::Python,
+            "python",
+            &Support {
+                opt_in: true,
+                file_name: "pyproject.toml",
+            },
+            &[
+                UnavailableConfigurationInput {
+                    rel_path: "sub/pyproject.toml".to_owned(),
+                    cause: UnavailableConfigurationCause::Oversized,
+                },
+                UnavailableConfigurationInput {
+                    rel_path: "bad/pyproject.toml".to_owned(),
+                    cause: UnavailableConfigurationCause::Refused,
+                },
+            ],
+            true,
+        );
+        assert!(
+            touching(&python) > 1,
+            "declined scan then point probes: {python:?}"
+        );
+        assert!(
+            begins(&python) > 0,
+            "point probes use transactions: {python:?}"
+        );
+        assert!(
+            python
+                .iter()
+                .any(|sql| sql.contains("workspace_input_sources")
+                    || sql.contains("workspace_configuration")),
+            "the selected reads ran: {python:?}"
+        );
+
+        let rust = drive(
+            Language::Rust,
+            "rust",
+            &Support {
+                opt_in: false,
+                file_name: "Cargo.toml",
+            },
+            &[],
+            false,
+        );
+        assert_eq!(touching(&rust), 0, "{rust:?}");
+        assert!(
+            rust.iter()
+                .any(|sql| sql.contains("workspace_input_sources")
+                    || sql.contains("workspace_configuration")),
+            "the selected reads ran: {rust:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: the per-snapshot unavailable map was uncharged and rescanned by racing readers"
+    )]
+    fn selected_unavailable_map_is_loaded_once_and_other_reads_use_the_point_probe() {
+        use crate::analyzer::store::{
+            StoreLanguageSupport, UnavailableConfigurationCause, UnavailableConfigurationInput,
+            WorkspaceConfigurationInput, WorkspaceId,
+        };
+        use crate::analyzer::test_support::workspace_test_budget;
+        use crate::analyzer::{AnalyzerQueryScope, WorkspaceAnalyzer};
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        use brokk_bifrost_core::attribution::{StatementObserver, observe_statements};
+        use brokk_bifrost_resolution::language_support::neutral_fixture;
+        use brokk_bifrost_resolution::store_api::AnalyzerStoreApi;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Support {
+            opt_in: bool,
+            file_name: &'static str,
+        }
+        impl StoreLanguageSupport for Support {
+            fn captures_unavailable_configuration_inputs(&self) -> bool {
+                self.opt_in
+            }
+            fn is_configuration_input_path(&self, path: &Path) -> bool {
+                path.file_name().is_some_and(|name| name == self.file_name)
+            }
+        }
+        static PYTHON: Support = Support {
+            opt_in: true,
+            file_name: "pyproject.toml",
+        };
+        static RUST: Support = Support {
+            opt_in: false,
+            file_name: "Cargo.toml",
+        };
+
+        /// Statements that read the whole relation and ones that probe one path.
+        #[derive(Default)]
+        struct Counts {
+            full: AtomicUsize,
+            point: AtomicUsize,
+        }
+        impl Counts {
+            fn observe(&self, sql: &str) {
+                if !sql.contains("workspace_unavailable_configuration_inputs") {
+                    return;
+                }
+                let counter = if sql.contains("rel_path =") {
+                    &self.point
+                } else {
+                    &self.full
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            fn get(&self) -> (usize, usize) {
+                (
+                    self.full.load(Ordering::SeqCst),
+                    self.point.load(Ordering::SeqCst),
+                )
+            }
+        }
+        impl StatementObserver for Counts {
+            fn statement(&self, sql: &str) {
+                self.observe(sql);
+            }
+        }
+        fn watch(
+            _store: &crate::analyzer::store::ConcreteAnalyzerStore,
+            counts: &Arc<Counts>,
+        ) -> impl Sized + use<> {
+            observe_statements(counts.clone())
+        }
+
+        let paths = [
+            "pyproject.toml",
+            "sub/pyproject.toml",
+            "bad/pyproject.toml",
+            "none/pyproject.toml",
+        ];
+        let expected = [
+            WorkspacePathKind::File,
+            WorkspacePathKind::File,
+            WorkspacePathKind::Refused,
+            WorkspacePathKind::Absent,
+        ];
+        let open = |support: &'static Support, language: Language, capacity: Option<u64>| {
+            let label = if support.opt_in { "python" } else { "rust" };
+            let name = support.file_name;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+            let store = Arc::new(match capacity {
+                None => crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap(),
+                Some(capacity) => {
+                    let config = brokk_bifrost_core::analyzer::config::AnalyzerConfig::default();
+                    let budget =
+                        brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+                            capacity,
+                        );
+                    crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral_with_config(
+                        &config, &budget,
+                    )
+                    .unwrap()
+                }
+            });
+            let generation = store.ensure_language_epoch_value(label, "test").unwrap();
+            let gaps = if support.opt_in {
+                vec![
+                    UnavailableConfigurationInput {
+                        rel_path: format!("sub/{name}"),
+                        cause: UnavailableConfigurationCause::Oversized,
+                    },
+                    UnavailableConfigurationInput {
+                        rel_path: format!("bad/{name}"),
+                        cause: UnavailableConfigurationCause::Refused,
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            let snapshot = store
+                .sync_workspace_inputs_with_unavailable_configuration(
+                    &WorkspaceId("8".repeat(64)),
+                    label,
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[WorkspaceConfigurationInput::new(
+                        name.to_owned(),
+                        b"[project]".to_vec().into_boxed_slice(),
+                    )],
+                    &gaps,
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            let selected = SelectedConfigurationProject::new(
+                project,
+                language,
+                store.clone(),
+                snapshot.clone(),
+                None,
+            );
+            (dir, store, snapshot, selected)
+        };
+        let kinds = |selected: &SelectedConfigurationProject, support: &Support| {
+            let swap = |path: &str| path.replace("pyproject.toml", support.file_name);
+            paths.map(|path| selected.lookup_literal(Path::new(&swap(path))).1)
+        };
+
+        let _python = neutral_fixture::demand_installer_fixture(Language::Python, &PYTHON);
+
+        // A budget that retains nothing: the map loads once, every later read
+        // takes the point probe, answers stay exact, and nothing is retained.
+        let (_dir, store, _snapshot, starved) = open(&PYTHON, Language::Python, Some(1));
+        let counts = Arc::new(Counts::default());
+        let watching = watch(&store, &counts);
+        for _ in 0..2 {
+            assert_eq!(kinds(&starved, &PYTHON), expected);
+        }
+        let (full, point) = counts.get();
+        assert_eq!(full, 1, "one scan of the relation");
+        assert!(point >= 4, "later reads probe by path: {point}");
+        assert_eq!(starved.source.retained_bytes(), 0);
+        drop(watching);
+
+        // Racing cold readers: exactly one scans; the rest probe by path.
+        let (_dir, store, snapshot, selected) = open(&PYTHON, Language::Python, None);
+        let retained_before = store.retention_budget().accounted_bytes();
+        let counts = Arc::new(Counts::default());
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    // The language hooks are installed per thread.
+                    let _language =
+                        neutral_fixture::demand_installer_fixture(Language::Python, &PYTHON);
+                    let _watching = watch(&store, &counts);
+                    barrier.wait();
+                    assert_eq!(kinds(&selected, &PYTHON), expected);
+                });
+            }
+        });
+        assert_eq!(counts.get().0, 1, "racing readers scan the relation once");
+        assert!(store.retention_budget().accounted_bytes() > retained_before);
+
+        {
+            // A language that does not track unavailable inputs never loads or
+            // charges a map and never touches the relation, even while another
+            // language's source retains a map on the same budget region.
+            assert!(store.retention_budget().accounted_bytes() > retained_before);
+            let _rust = neutral_fixture::demand_installer_fixture(Language::Rust, &RUST);
+            let (_dir, store, _snapshot, rust) = open(&RUST, Language::Rust, None);
+            let counts = Arc::new(Counts::default());
+            let _watching = watch(&store, &counts);
+            let rust_before = store.retention_budget().accounted_bytes();
+            let rust_kinds = kinds(&rust, &RUST);
+            assert_eq!(rust_kinds[0], WorkspacePathKind::File);
+            assert_eq!(rust_kinds[3], WorkspacePathKind::Absent);
+            assert_eq!(counts.get(), (0, 0));
+            assert_eq!(store.retention_budget().accounted_bytes(), rust_before);
+            // Only the Rust naming source retains bytes.
+            assert_eq!(
+                rust.selected_configuration_retained_bytes(),
+                rust.naming_source
+                    .as_ref()
+                    .map_or(0, ConfigurationSource::retained_bytes)
+            );
+        }
+
+        // An evicted map is not rescanned: later reads probe by path.
+        let source = StoredConfigurationSource {
+            store: store.clone(),
+            snapshot: snapshot.clone(),
+            unavailable: crate::analyzer::common::BudgetedArcCell::new(
+                store.retention_budget(),
+                "analysis.selected_unavailable_configuration",
+                unavailable_configuration_map_bytes,
+            ),
+            load_claimed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let counts = Arc::new(Counts::default());
+        let watching = watch(&store, &counts);
+        assert!(matches!(
+            source.coordinate_status("sub/pyproject.toml"),
+            Ok(
+                brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus::Unavailable(
+                    crate::analyzer::store::UnavailableConfigurationCause::Oversized
+                )
+            )
+        ));
+        assert_eq!(counts.get(), (1, 0));
+        assert!(source.unavailable.get().is_some());
+        source.unavailable.invalidate_all();
+        assert_eq!(usize::from(source.unavailable.get().is_some()), 0);
+        assert!(matches!(
+            source.coordinate_status("bad/pyproject.toml"),
+            Ok(
+                brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus::Unavailable(
+                    crate::analyzer::store::UnavailableConfigurationCause::Refused
+                )
+            )
+        ));
+        assert!(matches!(
+            source.coordinate_status("none/pyproject.toml"),
+            Ok(brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus::Absent)
+        ));
+        assert_eq!(counts.get(), (1, 2), "the evicted map is never rescanned");
+
+        // A cancelled query reads nothing, even with the map resident.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rb"), "def a\nend\n").unwrap();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &workspace_test_budget(),
+        )
+        .unwrap();
+        {
+            let _rust = neutral_fixture::demand_installer_fixture(Language::Rust, &RUST);
+            let (_dir, rust_store, rust_snapshot, _selected) = open(&RUST, Language::Rust, None);
+            let rust = StoredConfigurationSource {
+                store: rust_store.clone(),
+                snapshot: rust_snapshot,
+                unavailable: crate::analyzer::common::BudgetedArcCell::new(
+                    rust_store.retention_budget(),
+                    "analysis.selected_unavailable_configuration",
+                    unavailable_configuration_map_bytes,
+                ),
+                load_claimed: std::sync::atomic::AtomicBool::new(false),
+            };
+            let token = crate::CancellationToken::new();
+            token.cancel();
+            let before = rust_store.retention_budget().accounted_bytes();
+            let counts = Arc::new(Counts::default());
+            let _watching = watch(&rust_store, &counts);
+            let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &token);
+            assert!(matches!(
+                rust.unavailable_lookup("Cargo.toml"),
+                Ok(UnavailableLookup::Point)
+            ));
+            assert_eq!(counts.get(), (0, 0));
+            assert_eq!(rust_store.retention_budget().accounted_bytes(), before);
+        }
+        let warm = StoredConfigurationSource {
+            store: store.clone(),
+            snapshot,
+            unavailable: crate::analyzer::common::BudgetedArcCell::new(
+                store.retention_budget(),
+                "analysis.selected_unavailable_configuration",
+                unavailable_configuration_map_bytes,
+            ),
+            load_claimed: std::sync::atomic::AtomicBool::new(false),
+        };
+        assert!(warm.coordinate_status("sub/pyproject.toml").is_ok());
+        assert!(warm.unavailable.get().is_some());
+        let token = crate::CancellationToken::new();
+        token.cancel();
+        let failures = store.selected_failure_counter().current();
+        let before = counts.get();
+        {
+            let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &token);
+            let fill =
+                brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::begin(
+                    Some(store.selected_failure_counter()),
+                );
+            let error = warm
+                .coordinate_status("sub/pyproject.toml")
+                .expect_err("a cancelled query refuses the read");
+            assert!(
+                error
+                    .get_ref()
+                    .and_then(|source| {
+                        source
+                            .downcast_ref::<brokk_bifrost_core::analyzer::store_error::StoreError>()
+                    })
+                    .is_some_and(|error| error.is_cancelled()),
+                "{error:?}"
+            );
+            assert!(!fill.finish().0, "cancelled reads cannot be retained");
+        }
+        assert_eq!(counts.get(), before, "a cancelled read runs no SQL");
+        assert_eq!(store.selected_failure_counter().current(), failures);
+        drop(watching);
+
+        struct CancelOnScan(crate::CancellationToken);
+        impl StatementObserver for CancelOnScan {
+            fn statement(&self, sql: &str) {
+                if sql.contains(
+                    "SELECT rel_path, cause FROM workspace_unavailable_configuration_inputs",
+                ) {
+                    self.0.cancel();
+                }
+            }
+        }
+        let cold = StoredConfigurationSource {
+            store: store.clone(),
+            snapshot: warm.snapshot.clone(),
+            unavailable: crate::analyzer::common::BudgetedArcCell::new(
+                store.retention_budget(),
+                "analysis.selected_unavailable_configuration",
+                unavailable_configuration_map_bytes,
+            ),
+            load_claimed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let token = crate::CancellationToken::new();
+        {
+            let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &token);
+            let _observer = observe_statements(Arc::new(CancelOnScan(token.clone())));
+            let fill =
+                brokk_bifrost_core::analyzer::configuration::SelectedConfigurationFill::begin(
+                    Some(store.selected_failure_counter()),
+                );
+            assert!(cold.coordinate_status("sub/pyproject.toml").is_err());
+            assert!(!fill.finish().0);
+        }
+        assert_eq!(store.selected_failure_counter().current(), failures);
+        assert!(cold.unavailable.get().is_none());
+        assert!(!cold.load_claimed.load(Ordering::Acquire));
+        assert!(cold.coordinate_status("sub/pyproject.toml").is_ok());
+        assert!(cold.unavailable.get().is_some());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22326: collecting Path components via PathBuf::push reparsed nested Windows drive-shaped names"
+    )]
+    fn exact_coordinate_key_preserves_nested_drive_shaped_components_across_spellings() {
+        for (raw, expected) in [
+            ("dir/a:b/Cargo.toml", Some("dir/a:b/Cargo.toml")),
+            ("dir//a:b/Cargo.toml", Some("dir/a:b/Cargo.toml")),
+            ("dir/./a:b/Cargo.toml", Some("dir/a:b/Cargo.toml")),
+            ("dir/a:b/Cargo.toml/", Some("dir/a:b/Cargo.toml")),
+            ("dir//a:/child", Some("dir/a:/child")),
+            ("", None),
+            ("./dir/a:b/Cargo.toml", None),
+            ("dir/../a:b/Cargo.toml", None),
+            ("/dir/a:b/Cargo.toml", None),
+            ("dir/a\0b/Cargo.toml", None),
+        ] {
+            assert_eq!(
+                exact_coordinate_key(Path::new(raw)).as_deref(),
+                expected,
+                "raw={raw:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            for raw in [
+                std::ffi::OsStr::new("dir//a\\b/Cargo.toml"),
+                std::ffi::OsStr::from_bytes(b"dir//a\xff/Cargo.toml"),
+            ] {
+                assert_eq!(exact_coordinate_key(Path::new(raw)), None, "raw={raw:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22326: a non-exact configuration path was keyed by its lossy rendering and read an exact twin's bytes or answered absent"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: the test drives the borrowed pinned-read surface with the raw connection"
+    )]
+    fn selected_configuration_refuses_non_exact_paths_without_aliasing_exact_twins() {
+        use crate::analyzer::store::{WorkspaceConfigurationInput, WorkspaceId};
+        use brokk_bifrost_core::analyzer::project::SelectedPathAbsence;
+        use brokk_bifrost_core::contained_read::{ContainedReadRefusal, ContainedReadRefusalCause};
+        use std::os::unix::ffi::OsStrExt;
+
+        fn assert_non_exact_refusal(error: &std::io::Error, what: &str) {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied, "{what}");
+            let refusal = error
+                .get_ref()
+                .and_then(|inner| inner.downcast_ref::<ContainedReadRefusal>())
+                .unwrap_or_else(|| panic!("{what} is not a contained-read refusal: {error:?}"));
+            assert!(
+                matches!(
+                    refusal.cause,
+                    ContainedReadRefusalCause::NonExactWorkspacePath
+                ),
+                "{what}: {refusal:?}"
+            );
+        }
+
+        let _overlay = cargo_config_overlay();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let delegate: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let inputs = |twins: bool| {
+            if twins {
+                vec![
+                    WorkspaceConfigurationInput::new(
+                        "a/b/Cargo.toml".into(),
+                        b"exact twin".to_vec().into_boxed_slice(),
+                    ),
+                    WorkspaceConfigurationInput::new(
+                        "a\u{FFFD}/Cargo.toml".into(),
+                        b"replacement twin".to_vec().into_boxed_slice(),
+                    ),
+                ]
+            } else {
+                Vec::new()
+            }
+        };
+        let backslash = std::path::PathBuf::from("a\\b/Cargo.toml");
+        let invalid = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"a\xff/Cargo.toml"));
+        let invalid_directory = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(b"a\xff"));
+        for twins in [true, false] {
+            let store =
+                Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+            let generation = store.ensure_language_epoch_value("rust", "test").unwrap();
+            let snapshot = store
+                .sync_workspace_inputs_for_workspace(
+                    &WorkspaceId("e".repeat(64)),
+                    "rust",
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &inputs(twins),
+                    &[],
+                    &[],
+                )
+                .unwrap();
+            let reader = store.read_conn().unwrap();
+            let stored = SelectedConfigurationProject::new(
+                Arc::clone(&delegate),
+                Language::Rust,
+                store.clone(),
+                snapshot,
+                None,
+            );
+            let captured = SelectedConfigurationProject::captured(
+                Arc::clone(&delegate),
+                Language::Rust,
+                Arc::new(inputs(twins)),
+                &[],
+            );
+            for (name, project) in [("stored", &stored), ("captured", &captured)] {
+                for path in [&backslash, &invalid] {
+                    let what = format!("{name} twins={twins} {path:?}");
+                    let file = ProjectFile::new(root.clone(), path);
+                    assert_non_exact_refusal(
+                        &project.read_file_snapshot(&file).unwrap_err(),
+                        &what,
+                    );
+                    assert_non_exact_refusal(
+                        &project.read_file_snapshot_limited(&file, 1024).unwrap_err(),
+                        &what,
+                    );
+                    assert_non_exact_refusal(
+                        &project.read_source_snapshot(&file).unwrap_err(),
+                        &what,
+                    );
+                    assert_non_exact_refusal(
+                        &project
+                            .read_source_snapshot_limited(&file, 1024)
+                            .unwrap_err(),
+                        &what,
+                    );
+                    assert_non_exact_refusal(
+                        &project.selected_configuration_bytes(path).unwrap_err(),
+                        &what,
+                    );
+                    assert_non_exact_refusal(
+                        &project
+                            .configuration_source_with_conn(&reader, path)
+                            .unwrap_err(),
+                        &what,
+                    );
+                    assert_eq!(
+                        project.observe_rel_path(path).kind,
+                        WorkspacePathKind::Refused,
+                        "{what}"
+                    );
+                    assert_eq!(
+                        project.probe_selected_path_absence(path),
+                        SelectedPathAbsence::Unavailable,
+                        "{what}"
+                    );
+                    assert!(!project.selected_configuration_lists_path(path), "{what}");
+                }
+                for non_exact_dir in [Path::new("a\\b"), invalid_directory.as_path()] {
+                    assert_eq!(
+                        project.observe_directory(non_exact_dir),
+                        WorkspacePathKind::Refused,
+                        "{name} twins={twins}: non-exact directory {non_exact_dir:?} must refuse instead of claiming absent or directory"
+                    );
+                }
+                assert_eq!(
+                    project.observe_directory(Path::new("")),
+                    WorkspacePathKind::Directory,
+                    "{name} twins={twins}"
+                );
+                let expected_dir = if name == "captured" && twins {
+                    WorkspacePathKind::Directory
+                } else {
+                    WorkspacePathKind::Absent
+                };
+                for dir_spelling in ["a/b", "a//b", "a/b/", "a/./b"] {
+                    assert_eq!(
+                        project.observe_directory(Path::new(dir_spelling)),
+                        expected_dir,
+                        "{name} twins={twins} dir={dir_spelling}"
+                    );
+                }
+                let expected_absence = if twins {
+                    SelectedPathAbsence::Present
+                } else {
+                    SelectedPathAbsence::Absent
+                };
+                let expected_bytes = twins.then(|| b"exact twin".to_vec());
+                let expected_text = twins.then(|| "exact twin".to_owned());
+                for spelling in ["a/b/Cargo.toml", "a//b/Cargo.toml", "a/./b/Cargo.toml"] {
+                    let probe = Path::new(spelling);
+                    assert_eq!(
+                        project.probe_selected_path_absence(probe),
+                        expected_absence,
+                        "{name} twins={twins} spelling={spelling}"
+                    );
+                    assert_eq!(
+                        project.selected_configuration_bytes(probe).unwrap(),
+                        expected_bytes,
+                        "{name} twins={twins} spelling={spelling}"
+                    );
+                    assert_eq!(
+                        project
+                            .configuration_source_with_conn(&reader, probe)
+                            .unwrap(),
+                        expected_text,
+                        "{name} twins={twins} spelling={spelling}"
+                    );
+                }
+                if let Some(view) = project.selected_configuration_view() {
+                    assert!(!view.observed_unavailable(), "{name} twins={twins}");
+                    assert!(!view.lists_path(Path::new("")), "{name} twins={twins}");
+                    assert!(!view.observed_unavailable(), "{name} twins={twins}");
+                    assert!(
+                        !view.lists_path(backslash.as_path()),
+                        "{name} twins={twins}"
+                    );
+                    assert!(
+                        view.observed_unavailable(),
+                        "{name} twins={twins}: non-exact lists_path must mark view unavailable"
+                    );
+                }
+                if twins {
+                    // The exact spellings still answer from their own rows.
+                    let exact = ProjectFile::new(root.clone(), "a/b/Cargo.toml");
+                    assert_eq!(
+                        project.read_file_snapshot(&exact).unwrap().bytes(),
+                        b"exact twin",
+                        "{name}"
+                    );
+                    let replacement = ProjectFile::new(root.clone(), "a\u{FFFD}/Cargo.toml");
+                    assert_eq!(
+                        project.read_file_snapshot(&replacement).unwrap().bytes(),
+                        b"replacement twin",
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod issue_21881_selected_unavailable_tests {
+    use super::*;
+    use crate::analyzer::store::{
+        UnavailableConfigurationCause, UnavailableConfigurationInput, WorkspaceConfigurationInput,
+        WorkspaceId,
+    };
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+    use brokk_bifrost_core::analyzer::project::SelectedPathAbsence;
+    use brokk_bifrost_resolution::store_api::AnalyzerStoreApi;
+
+    struct OptIn;
+    impl crate::analyzer::store::StoreLanguageSupport for OptIn {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+        fn is_configuration_input_path(&self, path: &Path) -> bool {
+            path.file_name()
+                .is_some_and(|name| name == "pyproject.toml" || name == "setup.py")
+        }
+    }
+
+    /// A language whose support keeps the defaults: no opt-in to unavailable
+    /// configuration capture.
+    struct NoOptIn;
+    impl crate::analyzer::store::StoreLanguageSupport for NoOptIn {}
+
+    fn gap(path: &str, cause: UnavailableConfigurationCause) -> UnavailableConfigurationInput {
+        UnavailableConfigurationInput {
+            rel_path: path.to_owned(),
+            cause,
+        }
+    }
+
+    fn assert_unavailable<T: std::fmt::Debug>(result: std::io::Result<T>, what: &str) {
+        let error = result.expect_err(what);
+        assert_ne!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "{what}: an unavailable path must never read as absent: {error:?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: selected configuration byte reads answered an unavailable path as absent"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: the test drives the borrowed pinned-read surface with the raw connection"
+    )]
+    fn every_selected_read_of_an_unavailable_path_fails_closed_without_a_store_failure() {
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &OptIn,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &WorkspaceId("e".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[WorkspaceConfigurationInput::new(
+                    "ok/pyproject.toml".into(),
+                    b"[project]".to_vec().into_boxed_slice(),
+                )],
+                &[
+                    gap("pkg/pyproject.toml", UnavailableConfigurationCause::Refused),
+                    gap(
+                        "oversized/pyproject.toml",
+                        UnavailableConfigurationCause::Oversized,
+                    ),
+                    gap("nr/setup.py", UnavailableConfigurationCause::NonRegular),
+                    gap("a/b/pyproject.toml", UnavailableConfigurationCause::Refused),
+                ],
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let selected = SelectedConfigurationProject::new(
+            Arc::clone(&project),
+            Language::Python,
+            store.clone(),
+            snapshot,
+            None,
+        );
+        let counter = store.selected_failure_counter().current();
+        let reader = store.read_conn().unwrap();
+        let file = |path: &str| ProjectFile::new(root.clone(), path);
+
+        // A literal Unix backslash reaches the same stored (folded) row.
+        for path in [
+            "pkg/pyproject.toml",
+            "oversized/pyproject.toml",
+            "nr/setup.py",
+            "a/b/pyproject.toml",
+            "a\\b/pyproject.toml",
+        ] {
+            assert_unavailable(selected.source.bytes(path), &format!("bytes {path}"));
+            assert_unavailable(selected.source.byte_len(path), &format!("byte_len {path}"));
+            assert_unavailable(selected.source.presence(path), &format!("presence {path}"));
+            assert_unavailable(
+                selected.source.bytes_with_conn(&reader, path),
+                &format!("bytes_with_conn {path}"),
+            );
+            assert_unavailable(
+                selected.read_source(&file(path)),
+                &format!("read_source {path}"),
+            );
+            assert_unavailable(
+                selected.read_file_snapshot_limited(&file(path), 64),
+                &format!("read_file_snapshot_limited {path}"),
+            );
+            assert_unavailable(
+                selected.selected_configuration_bytes(Path::new(path)),
+                &format!("selected_configuration_bytes {path}"),
+            );
+            assert_unavailable(
+                selected.configuration_source_with_conn(&reader, Path::new(path)),
+                &format!("configuration_source_with_conn {path}"),
+            );
+            assert_eq!(
+                selected.probe_selected_path_absence(Path::new(path)),
+                SelectedPathAbsence::Unavailable,
+                "{path}"
+            );
+        }
+
+        let oversized = file("oversized/pyproject.toml");
+        assert_eq!(
+            selected.observe_rel_path(oversized.rel_path()).kind,
+            WorkspacePathKind::File
+        );
+        assert_eq!(
+            selected.lookup_literal(oversized.rel_path()).1,
+            WorkspacePathKind::File
+        );
+        for error in [
+            selected.read_file_snapshot(&oversized).unwrap_err(),
+            selected
+                .read_file_snapshot_limited(&oversized, 64)
+                .unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("Oversized"), "{error}");
+        }
+
+        // A healthy sibling in the same snapshot still reads.
+        assert_eq!(
+            selected
+                .source
+                .bytes("ok/pyproject.toml")
+                .unwrap()
+                .as_deref(),
+            Some(b"[project]".as_slice())
+        );
+        assert_eq!(
+            selected
+                .source
+                .bytes_with_conn(&reader, "ok/pyproject.toml")
+                .unwrap()
+                .as_deref(),
+            Some(b"[project]".as_slice())
+        );
+        assert_eq!(
+            store.selected_failure_counter().current(),
+            counter,
+            "an unavailable path is evidence, not a store failure"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: an exact selected read decoded every unavailable row of the snapshot, so an invalid row elsewhere failed healthy reads"
+    )]
+    fn an_invalid_unavailable_row_elsewhere_does_not_fail_an_exact_selected_read() {
+        use brokk_bifrost_resolution_api::store_api::AnalyzerStoreApi;
+
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &OptIn,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &WorkspaceId("d".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[WorkspaceConfigurationInput::new(
+                    "ok/pyproject.toml".into(),
+                    b"[project]".to_vec().into_boxed_slice(),
+                )],
+                &[gap(
+                    "pkg/pyproject.toml",
+                    UnavailableConfigurationCause::Refused,
+                )],
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let planted = snapshot.clone();
+        store.execute_selection_publication(move |conn| {
+            conn.execute(
+                "INSERT INTO workspace_unavailable_configuration_inputs(
+                     workspace_id, lang, generation, rel_path, cause, valid_from)
+                 VALUES(?1, ?2, ?3, 'far/away/pyproject.toml', 'not-a-cause', ?4)",
+                rusqlite::params![
+                    planted.workspace_id.as_str(),
+                    planted.lang,
+                    planted.generation.0,
+                    planted.revision
+                ],
+            )
+            .unwrap();
+        });
+        // The planted row really is undecodable: a whole-relation read fails.
+        assert!(
+            store
+                .selected_unavailable_configuration_inputs(
+                    &snapshot,
+                    &crate::CancellationToken::new()
+                )
+                .is_err(),
+            "the planted row must be invalid for the control to mean anything"
+        );
+        let selected = SelectedConfigurationProject::new(
+            Arc::clone(&project),
+            Language::Python,
+            store.clone(),
+            snapshot,
+            None,
+        );
+        assert_eq!(
+            selected
+                .source
+                .bytes("ok/pyproject.toml")
+                .unwrap()
+                .as_deref(),
+            Some(b"[project]".as_slice()),
+            "a healthy manifest reads despite an invalid row for another path"
+        );
+        assert_eq!(
+            selected.source.byte_len("ok/pyproject.toml").unwrap(),
+            Some(9)
+        );
+        assert_eq!(
+            selected.source.byte_len("absent/pyproject.toml").unwrap(),
+            None
+        );
+        assert_unavailable(
+            selected.source.bytes("pkg/pyproject.toml"),
+            "the unavailable path itself still fails closed",
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: a language without the opt-in read the unavailable relation on every selected read"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: the test drives the borrowed pinned-read surface with the raw connection"
+    )]
+    fn a_selected_read_for_a_language_without_the_opt_in_touches_no_unavailable_relation() {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use std::sync::Mutex;
+
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &NoOptIn,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &WorkspaceId("f".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[WorkspaceConfigurationInput::new(
+                    "pyproject.toml".into(),
+                    b"[project]".to_vec().into_boxed_slice(),
+                )],
+                &[],
+                &[],
+            )
+            .unwrap();
+        let selected = SelectedConfigurationProject::new(
+            project,
+            Language::Python,
+            store.clone(),
+            snapshot,
+            None,
+        );
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = Arc::clone(&seen);
+        let reader = store.read_conn().unwrap();
+        let _listener = attach_listener(
+            &reader,
+            Arc::new(move |event| {
+                if let ListenerEvent::Statement { sql: Some(sql), .. } = event {
+                    captured.lock().unwrap().push(sql.to_owned());
+                }
+            }),
+        );
+        assert_eq!(
+            selected
+                .source
+                .bytes_with_conn(&reader, "pyproject.toml")
+                .unwrap()
+                .as_deref(),
+            Some(b"[project]".as_slice())
+        );
+        assert!(matches!(
+            selected.source.coordinate_status("pyproject.toml"),
+            Ok(brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus::Held)
+        ));
+        let statements = seen.lock().unwrap();
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("workspace_input_sources")
+                    || sql.contains("workspace_configuration")),
+            "the selected read ran: {statements:?}"
+        );
+        let touching: Vec<_> = statements
+            .iter()
+            .filter(|sql| sql.contains("workspace_unavailable_configuration_inputs"))
+            .collect();
+        assert!(touching.is_empty(), "{touching:?}");
+    }
+    /// The SQL one closure runs on the store's pooled readers. Several readers
+    /// are held while their listeners attach, so whichever the store checks
+    /// out next is observed.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: the test attaches listeners to the raw pooled readers"
+    )]
+    fn statements_of(
+        store: &crate::analyzer::store::ConcreteAnalyzerStore,
+        run: impl FnOnce(),
+    ) -> Vec<String> {
+        use brokk_bifrost_core::cache_db::sql_profile::{ListenerEvent, attach_listener};
+        use std::sync::Mutex;
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let readers = (0..3)
+            .map(|_| store.read_conn().unwrap())
+            .collect::<Vec<_>>();
+        let _listeners = readers
+            .iter()
+            .map(|reader| {
+                let captured = Arc::clone(&seen);
+                attach_listener(
+                    reader,
+                    Arc::new(move |event| {
+                        if let ListenerEvent::Statement { sql: Some(sql), .. } = event {
+                            captured.lock().unwrap().push(sql.to_owned());
+                        }
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        drop(readers);
+        run();
+        seen.lock().unwrap().clone()
+    }
+
+    fn unavailable_relation_statements(statements: &[String]) -> usize {
+        statements
+            .iter()
+            .filter(|sql| sql.contains("workspace_unavailable_configuration_inputs"))
+            .count()
+    }
+
+    fn configuration_row_statements(statements: &[String]) -> usize {
+        statements
+            .iter()
+            .filter(|sql| sql.contains("input_kind = 'configuration'"))
+            .count()
+    }
+
+    fn selected_with_one_manifest(
+        support: &'static dyn crate::analyzer::store::StoreLanguageSupport,
+        opt_in: bool,
+        workspace: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<crate::analyzer::store::ConcreteAnalyzerStore>,
+        SelectedConfigurationProject,
+        PathBuf,
+        impl Sized,
+    ) {
+        let language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                support,
+            );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let input = WorkspaceConfigurationInput::new(
+            "ok/pyproject.toml".into(),
+            b"[project]".to_vec().into_boxed_slice(),
+        );
+        let workspace = WorkspaceId(workspace.repeat(64));
+        let snapshot = if opt_in {
+            store
+                .sync_workspace_inputs_with_unavailable_configuration(
+                    &workspace,
+                    "python",
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[input],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap()
+        } else {
+            store
+                .sync_workspace_inputs_for_workspace(
+                    &workspace,
+                    "python",
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[input],
+                    &[],
+                    &[],
+                )
+                .unwrap()
+        };
+        let selected = SelectedConfigurationProject::new(
+            project,
+            Language::Python,
+            store.clone(),
+            snapshot,
+            None,
+        );
+        (dir, store, selected, root, language)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: a selected configuration decision ran the unavailable probe and the configuration read as two store reads"
+    )]
+    fn one_selected_configuration_decision_is_one_unavailable_probe_and_one_row_read() {
+        let (_dir, store, selected, root, _language) =
+            selected_with_one_manifest(&OptIn, true, "7");
+        let file = |path: &str| ProjectFile::new(root.clone(), path);
+
+        // The first decision of a snapshot reads its unavailable map once; every
+        // later decision is one configuration-row read and no unavailable SQL.
+        for (index, path) in ["ok/pyproject.toml", "absent/pyproject.toml"]
+            .into_iter()
+            .enumerate()
+        {
+            let observed = statements_of(&store, || {
+                selected.observe_rel_path(Path::new(path));
+            });
+            let map_reads = usize::from(index == 0);
+            assert_eq!(
+                (
+                    unavailable_relation_statements(&observed),
+                    configuration_row_statements(&observed)
+                ),
+                (map_reads, 1),
+                "observe_rel_path {path}: {observed:?}"
+            );
+            let looked_up = statements_of(&store, || {
+                selected.file_by_rel_path(Path::new(path));
+            });
+            assert_eq!(
+                (
+                    unavailable_relation_statements(&looked_up),
+                    configuration_row_statements(&looked_up)
+                ),
+                (0, 1),
+                "file_by_rel_path {path}: {looked_up:?}"
+            );
+        }
+        let bounded = statements_of(&store, || {
+            let snapshot = selected
+                .read_file_snapshot_limited(&file("ok/pyproject.toml"), 64)
+                .unwrap()
+                .unwrap();
+            assert_eq!(snapshot.bytes(), b"[project]");
+            assert!(
+                selected
+                    .read_file_snapshot_limited(&file("ok/pyproject.toml"), 8)
+                    .unwrap()
+                    .is_none(),
+                "nine bytes exceed an eight byte bound"
+            );
+        });
+        assert_eq!(
+            unavailable_relation_statements(&bounded),
+            0,
+            "the snapshot's unavailable map is already read: {bounded:?}"
+        );
+        // An absent manifest stops at the length query: no body is fetched.
+        let absent = statements_of(&store, || {
+            let error = selected
+                .read_file_snapshot_limited(&file("absent/pyproject.toml"), 64)
+                .unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        });
+        assert_eq!(
+            (
+                unavailable_relation_statements(&absent),
+                configuration_row_statements(&absent)
+            ),
+            (0, 1),
+            "an absent bounded read is one length query: {absent:?}"
+        );
+    }
+
+    #[test]
+    fn a_selected_project_answers_any_coordinate_status_without_a_project_read() {
+        use brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus as Status;
+        let (_dir, store, _selected, root, _language) =
+            selected_with_one_manifest(&OptIn, true, "9");
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &WorkspaceId("8".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[WorkspaceConfigurationInput::new(
+                    "pkg/__init__.py".into(),
+                    b"".to_vec().into_boxed_slice(),
+                )],
+                &[crate::analyzer::store::UnavailableConfigurationInput {
+                    rel_path: "big/pyproject.toml".to_owned(),
+                    cause: crate::analyzer::store::UnavailableConfigurationCause::Oversized,
+                }],
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let selected =
+            SelectedConfigurationProject::new(project, Language::Python, store, snapshot, None);
+        // `pkg/__init__.py` is no configuration path of its own, yet the selected
+        // generation holds it, so the status still comes from the selected source.
+        let (answers, io) = brokk_bifrost_core::analyzer::project_reads::measure_project_io(|| {
+            ["pkg/__init__.py", "other/__init__.py", "big/pyproject.toml"]
+                .map(|path| selected.selected_configuration_coordinate_status(Path::new(path)))
+        });
+        let [held, absent, unavailable] = answers.map(|answer| answer.unwrap());
+        assert_eq!(held, Some(Status::Held));
+        assert_eq!(absent, Some(Status::Absent));
+        assert_eq!(
+            unavailable,
+            Some(Status::Unavailable(
+                crate::analyzer::store::UnavailableConfigurationCause::Oversized
+            ))
+        );
+        assert_eq!((io.source_reads, io.walks), (0, 0));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: a language without the opt-in read the unavailable relation on a bounded or decided selected read"
+    )]
+    fn a_language_without_the_opt_in_runs_no_unavailable_statement_for_any_selected_decision() {
+        let (_dir, store, selected, _root, _language) =
+            selected_with_one_manifest(&NoOptIn, false, "8");
+        // Without the opt-in the project view does not route this path as
+        // configuration, so the selected source is driven directly.
+        let statements = statements_of(&store, || {
+            assert!(matches!(
+                selected.source.coordinate_status("ok/pyproject.toml"),
+                Ok(brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus::Held)
+            ));
+            assert!(matches!(
+                selected.source.coordinate_status("absent/pyproject.toml"),
+                Ok(brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus::Absent)
+            ));
+            assert_eq!(
+                selected.source.byte_len("ok/pyproject.toml").unwrap(),
+                Some(9)
+            );
+            assert!(
+                selected
+                    .source
+                    .bytes("ok/pyproject.toml")
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(matches!(
+                selected.source.read_bounded("ok/pyproject.toml", 64),
+                Ok(BoundedConfigurationRead::Bytes(_))
+            ));
+            assert!(matches!(
+                selected.source.read_bounded("ok/pyproject.toml", 8),
+                Ok(BoundedConfigurationRead::TooLarge)
+            ));
+        });
+        assert!(
+            configuration_row_statements(&statements) >= 6,
+            "the reads ran and were observed: {statements:?}"
+        );
+        assert_eq!(
+            unavailable_relation_statements(&statements),
+            0,
+            "{statements:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue_22308_manifest_naming_unavailable_tests {
+    use super::*;
+    use crate::analyzer::store::{
+        StoreLanguageSupport, UnavailableConfigurationCause, UnavailableConfigurationInput,
+        WorkspaceConfigurationInput, WorkspaceId,
+    };
+    use crate::analyzer::test_support::workspace_test_budget;
+    use crate::analyzer::{AnalyzerQueryScope, WorkspaceAnalyzer};
+    use brokk_bifrost_core::analyzer::project::{FilesystemProject, SelectedConfigurationView};
+    use brokk_bifrost_core::attribution::{StatementObserver, observe_statements};
+    use brokk_bifrost_resolution::language_support::neutral_fixture;
+    use brokk_bifrost_resolution::store_api::AnalyzerStoreApi;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RustSupport {
+        opt_in: bool,
+    }
+    impl StoreLanguageSupport for RustSupport {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            self.opt_in
+        }
+        fn is_configuration_input_path(&self, path: &Path) -> bool {
+            path.file_name()
+                .is_some_and(|name| name == "Cargo.toml" || name == "main.rs")
+        }
+    }
+    static OPT_IN: RustSupport = RustSupport { opt_in: true };
+    static OPT_OUT: RustSupport = RustSupport { opt_in: false };
+
+    /// Counts statements that touch the unavailable-input relation.
+    #[derive(Default)]
+    struct Relation(AtomicUsize);
+    impl StatementObserver for Relation {
+        fn statement(&self, sql: &str) {
+            if sql.contains("workspace_unavailable_configuration_inputs") {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Held configuration rows: a healthy manifest, a healthy layout root, and
+    /// a layout root below a directory some tests mark unavailable.
+    const HELD: [&str; 3] = [
+        "other/Cargo.toml",
+        "other/src/bin/bar/main.rs",
+        "sub2/src/bin/baz/main.rs",
+    ];
+
+    fn open(
+        capacity: Option<u64>,
+        gaps: &[(&str, UnavailableConfigurationCause)],
+    ) -> (
+        tempfile::TempDir,
+        Arc<crate::analyzer::store::ConcreteAnalyzerStore>,
+        SelectedConfigurationProject,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+        let store = Arc::new(match capacity {
+            None => crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap(),
+            Some(capacity) => {
+                let config = brokk_bifrost_core::analyzer::config::AnalyzerConfig::default();
+                let budget =
+                    brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(
+                        capacity,
+                    );
+                crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral_with_config(
+                    &config, &budget,
+                )
+                .unwrap()
+            }
+        });
+        let generation = store.ensure_language_epoch_value("rust", "test").unwrap();
+        let held = HELD.map(|path| {
+            WorkspaceConfigurationInput::new(
+                path.to_owned(),
+                b"[package]".to_vec().into_boxed_slice(),
+            )
+        });
+        let gaps = gaps
+            .iter()
+            .map(|&(path, cause)| UnavailableConfigurationInput {
+                rel_path: path.to_owned(),
+                cause,
+            })
+            .collect::<Vec<_>>();
+        let snapshot = store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &WorkspaceId("7".repeat(64)),
+                "rust",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &held,
+                &gaps,
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let selected = SelectedConfigurationProject::new(
+            project,
+            Language::Rust,
+            store.clone(),
+            snapshot,
+            None,
+        );
+        (dir, store, selected)
+    }
+
+    fn view(selected: &SelectedConfigurationProject) -> StoredManifestView<'_> {
+        selected
+            .naming_source
+            .as_ref()
+            .expect("a Rust project has a naming source")
+            .view()
+    }
+
+    /// A read of an unavailable path fails without reading as absence, and the
+    /// view reports that it observed unavailable evidence.
+    fn assert_unavailable_read<T: std::fmt::Debug>(
+        read: impl FnOnce(&StoredManifestView<'_>) -> std::io::Result<T>,
+        selected: &SelectedConfigurationProject,
+        what: &str,
+    ) {
+        let view = view(selected);
+        let error = read(&view).expect_err(what);
+        assert_ne!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "{what}: {error:?}"
+        );
+        assert!(view.observed_unavailable(), "{what}");
+    }
+
+    fn is_cancelled(error: &std::io::Error) -> bool {
+        error
+            .get_ref()
+            .and_then(|source| {
+                source.downcast_ref::<brokk_bifrost_core::analyzer::store_error::StoreError>()
+            })
+            .is_some_and(|error| error.is_cancelled())
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: the Rust manifest naming source answered an unavailable manifest as absent"
+    )]
+    fn an_unavailable_manifest_fails_every_naming_read_and_siblings_still_read() {
+        use UnavailableConfigurationCause::Refused;
+        let _language = neutral_fixture::demand_installer_fixture(Language::Rust, &OPT_IN);
+        let (_dir, store, selected) = open(None, &[("sub/Cargo.toml", Refused)]);
+        let key = Path::new("sub/Cargo.toml");
+        let naming = selected.naming_source.as_ref().unwrap();
+        let naming_bytes = naming.retained_bytes();
+        let counter = store.selected_failure_counter().current();
+
+        assert_unavailable_read(|view| view.bytes(key), &selected, "view.bytes");
+        assert_unavailable_read(|view| view.byte_len(key), &selected, "view.byte_len");
+        assert!(selected.selected_configuration_bytes(key).is_err());
+        assert_ne!(
+            selected
+                .selected_configuration_bytes(key)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let healthy = view(&selected);
+        assert_eq!(
+            healthy.bytes(Path::new("other/Cargo.toml")).unwrap(),
+            Some(b"[package]".to_vec())
+        );
+        assert_eq!(
+            healthy.byte_len(Path::new("other/Cargo.toml")).unwrap(),
+            Some(9)
+        );
+        assert!(!healthy.observed_unavailable());
+        assert_eq!(
+            store.selected_failure_counter().current(),
+            counter,
+            "an unavailable path is evidence, not a store failure"
+        );
+
+        // The map lives (and is charged) on the configuration source only.
+        assert!(naming.unavailable.unavailable.get().is_some());
+        assert_eq!(naming.retained_bytes(), naming_bytes);
+        assert_eq!(
+            selected.selected_configuration_retained_bytes(),
+            naming_bytes
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: an unavailable Rust layout file or directory left its routes listed as known"
+    )]
+    fn an_unavailable_layout_file_or_ancestor_stops_listing_below_it() {
+        use UnavailableConfigurationCause::{Oversized, Refused};
+        let _language = neutral_fixture::demand_installer_fixture(Language::Rust, &OPT_IN);
+        let (_dir, _store, selected) = open(
+            None,
+            &[
+                ("sub/src/bin/foo/main.rs", Refused),
+                ("sub2/src/bin", Oversized),
+            ],
+        );
+        for path in ["sub/src/bin/foo/main.rs", "sub2/src/bin/baz/main.rs"] {
+            let view = view(&selected);
+            assert!(!view.lists_path(Path::new(path)), "{path}");
+            assert!(view.observed_unavailable(), "{path}");
+            assert!(
+                !selected.selected_configuration_lists_path(Path::new(path)),
+                "{path}"
+            );
+        }
+        // A held root below an unavailable directory is no longer readable either.
+        assert_unavailable_read(
+            |view| view.bytes(Path::new("sub2/src/bin/baz/main.rs")),
+            &selected,
+            "ancestor bytes",
+        );
+
+        let healthy = view(&selected);
+        assert!(healthy.lists_path(Path::new("other/src/bin/bar/main.rs")));
+        assert!(!healthy.observed_unavailable());
+        assert!(selected.selected_configuration_lists_path(Path::new("other/src/bin/bar/main.rs")));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: a refused unavailable map left the point-probe path answering as absent"
+    )]
+    fn the_point_probe_fallback_fails_closed_when_the_map_is_not_retained() {
+        use UnavailableConfigurationCause::{Oversized, Refused};
+        let _language = neutral_fixture::demand_installer_fixture(Language::Rust, &OPT_IN);
+        // A budget that retains nothing: the first read loads the map, every
+        // later read probes by path.
+        let (_dir, _store, selected) = open(
+            Some(1),
+            &[("sub/Cargo.toml", Refused), ("sub2/src/bin", Oversized)],
+        );
+        for _ in 0..3 {
+            assert_unavailable_read(
+                |view| view.bytes(Path::new("sub/Cargo.toml")),
+                &selected,
+                "bytes",
+            );
+            assert_unavailable_read(
+                |view| view.byte_len(Path::new("sub/Cargo.toml")),
+                &selected,
+                "byte_len",
+            );
+            let view = view(&selected);
+            assert!(!view.lists_path(Path::new("sub2/src/bin/baz/main.rs")));
+            assert!(view.observed_unavailable());
+            let healthy = self::view(&selected);
+            assert!(
+                healthy
+                    .bytes(Path::new("other/Cargo.toml"))
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(!healthy.observed_unavailable());
+        }
+        assert!(
+            selected
+                .naming_source
+                .as_ref()
+                .unwrap()
+                .unavailable
+                .unavailable
+                .get()
+                .is_none()
+        );
+    }
+
+    fn cancellable_workspace() -> (tempfile::TempDir, WorkspaceAnalyzer) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        std::fs::write(root.join("a.rb"), "def a\nend\n").unwrap();
+        let workspace = WorkspaceAnalyzer::build_persisted_with_budget(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            AnalyzerConfig::default(),
+            &workspace_test_budget(),
+        )
+        .unwrap();
+        (temp, workspace)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: a cancelled Rust manifest naming read was not reported as unavailable"
+    )]
+    fn a_cancelled_naming_read_propagates_cancellation_as_unavailable() {
+        let _language = neutral_fixture::demand_installer_fixture(Language::Rust, &OPT_IN);
+        let (_dir, _store, selected) = open(None, &[]);
+        let (_temp, workspace) = cancellable_workspace();
+        let token = crate::CancellationToken::new();
+        token.cancel();
+        let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &token);
+        let key = Path::new("other/Cargo.toml");
+
+        let bytes = view(&selected);
+        assert!(is_cancelled(&bytes.bytes(key).unwrap_err()));
+        assert!(bytes.observed_unavailable());
+        let length = view(&selected);
+        assert!(is_cancelled(&length.byte_len(key).unwrap_err()));
+        assert!(length.observed_unavailable());
+        let lists = view(&selected);
+        assert!(!lists.lists_path(Path::new("other/src/bin/bar/main.rs")));
+        assert!(lists.observed_unavailable());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: a Rust project that does not track unavailable inputs queried the relation"
+    )]
+    fn a_language_without_the_opt_in_reads_exactly_as_before_and_runs_no_unavailable_sql() {
+        let _language = neutral_fixture::demand_installer_fixture(Language::Rust, &OPT_OUT);
+        let (_dir, _store, selected) = open(None, &[]);
+        let (_temp, workspace) = cancellable_workspace();
+        let relation = Arc::new(Relation::default());
+        let _observer = observe_statements(relation.clone());
+        // Even a cancelled query reads: nothing here consults the relation.
+        let token = crate::CancellationToken::new();
+        token.cancel();
+        let _scope = AnalyzerQueryScope::with_cancellation(workspace.analyzer(), &token);
+
+        let view = view(&selected);
+        assert_eq!(view.bytes(Path::new("sub/Cargo.toml")).unwrap(), None);
+        assert_eq!(view.byte_len(Path::new("sub/Cargo.toml")).unwrap(), None);
+        assert!(!view.lists_path(Path::new("sub/src/bin/foo/main.rs")));
+        assert!(view.bytes(Path::new("other/Cargo.toml")).unwrap().is_some());
+        assert!(view.lists_path(Path::new("other/src/bin/bar/main.rs")));
+        assert!(!view.observed_unavailable());
+        assert_eq!(relation.0.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(test)]
+mod missing_configuration_error_tests {
+    use super::*;
+    use crate::analyzer::store::WorkspaceId;
+    use crate::revision_input::image::{RevisionImageProject, RevisionObjectDatabase};
+    use brokk_bifrost_core::analyzer::pinned_reads::{
+        NativeConfigurationOverlayAuthority, PinnedSelectionReads, PinnedSnapshotRef,
+    };
+    use brokk_bifrost_core::analyzer::project::{
+        BoundedTreeOmission, FilesystemProject, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+    };
+    use brokk_bifrost_core::analyzer::project_reads::revision_view_unavailable;
+    use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+
+    struct PythonConfig;
+    impl crate::analyzer::store::StoreLanguageSupport for PythonConfig {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+
+        fn is_configuration_input_path(&self, path: &Path) -> bool {
+            path.file_name()
+                .is_some_and(|name| name == "pyproject.toml")
+        }
+    }
+
+    struct EmptyReads;
+    impl PinnedSelectionReads for EmptyReads {
+        fn selected_module_name(
+            &self,
+            _: PinnedSnapshotRef<'_>,
+            _: &str,
+        ) -> Result<Option<String>, StoreError> {
+            Ok(None)
+        }
+        fn selected_configuration_source(
+            &self,
+            _: PinnedSnapshotRef<'_>,
+            _: &str,
+        ) -> Result<Option<Vec<u8>>, StoreError> {
+            Ok(None)
+        }
+        fn native_configuration_overlay_mismatch(
+            &self,
+            _: &dyn Project,
+            _: &[(&str, PinnedSnapshotRef<'_>)],
+            _: &str,
+            _: Language,
+            _: &crate::CancellationToken,
+        ) -> Result<NativeConfigurationOverlayAuthority, StoreError> {
+            Ok(NativeConfigurationOverlayAuthority::Current)
+        }
+    }
+
+    fn selected_pair(project: Arc<dyn Project>) -> [SelectedConfigurationProject; 2] {
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_for_workspace(
+                &WorkspaceId("e".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+            )
+            .unwrap();
+        [
+            SelectedConfigurationProject::new(
+                Arc::clone(&project),
+                Language::Python,
+                store,
+                snapshot,
+                None,
+            ),
+            SelectedConfigurationProject::captured(
+                project,
+                Language::Python,
+                Arc::new(vec![]),
+                &[],
+            ),
+        ]
+    }
+
+    fn errors(project: &SelectedConfigurationProject, path: &str) -> Vec<std::io::Error> {
+        let file = ProjectFile::new(project.root(), path);
+        vec![
+            project.read_file_snapshot(&file).unwrap_err(),
+            project.read_source_snapshot(&file).unwrap_err(),
+            project
+                .read_source_snapshot_limited(&file, 1024)
+                .unwrap_err(),
+            project.read_file_snapshot_limited(&file, 1024).unwrap_err(),
+            project
+                .configuration_source_with_conn(&EmptyReads, Path::new(path))
+                .unwrap_err(),
+            project
+                .selected_configuration_bytes_with_conn(&EmptyReads, Path::new(path))
+                .unwrap_err(),
+        ]
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: uncaptured bounded configuration coordinates cannot prove absence"
+    )]
+    fn missing_configuration_in_bounded_revision_is_indeterminate() {
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &PythonConfig,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let db = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let missing = git2::Oid::from_str("1111111111111111111111111111111111111111").unwrap();
+        let mut tree_entry = b"40000 missing\0".to_vec();
+        tree_entry.extend_from_slice(missing.as_bytes());
+        let tree = db
+            .write_object(git2::ObjectType::Tree, &tree_entry)
+            .unwrap();
+        let omission = WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::BoundedTree,
+            bounded: Some(Arc::new(BoundedTreeOmission::new(
+                tree,
+                Vec::<String>::new(),
+            ))),
+        };
+        let project: Arc<dyn Project> = Arc::new(
+            RevisionImageProject::from_bounded_tree(
+                db,
+                tree.into(),
+                root.path().to_path_buf(),
+                vec![],
+                vec![omission],
+                HostExternalContext::default(),
+                None,
+            )
+            .unwrap(),
+        );
+        for selected in selected_pair(project) {
+            assert_eq!(
+                selected
+                    .lookup_literal(Path::new("missing/pyproject.toml"))
+                    .1,
+                WorkspacePathKind::Indeterminate
+            );
+            for error in errors(&selected, "missing/pyproject.toml") {
+                assert!(revision_view_unavailable(&error), "{error:?}");
+            }
+            let analyzer = EmptyAnalyzer::new(Arc::new(selected));
+            let scope =
+                crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
+                    &analyzer,
+                );
+            assert!(
+                crate::analyzer::workspace_authority::workspace_authority_file_input(
+                    &analyzer,
+                    Language::Python,
+                    "missing/pyproject.toml",
+                )
+                .is_none()
+            );
+            assert!(scope.store_error().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: uncaptured refused and non-regular configuration paths cannot prove absence"
+    )]
+    fn missing_configuration_preserves_refusal_nonregular_and_selected_absence() {
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &PythonConfig,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("pyproject.toml"), "outside").unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::create_dir(root.path().join("dir/pyproject.toml")).unwrap();
+        std::fs::create_dir(root.path().join("link")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("pyproject.toml"),
+            root.path().join("link/pyproject.toml"),
+        )
+        .unwrap();
+        std::fs::create_dir(root.path().join("live")).unwrap();
+        std::fs::write(root.path().join("live/pyproject.toml"), "live").unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        for selected in selected_pair(project) {
+            for error in errors(&selected, "link/pyproject.toml") {
+                assert!(
+                    brokk_bifrost_core::contained_read::refusal(&error).is_some(),
+                    "{error:?}"
+                );
+            }
+            for error in errors(&selected, "dir/pyproject.toml") {
+                assert!(
+                    error.get_ref().is_some_and(|e| {
+                        e.is::<brokk_bifrost_core::contained_read::NonRegularFile>()
+                    }),
+                    "{error:?}"
+                );
+            }
+            for path in ["absent/pyproject.toml", "live/pyproject.toml"] {
+                let file = ProjectFile::new(root.path(), path);
+                assert_eq!(
+                    selected.read_file_snapshot(&file).unwrap_err().kind(),
+                    std::io::ErrorKind::NotFound
+                );
+                assert_eq!(
+                    selected
+                        .configuration_source_with_conn(&EmptyReads, Path::new(path))
+                        .unwrap(),
+                    None
+                );
+            }
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: non-regular configuration coordinates must return None without recording a query \
+         failure in workspace_authority_file_input"
+    )]
+    fn missing_configuration_authority_ignores_nonregular_and_refused_paths() {
+        use crate::analyzer::store::{
+            UnavailableConfigurationCause, UnavailableConfigurationInput,
+        };
+
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &PythonConfig,
+            );
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::create_dir(root.path().join("dir/pyproject.toml")).unwrap();
+        #[cfg(unix)]
+        let outside = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::write(outside.path().join("pyproject.toml"), "outside").unwrap();
+            std::fs::create_dir(root.path().join("link")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path().join("pyproject.toml"),
+                root.path().join("link/pyproject.toml"),
+            )
+            .unwrap();
+        }
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let assert_authority = |selected: SelectedConfigurationProject, path: &str| {
+            let file = ProjectFile::new(root.path(), path);
+            let error = selected.read_file_snapshot(&file).unwrap_err();
+            if path.starts_with("link/") {
+                assert!(brokk_bifrost_core::contained_read::refusal(&error).is_some());
+            } else {
+                assert!(brokk_bifrost_core::contained_read::NonRegularFile::is(
+                    &error
+                ));
+            }
+            let analyzer = EmptyAnalyzer::new(Arc::new(selected));
+            let scope =
+                crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
+                    &analyzer,
+                );
+            assert!(
+                crate::analyzer::workspace_authority::workspace_authority_file_input(
+                    &analyzer,
+                    Language::Python,
+                    path,
+                )
+                .is_none()
+            );
+            assert!(scope.store_error().is_none());
+        };
+        for selected in selected_pair(Arc::clone(&project)) {
+            assert_authority(selected, "dir/pyproject.toml");
+        }
+        #[cfg(unix)]
+        for selected in selected_pair(Arc::clone(&project)) {
+            assert_authority(selected, "link/pyproject.toml");
+        }
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &WorkspaceId("f".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[UnavailableConfigurationInput {
+                    rel_path: "stored/pyproject.toml".to_owned(),
+                    cause: UnavailableConfigurationCause::NonRegular,
+                }],
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let selected =
+            SelectedConfigurationProject::new(project, Language::Python, store, snapshot, None);
+        assert_authority(selected, "stored/pyproject.toml");
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable selected configuration causes do not become store failures"
+    )]
+    fn stored_unavailable_causes_refuse_authority_without_failure() {
+        use crate::analyzer::store::{
+            UnavailableConfigurationCause as Cause, UnavailableConfigurationInput,
+        };
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &PythonConfig,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let causes = [
+            Cause::Refused,
+            Cause::Oversized,
+            Cause::NonRegular,
+            Cause::Indeterminate,
+            Cause::ReadUnavailable,
+        ];
+        let inputs: Vec<_> = causes
+            .iter()
+            .enumerate()
+            .map(|(i, cause)| UnavailableConfigurationInput {
+                rel_path: format!("case{i}/pyproject.toml"),
+                cause: *cause,
+            })
+            .collect();
+        let store =
+            Arc::new(crate::analyzer::store::ConcreteAnalyzerStore::open_ephemeral().unwrap());
+        let generation = store.ensure_language_epoch_value("python", "test").unwrap();
+        let snapshot = store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &WorkspaceId("a".repeat(64)),
+                "python",
+                generation,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &inputs,
+                &[],
+                &[],
+                &[],
+                None,
+            )
+            .unwrap();
+        let selected = Arc::new(SelectedConfigurationProject::new(
+            project,
+            Language::Python,
+            store,
+            snapshot,
+            None,
+        ));
+        let analyzer = EmptyAnalyzer::new(selected.clone());
+        for (i, cause) in causes.iter().enumerate() {
+            let path = format!("case{i}/pyproject.toml");
+            let file = ProjectFile::new(root.path(), &path);
+            let error = selected.read_file_snapshot(&file).unwrap_err();
+            assert!(selected.read_source_snapshot(&file).is_err());
+            assert!(selected.read_source_snapshot_limited(&file, 1024).is_err());
+            assert!(selected.read_file_snapshot_limited(&file, 1024).is_err());
+            match cause {
+                Cause::Refused => {
+                    assert!(brokk_bifrost_core::contained_read::refusal(&error).is_some());
+                }
+                Cause::NonRegular => {
+                    assert!(brokk_bifrost_core::contained_read::NonRegularFile::is(
+                        &error
+                    ));
+                }
+                _ => assert!(revision_view_unavailable(&error), "{error:?}"),
+            }
+            if *cause == Cause::Oversized {
+                assert!(error.to_string().contains("Oversized"));
+            }
+            let scope =
+                crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
+                    &analyzer,
+                );
+            assert!(
+                crate::analyzer::workspace_authority::workspace_authority_file_input(
+                    &analyzer,
+                    Language::Python,
+                    &path,
+                )
+                .is_none()
+            );
+            assert!(scope.store_error().is_none(), "{cause:?}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: owned and omitted configuration paths must not certify selected absence"
+    )]
+    fn missing_owned_and_omitted_paths_refuse_authority() {
+        use brokk_bifrost_core::analyzer::project::{FileSetProject, SelectedPathAbsence};
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &PythonConfig,
+            );
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("dir")).unwrap();
+        std::fs::create_dir(root.path().join("dir/pyproject.toml")).unwrap();
+        std::fs::create_dir(root.path().join("live")).unwrap();
+        std::fs::write(root.path().join("live/pyproject.toml"), "live").unwrap();
+        let live: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        for selected in selected_pair(live) {
+            for path in ["dir/pyproject.toml", ".git/pyproject.toml"] {
+                assert_eq!(
+                    selected.probe_selected_path_absence(Path::new(path)),
+                    SelectedPathAbsence::Unavailable
+                );
+            }
+            for path in ["absent/pyproject.toml", "live/pyproject.toml"] {
+                assert_eq!(
+                    selected.probe_selected_path_absence(Path::new(path)),
+                    SelectedPathAbsence::Absent
+                );
+            }
+            for error in errors(&selected, ".git/pyproject.toml") {
+                assert!(
+                    brokk_bifrost_core::analyzer_owned_paths::analyzer_owned_refusal(&error)
+                        .is_some(),
+                    "{error:?}"
+                );
+            }
+            let analyzer = EmptyAnalyzer::new(Arc::new(selected));
+            let scope =
+                crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
+                    &analyzer,
+                );
+            assert!(
+                crate::analyzer::workspace_authority::workspace_authority_file_input(
+                    &analyzer,
+                    Language::Python,
+                    ".git/pyproject.toml",
+                )
+                .is_none()
+            );
+            assert!(scope.store_error().is_none());
+        }
+        let omission = WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::from("omitted"),
+            reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
+            bounded: None,
+        };
+        let project: Arc<dyn Project> = Arc::new(FileSetProject::from_listing(
+            root.path(),
+            Vec::<PathBuf>::new(),
+            vec![omission],
+        ));
+        for selected in selected_pair(project) {
+            for error in errors(&selected, "omitted/pyproject.toml") {
+                assert!(
+                    brokk_bifrost_core::contained_read::refusal(&error).is_some(),
+                    "{error:?}"
+                );
+            }
+            let analyzer = EmptyAnalyzer::new(Arc::new(selected));
+            let scope =
+                crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
+                    &analyzer,
+                );
+            assert!(
+                crate::analyzer::workspace_authority::workspace_authority_file_input(
+                    &analyzer,
+                    Language::Python,
+                    "omitted/pyproject.toml",
+                )
+                .is_none()
+            );
+            assert!(scope.store_error().is_none());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: authority propagates operational errors and preserves store cancellation"
+    )]
+    fn authority_records_operational_and_cancelled_failures() {
+        use brokk_bifrost_core::analyzer::project_reads::{ProjectReadSlot, ReadCapability};
+        struct ErrorProject {
+            delegate: FilesystemProject,
+            project_reads: ProjectReadSlot,
+            mode: u8,
+        }
+        impl Project for ErrorProject {
+            fn root(&self) -> &Path {
+                self.delegate.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.delegate.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.delegate.all_files()
+            }
+            fn analyzable_files(&self, lang: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.delegate.analyzable_files(lang)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.delegate.file_by_rel_path(path)
+            }
+            fn project_read_slot(&self) -> Option<&ProjectReadSlot> {
+                Some(&self.project_reads)
+            }
+            fn install_read_recorder(&self, capability: ReadCapability) -> bool {
+                self.project_reads.install(capability);
+                true
+            }
+            fn read_file_snapshot(
+                &self,
+                _: &ProjectFile,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>
+            {
+                Err(match self.mode {
+                    0 => std::io::Error::other("disk boom"),
+                    1 => std::io::Error::new(std::io::ErrorKind::PermissionDenied, "OS EACCES"),
+                    _ => std::io::Error::other(StoreError::cancelled("cancelled read")),
+                })
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        for mode in 0..3 {
+            let project = ErrorProject {
+                delegate: FilesystemProject::new(root.path()).unwrap(),
+                project_reads: ProjectReadSlot::default(),
+                mode,
+            };
+            let analyzer = EmptyAnalyzer::new(Arc::new(project));
+            let scope =
+                crate::analyzer::i_analyzer::AnalyzerQueryScope::capturing_read_incompleteness(
+                    &analyzer,
+                );
+            assert!(
+                crate::analyzer::workspace_authority::workspace_authority_file_input(
+                    &analyzer,
+                    Language::Python,
+                    "pyproject.toml",
+                )
+                .is_none()
+            );
+            let error = scope
+                .store_error()
+                .expect("operational error must be recorded");
+            assert_eq!(error.is_cancelled(), mode == 2, "{error:?}");
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: borrowed selected configuration reads preserve store cancellation"
+    )]
+    fn held_configuration_read_preserves_cancellation() {
+        struct CancelReads;
+        impl PinnedSelectionReads for CancelReads {
+            fn selected_module_name(
+                &self,
+                _: PinnedSnapshotRef<'_>,
+                _: &str,
+            ) -> Result<Option<String>, StoreError> {
+                Ok(None)
+            }
+            fn selected_configuration_source(
+                &self,
+                _: PinnedSnapshotRef<'_>,
+                _: &str,
+            ) -> Result<Option<Vec<u8>>, StoreError> {
+                Err(StoreError::cancelled("source cancelled"))
+            }
+            fn selected_configuration_unavailable_kind(
+                &self,
+                _: PinnedSnapshotRef<'_>,
+                _: &str,
+            ) -> Result<Option<WorkspacePathKind>, StoreError> {
+                Ok(None)
+            }
+            fn native_configuration_overlay_mismatch(
+                &self,
+                _: &dyn Project,
+                _: &[(&str, PinnedSnapshotRef<'_>)],
+                _: &str,
+                _: Language,
+                _: &crate::CancellationToken,
+            ) -> Result<NativeConfigurationOverlayAuthority, StoreError> {
+                Ok(NativeConfigurationOverlayAuthority::Current)
+            }
+        }
+        struct KindReads(Result<Option<WorkspacePathKind>, StoreError>);
+        impl PinnedSelectionReads for KindReads {
+            fn selected_module_name(
+                &self,
+                _: PinnedSnapshotRef<'_>,
+                _: &str,
+            ) -> Result<Option<String>, StoreError> {
+                Ok(None)
+            }
+            fn selected_configuration_source(
+                &self,
+                _: PinnedSnapshotRef<'_>,
+                _: &str,
+            ) -> Result<Option<Vec<u8>>, StoreError> {
+                Ok(None)
+            }
+            fn selected_configuration_unavailable_kind(
+                &self,
+                _: PinnedSnapshotRef<'_>,
+                _: &str,
+            ) -> Result<Option<WorkspacePathKind>, StoreError> {
+                self.0.clone()
+            }
+            fn native_configuration_overlay_mismatch(
+                &self,
+                _: &dyn Project,
+                _: &[(&str, PinnedSnapshotRef<'_>)],
+                _: &str,
+                _: Language,
+                _: &crate::CancellationToken,
+            ) -> Result<NativeConfigurationOverlayAuthority, StoreError> {
+                Ok(NativeConfigurationOverlayAuthority::Current)
+            }
+        }
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Python,
+                &PythonConfig,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let [stored, _] = selected_pair(project);
+        let error = stored
+            .source
+            .bytes_with_conn(&CancelReads, "pyproject.toml")
+            .unwrap_err();
+        assert!(
+            error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<StoreError>())
+                .is_some_and(StoreError::is_cancelled)
+        );
+        let refused = stored
+            .source
+            .bytes_with_conn(
+                &KindReads(Ok(Some(WorkspacePathKind::Refused))),
+                "pyproject.toml",
+            )
+            .unwrap_err();
+        assert!(brokk_bifrost_core::contained_read::refusal(&refused).is_some());
+        let before = stored.selected_failure_counter().unwrap().current();
+        let cancel_kind = stored
+            .selected_configuration_unavailable_kind_with_conn(
+                &KindReads(Err(StoreError::cancelled("kind cancelled"))),
+                Path::new("pyproject.toml"),
+            )
+            .unwrap_err();
+        assert!(
+            cancel_kind
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<StoreError>())
+                .is_some_and(StoreError::is_cancelled)
+        );
+        assert_eq!(stored.selected_failure_counter().unwrap().current(), before);
+    }
+}
+
+#[cfg(test)]
+mod captured_rust_unavailable_tests {
+    use super::*;
+    use crate::analyzer::store::StoreLanguageSupport;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+    use brokk_bifrost_resolution_api::workspace_inputs::{
+        UnavailableConfigurationCause as Cause, UnavailableConfigurationInput,
+        WorkspaceConfigurationInput,
+    };
+
+    struct RustSupport;
+    impl StoreLanguageSupport for RustSupport {
+        fn is_configuration_input_path(&self, path: &Path) -> bool {
+            path.file_name()
+                .is_some_and(|name| name == "Cargo.toml" || name == "main.rs")
+        }
+    }
+    static SUPPORT: RustSupport = RustSupport;
+
+    #[test]
+    fn captured_configuration_unavailable_paths_and_ancestors() {
+        let _language =
+            brokk_bifrost_resolution::language_support::neutral_fixture::demand_installer_fixture(
+                Language::Rust,
+                &SUPPORT,
+            );
+        let root = tempfile::tempdir().unwrap();
+        let names = [
+            "refused/Cargo.toml",
+            "large/Cargo.toml",
+            "other-kind/Cargo.toml",
+            "sub/Cargo.toml",
+            "sub2/src/bin/baz/main.rs",
+            "other/Cargo.toml",
+            "other/src/bin/bar/main.rs",
+        ];
+        let files: Vec<_> = names
+            .iter()
+            .map(|name| ProjectFile::new(root.path(), name))
+            .collect();
+        let inputs = Arc::new(
+            names
+                .iter()
+                .map(|name| {
+                    WorkspaceConfigurationInput::new((*name).into(), b"content".as_slice().into())
+                })
+                .collect(),
+        );
+        let gaps: Vec<_> = [
+            ("refused/Cargo.toml", Cause::Refused),
+            ("large/Cargo.toml", Cause::Oversized),
+            ("other-kind/Cargo.toml", Cause::NonRegular),
+            ("sub", Cause::Refused),
+            ("sub2/src/bin", Cause::Oversized),
+        ]
+        .into_iter()
+        .map(|(path, cause)| UnavailableConfigurationInput {
+            rel_path: path.into(),
+            cause,
+        })
+        .collect();
+        let source = CapturedConfigurationSource::new(Arc::clone(&inputs), &files, &gaps);
+        for name in &names[..5] {
+            assert!(!source.lists_path(name), "{name}");
+            assert!(source.bytes(name).is_err(), "{name}");
+            assert!(source.byte_len(name).is_err(), "{name}");
+            assert!(source.presence(name).is_err(), "{name}");
+        }
+        for (name, cause) in [
+            (names[0], Cause::Refused),
+            (names[1], Cause::Oversized),
+            (names[2], Cause::NonRegular),
+            (names[3], Cause::Refused),
+            (names[4], Cause::Indeterminate),
+        ] {
+            assert_eq!(
+                source.coordinate_status(name).unwrap(),
+                brokk_bifrost_core::analyzer::configuration::SelectedCoordinateStatus::Unavailable(
+                    cause
+                )
+            );
+        }
+        assert!(!source.holds_file_below("sub"));
+        assert!(!source.holds_file_below("sub2/src"));
+        assert!(source.holds_file_below("other"));
+        for name in &names[5..] {
+            assert!(source.lists_path(name));
+            assert_eq!(source.bytes(name).unwrap().unwrap(), b"content");
+        }
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let selected = SelectedConfigurationProject::captured_with_unavailable(
+            project,
+            Language::Rust,
+            Arc::clone(&inputs),
+            &files,
+            &gaps,
+        );
+        for name in &names[..5] {
+            let view = selected.selected_configuration_view().unwrap();
+            assert!(!view.lists_path(Path::new(name)));
+            assert!(view.observed_unavailable());
+            let view = selected.selected_configuration_view().unwrap();
+            assert!(view.bytes(Path::new(name)).is_err());
+            assert!(view.observed_unavailable());
+        }
+        let view = selected.selected_configuration_view().unwrap();
+        assert!(!view.lists_path(Path::new("")));
+        assert!(view.lists_path(Path::new(names[5])));
+        assert!(view.bytes(Path::new(names[5])).unwrap().is_some());
+        assert!(!view.observed_unavailable());
+        let view = selected.selected_configuration_view().unwrap();
+        assert!(!view.lists_path(Path::new("other/../Cargo.toml")));
+        assert!(view.observed_unavailable());
+        let view = selected.selected_configuration_view().unwrap();
+        assert!(view.bytes(Path::new("other/../Cargo.toml")).is_err());
+        assert!(view.observed_unavailable());
+        let python = SelectedConfigurationProject::captured_with_unavailable(
+            Arc::new(FilesystemProject::new(root.path()).unwrap()),
+            Language::Python,
+            Arc::clone(&inputs),
+            &files,
+            &gaps,
+        );
+        assert!(python.selected_configuration_view().is_none());
+        for name in &names[..5] {
+            assert!(!selected.selected_configuration_lists_path(Path::new(name)));
+            assert!(
+                selected
+                    .selected_configuration_bytes(Path::new(name))
+                    .is_err()
+            );
+            let file = ProjectFile::new(root.path(), name);
+            assert!(selected.read_file_snapshot(&file).is_err());
+            assert!(selected.read_file_snapshot_limited(&file, 100).is_err());
+        }
+        for (name, kind) in [
+            (names[0], WorkspacePathKind::Refused),
+            (names[1], WorkspacePathKind::File),
+            (names[2], WorkspacePathKind::Other),
+            (names[3], WorkspacePathKind::Refused),
+            (names[4], WorkspacePathKind::Indeterminate),
+        ] {
+            assert_eq!(selected.path_kind(Path::new(name)), kind);
+            assert_eq!(selected.observe_rel_path(Path::new(name)).kind, kind);
+        }
+        assert_eq!(
+            selected.observe_directory(Path::new("sub")),
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(
+            selected.observe_directory(Path::new("sub2/src")),
+            WorkspacePathKind::Absent
+        );
+        assert_eq!(
+            selected.observe_directory(Path::new("other")),
+            WorkspacePathKind::Directory
+        );
+        let root_gap = [UnavailableConfigurationInput {
+            rel_path: String::new(),
+            cause: Cause::Indeterminate,
+        }];
+        let root_source = CapturedConfigurationSource::new(Arc::clone(&inputs), &files, &root_gap);
+        assert!(root_source.bytes("other/Cargo.toml").is_err());
+        assert!(!root_source.lists_path("other/Cargo.toml"));
+        assert!(!root_source.holds_file_below("other"));
+        let project = Arc::new(FilesystemProject::new(root.path()).unwrap());
+        let selected = SelectedConfigurationProject::captured_with_unavailable(
+            project,
+            Language::Rust,
+            inputs,
+            &files,
+            &root_gap,
+        );
+        let path = Path::new("other/Cargo.toml");
+        assert!(selected.selected_configuration_bytes(path).is_err());
+        assert!(!selected.selected_configuration_lists_path(path));
+        assert_eq!(
+            selected.observe_rel_path(path).kind,
+            WorkspacePathKind::Indeterminate
+        );
+        assert_eq!(
+            selected.observe_directory(Path::new("other")),
+            WorkspacePathKind::Absent
+        );
     }
 }

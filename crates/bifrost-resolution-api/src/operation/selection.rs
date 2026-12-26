@@ -333,6 +333,7 @@ impl SelectedResolutionContentMountRequest {
 
 #[derive(Default)]
 pub struct WorkspaceFileProjection<'a> {
+    pub withheld_identity: bool,
     pub path_symbols: Vec<&'a PathSymbolRow>,
     pub package_files: Vec<&'a WorkspacePackageFileRow>,
     pub package_edges: Vec<&'a WorkspacePackageEdgeRow>,
@@ -358,6 +359,7 @@ pub fn workspace_file_projection<'a>(
     anchors: &'a [WorkspaceAnchorRow],
 ) -> WorkspaceFileProjection<'a> {
     let mut projection = WorkspaceFileProjection {
+        withheld_identity: false,
         path_symbols: path_symbols
             .iter()
             .filter(|row| row.rel_path == rel_path)
@@ -385,6 +387,9 @@ pub fn workspace_file_projection_digest_bytes(
 ) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"bifrost.workspace-file-projection.v1\0");
+    if projection.withheld_identity {
+        digest.update(b"withheld-declaration-identity\0");
+    }
     for value in [file.rel_path.as_bytes(), file.blob_oid.as_bytes()] {
         digest.update(value.len().to_le_bytes());
         digest.update(value);

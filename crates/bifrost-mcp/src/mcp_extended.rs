@@ -99,7 +99,7 @@ fn flow_query_point_schema() -> Value {
             "column": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "1-based column counting characters. Give with line."
+                "description": "1-based column counting characters (each tab counts as 1 character). Give with line."
             },
             "byte_offset": {
                 "type": "integer",
@@ -116,6 +116,11 @@ fn flow_query_point_schema() -> Value {
                 "type": "integer",
                 "minimum": 0,
                 "description": "Zero-based argument position. Only with role argument."
+            },
+            "result_index": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Zero-based normal result position for multi-result calls (such as Go (T, error) calls). Only with question value_flow and role value or call."
             }
         },
         "required": ["path"],
@@ -916,11 +921,35 @@ fn occurrence_filter_schema() -> Value {
     })
 }
 
+// The native and MCP wire descriptions differ only in where the step reference
+// is and in the wire's paging note.
+macro_rules! query_code_description {
+    ($steps_guidance:literal, $surface_note:literal) => {
+        concat!(
+            "Query normalized code structure with CodeQuery or RQL. Match declarations and syntax, compose compatible typed branches with union, intersect, or except, then apply typed semantic steps. ",
+            $steps_guidance,
+            " Set branches must produce the same terminal domain, and a common steps suffix can continue from that domain. Steps that run a registered analysis take a host-registered reference and project retained production evidence; they do not compile selectors, run propagation, or imply policy classification.",
+            $surface_note,
+            " Example: {\"schema_version\":\"1\",\"match\":{\"kind\":\"method\",\"name\":\"run\"}}. Guide: https://bifrost.brokk.ai/code-querying/"
+        )
+    };
+}
+
 /// The `query_code` discovery description. Stable prose against the
 /// `MCP_DISCOVERY_TEXT_MAX_CHARS` budget: it names no step, so adding a step
 /// family cannot grow it. A test asserts that no registry step label appears
 /// here.
-const QUERY_CODE_DESCRIPTION: &str = "Query normalized code structure with CodeQuery or RQL. Match declarations and syntax, compose compatible typed branches with union, intersect, or except, then apply typed semantic steps. The steps parameter schema documents every available step: its name, its typed signature, and what it returns. Set branches must produce the same terminal domain, and a common steps suffix can continue from that domain. Steps that run a registered analysis take a host-registered reference and project retained production evidence; they do not compile selectors, run propagation, or imply policy classification. Example: {\"schema_version\":\"1\",\"match\":{\"kind\":\"method\",\"name\":\"run\"}}. Guide: https://bifrost.brokk.ai/code-querying/";
+const QUERY_CODE_DESCRIPTION: &str = query_code_description!(
+    "The steps parameter schema documents every available step: its name, its typed signature, and what it returns.",
+    ""
+);
+
+/// The MCP wire variant of `QUERY_CODE_DESCRIPTION`: the wire schema names the
+/// steps without the generated reference, and results are paged.
+pub(crate) const MCP_QUERY_CODE_DESCRIPTION: &str = query_code_description!(
+    "The steps parameter schema names every available step and its options; the `bifrost://query-code/steps` resource and `bifrost --help query_code` give each step's typed signature and what it returns.",
+    " MCP results and profile page diagnostics; use query_code_diagnostics to continue. Explain is planning-only, with no diagnostic inventory."
+);
 
 /// What a nested set branch says about its own `steps`. A branch accepts the
 /// same step vocabulary as the root, so the generated reference is attached
@@ -928,10 +957,35 @@ const QUERY_CODE_DESCRIPTION: &str = "Query normalized code structure with CodeQ
 /// thousand characters into `$defs/queryPlan` in the same payload.
 const BRANCH_QUERY_STEPS_DESCRIPTION: &str = "Ordered typed transformations for this branch. Same step vocabulary as the top-level steps parameter, whose description carries the step reference.";
 
+/// The MCP wire variant of `BRANCH_QUERY_STEPS_DESCRIPTION`, for a root `steps`
+/// parameter that carries no step reference.
+pub(crate) const MCP_BRANCH_QUERY_STEPS_DESCRIPTION: &str = "Ordered typed transformations for this branch. Same step vocabulary as the top-level steps parameter.";
+
+// The composition rules both `steps` descriptions state, ahead of where each
+// one says the step reference is.
+macro_rules! query_steps_description {
+    ($reference_guidance:literal) => {
+        concat!(
+            "Ordered typed transformations applied in order. Each step consumes one typed domain and produces another, so a pipeline is valid when adjacent step signatures compose, and the last step fixes the result domain. ",
+            $reference_guidance
+        )
+    };
+}
+
 /// The prose that introduces the generated step reference on the top-level
 /// `steps` parameter. It states how to read a reference line and nothing that
 /// the registry itself already states.
-const QUERY_STEPS_DESCRIPTION_PREFACE: &str = "Ordered typed transformations applied in order. Each step consumes one typed domain and produces another, so a pipeline is valid when adjacent step signatures compose, and the last step fixes the result domain. Every step this build accepts is listed below as `name (input -> output): meaning`.";
+const QUERY_STEPS_DESCRIPTION_PREFACE: &str = query_steps_description!(
+    "Every step this build accepts is listed below as `name (input -> output): meaning`."
+);
+
+/// The MCP wire description of the top-level `steps` parameter. The generated
+/// reference is most of the native schema's size, so a client that needs it
+/// reads the MCP resource or the CLI help instead of paying for it in every
+/// `tools/list`.
+pub(crate) const MCP_QUERY_STEPS_DESCRIPTION: &str = query_steps_description!(
+    "The items schema names every step this build accepts and its options. Read the `bifrost://query-code/steps` resource or run `bifrost --help query_code` for each step's typed signature and meaning."
+);
 
 fn query_plan_properties(
     pattern_schema_description: &str,
@@ -1267,10 +1321,11 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
     let query_plan_schema = query_plan_schema(&pattern_schema_description, &query_step_variants);
     let mut query_code_properties =
         query_plan_properties(&pattern_schema_description, &query_step_variants);
-    // The step vocabulary is published here, generated from the RQL registry,
-    // and nowhere else: an MCP client reads this parameter description, and
-    // `bifrost --help query_code` prints it. Spelling the vocabulary in the
-    // tool description instead spent roughly fifteen characters of the
+    // The native descriptor carries the step reference, generated from the RQL
+    // registry: `bifrost --help query_code` prints it, and the MCP wire
+    // descriptor replaces it with pointers to that help and to the MCP resource
+    // that serves the same text. Spelling the vocabulary in the tool
+    // description instead spent roughly fifteen characters of the
     // `MCP_DISCOVERY_TEXT_MAX_CHARS` budget per added step and forced a prose
     // trim every time a step family landed.
     let steps_description = format!(
@@ -1697,14 +1752,21 @@ pub(crate) fn extended_tool_descriptors() -> Vec<Value> {
             "flow_query",
             "Answer a flow or reachability question between program points selected by file and position. \
              `value_flow` asks whether the value at one point reaches another: one `from` with one or \
-             more `to` candidates, or several `from` candidates with one `to`. `control_path` asks for a \
+             more `to` candidates, or several `from` candidates with one `to`. Use `result_index` to select \
+             a normal result of a multi-result call. `control_path` asks for a \
              control path between two points of one procedure. `call_path` asks whether the callable of \
-             `from` reaches the call at `to` through static calls; that answer has granularity `callable` \
+             `from` reaches the call at `to` through static calls. An omitted or `value` `from` selects the innermost callable's entry from its declaration name or keyword, \
+             a mapped body point (or mapped parameter name), a certified statement, or whitespace directly in its body; \
+             unmapped signature tokens/expressions, unowned positions, and nested compile-time regions are refused; `call` \
+             selects the call site. The answer has granularity `callable` \
              and says nothing about order from the selected position. Each pair answers `reached` with the \
              engine's witness, `not_reached` only from a complete search, or `incomplete` with the engine's \
              typed reasons. A point that does not select exactly one program point, or a question the \
              engine does not serve, returns `unsupported` with a typed reason. An absent path is not proof \
-             when the answer is incomplete.",
+             when the answer is incomplete. `no_node_at_position` and `unsupported_node` refusals may include \
+             `candidates` and `candidates_truncated`: span-correct positions on that line, including nodes \
+             continuing onto it, selecting one program point for the requested role (or calls for a \
+             `call_path` destination).",
             json!({
                 "type": "object",
                 "properties": {

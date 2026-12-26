@@ -147,24 +147,27 @@ impl LiveDiscoveryInputs<'_> {
         );
         self.capture_boundary(|| {
             if let Some(full) = self.full {
-                let listing =
-                    brokk_bifrost_core::analyzer::project::collect_workspace_files_with_owned_paths(
+                // Tree-backed roots are synthetic. Live projects need a fresh walk even
+                // while their construction listing is held during scoped setup.
+                let listing = if full.project.host_external_context().is_some() {
+                    full.project.authoritative_files_with_omissions()?
+                } else {
+                    let listing = brokk_bifrost_core::analyzer::project::collect_workspace_files_with_owned_paths(
                         full.project.root(),
                         &full.project.analyzer_owned_paths(),
                     )?;
+                    SharedWorkspaceFileListing::new(Arc::new(listing.files), Arc::new(listing.omissions))
+                };
                 if full
                     .inventory
-                    .is_some_and(|expected| expected != &listing.files)
+                    .is_some_and(|expected| expected != listing.files().as_ref())
                 {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,
                         "live workspace inventory changed since this diff image was selected",
                     ));
                 }
-                Ok(SharedWorkspaceFileListing::new(
-                    Arc::new(listing.files),
-                    Arc::new(listing.omissions),
-                ))
+                Ok(listing)
             } else {
                 // One enumeration: subset projects keep their own omissions,
                 // and a filesystem walk's omissions are that walk's.

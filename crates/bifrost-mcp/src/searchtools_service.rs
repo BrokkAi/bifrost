@@ -8,6 +8,7 @@ type PrePolicyEvaluationHook = Box<dyn FnOnce(&WorkspaceQueryScope)>;
 thread_local! {
     static FILE_GRAPH_POST_DISPATCH_HOOK: std::cell::RefCell<Option<FileGraphPostDispatchHook>> = const { std::cell::RefCell::new(None) };
     static TEST_RENDERED_OUTPUT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static COMMENT_DENSITY_HANDLER_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     /// Runs once inside `execute_prepared_run_policy`, after the request has
     /// admitted and pinned its generation and before policy evaluation starts.
     /// A test holds evaluation still here to prove the session lock is free and
@@ -59,7 +60,8 @@ use crate::{
         SemanticModelRuntimeOutcome, SemanticPackCatalog,
     },
     blast_radius::{
-        BlastRadiusParams, MissingTestsParams, blast_radius_at_root, missing_tests_at_root,
+        BlastRadiusParams, MissingTestsParams, blast_radius_at_root, blast_radius_worktree,
+        missing_tests_at_root, missing_tests_worktree,
     },
     code_intelligence::CodeIntelligenceRuntime,
     code_quality::{
@@ -7961,6 +7963,7 @@ enum SnapshotAcquisitionPoint {
     BeforeInstalledWait,
     AfterInstalledWait,
     AfterSettle,
+    AfterScope,
 }
 
 #[cfg(test)]
@@ -10437,11 +10440,17 @@ impl From<bool> for HostedResolutionPreinstall {
     }
 }
 
+type AcquiredRequestPin = (
+    Arc<session_binding::RequestPin>,
+    Arc<brokk_bifrost_analysis::analyzer::PinnedTreeView>,
+);
+
 /// Owns one workspace snapshot and its request-scoped analyzer memoization.
 /// Its lifetime also carries the query cleanup obligation.
 struct WorkspaceQueryScope {
     source_snapshot: Arc<WorkspaceAnalyzer>,
     snapshot: Arc<WorkspaceAnalyzer>,
+    request_pin: Option<Arc<brokk_bifrost_analysis::analyzer::PinnedTreeView>>,
     document_root: Arc<WorkspaceRoot>,
     pack_activation: SessionPackActivation,
     /// The session's build-phase token for semantic IR preparation. It is
@@ -10451,20 +10460,6 @@ struct WorkspaceQueryScope {
     context: Arc<crate::analyzer::AnalyzerQueryContext>,
     // Retries keep the request's fatal errors while judging only their own reads.
     request_context: Arc<crate::analyzer::AnalyzerQueryContext>,
-    // A pinned view answers its own generation. These retain what keeps that
-    // generation alive for exactly as long as its analyzer is in use: the
-    // immutable authority it describes, the `<db>.leases/` revision pins that
-    // stop cache collection from retiring those revisions, and the workspace
-    // projection lease that removes its session rows when it drops. The
-    // session head lease is declared before the pins so its heads clear
-    // before the pins that protect the revisions are released.
-    _pinned_authority: Option<Arc<brokk_bifrost_analysis::analyzer::TreeViewAuthority>>,
-    _pinned_head_lease: Option<Arc<brokk_bifrost_analysis::analyzer::workspace::SessionHeadLease>>,
-    _pinned_frozen_projection:
-        Option<brokk_bifrost_analysis::analyzer::workspace::FrozenProjectionLease>,
-    _pinned_revision_pins: Vec<brokk_bifrost_analysis::analyzer::store::RevisionPin>,
-    _pinned_projection_lease:
-        Option<Arc<brokk_bifrost_analysis::analyzer::workspace::WorkspaceProjectionLease>>,
 }
 
 pub(crate) struct PreparedQueryCode {
@@ -11523,57 +11518,6 @@ impl WorkspaceQueryScope {
         scope
     }
 
-    /// A request scope over an already-isolated pinned view.
-    ///
-    /// The view's analyzer answers its own generation from the retained source
-    /// bytes and selected revisions, so it must be installed exactly as pinned:
-    /// cloning it here would detach the pinned state again and let later
-    /// working-tree edits change what the view reads. Its authority, revision
-    /// pins and projection lease stay with the scope for as long as the
-    /// analyzer answers.
-    fn from_pinned_view(
-        source_snapshot: Arc<WorkspaceAnalyzer>,
-        pinned_view: brokk_bifrost_analysis::analyzer::PinnedTreeView,
-        document_root: Arc<WorkspaceRoot>,
-        pack_activation: SessionPackActivation,
-        build_cancellation: Option<CancellationToken>,
-        cancellation: Option<&CancellationToken>,
-    ) -> Self {
-        let parts = pinned_view.into_parts();
-        let context = Arc::new(match cancellation {
-            Some(cancellation) => {
-                crate::analyzer::AnalyzerQueryContext::root_with_cancellation(cancellation.clone())
-            }
-            None => crate::analyzer::AnalyzerQueryContext::root(),
-        });
-        // The view answers its own generation's semantic models too: capture
-        // the input from the pinned analyzer, exactly as `with_context` does
-        // for a live snapshot, so request reads never fall back to the
-        // session's current publication.
-        let input =
-            crate::analyzer::semantic_model::SemanticModelInput::capture(parts.analyzer.analyzer());
-        let context = Arc::new(context.for_semantic_model_input(input));
-        let snapshot = Arc::new(parts.analyzer);
-        {
-            let _attribution = context.enter();
-            snapshot.begin_query(&context);
-        }
-        Self {
-            source_snapshot,
-            snapshot,
-            document_root,
-            pack_activation,
-            build_cancellation: build_cancellation.unwrap_or_default(),
-            request_context: Arc::clone(&context),
-            context,
-            _pinned_authority: Some(parts.authority),
-            _pinned_head_lease: parts.head_lease,
-            _pinned_frozen_projection: parts.frozen_projection,
-            _pinned_revision_pins: parts.revision_pins,
-            _pinned_projection_lease: parts.projection_lease,
-        }
-    }
-
     fn with_build_cancellation(mut self, build_cancellation: Option<CancellationToken>) -> Self {
         if let Some(build_cancellation) = build_cancellation {
             self.build_cancellation = build_cancellation;
@@ -11600,9 +11544,11 @@ impl WorkspaceQueryScope {
             pack_activation,
             context,
             input,
+            None,
         )
     }
 
+    #[cfg(test)]
     fn with_activation_read(
         source_snapshot: Arc<WorkspaceAnalyzer>,
         document_root: Arc<WorkspaceRoot>,
@@ -11622,6 +11568,7 @@ impl WorkspaceQueryScope {
             pack_activation,
             context,
             crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
+            None,
         )
     }
 
@@ -11631,8 +11578,12 @@ impl WorkspaceQueryScope {
         pack_activation: SessionPackActivation,
         context: Arc<crate::analyzer::AnalyzerQueryContext>,
         input: crate::analyzer::semantic_model::SemanticModelInput,
+        request_pin: Option<Arc<brokk_bifrost_analysis::analyzer::PinnedTreeView>>,
     ) -> Self {
-        let snapshot = Arc::new(source_snapshot.as_ref().clone());
+        let snapshot = Arc::new(match &request_pin {
+            Some(pin) => pin.analyzer().clone(),
+            None => source_snapshot.as_ref().clone(),
+        });
         // The scope keeps the activation input it was opened with; attaching the
         // generation in place preserves it instead of re-capturing at query time.
         let mut context = context.for_semantic_model_input(input);
@@ -11645,16 +11596,12 @@ impl WorkspaceQueryScope {
         Self {
             source_snapshot,
             snapshot,
+            request_pin,
             document_root,
             pack_activation,
             build_cancellation: CancellationToken::new(),
             request_context: Arc::clone(&context),
             context,
-            _pinned_authority: None,
-            _pinned_head_lease: None,
-            _pinned_frozen_projection: None,
-            _pinned_revision_pins: Vec::new(),
-            _pinned_projection_lease: None,
         }
     }
 
@@ -11680,6 +11627,7 @@ impl WorkspaceQueryScope {
     /// reads remain on the request for accounting and fatal error handling.
     /// The retried attempt keeps the request's deadline, so a replacement
     /// snapshot cannot outlive the budget that replaced it.
+    #[cfg(test)]
     fn retry_scope_snapshot(
         &self,
         source_snapshot: Arc<WorkspaceAnalyzer>,
@@ -11722,12 +11670,19 @@ impl WorkspaceQueryScope {
         } else {
             crate::analyzer::semantic_model::SemanticModelInput::capture(source_snapshot.analyzer())
         };
+        if self.request_pin.is_some() {
+            assert!(
+                self.has_source(&source_snapshot),
+                "retry needs the installed pin (#22432)"
+            );
+        }
         let mut scope = Self::with_context_and_input(
             source_snapshot,
             Arc::clone(&self.document_root),
             pack_activation,
             context,
             input,
+            self.request_pin.clone(),
         );
         scope.request_context = Arc::clone(&self.request_context);
         scope.build_cancellation = self.build_cancellation.clone();
@@ -12669,6 +12624,10 @@ fn stale_symbol_source_files(
     analyzer: &dyn crate::analyzer::IAnalyzer,
     candidate_files: BTreeSet<ProjectFile>,
 ) -> Result<BTreeSet<ProjectFile>, SearchToolsServiceError> {
+    assert!(
+        !analyzer.project().is_pinned_view(),
+        "freshness checks require the live project (#22432)"
+    );
     candidate_files
         .into_iter()
         .filter_map(|file| {
@@ -12734,6 +12693,22 @@ fn snapshot_pin_error(error: crate::analyzer::store::StoreError) -> SearchToolsS
     } else {
         SearchToolsServiceError::internal(message)
     }
+}
+
+fn check_selected_roots_pin_cancellation(
+    cancellation: Option<&CancellationToken>,
+) -> Result<(), SearchToolsServiceError> {
+    if cancellation.is_some_and(CancellationToken::is_cancelled) {
+        let message = "failed to pin the selected-roots policy generation: cancellation while admitting the shared view";
+        return Err(
+            if cancellation.is_some_and(CancellationToken::is_timed_out) {
+                SearchToolsServiceError::deadline_exceeded(message)
+            } else {
+                SearchToolsServiceError::internal(message)
+            },
+        );
+    }
+    Ok(())
 }
 
 impl WorkspaceSession {
@@ -17555,9 +17530,7 @@ impl SearchToolsService {
                 analyze_diff_at_root(
                     &root,
                     params,
-                    &DiffAnalysisOptions {
-                        snapshot_object_dir: self.diff_snapshot_object_dir.clone(),
-                    },
+                    &self.diff_analysis_options(),
                     cancellation.unwrap_or(&uncancelled),
                     &self.retention_budget,
                 )
@@ -17578,6 +17551,7 @@ impl SearchToolsService {
                 params,
                 &DiffAnalysisOptions {
                     snapshot_object_dir: self.diff_snapshot_object_dir.clone(),
+                    ..Default::default()
                 },
                 cancellation.unwrap_or(&uncancelled),
                 &self.retention_budget,
@@ -17601,10 +17575,10 @@ impl SearchToolsService {
             let uncancelled = CancellationToken::default();
             let result = blast_radius_at_root(
                 &root,
-                None,
                 params,
                 &DiffAnalysisOptions {
                     snapshot_object_dir: self.diff_snapshot_object_dir.clone(),
+                    ..Default::default()
                 },
                 cancellation.unwrap_or(&uncancelled),
                 &self.retention_budget,
@@ -17628,10 +17602,10 @@ impl SearchToolsService {
             let uncancelled = CancellationToken::default();
             let result = missing_tests_at_root(
                 &root,
-                None,
                 params,
                 &DiffAnalysisOptions {
                     snapshot_object_dir: self.diff_snapshot_object_dir.clone(),
+                    ..Default::default()
                 },
                 cancellation.unwrap_or(&uncancelled),
                 &self.retention_budget,
@@ -17648,11 +17622,12 @@ impl SearchToolsService {
             let token = cancellation.unwrap_or(&uncancelled);
             let options = DiffAnalysisOptions {
                 snapshot_object_dir: self.diff_snapshot_object_dir.clone(),
+                ..Default::default()
             };
             if params.targets_worktree() {
                 let snapshot = self.snapshot_for_query_with_cancellation(cancellation)?;
                 Self::ensure_workspace_resolution(
-                    &snapshot.source_snapshot,
+                    &snapshot.snapshot,
                     Some(&snapshot.build_cancellation),
                     cancellation,
                     "score_diff",
@@ -17666,7 +17641,7 @@ impl SearchToolsService {
                         token,
                         &self.retention_budget,
                     )
-                    .map_err(SearchToolsServiceError::internal);
+                    .map_err(|error| Self::worktree_diff_error(error, cancellation));
                 return snapshot.finish("score_diff", result.and_then(Self::structured_only));
             }
             return Self::structured_only(
@@ -17730,14 +17705,20 @@ impl SearchToolsService {
             // its budget, instead of blocking through the whole build and then
             // reporting a misleading zero-result "cancelled/partial" payload
             // (#1199).
-            let snapshot = self.snapshot_for_query_with_cancellation(cancellation)?;
+            self.ensure_ready_with_cancellation(cancellation)?;
             let named = crate::tool_arguments::tool_named_files(name, &arguments);
-            if self.apply_stale_named_files(&named, cancellation)? {
-                self.snapshot_for_query_with_cancellation(cancellation)?
+            self.apply_stale_named_files(&named, cancellation)?;
+            if matches!(
+                name,
+                "get_file_contents" | "find_files_containing" | "search_file_contents"
+            ) {
+                self.snapshot_for_live_file_query(cancellation)?
             } else {
-                snapshot
+                self.snapshot_for_query_with_cancellation(cancellation)?
             }
         };
+        #[cfg(test)]
+        self.observe_snapshot_acquisition(SnapshotAcquisitionPoint::AfterScope);
         let needs_resolution = if name == "most_relevant_files" {
             // Its ranking boundary admits resolution after validating seeds;
             // this preserves the distinction between early cancellation and
@@ -17748,7 +17729,7 @@ impl SearchToolsService {
         };
         if needs_resolution {
             let preparation = Self::ensure_workspace_resolution_classified(
-                &snapshot.source_snapshot,
+                &snapshot.snapshot,
                 Some(&snapshot.build_cancellation),
                 cancellation,
                 name,
@@ -17936,6 +17917,12 @@ impl SearchToolsService {
                         )
                     }
                     "report_comment_density_for_files" => {
+                        #[cfg(test)]
+                        COMMENT_DENSITY_HANDLER_HOOK.with(|hook| {
+                            if let Some(hook) = hook.borrow_mut().as_mut() {
+                                hook();
+                            }
+                        });
                         let entry = request.enter();
                         Self::decode_and_run(
                             &entry,
@@ -18031,7 +18018,7 @@ impl SearchToolsService {
                                 let uncancelled = CancellationToken::default();
                                 let mut result = brokk_bifrost_tools::searchtools::most_relevant_files_with_cancellation_and_prepare(
                                     snapshot.analyzer(), params, cancellation.unwrap_or(&uncancelled), |wait| {
-                                        match Self::ensure_workspace_resolution_classified(&request.source_snapshot, Some(&request.build_cancellation), Some(wait), name) {
+                                        match Self::ensure_workspace_resolution_classified(&request.snapshot, Some(&request.build_cancellation), Some(wait), name) {
                                             Ok(()) => Ok(brokk_bifrost_tools::searchtools::MostRelevantResolutionPreparation::Ready),
                                             Err(WorkspaceResolutionError::CancelledOrPreparing(_)) if !request.build_cancellation.is_cancelled() && cancellation.is_some_and(CancellationToken::is_cancelled) => Ok(brokk_bifrost_tools::searchtools::MostRelevantResolutionPreparation::Cancelled),
                                             Err(error) => Err(error.into_error()),
@@ -18048,7 +18035,7 @@ impl SearchToolsService {
                                     .enforce_read_completion(&mut result, cancellation);
                                 Self::rendered_structured(result, render_options)
                             }
-                            "blast_radius" => Self::decode_render_and_try_run(
+                            "blast_radius" => Self::decode_render_and_worktree(
                                 &snapshot,
                                 arguments,
                                 render_options,
@@ -18056,35 +18043,37 @@ impl SearchToolsService {
                                 |workspace, params: BlastRadiusParams| {
                                     params.validate()?;
                                     let uncancelled = CancellationToken::default();
-                                    blast_radius_at_root(
+                                    blast_radius_worktree(
                                         workspace.analyzer().project().root(),
-                                        Some(workspace.analyzer()),
+                                        workspace.analyzer(),
                                         params,
                                         &DiffAnalysisOptions {
                                             snapshot_object_dir: self
                                                 .diff_snapshot_object_dir
                                                 .clone(),
+                                            ..Default::default()
                                         },
                                         cancellation.unwrap_or(&uncancelled),
                                         &self.retention_budget,
                                     )
                                 },
                             ),
-                            "missing_tests" => Self::decode_render_and_try_run(
+                            "missing_tests" => Self::decode_render_and_worktree(
                                 &snapshot,
                                 arguments,
                                 render_options,
                                 cancellation,
                                 |workspace, params: MissingTestsParams| {
                                     let uncancelled = CancellationToken::default();
-                                    missing_tests_at_root(
+                                    missing_tests_worktree(
                                         workspace.analyzer().project().root(),
-                                        Some(workspace.analyzer()),
+                                        workspace.analyzer(),
                                         params,
                                         &DiffAnalysisOptions {
                                             snapshot_object_dir: self
                                                 .diff_snapshot_object_dir
                                                 .clone(),
+                                            ..Default::default()
                                         },
                                         cancellation.unwrap_or(&uncancelled),
                                         &self.retention_budget,
@@ -18207,22 +18196,27 @@ impl SearchToolsService {
                                 &snapshot,
                                 arguments,
                                 cancellation,
-                                |workspace, params| get_file_contents(workspace.analyzer(), params),
+                                |_workspace, params| {
+                                    get_file_contents(request.source_snapshot.analyzer(), params)
+                                },
                             ),
                             "find_files_containing" => Self::decode_and_run(
                                 &snapshot,
                                 arguments,
                                 cancellation,
-                                |workspace, params| {
-                                    find_files_containing(workspace.analyzer(), params)
+                                |_workspace, params| {
+                                    find_files_containing(
+                                        request.source_snapshot.analyzer(),
+                                        params,
+                                    )
                                 },
                             ),
                             "search_file_contents" => Self::decode_and_run(
                                 &snapshot,
                                 arguments,
                                 cancellation,
-                                |workspace, params| {
-                                    search_file_contents(workspace.analyzer(), params)
+                                |_workspace, params| {
+                                    search_file_contents(request.source_snapshot.analyzer(), params)
                                 },
                             ),
                             "report_dead_code_and_unused_abstraction_smells" => {
@@ -22532,6 +22526,7 @@ impl SearchToolsService {
         cancellation: Option<&CancellationToken>,
     ) -> Result<WorkspaceQueryScope, SearchToolsServiceError> {
         self.ensure_ready_with_cancellation(cancellation)?;
+        let mut stale_pin_owner: Option<Arc<WorkspaceAnalyzer>> = None;
         loop {
             check_snapshot_cancellation(cancellation)?;
             self.apply_pending_watcher_delta(cancellation)?;
@@ -22539,15 +22534,34 @@ impl SearchToolsService {
                 self.settle_installed_pack_stage(cancellation)?;
             #[cfg(test)]
             self.observe_snapshot_acquisition(SnapshotAcquisitionPoint::AfterSettle);
+            let (pin_cell, pin) =
+                match self.pin_installed_snapshot(&snapshot, &semantic_packs, cancellation) {
+                    Ok(Some(pin)) => pin,
+                    Ok(None) => continue,
+                    Err(error)
+                        if error.retryable_stale_generation
+                            && stale_pin_owner
+                                .as_ref()
+                                .is_none_or(|old| !Arc::ptr_eq(old, &snapshot)) =>
+                    {
+                        stale_pin_owner = Some(Arc::clone(&snapshot));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
             let guard = self.read_session()?;
             let session = guard.as_ref().ok_or_else(Self::closed_error)?;
             check_snapshot_cancellation(cancellation)?;
+            if !Arc::ptr_eq(&pin_cell, &session.snapshot.request_pin) {
+                continue;
+            }
             if let Some(scope) = Self::clone_settled_query_scope(
                 session,
                 &snapshot,
                 &semantic_packs,
                 activation_read,
                 cancellation,
+                Some(pin),
             ) {
                 return Ok(scope);
             }
@@ -22566,15 +22580,34 @@ impl SearchToolsService {
         cancellation: Option<&CancellationToken>,
     ) -> Result<WorkspaceQueryScope, SearchToolsServiceError> {
         self.ensure_ready_with_cancellation(cancellation)?;
+        let mut stale_pin_owner: Option<Arc<WorkspaceAnalyzer>> = None;
         loop {
             check_snapshot_cancellation(cancellation)?;
             self.apply_pending_watcher_delta(cancellation)?;
             self.await_final_pack_activation(cancellation)?;
             let (snapshot, semantic_packs, activation_read) =
                 self.settle_installed_pack_stage(cancellation)?;
+            let (pin_cell, pin) =
+                match self.pin_installed_snapshot(&snapshot, &semantic_packs, cancellation) {
+                    Ok(Some(pin)) => pin,
+                    Ok(None) => continue,
+                    Err(error)
+                        if error.retryable_stale_generation
+                            && stale_pin_owner
+                                .as_ref()
+                                .is_none_or(|old| !Arc::ptr_eq(old, &snapshot)) =>
+                    {
+                        stale_pin_owner = Some(Arc::clone(&snapshot));
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                };
             let guard = self.read_session()?;
             let session = guard.as_ref().ok_or_else(Self::closed_error)?;
             check_snapshot_cancellation(cancellation)?;
+            if !Arc::ptr_eq(&pin_cell, &session.snapshot.request_pin) {
+                continue;
+            }
             if let Some(PackInstallFailure::StaleSource(error)) = &session.pack_install_failure {
                 return Err(error.clone());
             }
@@ -22590,9 +22623,82 @@ impl SearchToolsService {
                 &semantic_packs,
                 activation_read,
                 cancellation,
+                Some(pin),
             ) {
                 return Ok(scope);
             }
+        }
+    }
+
+    /// Raw file tools describe the current filesystem and need no source pin.
+    fn snapshot_for_live_file_query(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<WorkspaceQueryScope, SearchToolsServiceError> {
+        self.ensure_ready_with_cancellation(cancellation)?;
+        loop {
+            check_snapshot_cancellation(cancellation)?;
+            self.apply_pending_watcher_delta(cancellation)?;
+            let (snapshot, packs, activation) = self.settle_installed_pack_stage(cancellation)?;
+            let guard = self.read_session()?;
+            let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+            if let Some(scope) = Self::clone_settled_query_scope(
+                session,
+                &snapshot,
+                &packs,
+                activation,
+                cancellation,
+                None,
+            ) {
+                return Ok(scope);
+            }
+        }
+    }
+
+    fn pin_installed_snapshot(
+        &self,
+        snapshot: &Arc<WorkspaceAnalyzer>,
+        semantic_packs: &Arc<SemanticPackWarm>,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Option<AcquiredRequestPin>, SearchToolsServiceError> {
+        let cell = {
+            let guard = self.read_session()?;
+            let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+            if !Arc::ptr_eq(snapshot, &session.snapshot) {
+                return Ok(None);
+            }
+            Arc::clone(&session.snapshot.request_pin)
+        };
+        let token = cancellation.cloned().unwrap_or_default();
+        let result = cell.get(snapshot, &token, || {
+            let guard = self.read_session().ok()?;
+            let session = guard.as_ref()?;
+            if Self::session_watcher_has_pending(session)
+                || !Arc::ptr_eq(snapshot, &session.snapshot)
+                || !Arc::ptr_eq(&cell, &session.snapshot.request_pin)
+                || !Arc::ptr_eq(semantic_packs, &session.semantic_packs)
+                || (session.refresh != PackRefresh::Idle && !session.recovering_pack_install)
+            {
+                return None;
+            }
+            let queued = semantic_packs.installed_snapshot.lock().ok()?;
+            if queued.is_some() && !session.recovering_pack_install {
+                return None;
+            }
+            Some((guard, queued))
+        });
+        check_snapshot_cancellation(cancellation)?;
+        let guard = self.read_session()?;
+        let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+        if !Arc::ptr_eq(snapshot, &session.snapshot)
+            || !Arc::ptr_eq(&cell, &session.snapshot.request_pin)
+        {
+            return Ok(None);
+        }
+        match result {
+            Ok(Some(pin)) => Ok(Some((cell, pin))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(snapshot_pin_error(error)),
         }
     }
 
@@ -22605,6 +22711,7 @@ impl SearchToolsService {
         semantic_packs: &Arc<SemanticPackWarm>,
         activation_read: Option<SemanticModelActivationRead>,
         cancellation: Option<&CancellationToken>,
+        pin: Option<Arc<brokk_bifrost_analysis::analyzer::PinnedTreeView>>,
     ) -> Option<WorkspaceQueryScope> {
         if Self::session_watcher_has_pending(session)
             || !Arc::ptr_eq(snapshot, &session.snapshot)
@@ -22634,13 +22741,37 @@ impl SearchToolsService {
                 || !matches!(activation, SessionPackActivation::WarmPending),
             "a settled query snapshot must not answer from a pending overlay (#13331)"
         );
-        Some(match activation_read {
-            Some(read) => WorkspaceQueryScope::with_activation_read(
-                Arc::clone(&session.snapshot),
+        assert!(
+            Arc::ptr_eq(snapshot, &session.snapshot),
+            "request pin owner changed (#22432)"
+        );
+        if pin.is_some() {
+            assert!(
+                session.snapshot.request_pin.matches(snapshot),
+                "request pin owner changed (#22432)"
+            );
+        }
+        let context = Arc::new(match cancellation {
+            Some(token) => {
+                crate::analyzer::AnalyzerQueryContext::root_with_cancellation(token.clone())
+            }
+            None => crate::analyzer::AnalyzerQueryContext::root(),
+        });
+        let input = match activation_read {
+            Some(read) => crate::analyzer::semantic_model::SemanticModelInput::Activation(read),
+            None => crate::analyzer::semantic_model::SemanticModelInput::capture(
+                pin.as_ref()
+                    .map_or_else(|| snapshot.analyzer(), |view| view.analyzer().analyzer()),
+            ),
+        };
+        Some(
+            WorkspaceQueryScope::with_context_and_input(
+                Arc::clone(snapshot),
                 Arc::clone(&session.document_root),
                 activation,
-                read,
-                cancellation,
+                context,
+                input,
+                pin,
             )
             .with_build_cancellation(
                 session
@@ -22648,17 +22779,7 @@ impl SearchToolsService {
                     .as_ref()
                     .and_then(|lifetime| lifetime.build_cancellation()),
             ),
-            None => WorkspaceQueryScope::new_with_cancellation(
-                Arc::clone(&session.snapshot),
-                Arc::clone(&session.document_root),
-                activation,
-                session
-                    .lifetime
-                    .as_ref()
-                    .and_then(|lifetime| lifetime.build_cancellation()),
-                cancellation,
-            ),
-        })
+        )
     }
 
     #[cfg(test)]
@@ -22755,11 +22876,11 @@ impl SearchToolsService {
                 Some(Arc::clone(&session.snapshot))
             };
 
-            if let Some(final_snapshot) =
+            if let Some(_final_snapshot) =
                 final_snapshot.filter(|snapshot| !initial_snapshot.has_source(snapshot))
             {
-                let final_snapshot =
-                    initial_snapshot.retry_scope_snapshot(final_snapshot, cancellation);
+                let mut final_snapshot = self.snapshot_for_query_with_cancellation(cancellation)?;
+                final_snapshot.request_context = Arc::clone(&initial_snapshot.request_context);
                 result = Self::run_workspace_rust_placement_retry(
                     &final_snapshot,
                     cancellation,
@@ -22962,6 +23083,28 @@ impl SearchToolsService {
             operation,
         )
         .map_err(WorkspaceResolutionError::into_error)
+    }
+
+    /// What `analyze_diff` takes from this host: its object directory, and the
+    /// pack authority and model setting its sessions use. A diff reads neither a
+    /// legacy catalog nor another one in its place.
+    fn diff_analysis_options(&self) -> DiffAnalysisOptions {
+        let (configured, semantic_models_refused) = match configured_semantic_models() {
+            Ok(configured) if configured_explicit_legacy(&configured) => (
+                None,
+                Some(format!(
+                    "analyze_diff does not read the catalog that {SEMANTIC_PACK_CATALOG_ENV} selects"
+                )),
+            ),
+            Ok(configured) => (configured, None),
+            Err(error) => (None, Some(error)),
+        };
+        DiffAnalysisOptions {
+            snapshot_object_dir: self.diff_snapshot_object_dir.clone(),
+            host_activation: Some(Arc::clone(&self.host_activation)),
+            semantic_models_refused,
+            workspace_semantic_models: configured.is_some_and(|models| models.workspace_models),
+        }
     }
 
     fn ensure_workspace_resolution_classified(
@@ -23511,7 +23654,7 @@ impl SearchToolsService {
         }
         let _attribution = request.context.enter();
         brokk_bifrost_analysis::analyzer::i_analyzer::run_with_rust_placement_retry(
-            request.source_snapshot.analyzer(),
+            request.snapshot.analyzer(),
             cancellation,
             || {
                 let context = brokk_bifrost_analysis::analyzer::i_analyzer::current_query_context()
@@ -23522,7 +23665,7 @@ impl SearchToolsService {
             },
             || {
                 Self::ensure_workspace_resolution_languages_classified(
-                    &request.source_snapshot,
+                    &request.snapshot,
                     &[Language::Rust],
                     Some(&request.build_cancellation),
                     cancellation,
@@ -23757,6 +23900,68 @@ impl SearchToolsService {
     {
         let params = Self::decode_tool_params(arguments)?;
         let mut result = handler(entry, params).map_err(SearchToolsServiceError::invalid_params)?;
+        entry
+            .scope
+            .enforce_read_completion(&mut result, cancellation);
+        Self::rendered_structured(result, render_options)
+    }
+
+    fn worktree_diff_error(
+        error: brokk_bifrost_tools::diff_analysis::WorktreeDiffError,
+        cancellation: Option<&CancellationToken>,
+    ) -> SearchToolsServiceError {
+        use brokk_bifrost_tools::diff_analysis::WorktreeDiffError;
+        match error {
+            WorktreeDiffError::SourceMismatch(paths) => {
+                let mut error = SearchToolsServiceError::workspace_generation_stale(
+                    "worktree source differs from workspace",
+                );
+                error.message =
+                    format!("source differs from workspace: {paths:?}; update_paths and retry");
+                error
+            }
+            WorktreeDiffError::UnrepresentablePath(paths) => {
+                SearchToolsServiceError::invalid_params(format!(
+                    "unrepresentable worktree paths: {}; rename the files and retry",
+                    paths.join(", ")
+                ))
+            }
+            WorktreeDiffError::Cancelled
+                if cancellation.is_some_and(CancellationToken::is_timed_out) =>
+            {
+                SearchToolsServiceError::deadline_exceeded(
+                    "worktree source verification deadline exceeded",
+                )
+            }
+            WorktreeDiffError::Cancelled => {
+                SearchToolsServiceError::internal("worktree source verification was cancelled")
+            }
+            WorktreeDiffError::Other(message) => SearchToolsServiceError::internal(message),
+        }
+    }
+
+    fn decode_render_and_worktree<P, R>(
+        entry: &WorkspaceQueryEntry<'_>,
+        arguments: Value,
+        render_options: RenderOptions,
+        cancellation: Option<&CancellationToken>,
+        handler: impl FnOnce(
+            &WorkspaceAnalyzer,
+            P,
+        )
+            -> Result<R, brokk_bifrost_tools::diff_analysis::WorktreeDiffError>,
+    ) -> Result<ToolOutput, SearchToolsServiceError>
+    where
+        P: serde::de::DeserializeOwned,
+        R: Serialize + RenderText + ReadCompleted,
+    {
+        let params = Self::decode_tool_params(arguments)?;
+        let mut result = handler(entry, params).map_err(|error| match error {
+            brokk_bifrost_tools::diff_analysis::WorktreeDiffError::Other(message) => {
+                SearchToolsServiceError::invalid_params(message)
+            }
+            mismatch => Self::worktree_diff_error(mismatch, cancellation),
+        })?;
         entry
             .scope
             .enforce_read_completion(&mut result, cancellation);
@@ -24170,7 +24375,7 @@ impl SearchToolsService {
                 continue;
             }
             if let Err(error) = Self::ensure_workspace_resolution(
-                &snapshot.source_snapshot,
+                &snapshot.snapshot,
                 Some(&snapshot.build_cancellation),
                 cancellation,
                 "explain_policy",
@@ -24269,6 +24474,9 @@ impl SearchToolsService {
             snapshot_elapsed,
             include_stage_timings,
         } = prepared;
+        if selected_roots.is_some() {
+            check_selected_roots_pin_cancellation(cancellation)?;
+        }
         // The generation this request was prepared for, read once: the
         // refusal below must describe the requested generation even after the
         // prepared snapshot is consumed by its fence.
@@ -24314,13 +24522,11 @@ impl SearchToolsService {
         }
         let mut resident_members = std::collections::BTreeSet::new();
         let mut resident_refused_oids = std::collections::HashMap::new();
+        let mut resident_admission_refused_paths = std::collections::HashSet::new();
         let snapshot = if let Some(selected_roots) = selected_roots {
-            // `pin_current_view` installs a read-only store view, so semantic
-            // IR must be ensured before the pin, not through the pinned
-            // analyzer. Capture the committed snapshot and the session's
-            // durable build token, drop the lock while the possible
-            // multi-minute ensure runs, then re-check and pin.
-            let (session_snapshot, build_cancellation) = {
+            // Prepare through the pinned view and recheck the installed owner
+            // before evaluation.
+            {
                 let guard = self.read_session()?;
                 let session = guard.as_ref().ok_or_else(Self::closed_error)?;
                 if workspace_generation != self.workspace_generation() {
@@ -24335,23 +24541,16 @@ impl SearchToolsService {
                             .to_owned(),
                     ));
                 }
-                (
-                    Arc::clone(&session.snapshot),
-                    session
-                        .lifetime
-                        .as_ref()
-                        .and_then(|lifetime| lifetime.build_cancellation()),
-                )
-            };
+            }
             Self::ensure_workspace_resolution(
-                &session_snapshot,
-                build_cancellation.as_ref(),
+                &snapshot.snapshot,
+                Some(&snapshot.build_cancellation),
                 cancellation,
                 "run_policy",
             )?;
             Self::ensure_workspace_semantic_ir(
-                &session_snapshot,
-                build_cancellation.as_ref(),
+                &snapshot.snapshot,
+                Some(&snapshot.build_cancellation),
                 cancellation,
                 "run_policy",
             )?;
@@ -24361,6 +24560,7 @@ impl SearchToolsService {
             let pinned_scope = {
                 let guard = self.read_session()?;
                 let session = guard.as_ref().ok_or_else(Self::closed_error)?;
+                check_selected_roots_pin_cancellation(cancellation)?;
                 // The ensure released the lock; the generation and snapshot it
                 // verified must still be the ones this request pins.
                 if workspace_generation != self.workspace_generation() {
@@ -24376,10 +24576,9 @@ impl SearchToolsService {
                     ));
                 }
                 {
-                    let resident = snapshot.enter();
                     crate::scoped_project::verify_resident_selected_roots_against_generation(
                         &root,
-                        resident.analyzer(),
+                        session.snapshot.analyzer(),
                         &selected_roots,
                         true,
                         cancellation,
@@ -24404,35 +24603,9 @@ impl SearchToolsService {
                     }
                     })?;
                 }
-                // One atomic pin of the generation the fence just verified:
-                // the immutable authority, the `<db>.leases/` revision pins,
-                // the detached relational snapshots, the pinned JVM siblings
-                // and the dirty-only source bytes the working tree cannot
-                // reproduce. Evaluation below therefore never reads live disk
-                // for analyzed source.
-                let pin_cancellation = cancellation.cloned().unwrap_or_else(CancellationToken::new);
-                let pinned_view = session.snapshot.pin_current_view(&pin_cancellation).map_err(|error| {
-                    if error.is_stale_generation() || error.is_revision_retired() {
-                        refuse_stale_sources(format!(
-                            "selected-roots policy generation could not be pinned: {error}; update_paths and retry"
-                        ))
-                    } else if error.is_cancelled() && pin_cancellation.is_timed_out() {
-                        SearchToolsServiceError::deadline_exceeded(format!(
-                            "failed to pin the selected-roots policy generation: {error}"
-                        ))
-                    } else {
-                        SearchToolsServiceError::internal(format!(
-                            "failed to pin the selected-roots policy generation: {error}"
-                        ))
-                    }
-                })?;
-                WorkspaceQueryScope::from_pinned_view(
-                    Arc::clone(&session.snapshot),
-                    pinned_view,
-                    Arc::clone(&session.document_root),
-                    snapshot.pack_activation.clone(),
-                    build_cancellation,
-                    cancellation,
+                snapshot.scope_snapshot_with_context(
+                    Arc::clone(&snapshot.source_snapshot),
+                    Arc::clone(&snapshot.context),
                 )
             };
             snapshot.finish("run_policy.selected_roots_fence", Ok(()))?;
@@ -24447,16 +24620,39 @@ impl SearchToolsService {
             });
             let resident = snapshot.enter();
             let inventory = resident.analyzer().indexed_source_files();
+            use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
             if !inventory.complete {
-                return Err(refuse_stale_sources(
-                    "resident indexed membership is incomplete; update_paths and retry".to_owned(),
-                ));
+                if inventory.incomplete_reasons.is_empty()
+                    || inventory.incomplete_reasons.iter().any(|reason| {
+                        !matches!(reason, QueryIncompleteReason::SourceAdmissionRefusal { .. })
+                    })
+                {
+                    return Err(refuse_stale_sources(
+                        "resident indexed membership is incomplete; update_paths and retry"
+                            .to_owned(),
+                    ));
+                }
+                for reason in &inventory.incomplete_reasons {
+                    if let QueryIncompleteReason::SourceAdmissionRefusal { path } = reason {
+                        resident_admission_refused_paths.insert(path.clone());
+                    }
+                }
             }
             let mut paths: Vec<PathBuf> = inventory
                 .rows
                 .iter()
                 .map(|file| file.rel_path().to_path_buf())
                 .collect();
+            paths.extend(
+                resident_admission_refused_paths
+                    .iter()
+                    .filter(|path| {
+                        resident
+                            .analyzer()
+                            .owns_source_file(&ProjectFile::new(&root, path))
+                    })
+                    .cloned(),
+            );
             for entry in &inventory.known_non_indexed {
                 if let brokk_bifrost_core::analyzer::query_batch::KnownNonIndexedReason::SourceAdmissionRefused {
                     blob_oid,
@@ -24550,6 +24746,18 @@ impl SearchToolsService {
                     return Err(refuse_stale_sources("source membership changed during scoped construction; update_paths and retry".to_owned()));
                 }
                 let selected_inventory = selected.analyzer().indexed_source_files();
+                use brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason;
+                let selected_admission_refused_paths: std::collections::HashSet<PathBuf> =
+                    selected_inventory
+                        .incomplete_reasons
+                        .iter()
+                        .filter_map(|reason| match reason {
+                            QueryIncompleteReason::SourceAdmissionRefusal { path } => {
+                                Some(path.clone())
+                            }
+                            _ => None,
+                        })
+                        .collect();
                 let selected_refused_oids: std::collections::HashMap<PathBuf, git2::Oid> =
                     selected_inventory
                         .known_non_indexed
@@ -24574,14 +24782,25 @@ impl SearchToolsService {
                     }
                     let resident_refused = resident_refused_oids.get(file.rel_path()).copied();
                     let selected_refused = selected_refused_oids.get(file.rel_path()).copied();
-                    let matches = match (resident_refused, selected_refused) {
-                        (Some(resident_oid), Some(selected_oid)) => resident_oid == selected_oid,
-                        (None, None) => {
-                            let oid = selected.analyzer().indexed_blob_oid(file);
-                            oid.is_some() && oid == resident.analyzer().indexed_blob_oid(file)
-                        }
-                        (Some(_), None) | (None, Some(_)) => false,
-                    };
+                    let matches =
+                        if brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path())
+                            .is_none()
+                        {
+                            resident_admission_refused_paths.contains(file.rel_path())
+                                && selected_admission_refused_paths.contains(file.rel_path())
+                        } else {
+                            match (resident_refused, selected_refused) {
+                                (Some(resident_oid), Some(selected_oid)) => {
+                                    resident_oid == selected_oid
+                                }
+                                (None, None) => {
+                                    let oid = selected.analyzer().indexed_blob_oid(file);
+                                    oid.is_some()
+                                        && oid == resident.analyzer().indexed_blob_oid(file)
+                                }
+                                (Some(_), None) | (None, Some(_)) => false,
+                            }
+                        };
                     if !matches {
                         return Err(refuse_stale_sources(format!(
                             "scoped source differs from resident snapshot: {file:?}; update_paths and retry"
@@ -29797,8 +30016,11 @@ mod watcher_startup_tests {
                 .analyzer_snapshot()
                 .expect("settled manual snapshot"),
         );
-        // Let snapshot acquisition finish, then expire during registration.
-        let cancellation = CancellationToken::timeout_after_checks_for_test(5);
+        // Expire immediately before entering the policy coordinator so this
+        // exercises registration independently of snapshot acquisition checks.
+        let cancellation = CancellationToken::default();
+        let deadline = cancellation.clone();
+        before_policy_evaluation(move || deadline.timeout_now_for_test());
 
         let output = service
             .call_tool_output_with_cancellation(
@@ -31004,7 +31226,7 @@ mod watcher_startup_tests {
         assert!(!request.has_source(&original));
 
         SearchToolsService::ensure_workspace_resolution(
-            &request.source_snapshot,
+            &request.snapshot,
             Some(&request.build_cancellation),
             None,
             "go_native_rename",
@@ -33214,11 +33436,7 @@ mod watcher_startup_tests {
         // The checkout moved ahead of the resident snapshot before its writer,
         // as a hosted runner's next revision does: a rebuild that published
         // on the resident projection would record a new resident revision.
-        std::fs::write(
-            root.join("Main.java"),
-            "class Main { void target() {} void added() {} }\n",
-        )
-        .unwrap();
+        std::fs::write(root.join("Main.java"), "class Main { void added() {} }\n").unwrap();
 
         let result = service
             .call_tool_value(
@@ -35340,6 +35558,58 @@ mod analyzer_failure_boundary_tests {
     }
 
     #[test]
+    fn pack_replacement_same_generation_rebuilds_request_pin() {
+        let (_temp, project, workspace) = python_runtime_activation_workspace();
+        let root = project.root().to_path_buf();
+        let hold = Arc::new(PackWarmHold::new());
+        let watcher_starter = production_watcher_starter();
+        let session = assemble_session_deferred_held(
+            project,
+            workspace,
+            UpdateStrategy::Manual,
+            StartupIndexWarm::OnDemand,
+            &watcher_starter,
+            Arc::clone(&hold),
+        )
+        .unwrap();
+        let predecessor = Arc::clone(&session.snapshot);
+        let pin_before = session
+            .snapshot
+            .request_pin
+            .get(&predecessor, &CancellationToken::new(), || Some(()))
+            .unwrap()
+            .unwrap();
+        let before = selected_python_snapshot(pin_before.analyzer());
+        let generation = predecessor.generation_snapshot().unwrap().clone();
+        let service = SearchToolsService::with_session_state(
+            root,
+            Some(session),
+            None,
+            UpdateStrategy::Manual,
+            watcher_starter,
+            HostActivationContext::library_none(),
+        );
+        let _release = ReleasePackWarmOnDrop(Arc::clone(&hold));
+        hold.wait_for_worker_parked();
+        hold.release();
+        let scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+        let after = selected_python_snapshot(&scope.snapshot);
+        assert!(
+            after.revision > before.revision,
+            "pack publication must advance selection: {before:?} -> {after:?}"
+        );
+        assert_eq!(
+            scope.snapshot.generation_snapshot().unwrap().epoch(),
+            generation.epoch()
+        );
+        assert_eq!(selected_python_snapshot(pin_before.analyzer()), before);
+        assert!(!Arc::ptr_eq(
+            scope.request_pin.as_ref().unwrap(),
+            &pin_before
+        ));
+    }
+
+    #[test]
     #[brokk_bifrost_test_macros::hardwon(
         "#13089: absent skipped configuration inputs must allow source queries without emitting bogus worktree deletions"
     )]
@@ -35753,9 +36023,7 @@ mod analyzer_failure_boundary_tests {
             (candidate_token.lineage_id(), candidate_token.epoch()),
             (first.lineage_id(), first.epoch())
         );
-        let cloned = old.clone_with_project(Arc::clone(&project));
-        assert_eq!(cloned.generation_snapshot().unwrap().epoch(), first.epoch());
-        let warm = old.clone_for_index_warm(Arc::clone(&project));
+        let warm = Arc::clone(&old);
         let activation = old.clone_for_pack_activation();
         let old_scope = WorkspaceQueryScope::new(
             Arc::clone(&old),
@@ -35766,7 +36034,7 @@ mod analyzer_failure_boundary_tests {
         let current = session.snapshot.generation_snapshot().unwrap();
         assert_eq!(current.lineage_id(), first.lineage_id());
         assert_eq!(current.epoch(), first.epoch() + 1);
-        for snapshot in [&*old, &warm, &activation] {
+        for snapshot in [&*old, &*warm, &activation] {
             let token = snapshot.generation_snapshot().unwrap();
             assert_eq!(
                 (token.lineage_id(), token.epoch()),
@@ -39356,7 +39624,7 @@ mod search_symbols_cancellation_tests {
         let scope = service.snapshot_for_query().unwrap();
         let expired = CancellationToken::new().with_timeout(Duration::ZERO);
         let error = SearchToolsService::ensure_workspace_resolution_languages_classified(
-            &scope.source_snapshot,
+            &scope.snapshot,
             &[Language::Rust],
             Some(&scope.build_cancellation),
             Some(&expired),
@@ -41007,16 +41275,30 @@ mod search_symbols_cancellation_tests {
         )
         .unwrap();
         let args = json!({"file_paths": ["handler_probe.py"]});
+        let entered = Arc::new(AtomicUsize::new(0));
+        let observed_entries = Arc::clone(&entered);
+        COMMENT_DENSITY_HANDLER_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                observed_entries.fetch_add(1, Ordering::SeqCst);
+            }));
+        });
         project.observed.store(0, Ordering::SeqCst);
         let control = service
             .call_tool_value("report_comment_density_for_files", args.clone())
             .unwrap();
         assert!(
-            project.observed.load(Ordering::SeqCst) > 0,
-            "control must observe the handler's file: {control:?}"
+            entered.load(Ordering::SeqCst) == 1 && control.to_string().contains("handler_probe.py"),
+            "control must enter the handler and report its file: {control:?}"
         );
         project.observed.store(0, Ordering::SeqCst);
-        let token = CancellationToken::cancel_after_checks_for_test(5);
+        entered.store(0, Ordering::SeqCst);
+        let token = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+        let armed = token.clone();
+        *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == SnapshotAcquisitionPoint::AfterScope {
+                armed.set_cancel_after_checks_for_test(0);
+            }
+        }));
         let error = service
             .call_tool_output_with_cancellation(
                 "report_comment_density_for_files",
@@ -41027,6 +41309,14 @@ mod search_symbols_cancellation_tests {
             .unwrap_err();
         assert!(token.cancel_after_checks_tripped_for_test());
         assert_eq!(error.code, SearchToolsServiceErrorCode::Internal);
+        assert_eq!(
+            entered.load(Ordering::SeqCst),
+            0,
+            "cancelled handler was entered"
+        );
+        COMMENT_DENSITY_HANDLER_HOOK.with(|slot| {
+            slot.borrow_mut().take();
+        });
         assert_eq!(
             project.observed.load(Ordering::SeqCst),
             0,
@@ -41048,7 +41338,13 @@ mod search_symbols_cancellation_tests {
         let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
         drop(service.analyzer_snapshot().unwrap());
         // Cancel after acquiring the scope, preserving execution's partial result.
-        let cancellation = CancellationToken::cancel_after_checks_for_test(5);
+        let cancellation = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+        let armed = cancellation.clone();
+        *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == SnapshotAcquisitionPoint::AfterScope {
+                armed.set_cancel_after_checks_for_test(5);
+            }
+        }));
 
         let result = service
             .call_tool_output_with_cancellation(
@@ -41085,7 +41381,13 @@ mod search_symbols_cancellation_tests {
         let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
         drop(service.analyzer_snapshot().unwrap());
         // Cancel after acquiring the scope, preserving execution's partial result.
-        let cancellation = CancellationToken::cancel_after_checks_for_test(5);
+        let cancellation = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+        let armed = cancellation.clone();
+        *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == SnapshotAcquisitionPoint::AfterScope {
+                armed.set_cancel_after_checks_for_test(1);
+            }
+        }));
 
         let error = service
             .call_tool_output_with_cancellation(
@@ -41123,7 +41425,13 @@ mod search_symbols_cancellation_tests {
         .unwrap();
         let service = SearchToolsService::new_manual_ephemeral(temp.path().to_path_buf()).unwrap();
         drop(service.analyzer_snapshot().unwrap());
-        let cancellation = CancellationToken::cancel_after_checks_for_test(8);
+        let cancellation = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+        let armed = cancellation.clone();
+        *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+            if point == SnapshotAcquisitionPoint::AfterScope {
+                armed.set_cancel_after_checks_for_test(8);
+            }
+        }));
 
         let output = service
             .call_tool_output_with_cancellation(
@@ -41204,7 +41512,13 @@ mod search_symbols_cancellation_tests {
                 1,
             ),
         ] {
-            let cancellation = CancellationToken::cancel_after_checks_for_test(5);
+            let cancellation = CancellationToken::cancel_after_checks_for_test(usize::MAX);
+            let armed = cancellation.clone();
+            *service.snapshot_acquisition_observer.lock().unwrap() = Some(Arc::new(move |point| {
+                if point == SnapshotAcquisitionPoint::AfterScope {
+                    armed.set_cancel_after_checks_for_test(5);
+                }
+            }));
             let result = service
                 .call_tool_output_with_cancellation(
                     tool,
@@ -41523,7 +41837,7 @@ mod maintenance_read_tests {
                 .get_definitions("example.Before")
                 .is_empty()
         );
-        let observer = workspace.clone_for_index_warm(Arc::clone(&project));
+        let observer = &workspace;
         let ledger = Arc::new(ReadLedger::new());
         let scope = AnalyzerQueryScope::with_read_ledger(observer.analyzer(), Arc::clone(&ledger));
         let file = ProjectFile::new(root.clone(), "Factory.java");
@@ -44524,15 +44838,20 @@ mod update_paths_fence_tests {
             ));
             assert!(snapshot.analyzer().metrics().declaration_count > 0);
         }
+        let render = |scope: WorkspaceQueryScope| {
+            let token = CancellationToken::new();
+            assert!(matches!(
+                scope
+                    .snapshot
+                    .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
+            serde_json::to_value(refresh_result(scope.enter().analyzer())).unwrap()
+        };
         assert_eq!(
-            serde_json::to_value(refresh_result(
-                settled_snapshot(&service).enter().analyzer()
-            ))
-            .unwrap(),
-            serde_json::to_value(refresh_result(
-                fresh.snapshot_for_query().unwrap().enter().analyzer()
-            ))
-            .unwrap()
+            render(settled_snapshot(&service)),
+            render(fresh.snapshot_for_query().unwrap())
         );
     }
 
@@ -44556,7 +44875,16 @@ mod update_paths_fence_tests {
         let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
         let has_declarations = || {
             prepare_rust_resolution_for_test(&service.analyzer_snapshot().unwrap());
-            settled_snapshot(&service)
+            let scope = settled_snapshot(&service);
+            let token = CancellationToken::new();
+            assert!(matches!(
+                scope
+                    .snapshot
+                    .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                    .unwrap(),
+                crate::analyzer::ResolutionEnsureOutcome::Ready(_)
+            ));
+            scope
                 .enter()
                 .analyzer()
                 .all_declarations()
@@ -45598,7 +45926,7 @@ mod update_paths_fence_tests {
             let token = CancellationToken::new();
             assert!(matches!(
                 scope
-                    .source_snapshot
+                    .snapshot
                     .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
                     .unwrap(),
                 crate::analyzer::ResolutionEnsureOutcome::Ready(_)
@@ -46568,39 +46896,45 @@ mod update_paths_fence_tests {
         }
     }
 
+    /// The bytes of `path` in the configuration this session selected.
+    fn retained_configuration(
+        service: &SearchToolsService,
+        language: Language,
+        path: &str,
+    ) -> Option<Vec<u8>> {
+        let guard = service.read_session().unwrap();
+        let workspace = &guard.as_ref().unwrap().snapshot;
+        let index = workspace
+            .analyzer()
+            .workspace_fact_indexes()
+            .into_iter()
+            .find(|index| index.fact_index_language() == language)
+            .expect("the fixture must retain a fact index for its language");
+        // The store's byte reader also returns empty bytes for retained
+        // absences. The selected path set owns presence; an empty file
+        // that is actually present must remain Some(empty bytes).
+        if !index
+            .retained_configuration_input_paths()
+            .unwrap()
+            .iter()
+            .any(|file| file.rel_path() == Path::new(path))
+        {
+            return None;
+        }
+        let proof = index.definition_inventory_snapshots().unwrap();
+        let snapshot = proof.snapshots().get(language.config_label()).unwrap();
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        )
+        .selected_configuration_source(snapshot, path)
+        .unwrap()
+    }
+
     #[test]
     #[hardwon("#13000: a deleted directory fence must retire ignored configuration descendants")]
     fn update_paths_fence_deleted_directory_retires_ignored_configuration() {
         let retained_config = |service: &SearchToolsService| {
-            let guard = service.read_session().unwrap();
-            let workspace = &guard.as_ref().unwrap().snapshot;
-            let index = workspace
-                .analyzer()
-                .workspace_fact_indexes()
-                .into_iter()
-                .find(|index| index.fact_index_language() == crate::analyzer::Language::Rust)
-                .expect("the fixture must retain a Rust fact index");
-            // The store's byte reader also returns empty bytes for retained
-            // absences. The selected path set owns presence; an empty file
-            // that is actually present must remain Some(empty bytes).
-            if !index
-                .retained_configuration_input_paths()
-                .unwrap()
-                .iter()
-                .any(|file| file.rel_path() == Path::new(".cargo/config.toml"))
-            {
-                return None;
-            }
-            let proof = index.definition_inventory_snapshots().unwrap();
-            let snapshot = proof
-                .snapshots()
-                .get(crate::analyzer::Language::Rust.config_label())
-                .unwrap();
-            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
-                workspace.store().unwrap().as_ref(),
-            )
-            .selected_configuration_source(snapshot, ".cargo/config.toml")
-            .unwrap()
+            retained_configuration(service, Language::Rust, ".cargo/config.toml")
         };
         for has_listed_descendant in [false, true] {
             let (_temp, root, _environment) =
@@ -46666,6 +47000,88 @@ mod update_paths_fence_tests {
             let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
             assert_eq!(retained_config(&fresh), None);
             assert_eq!(retained_config(&service), retained_config(&fresh));
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#15055: a folder-only removal event kept the ignored configuration below the folder selected"
+    )]
+    fn watcher_folder_removal_retires_ignored_configuration() {
+        let cargo_manifest =
+            "[package]\nname = \"fence\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
+        let cargo_config = "[build]\nrustflags = [\"--cfg\", \"fence_flag\"]\n";
+        let csproj = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n";
+        let assets = "{\"version\":3,\"targets\":{},\"libraries\":{}}\n";
+        for (language, manifest, source, directory, config, config_text) in [
+            (
+                Language::Rust,
+                ("Cargo.toml", cargo_manifest),
+                ("src/lib.rs", "pub fn target() {}\n"),
+                ".cargo",
+                ".cargo/config.toml",
+                cargo_config,
+            ),
+            (
+                Language::CSharp,
+                ("App/App.csproj", csproj),
+                ("App/Target.cs", "class Target {}\n"),
+                "App/obj",
+                "App/obj/project.assets.json",
+                assets,
+            ),
+        ] {
+            for (tool, arguments) in [
+                ("search_symbols", json!({"patterns": ["target"]})),
+                ("update_paths", json!({"paths": []})),
+            ] {
+                let (_temp, root, _environment) = test_workspace(".gitignore", ".cargo/\nobj/\n");
+                git2::Repository::init(&root).unwrap();
+                for (path, text) in [manifest, source, (config, config_text)] {
+                    let path = root.join(path);
+                    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    std::fs::write(path, text).unwrap();
+                }
+                brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+                let service = service_with_queued_watcher(&root);
+                assert_eq!(
+                    retained_configuration(&service, language, config).as_deref(),
+                    Some(config_text.as_bytes())
+                );
+                std::fs::remove_dir_all(root.join(directory)).unwrap();
+                brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+                {
+                    let guard = service.read_session().unwrap();
+                    let session = guard.as_ref().unwrap();
+                    let SessionWatcher::Active(watcher) = &session.watcher else {
+                        panic!("fixture watcher must be active")
+                    };
+                    watcher.deliver_event_for_tests(
+                        &build_project(root.clone(), None).unwrap(),
+                        notify::Event::new(notify::EventKind::Remove(
+                            notify::event::RemoveKind::Folder,
+                        ))
+                        .add_path(root.join(directory)),
+                    );
+                    // A full refresh would retire the input without resolving
+                    // the folder, so it must not be what the event requests.
+                    assert_eq!(
+                        watcher.pending_delta(),
+                        crate::ChangeDelta {
+                            files: [ProjectFile::new(&root, directory)].into_iter().collect(),
+                            ..Default::default()
+                        }
+                    );
+                }
+                service.call_tool_value(tool, arguments).unwrap();
+                let fresh = SearchToolsService::new_manual_ephemeral(root).unwrap();
+                assert_eq!(retained_configuration(&fresh, language, config), None);
+                assert_eq!(
+                    retained_configuration(&service, language, config),
+                    None,
+                    "{language:?} {tool}"
+                );
+            }
         }
     }
 
@@ -48095,6 +48511,414 @@ mod update_paths_fence_tests {
         drop(env_b);
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20816: non-exact configuration must not discard unrelated Python sources")]
+    fn issue_20816_non_exact_configuration_is_isolated() {
+        let (_temp, root, _environment) = test_workspace(
+            "pyproject.toml",
+            "[tool.setuptools.packages.find]\nwhere = ['src']\n",
+        );
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/app.py"), "def healthy(): pass\n").unwrap();
+        std::fs::create_dir_all(root.join(r"bad\dir")).unwrap();
+        let bad = r"bad\dir/pyproject.toml";
+        std::fs::write(root.join(bad), "[tool.setuptools]\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+        let check = |complete: bool| {
+            let guard = service.read_session().unwrap();
+            let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
+            let inventory = analyzer.source_file_inventory();
+            assert_eq!(inventory.complete, complete, "{inventory:?}");
+            assert!(
+                analyzer
+                    .indexed_blob_oid(&ProjectFile::new(&root, "src/app.py"))
+                    .is_some()
+            );
+            assert!(
+                analyzer
+                    .all_declarations()
+                    .any(|unit| unit.identifier() == "healthy")
+            );
+            assert_eq!(inventory.incomplete_reasons.iter().any(|reason| matches!(reason,
+                brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::SourceAdmissionRefusal { path } if path == Path::new(bad))), !complete, "{inventory:?}");
+            let store = analyzer.analyzer_store_for_reads().unwrap();
+            let conn = rusqlite::Connection::open(store.db_path().unwrap()).unwrap();
+            let count: i64 = conn.query_row("SELECT count(*) FROM workspace_file_versions WHERE rel_path='bad/dir/pyproject.toml' AND valid_until IS NULL", [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0);
+        };
+        check(false);
+        std::fs::write(root.join(bad), "[tool.setuptools]\n# edit\n").unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": [bad]}))
+            .unwrap();
+        check(false);
+        std::fs::remove_file(root.join(bad)).unwrap();
+        service
+            .call_tool_value("update_paths", json!({"paths": [bad]}))
+            .unwrap();
+        check(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20816: non-exact Rust listing failures retain and retire their dedicated sentinel")]
+    fn issue_20816_rust_listing_sentinel_survives_warm_edit() {
+        use brokk_bifrost_analysis::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let (_temp, root, _environment) = test_workspace(
+            "Cargo.toml",
+            "[package]\nname='sentinel'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn healthy() {}\n").unwrap();
+        std::fs::write(root.join("src/gen.rs"), [0xff, 0xfe, 0]).unwrap();
+        let bad = r"src\gen.rs";
+        std::fs::write(root.join(bad), "pub fn wrong() {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let workspace = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            project.clone(),
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::Rust]),
+        )
+        .unwrap();
+        let check = |workspace: &WorkspaceAnalyzer, expected: bool| {
+            let analyzer = workspace.analyzer();
+            let snapshots = analyzer.selected_workspace_snapshots_for_reads().unwrap();
+            let snapshot = snapshots.get("rust").unwrap();
+            let store = analyzer.analyzer_store_for_reads().unwrap();
+            let rows = store.rust_source_listing_failures(snapshot, brokk_bifrost_analysis::analyzer::store::rust_source_listing_derivation_identity()).unwrap().unwrap();
+            assert_eq!(
+                rows.iter()
+                    .any(|(path, _)| path == "\0non-exact-workspace-path"),
+                expected,
+                "{rows:?}; source={:?}; indexed={:?}",
+                analyzer.source_file_inventory(),
+                analyzer.indexed_source_files()
+            );
+            assert!(
+                rows.iter().any(|(path, _)| path == "src/gen.rs"),
+                "{rows:?}"
+            );
+            assert!(!rows.iter().any(|(path, _)| path.is_empty()), "{rows:?}");
+        };
+        check(&workspace, true);
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn healthy() { let _x = 1; }\n",
+        )
+        .unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([ProjectFile::new(
+            &root,
+            "src/lib.rs",
+        )]));
+        check(&updated, true);
+        let later_bad = r"z\bad.rs";
+        std::fs::write(root.join(later_bad), "pub fn bad() {}\n").unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "pub fn healthy() { let _x = 2; }\n",
+        )
+        .unwrap();
+        let mixed = updated.update(&std::collections::BTreeSet::from([
+            ProjectFile::new(&root, "src/lib.rs"),
+            ProjectFile::new(&root, later_bad),
+        ]));
+        check(&mixed, true);
+        std::fs::remove_file(root.join(later_bad)).unwrap();
+        let mixed = mixed.update(&std::collections::BTreeSet::from([
+            ProjectFile::new(&root, "src/lib.rs"),
+            ProjectFile::new(&root, later_bad),
+        ]));
+        check(&mixed, true);
+        let twin_updated = mixed.update(&std::collections::BTreeSet::from([ProjectFile::new(
+            &root, bad,
+        )]));
+        check(&twin_updated, true);
+        let fresh = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            project.clone(),
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::Rust]),
+        )
+        .unwrap();
+        check(&fresh, true);
+        std::fs::remove_file(root.join(bad)).unwrap();
+        let restored = twin_updated.update(&std::collections::BTreeSet::from([ProjectFile::new(
+            &root, bad,
+        )]));
+        check(&restored, false);
+        let cold = WorkspaceAnalyzer::build_persisted_for_languages(
+            project.clone(),
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::Rust]),
+        )
+        .unwrap();
+        check(&cold, false);
+        drop(cold);
+        let reopened = WorkspaceAnalyzer::build_persisted_for_languages(
+            project,
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::Rust]),
+        )
+        .unwrap();
+        check(&reopened, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20816: a non-exact signature cannot overwrite an exact signature input")]
+    fn issue_20816_non_exact_signature_twin_does_not_alias() {
+        use brokk_bifrost_analysis::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let (_temp, root, _environment) = test_workspace("app.rb", "class App; end\n");
+        std::fs::create_dir_all(root.join("sig/a")).unwrap();
+        let exact = "sig/a/b.rbs";
+        let bad = r"sig/a\b.rbs";
+        let bytes = b"class App\nend\n";
+        std::fs::write(root.join(exact), bytes).unwrap();
+        std::fs::write(root.join(bad), b"class Different\nend\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let build = || {
+            WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+                project.clone(),
+                Default::default(),
+                &std::collections::BTreeSet::from([Language::Ruby]),
+            )
+            .unwrap()
+        };
+        let expected = git2::Oid::hash_object(git2::ObjectType::Blob, bytes).unwrap();
+        let check = |workspace: &WorkspaceAnalyzer| {
+            let entries = workspace
+                .analyzer()
+                .workspace_fact_indexes()
+                .into_iter()
+                .filter_map(|i| i.recorded_revision_inputs())
+                .flat_map(|i| i.present_configuration)
+                .collect::<Vec<_>>();
+            assert!(
+                entries
+                    .iter()
+                    .any(|(file, oid)| file.rel_path() == Path::new(exact) && *oid == expected),
+                "{entries:?}"
+            );
+        };
+        let workspace = build();
+        check(&workspace);
+        assert!(workspace.analyzer().source_file_inventory().incomplete_reasons.iter().any(|reason| matches!(reason, brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::SourceAdmissionRefusal { path } if path == Path::new(bad))));
+        std::fs::remove_file(root.join(bad)).unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([ProjectFile::new(
+            &root, bad,
+        )]));
+        check(&updated);
+        check(&build());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#20816: captured Rust naming must not advertise a non-exact source as a nested target"
+    )]
+    fn issue_20816_non_exact_rust_target_is_not_captured() {
+        use brokk_bifrost_analysis::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let (_temp, root, _environment) = test_workspace(
+            "Cargo.toml",
+            "[package]\nname='naming'\nversion='0.1.0'\nedition='2021'\n",
+        );
+        std::fs::create_dir_all(root.join("src/bin")).unwrap();
+        std::fs::write(root.join(r"src/bin/demo\main.rs"), "fn main() {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let workspace = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::Rust]),
+        )
+        .unwrap();
+        let analyzer = workspace.analyzer();
+        let snapshots = analyzer.selected_workspace_snapshots_for_reads().unwrap();
+        let store = analyzer.analyzer_store_for_reads().unwrap();
+        let roots = store
+            .selected_rust_target_roots(snapshots.get("rust").unwrap())
+            .unwrap();
+        assert!(!roots.contains("src/bin/demo/main.rs"), "{roots:?}");
+        assert!(!analyzer.source_file_inventory().complete);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20816: non-exact Go removals must not decrement unowned identity probes")]
+    fn issue_20816_non_exact_go_removals_keep_identity() {
+        use brokk_bifrost_analysis::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let (_temp, root, _environment) =
+            test_workspace("go.mod", "module example.test/app\n\ngo 1.20\n");
+        std::fs::write(root.join("good.go"), "package app\nfunc Healthy() {}\n").unwrap();
+        let bad1 = r"bad1\a.go";
+        let bad2 = r"bad2\b.go";
+        std::fs::write(root.join(bad1), "package app\n").unwrap();
+        std::fs::write(root.join(bad2), "package app\n").unwrap();
+        std::fs::create_dir_all(root.join(r"bad\dir")).unwrap();
+        std::fs::write(root.join(r"bad\dir/go.mod"), "module example.test/bad\n").unwrap();
+        let bad3 = r"bad\dir/x.go";
+        std::fs::write(root.join(bad3), "package bad\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let project = Arc::new(FilesystemProject::new(&root).unwrap());
+        let build = || {
+            WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+                project.clone(),
+                Default::default(),
+                &std::collections::BTreeSet::from([Language::Go]),
+            )
+            .unwrap()
+        };
+        let workspace = build();
+        let inventory = workspace.analyzer().source_file_inventory();
+        assert!(inventory.incomplete_reasons.iter().any(|reason| matches!(reason, brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::SourceAdmissionRefusal { path } if path == Path::new(bad3))), "{inventory:?}");
+        for path in [bad1, bad2] {
+            std::fs::remove_file(root.join(path)).unwrap();
+        }
+        let changed = [bad1, bad2]
+            .into_iter()
+            .map(|path| ProjectFile::new(&root, path))
+            .collect();
+        let warm = workspace.update(&changed);
+        let cold = build();
+        let healthy = |workspace: &WorkspaceAnalyzer| {
+            workspace
+                .analyzer()
+                .all_declarations()
+                .filter(|unit| unit.identifier() == "Healthy")
+                .map(|unit| unit.fq_name().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert!(!healthy(&warm).is_empty());
+        assert_eq!(healthy(&warm), healthy(&cold));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20816: non-exact point lookup must not record a nested sibling as absent")]
+    fn issue_20816_non_exact_structural_lookup_is_incomplete() {
+        use brokk_bifrost_analysis::{
+            WorkspaceAnalyzer,
+            analyzer::{QueryReadIncomplete, i_analyzer::QueryReadReceipt},
+        };
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let (_temp, root, _environment) = test_workspace("README.md", "fixture\n");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/b.js"), "export function healthy() {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let workspace = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::JavaScript]),
+        )
+        .unwrap();
+        let bad = ProjectFile::new(&root, r"a\b.js");
+        std::fs::write(bad.abs_path(), "export function wrong() {}\n").unwrap();
+        let analyzer = workspace.analyzer();
+        let providers = analyzer.structural_fact_providers();
+        assert!(!providers.is_empty());
+        let (key, reads) =
+            QueryReadReceipt::capture(analyzer, || providers[0].structural_file_read_key(&bad));
+        assert!(key.is_none());
+        let (source, source_reads) =
+            QueryReadReceipt::capture(analyzer, || providers[0].structural_source(&bad));
+        assert!(source.is_none());
+        assert!(source_reads.incomplete_reasons().iter().any(|reason| matches!(reason, QueryReadIncomplete::StructureUnavailable(file) if file.rel_path() == bad.rel_path())), "{:?}", source_reads.incomplete_reasons());
+        assert!(!format!("{:?}", source_reads.captured_keys_for_test()).contains("a/b.js"));
+        let (declarations, declaration_reads) =
+            QueryReadReceipt::capture(analyzer, || analyzer.location_declarations(&bad));
+        assert!(declarations.is_empty(), "{declarations:?}");
+        assert!(declaration_reads.incomplete_reasons().iter().any(|reason| matches!(reason, QueryReadIncomplete::StructureUnavailable(file) if file.rel_path() == bad.rel_path())), "{:?}", declaration_reads.incomplete_reasons());
+        assert!(!format!("{:?}", declaration_reads.captured_keys_for_test()).contains("a/b.js"));
+        assert!(reads.incomplete_reasons().iter().any(|reason| matches!(reason, QueryReadIncomplete::StructureUnavailable(file) if file.rel_path() == bad.rel_path())), "{:?}", reads.incomplete_reasons());
+        assert!(
+            !format!("{:?}", reads.captured_keys_for_test()).contains("a/b.js"),
+            "{:?}",
+            reads.captured_keys_for_test()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20816: a non-exact refusal cannot pollute an exact sibling scope")]
+    fn issue_20816_non_exact_refusal_scope_excludes_exact_twin() {
+        use brokk_bifrost_analysis::{
+            WorkspaceAnalyzer, analyzer::selected_source_gaps::scoped_source_gaps,
+        };
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let (_temp, root, _environment) = test_workspace("README.md", "fixture\n");
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::write(root.join("a/b.js"), "export function healthy() {}\n").unwrap();
+        std::fs::write(root.join(r"a\b.js"), "export function other() {}\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let workspace = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::JavaScript]),
+        )
+        .unwrap();
+        let analyzer = workspace.analyzer();
+        let scoped =
+            scoped_source_gaps(analyzer, |path| path == "a/b.js" || path.starts_with("a/"));
+        assert!(scoped.is_empty(), "{scoped:?}");
+        let all = scoped_source_gaps(analyzer, |_| true);
+        assert!(all.iter().any(|gap| gap.path == r"a\b.js"), "{all:?}");
+        assert!(
+            analyzer
+                .indexed_blob_oid(&ProjectFile::new(&root, "a/b.js"))
+                .is_some()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#20816: closing revision checks compare only exact published paths")]
+    fn issue_20816_non_exact_closing_revision_inputs() {
+        use brokk_bifrost_analysis::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::Language;
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let (_temp, root, _environment) =
+            test_workspace("go.mod", "module example.test/app\n\ngo 1.20\n");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("good.go"), "package app\n").unwrap();
+        std::fs::write(root.join("app.rb"), "class App; end\n").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn good() {}\n").unwrap();
+        std::fs::write(root.join(r"src\lib.rs"), "pub fn bad() {}\n").unwrap();
+        std::fs::write(root.join(r"bad\x.go"), "package app\n").unwrap();
+        std::fs::create_dir_all(root.join("sig")).unwrap();
+        std::fs::write(root.join(r"sig\bad.rbs"), "class App\nend\n").unwrap();
+        brokk_bifrost_core::analyzer::project::age_ignore_test_inputs(&root);
+        let workspace = WorkspaceAnalyzer::build_ephemeral_for_languages_footgun(
+            Arc::new(FilesystemProject::new(&root).unwrap()),
+            Default::default(),
+            &std::collections::BTreeSet::from([Language::Go, Language::Rust, Language::Ruby]),
+        )
+        .unwrap();
+        let analyzer = workspace.analyzer();
+        let relisted = analyzer.project().all_files_shared().unwrap();
+        let indexes = analyzer.workspace_fact_indexes();
+        assert!(!indexes.is_empty());
+        for index in indexes {
+            index.verify_closing_revision_inputs(&relisted).unwrap();
+        }
+    }
+
     #[test]
     #[hardwon(
         "#14589: a README-only workspace using EmptyAnalyzer refused adding its first source file via update_paths"
@@ -48360,11 +49184,6 @@ mod update_paths_fence_tests {
         "#14589: persisted source-admission refusals with literal Unix backslashes must preserve native paths without panicking"
     )]
     fn persisted_refused_source_with_unix_backslash_preserves_native_path() {
-        use brokk_bifrost_core::analyzer::model::Language;
-        use brokk_bifrost_core::analyzer::query_batch::{
-            KnownNonIndexedReason, SourceAdmissionRefusalCode,
-        };
-
         let (_temp, root, _environment) = test_workspace("lib.rs", "pub fn root_only() {}\n");
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::write(root.join("src/good.rs"), "pub fn good() {}\n").unwrap();
@@ -48379,46 +49198,26 @@ mod update_paths_fence_tests {
             let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
             let guard = service.read_session().unwrap();
             let analyzer = guard.as_ref().unwrap().snapshot.analyzer();
-            let refused = analyzer.known_refused_sources();
-            assert_eq!(
-                refused.len(),
-                2,
-                "{pass}: expected 2 refused backslash files: {refused:?}"
-            );
-            for expected_path in [mid_backslash, lead_backslash] {
-                assert!(
-                    refused.iter().any(|(lang, entry)| {
-                        *lang == Language::Rust
-                            && entry.path() == expected_path
-                            && matches!(
-                                entry.reason(),
-                                KnownNonIndexedReason::SourceAdmissionRefused {
-                                    code: SourceAdmissionRefusalCode::StructuralLine,
-                                    ..
-                                }
-                            )
-                    }),
-                    "{pass}: missing native path {expected_path:?} in known_refused_sources: {refused:?}"
-                );
-            }
+            assert!(analyzer.known_refused_sources().is_empty());
             let inventory = analyzer.indexed_source_files();
-            assert!(inventory.complete, "{pass}: {inventory:?}");
-            for expected_path in [mid_backslash, lead_backslash] {
+            let source_inventory = analyzer.source_file_inventory();
+            assert!(!inventory.complete, "{pass}: {inventory:?}");
+            for path in [mid_backslash, lead_backslash] {
                 assert!(
-                    !inventory
-                        .rows
-                        .iter()
-                        .any(|file| file.rel_path() == expected_path),
-                    "{pass}: refused backslash file {expected_path:?} must be excluded from rows: {:?}",
-                    inventory.rows
+                    !inventory.rows.iter().any(|file| file.rel_path() == path),
+                    "{pass}: {inventory:?}"
                 );
+                assert!(source_inventory.incomplete_reasons.iter().any(|reason| matches!(reason,
+                    brokk_bifrost_core::analyzer::query_batch::QueryIncompleteReason::SourceAdmissionRefusal { path: refused } if refused == path
+                )), "{pass}: missing refusal for {path:?}: {inventory:?}");
+            }
+            for path in ["lib.rs", "src/good.rs"] {
                 assert!(
                     inventory
-                        .known_non_indexed
+                        .rows
                         .iter()
-                        .any(|entry| entry.path() == expected_path),
-                    "{pass}: refused backslash file {expected_path:?} must appear in known_non_indexed: {:?}",
-                    inventory.known_non_indexed
+                        .any(|file| file.rel_path() == Path::new(path)),
+                    "{pass}: {inventory:?}"
                 );
             }
         }
@@ -50103,6 +50902,877 @@ mod stale_resolution_retry_tests {
                 "cancel at {cancel_at}: {error:?}"
             );
             BEFORE_SCOPE_FINISH.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_pin_22432_tests {
+    use super::*;
+    use brokk_bifrost_tools::searchtools::{DefinitionReferenceQuery, GetDefinitionParams};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[test]
+    fn request_pin_cold_flow_and_policy_prepare_semantic_ir() {
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        for tool in ["flow_query", "run_policy"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let source = "package main\nfunc source() int { return 1 }\nfunc sink(_ int) {}\nfunc Leak() { value := source(); sink(value) }\n";
+            std::fs::write(root.join("go.mod"), "module example.com/a\n\ngo 1.22\n").unwrap();
+            std::fs::write(root.join("main.go"), source).unwrap();
+            std::fs::write(root.join("policy.rqlp"), r#"(policy :schema-version 1 :id "test.cold" :name "Cold" :message "Leak" :severity warning :analysis (analysis :type match :selector (rql :schema-version 1 (language go (function :name "Leak")))))"#).unwrap();
+            let service = SearchToolsService::new_manual_persisted(root.clone()).unwrap();
+            let scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+            assert!(scope.request_pin.is_some());
+            let token = CancellationToken::new();
+            let bare = scope.source_snapshot.pin_current_view(&token).unwrap();
+            let bare_resolution = bare
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+                .unwrap();
+            assert!(
+                matches!(
+                    bare_resolution,
+                    brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome::NotPrepared { .. }
+                ),
+                "{bare_resolution:?}"
+            );
+            let conn = rusqlite::Connection::open(crate::gitblob::cache_db_path(&root)).unwrap();
+            let count = || {
+                conn.query_row("SELECT COUNT(*) FROM semantic_ir_publications", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+            };
+            assert_eq!(count(), 0);
+            let args = if tool == "flow_query" {
+                serde_json::json!({"question":"value_flow", "from":[{"path":"main.go", "byte_offset":source.rfind("source()").unwrap(), "role":"call"}], "to":[{"path":"main.go", "byte_offset":source.rfind("sink(value)").unwrap(), "role":"argument", "argument_index":0}]})
+            } else {
+                serde_json::json!({"policy_files":["policy.rqlp"], "evaluation_date":"2026-11-14"})
+            };
+            service
+                .call_tool_value(tool, args)
+                .unwrap_or_else(|error| panic!("{tool}: {error:?}"));
+            assert!(count() > 0, "{tool} must publish semantic IR");
+        }
+    }
+
+    #[test]
+    fn request_pin_cold_incomplete_rust_prepares_without_warming_bare_pin() {
+        use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+        let _ignore_home = crate::test_ignore_home::IsolatedIgnoreHome::new();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("src")).unwrap();
+        // A present non-Rust module file leaves the crate incomplete, and only
+        // the owner's preparation can settle it for a pinned view.
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "#[path = \"gen.inc\"]\nmod g;\npub fn target() {}\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/gen.inc"), "pub fn g() {}\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.clone()).unwrap();
+        let request = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(request.request_pin.is_some());
+        let token = CancellationToken::new();
+        let bare = request.source_snapshot.pin_current_view(&token).unwrap();
+        let outcome = request
+            .snapshot
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(outcome, ResolutionEnsureOutcome::Ready(_)),
+            "{outcome:?}"
+        );
+        let bare_outcome = bare
+            .analyzer()
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(bare_outcome, ResolutionEnsureOutcome::NotPrepared { .. }),
+            "{bare_outcome:?}"
+        );
+        // An updated analyzer is a replacement, not the old pin's owner.
+        let old_owner = Arc::new(request.source_snapshot.as_ref().clone());
+        let old_pin = WorkspaceAnalyzer::pin_installed_request_view(&old_owner, &token).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn changed() {}\n").unwrap();
+        let changed = ProjectFile::new(&root, "src/lib.rs");
+        let replacement = Arc::new(old_owner.update(&std::collections::BTreeSet::from([changed])));
+        assert!(!replacement.has_same_selected_revisions(old_pin.analyzer()));
+        let replacement_outcome = replacement
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(replacement_outcome, ResolutionEnsureOutcome::Ready(_)),
+            "{replacement_outcome:?}"
+        );
+        drop(old_owner);
+        let stale = old_pin
+            .analyzer()
+            .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(stale, ResolutionEnsureOutcome::StillPreparing { .. }),
+            "{stale:?}"
+        );
+    }
+
+    #[test]
+    fn request_pin_cold_python_prepares_without_language_hook() {
+        use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.py"), "def value(): return 1\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(dir.path().to_path_buf()).unwrap();
+        let request = service.snapshot_for_query_with_cancellation(None).unwrap();
+        let token = CancellationToken::new();
+        let bare = request.source_snapshot.pin_current_view(&token).unwrap();
+        let before = bare
+            .analyzer()
+            .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(before, ResolutionEnsureOutcome::NotPrepared { .. }),
+            "fixture must be cold: {before:?}"
+        );
+        let outcome = request
+            .snapshot
+            .ensure_resolution_for_languages(&[Language::Python], &token, &token)
+            .unwrap();
+        assert!(
+            matches!(outcome, ResolutionEnsureOutcome::Ready(_)),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn unindexed_live_read_retires_shared_request_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("app.py"), "def indexed(): return 1\n").unwrap();
+        std::fs::create_dir(root.join("docs")).unwrap();
+        let notes = root.join("docs/notes.txt");
+        std::fs::write(&notes, "first observation A\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.to_path_buf()).unwrap();
+        let first = service.snapshot_for_query_with_cancellation(None).unwrap();
+        let first_pin = first.request_pin.as_ref().unwrap();
+        for _ in 0..2 {
+            let answer = service
+                .call_tool_value("get_summaries", serde_json::json!({"targets": ["app.py"]}))
+                .unwrap();
+            assert!(answer.to_string().contains("indexed"), "{answer}");
+            let scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+            assert!(Arc::ptr_eq(first_pin, scope.request_pin.as_ref().unwrap()));
+        }
+        let answer = service
+            .call_tool_value(
+                "get_summaries",
+                serde_json::json!({"targets": ["docs/notes.txt"]}),
+            )
+            .unwrap();
+        assert!(
+            answer.to_string().contains("first observation A"),
+            "{answer}"
+        );
+        assert!(first_pin.has_read_live_unindexed());
+        std::fs::write(&notes, "second observation B\n").unwrap();
+        let second = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(!Arc::ptr_eq(
+            first_pin,
+            second.request_pin.as_ref().unwrap()
+        ));
+        let answer = service
+            .call_tool_value(
+                "get_summaries",
+                serde_json::json!({"targets": ["docs/notes.txt"]}),
+            )
+            .unwrap();
+        assert!(
+            answer.to_string().contains("second observation B"),
+            "{answer}"
+        );
+        let file = ProjectFile::new(root, "docs/notes.txt");
+        assert_eq!(
+            first
+                .snapshot
+                .analyzer()
+                .project()
+                .read_source(&file)
+                .unwrap(),
+            "first observation A\n"
+        );
+    }
+
+    #[test]
+    fn unindexed_declaration_probe_retires_shared_request_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("app.cpp"), "int indexed() { return 1; }\n").unwrap();
+        std::fs::write(root.join("notes.txt"), "ordinary unindexed text\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.to_path_buf()).unwrap();
+        let first = service.snapshot_for_query_with_cancellation(None).unwrap();
+        let pin = first.request_pin.as_ref().unwrap();
+        let answer = service
+            .call_tool_value(
+                "report_dead_code_and_unused_abstraction_smells",
+                serde_json::json!({"file_paths": ["notes.txt"]}),
+            )
+            .unwrap();
+        assert_eq!(answer["complete"], true, "{answer}");
+        assert!(pin.has_read_live_unindexed());
+        let next = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(!Arc::ptr_eq(pin, next.request_pin.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn missing_relative_load_stays_unavailable_on_the_same_pin() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("hub.rb"), "class Hub\n  def ping; 1; end\nend\n").unwrap();
+        std::fs::write(
+            root.join("caller.rb"),
+            "require_relative 'missing'\nrequire_relative 'hub'\nHub.new.ping\n",
+        )
+        .unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(root.to_path_buf()).unwrap();
+        let first = service.snapshot_for_query_with_cancellation(None).unwrap();
+        let pin = first.request_pin.as_ref().unwrap();
+        let args = serde_json::json!({"targets": [{"path": "hub.rb", "line": 2, "column": 7}]});
+        let before = service
+            .call_tool_value("scan_usages_by_location", args.clone())
+            .unwrap();
+        assert!(before.to_string().contains("missing.rb"), "{before}");
+        std::fs::write(root.join("missing.rb"), "class Later; end\n").unwrap();
+        let after = service
+            .call_tool_value("scan_usages_by_location", args)
+            .unwrap();
+        let next = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(Arc::ptr_eq(pin, next.request_pin.as_ref().unwrap()));
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn cancelled_pin_does_not_poison_concurrent_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.py"), "def value(): return 1\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(dir.path().to_path_buf()).unwrap();
+        let (source, cell) = {
+            let guard = service.session.read().unwrap();
+            let session = guard.as_ref().unwrap();
+            (
+                Arc::clone(&session.snapshot),
+                Arc::clone(&session.snapshot.request_pin),
+            )
+        };
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(
+            matches!(cell.get(&source, &cancelled, || Some(())), Err(error) if error.is_cancelled())
+        );
+        assert!(
+            cell.get(&source, &CancellationToken::new(), || None::<()>)
+                .unwrap()
+                .is_none(),
+            "a pin whose settlement check fails must not publish"
+        );
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (source, cell, barrier) =
+                    (Arc::clone(&source), Arc::clone(&cell), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cell.get(&source, &CancellationToken::new(), || Some(()))
+                        .unwrap()
+                        .unwrap()
+                })
+            })
+            .collect();
+        let pins: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        assert!(pins.iter().all(|pin| Arc::ptr_eq(pin, &pins[0])));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22432: live structural capture joined newer source to an older resolved reference"
+    )]
+    fn request_pin_keeps_navigation_and_structure_on_one_source() {
+        const A: &str = "class A { void run(A x) { x.foo(); } }\n";
+        const B: &str = "class A { void run(A x) {   foo(); } }\n";
+        assert_eq!(A.find("foo"), B.find("foo"));
+        for pinned in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let path = root.join("A.java");
+            std::fs::write(&path, A).unwrap();
+            let project: Arc<dyn Project> = Arc::new(FilesystemProject::new(&root).unwrap());
+            let mut config = AnalyzerConfig::default();
+            config.jvm.standard_library_discovery.discover_java_home = false;
+            let service =
+                SearchToolsService::new_manual_persisted_for_project(project, config).unwrap();
+            let scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+            let analyzer = if pinned {
+                Arc::clone(&scope.snapshot)
+            } else {
+                Arc::new(scope.source_snapshot.as_ref().clone())
+            };
+            let observed = Rc::new(RefCell::new(None));
+            let captured = Rc::clone(&observed);
+            let analyzer_for_hook = Arc::clone(&analyzer);
+            let path_for_hook = path.clone();
+            let root_for_hook = root.clone();
+            brokk_bifrost_tools::searchtools::set_navigation_resolved_hook(Some(Box::new(
+                move |reference| {
+                    assert_eq!(reference, Some("x.foo"));
+                    std::fs::write(&path_for_hook, B).unwrap();
+                    let file = ProjectFile::new(&root_for_hook, "A.java");
+                    let facts = analyzer_for_hook
+                        .analyzer()
+                        .structural_fact_providers()
+                        .iter()
+                        .find_map(|provider| provider.structural_facts(&file));
+                    *captured.borrow_mut() = Some(facts.map(|facts| facts.source().to_owned()));
+                },
+            )));
+            let _entry = scope.context.enter();
+            let answer = brokk_bifrost_tools::searchtools::get_prepared_definitions_for_test(
+                analyzer.analyzer(),
+                GetDefinitionParams {
+                    references: vec![DefinitionReferenceQuery {
+                        path: "A.java".into(),
+                        line: Some(1),
+                        column: Some(A.find("foo").unwrap() + 1),
+                    }],
+                },
+            );
+            brokk_bifrost_tools::searchtools::set_navigation_resolved_hook(None);
+            assert_eq!(
+                answer.results[0]
+                    .reference
+                    .as_ref()
+                    .map(|site| site.target.as_str()),
+                Some("x.foo")
+            );
+            let rendered = serde_json::to_string(&answer).unwrap();
+            if pinned && answer.results[0].completion.is_complete() {
+                assert!(
+                    rendered.contains("x.foo()"),
+                    "complete answer must render source A: {rendered}"
+                );
+                assert!(
+                    !rendered.contains("   foo()"),
+                    "answer must not render source B: {rendered}"
+                );
+            }
+            let captured = observed
+                .borrow_mut()
+                .take()
+                .expect("the resolved reference observer ran");
+            if pinned {
+                if let Some(source) = captured {
+                    assert_eq!(source, A, "pinned structure must use the resolved source");
+                } else {
+                    assert!(
+                        !answer.results[0].completion.is_complete(),
+                        "missing structure must be incomplete: {answer:?}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    captured.as_deref(),
+                    Some(A),
+                    "the published generation must retain its source until update"
+                );
+            }
+            drop(_entry);
+            let raw = service
+                .call_tool_value(
+                    "get_file_contents",
+                    serde_json::json!({"file_paths":["A.java"]}),
+                )
+                .unwrap();
+            assert!(
+                raw.to_string().contains("   foo()"),
+                "raw file tool must see the current bytes: {raw}"
+            );
+            service
+                .call_tool_value("update_paths", serde_json::json!({"paths":["A.java"]}))
+                .unwrap();
+            let next = service.snapshot_for_query_with_cancellation(None).unwrap();
+            let file = ProjectFile::new(&root, "A.java");
+            let entry = next.enter();
+            let facts = entry
+                .analyzer()
+                .structural_fact_providers()
+                .iter()
+                .find_map(|provider| provider.structural_facts(&file))
+                .expect("updated structure");
+            assert_eq!(facts.source(), B);
+        }
+    }
+
+    #[test]
+    fn cold_rust_request_verifies_the_pin_after_live_ensure() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname='survey'\nversion='0.1.0'\nedition='2021'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "mod child; pub fn call() { crate::child::value(); }\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/child.rs"), "pub fn value() {}\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "unindexed notes\n").unwrap();
+        let service = SearchToolsService::new_manual_ephemeral(dir.path().to_path_buf()).unwrap();
+        let scope = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(!scope.snapshot.analyzer().rust_declaration_placement_ready());
+        let output = service
+            .call_tool_value(
+                "get_definitions_by_location",
+                serde_json::json!({
+                    "references": [{"path":"src/lib.rs", "line":1, "column":42}]
+                }),
+            )
+            .unwrap();
+        assert!(scope.snapshot.analyzer().rust_declaration_placement_ready());
+        assert!(
+            output.to_string().contains("child.rs"),
+            "cold Rust request must find the target: {output}"
+        );
+        let notes = service
+            .call_tool_value(
+                "get_summaries",
+                serde_json::json!({"targets": ["notes.txt"]}),
+            )
+            .unwrap();
+        assert!(notes.to_string().contains("unindexed notes"), "{notes}");
+        let rebuilt = service.snapshot_for_query_with_cancellation(None).unwrap();
+        assert!(!Arc::ptr_eq(
+            scope.request_pin.as_ref().unwrap(),
+            rebuilt.request_pin.as_ref().unwrap()
+        ));
+        let output = service
+            .call_tool_value(
+                "get_definitions_by_location",
+                serde_json::json!({
+                    "references": [{"path":"src/lib.rs", "line":1, "column":42}]
+                }),
+            )
+            .unwrap();
+        assert!(
+            rebuilt
+                .snapshot
+                .analyzer()
+                .rust_declaration_placement_ready()
+        );
+        assert!(output.to_string().contains("child.rs"), "{output}");
+    }
+}
+
+#[cfg(test)]
+mod worktree_diff_source_fence_tests {
+    use super::{SearchToolsService, SearchToolsServiceErrorCode};
+    use serde_json::{Value, json};
+    use std::{fs, path::Path};
+
+    fn write(root: &Path, path: &str, source: &str) {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+
+    fn call(service: &SearchToolsService, name: &str) -> Value {
+        serde_json::from_str(
+            &service
+                .call_tool_json(name, &json!({"base":"HEAD~1"}).to_string())
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22432: worktree tools must not join a stale selected source"
+    )]
+    fn worktree_diff_rejects_stale_selected_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(root, ".bifrostignore", "a/ignored.ts\n");
+        write(root, "a/x.ts", "export const x = 1;\n");
+        write(root, "b/y.ts", "export function run() { return 1; }\n");
+        write(root, "a/committed.ts", "export const committed = 1;\n");
+        let repo = git2::Repository::init(root).unwrap();
+        let signature = git2::Signature::now("Tester", "test@example.com").unwrap();
+        crate::test_git_support::commit_all_without_parent(&repo, "initial", &signature);
+        write(root, "a/committed.ts", "export const committed = 2;\n");
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a/committed.ts")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "change",
+            &tree,
+            &[&parent],
+        )
+        .unwrap();
+        let service = SearchToolsService::new_manual_persisted(root.to_path_buf()).unwrap();
+        let _warm = call(&service, "score_diff");
+        write(root, "b/y.ts", "export function run() { return 2; }\n");
+        write(
+            root,
+            "a/x.ts",
+            "import { run } from '../b/y.ts';\nexport const x = run();\n",
+        );
+        write(
+            root,
+            "a/new.ts",
+            "import { run } from '../b/y.ts';\nexport const n = run();\n",
+        );
+        write(root, "README.md", "readme\n");
+        write(root, "a/new.py", "def new(): return 1\n");
+        write(root, "a/ignored.ts", "export const ignored = 1;\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("x.ts", root.join("a/link.ts")).unwrap();
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let error = service
+                .call_tool_json(name, &json!({"base":"HEAD~1"}).to_string())
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable
+            );
+            let detail = &error.message;
+            for path in ["a/x.ts", "a/new.ts", "b/y.ts", "a/new.py"] {
+                assert!(detail.contains(path), "{name}: {detail}");
+            }
+            #[cfg(unix)]
+            assert!(detail.contains("a/link.ts"), "{name}: {detail}");
+            for path in ["README.md", "a/committed.ts", "a/ignored.ts"] {
+                assert!(!detail.contains(path), "{name}: {detail}");
+            }
+            assert!(detail.ends_with("update_paths and retry"), "{detail}");
+        }
+        drop(service);
+        let fresh = SearchToolsService::new_manual_persisted(root.to_path_buf()).unwrap();
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let result = call(&fresh, name);
+            if name == "score_diff" {
+                assert_eq!(result["geometry"]["edit_clusters"], 1, "{result}");
+            }
+        }
+        write(root, ".gitignore", "a/committed.ts\n");
+        let mut index = repo.index().unwrap();
+        index.remove_path(Path::new("a/committed.ts")).unwrap();
+        index.write().unwrap();
+        let error = fresh
+            .call_tool_json("score_diff", &json!({"base":"HEAD~1"}).to_string())
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::WorkspaceUnavailable
+        );
+        assert!(error.message.contains("a/committed.ts"), "{error:?}");
+        index.add_path(Path::new("a/committed.ts")).unwrap();
+        index.write().unwrap();
+        fs::remove_file(root.join(".gitignore")).unwrap();
+        fs::remove_file(root.join("a/x.ts")).unwrap();
+        fs::create_dir(root.join("a/x.ts")).unwrap();
+        let error = fresh
+            .call_tool_json("score_diff", &json!({"base":"HEAD~1"}).to_string())
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            SearchToolsServiceErrorCode::WorkspaceUnavailable
+        );
+        assert!(error.message.contains("a/x.ts"), "{error:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22432: retained include demand must detect candidate additions and removals"
+    )]
+    fn worktree_diff_rejects_new_demanded_cpp_header() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(
+            root,
+            "main.cpp",
+            "#include \"frag.inc\"\n#include \"ambig.inc\"\nint main() { return value(); }\n",
+        );
+        write(root, "one/ambig.inc", "inline int first() { return 1; }\n");
+        write(root, "two/ambig.inc", "inline int second() { return 2; }\n");
+        write(root, "README.md", "first\n");
+        let repo = git2::Repository::init(root).unwrap();
+        let signature = git2::Signature::now("Tester", "test@example.com").unwrap();
+        crate::test_git_support::commit_all_without_parent(&repo, "initial", &signature);
+        write(root, "README.md", "second\n");
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("README.md")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "second",
+            &tree,
+            &[&parent],
+        )
+        .unwrap();
+        let service = SearchToolsService::new_manual_persisted(root.to_path_buf()).unwrap();
+        let _ = call(&service, "score_diff");
+        write(root, "frag.inc", "inline int value() { return 1; }\n");
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let error = service
+                .call_tool_json(name, &json!({"base":"HEAD~1"}).to_string())
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{name}: {error:?}"
+            );
+            assert!(error.message.contains("frag.inc"), "{name}: {error:?}");
+            assert!(!error.message.contains("README.md"), "{name}: {error:?}");
+        }
+        drop(service);
+        let fresh = SearchToolsService::new_manual_persisted(root.to_path_buf()).unwrap();
+        let snapshot = fresh.snapshot_for_query().unwrap();
+        assert!(
+            snapshot
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&brokk_bifrost_core::analyzer::model::ProjectFile::new(
+                    root, "frag.inc"
+                ))
+                .is_some()
+        );
+        assert!(
+            snapshot
+                .enter()
+                .analyzer()
+                .indexed_blob_oid(&brokk_bifrost_core::analyzer::model::ProjectFile::new(
+                    root,
+                    "one/ambig.inc"
+                ))
+                .is_none(),
+            "the ambiguous candidate must remain unadopted"
+        );
+        drop(snapshot);
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let _ = call(&fresh, name);
+        }
+        write(root, "one/ambig.inc", "inline int first() { return 3; }\n");
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let _ = call(&fresh, name);
+        }
+        fs::remove_file(root.join("one/ambig.inc")).unwrap();
+        fs::create_dir(root.join("one/ambig.inc")).unwrap();
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let error = fresh
+                .call_tool_json(name, &json!({"base":"HEAD~1"}).to_string())
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{name}: {error:?}"
+            );
+            assert!(error.message.contains("one/ambig.inc"), "{name}: {error:?}");
+        }
+    }
+    // APFS refuses a file name that is not valid UTF-8, so macOS cannot build this fixture.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn worktree_diff_refuses_unrepresentable_names_and_recovers() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(root, "a/committed.ts", "export const value = 1;\n");
+        write(root, "a/�.ts", "export const unicode = 1;\n");
+        let repo = git2::Repository::init(root).unwrap();
+        let signature = git2::Signature::now("Tester", "test@example.com").unwrap();
+        crate::test_git_support::commit_all_without_parent(&repo, "initial", &signature);
+        let service = SearchToolsService::new_manual_persisted(root.to_path_buf()).unwrap();
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            service
+                .call_tool_json(name, &json!({"base":"HEAD"}).to_string())
+                .unwrap();
+        }
+        let bad_slash = root.join("a\\committed.ts");
+        fs::write(&bad_slash, "export const value = 2;\n").unwrap();
+        let bad_utf8 = root.join(std::ffi::OsStr::from_bytes(b"a/\xff.ts"));
+        fs::write(&bad_utf8, "export const value = 3;\n").unwrap();
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let error = service
+                .call_tool_json(name, &json!({"base":"HEAD"}).to_string())
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::InvalidParams,
+                "{name}: {error:?}"
+            );
+            assert!(
+                error.message.contains(r#"b"a\\committed.ts""#),
+                "{name}: {error:?}"
+            );
+            assert!(
+                error.message.contains(r#"b"a/\xff.ts""#),
+                "{name}: {error:?}"
+            );
+            assert!(
+                error.message.contains("rename") && error.message.contains("retry"),
+                "{name}: {error:?}"
+            );
+        }
+        fs::remove_file(bad_slash).unwrap();
+        fs::remove_file(bad_utf8).unwrap();
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            service
+                .call_tool_json(name, &json!({"base":"HEAD"}).to_string())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22565: an untracked nested Git repository failed every worktree diff tool"
+    )]
+    fn worktree_diff_tools_handle_untracked_nested_repositories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let repo = git2::Repository::init(root).unwrap();
+        let signature = git2::Signature::now("Tester", "test@example.com").unwrap();
+        write(
+            root,
+            "a.ts",
+            "export function run(n: number) { return n; }\n",
+        );
+        crate::test_git_support::commit_all_without_parent(&repo, "initial", &signature);
+        write(
+            root,
+            "a.ts",
+            "export function run(n: number) { if (n > 1) return n; return 0; }\n",
+        );
+        for path in ["vendor", "subdir/vendor.ts"] {
+            git2::Repository::init(root.join(path)).unwrap();
+            write(
+                root,
+                &format!("{path}/lib.ts"),
+                "export function nested() {}\n",
+            );
+        }
+
+        let service = SearchToolsService::new_manual_persisted(root.to_path_buf()).unwrap();
+        let call = |name| {
+            let result = service
+                .call_tool_value(name, json!({"base":"HEAD"}))
+                .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+            assert!(!result.to_string().contains("vendor"), "{name}: {result}");
+            result
+        };
+
+        let score = call("score_diff");
+        assert_eq!(score["geometry"]["production_files_changed"], 1, "{score}");
+        assert_eq!(score["geometry"]["edited_symbols"], 1, "{score}");
+        let blast = call("blast_radius");
+        assert_eq!(
+            blast["changed_callables"][0]["after"]["path"], "a.ts",
+            "{blast}"
+        );
+        let missing = call("missing_tests");
+        assert_eq!(
+            missing["analysis"]["candidate_function_count"], 1,
+            "{missing}"
+        );
+        assert!(
+            ["missing_functions", "indeterminate_functions"]
+                .into_iter()
+                .any(|field| missing[field][0]["after"]["path"] == "a.ts"),
+            "{missing}"
+        );
+        let diff = call("analyze_diff");
+        assert_eq!(diff["file_changes"].as_array().unwrap().len(), 1, "{diff}");
+        assert_eq!(diff["file_changes"][0]["path"], "a.ts", "{diff}");
+        assert_eq!(
+            diff["patch_symbols"]["edited"][0]["after"]["path"], "a.ts",
+            "{diff}"
+        );
+        let complexity = call("cyclomatic_complexity");
+        assert_eq!(
+            complexity["functions"][0]["after"]["path"], "a.ts",
+            "{complexity}"
+        );
+        assert_eq!(complexity["functions"][0]["delta"], 1, "{complexity}");
+
+        write(
+            root,
+            "a.ts",
+            "export function run(n: number) { return n + 1; }\n",
+        );
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let error = service
+                .call_tool_value(name, json!({"base":"HEAD"}))
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::WorkspaceUnavailable,
+                "{name}: {error:?}"
+            );
+            assert!(error.message.contains("a.ts"), "{name}: {error:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_diff_refuses_unrepresentable_pre_only_twin() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write(root, "a/x.ts", "export const value = 1;\n");
+        let repo = git2::Repository::init(root).unwrap();
+        let signature = git2::Signature::now("Tester", "test@example.com").unwrap();
+        crate::test_git_support::commit_all_without_parent(&repo, "initial", &signature);
+        write(root, "a/x.ts", "export const value = 2;\n");
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("a/x.ts")).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            "second",
+            &tree,
+            &[&parent],
+        )
+        .unwrap();
+        write(root, "a/x.ts", "export const value = 1;\n");
+        let service = SearchToolsService::new_manual_persisted(root.to_path_buf()).unwrap();
+        let _ = call(&service, "score_diff");
+        write(root, "a\\x.ts", "export const value = 3;\n");
+        for name in ["score_diff", "blast_radius", "missing_tests"] {
+            let error = service
+                .call_tool_json(name, &json!({"base":"HEAD~1"}).to_string())
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                SearchToolsServiceErrorCode::InvalidParams,
+                "{name}: {error:?}"
+            );
+            assert!(error.message.contains(r#"b"a\\x.ts""#), "{name}: {error:?}");
         }
     }
 }

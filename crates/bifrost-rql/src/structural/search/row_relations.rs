@@ -1034,18 +1034,40 @@ pub(super) fn candidate_expansions(
         if let Some(unknown) = producer_unknown.as_deref_mut() {
             *unknown = true;
         }
-        if !pipeline::record_occurrence_gap(
-            groups,
-            memory_budget,
-            seed_cache,
-            row,
-            analyzer,
-            diagnostics,
-            reuse,
-            "candidate selection incomplete",
-            selection.execution_cause,
-            selection.label,
-        ) {
+        let recorded = if crate::analyzer::common::language_for_file(&row.file) == Language::Python
+            && row.class == OccurrenceClass::Reference
+            && row.role == OccurrenceRole::MemberPosition
+            && trace.read_incompleteness.is_none()
+            && matches!(
+                selection.execution_cause,
+                None | Some(DerivationExecutionCause::Provider)
+            ) {
+            pipeline::record_certified_python_selection_gap(
+                groups,
+                memory_budget,
+                seed_cache,
+                row,
+                analyzer,
+                diagnostics,
+                reuse,
+                selection.execution_cause,
+                selection.label,
+            )
+        } else {
+            pipeline::record_occurrence_gap(
+                groups,
+                memory_budget,
+                seed_cache,
+                row,
+                analyzer,
+                diagnostics,
+                reuse,
+                "candidate selection incomplete",
+                selection.execution_cause,
+                selection.label,
+            )
+        };
+        if !recorded {
             *row_exhausted = true;
         }
     }

@@ -52,7 +52,7 @@ pub(crate) fn loaded_endpoint_analysis_projection_to_json(
         "schema_version".to_string(),
         json!(definition.schema_version.version),
     );
-    projection.insert("selector".to_string(), object["selector"].clone());
+    projection.insert("selector".to_string(), authored_selector_to_json(selector));
     Ok(Value::Object(projection))
 }
 
@@ -85,7 +85,7 @@ pub(crate) fn composed_endpoint_analysis_projection_to_json(
         "definition_schema_version".to_string(),
         json!(definition_schema.version()),
     );
-    projection.insert("selector".to_string(), resolved_selector_to_json(selector));
+    projection.insert("selector".to_string(), authored_selector_to_json(selector));
     Value::Object(projection)
 }
 
@@ -1012,6 +1012,16 @@ pub(crate) fn resolved_selector_to_json(selector: &ResolvedPolicySelector) -> Va
             "query": query.to_canonical_query_plan_json(),
         }),
     }
+}
+
+/// The selector as authored, before locator binding. Finding identities hash
+/// this form so that they do not follow the active semantic-model packs.
+fn authored_selector_to_json(selector: &ResolvedPolicySelector) -> Value {
+    let (schema_resolution, query) = selector.as_pre_binding_query();
+    json!({
+        "schema_version": schema_resolution.version,
+        "query": query.to_canonical_query_plan_json(),
+    })
 }
 
 fn resolved_catalog_identity_to_json(catalog: &ResolvedCatalogIdentity) -> Value {

@@ -119,6 +119,44 @@ pub fn is_clause(node: Node<'_>) -> bool {
     )
 }
 
+/// Whether `node` opens a Go block that is not a function. The Go specification
+/// makes each `if`, `for`, `switch` and `select` statement its own implicit
+/// block, and each clause of a `switch` or `select` an implicit block nested in
+/// it. Function nodes are excluded because their callers seed parameters.
+pub fn go_opens_implicit_block(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "block"
+            | "block_statement"
+            | "if_statement"
+            | "for_statement"
+            | "expression_switch_statement"
+            | "type_switch_statement"
+            | "select_statement"
+    ) || is_clause(node)
+}
+
+/// The block that scopes a declaration: its first strict ancestor that opens an
+/// implicit block (Go: each `if`/`for`/`switch`/`select` statement and each
+/// clause is an implicit block). Returns `None` when a function or the root
+/// is reached first, which means the declaration is not block-local.
+pub fn go_declaration_scope(declaration: Node<'_>) -> Option<Node<'_>> {
+    let mut ancestor = declaration.parent();
+    while let Some(current) = ancestor {
+        if go_opens_implicit_block(current) {
+            return Some(current);
+        }
+        if matches!(
+            current.kind(),
+            "function_declaration" | "method_declaration" | "func_literal"
+        ) {
+            return None;
+        }
+        ancestor = current.parent();
+    }
+    None
+}
+
 /// Names introduced for one Go switch/select clause. The caller is responsible
 /// for limiting their scope to the clause's `statement_list`.
 pub fn clause_binding_names(node: Node<'_>, source: &str) -> Vec<String> {

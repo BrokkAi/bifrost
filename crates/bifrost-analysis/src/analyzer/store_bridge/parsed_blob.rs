@@ -332,39 +332,92 @@ impl PythonEnvironmentPublicationEngineExt for PythonEnvironmentPublication {
             });
         }
         let mut metadata = std::collections::BTreeSet::new();
-        WorkspaceConfigurationInput::include_native_metadata_paths(
+        let mut unavailable_paths = std::collections::BTreeMap::new();
+        WorkspaceConfigurationInput::include_native_metadata_paths_capturing_unavailable(
             project.as_ref(),
             files,
             Language::Python,
             &mut metadata,
+            &mut unavailable_paths,
         )?;
-        let configuration = metadata
+        // A metadata file the view observed as a file can still fail to read
+        // for a path-local reason; record it as unavailable evidence, as the
+        // production capture does, instead of aborting the revision.
+        let mut configuration = Vec::new();
+        for file in metadata {
+            // Read through the build authority that admitted the file, as the
+            // production capture does.
+            let owner = brokk_bifrost_core::analyzer::project::metadata_project(
+                project.as_ref(),
+                file.rel_path(),
+            );
+            let max_bytes = crate::analyzer::store::store_language_support(Language::Python)
+                .and_then(|s| s.configuration_input_max_bytes(file.rel_path()));
+            let snapshot = match max_bytes {
+                Some(max_bytes) => owner
+                    .read_file_snapshot_limited(&file, max_bytes)
+                    .map(|snapshot| snapshot.filter(|s| s.bytes().len() <= max_bytes)),
+                None => owner.read_file_snapshot(&file).map(Some),
+            };
+            match snapshot {
+                Ok(Some(snapshot)) => {
+                    unavailable_paths.remove(&file);
+                    configuration.push(WorkspaceConfigurationInput::new(
+                        portable(file.rel_path()),
+                        snapshot.bytes().to_vec().into_boxed_slice(),
+                    ));
+                }
+                Ok(None) => {
+                    unavailable_paths.insert(
+                        file,
+                        crate::analyzer::store::UnavailableConfigurationCause::Oversized,
+                    );
+                }
+                Err(error) => {
+                    unavailable_paths.insert(
+                        file,
+                        crate::analyzer::store::UnavailableConfigurationCause::from_io_error(
+                            &error,
+                        ),
+                    );
+                }
+            }
+        }
+        // Stored rows key a path by its folded string; where distinct files
+        // fold to one key the unavailable evidence wins.
+        let unavailable_paths = crate::analyzer::store::UnavailableConfigurationCause::fold_by_key(
+            unavailable_paths,
+            |file| portable(file.rel_path()),
+        );
+        configuration.retain(|input| !unavailable_paths.contains_key(input.relative_path()));
+        let unavailable = unavailable_paths
             .into_iter()
-            .map(|file| {
-                Ok(WorkspaceConfigurationInput::new(
-                    portable(file.rel_path()),
-                    project
-                        .read_file_snapshot(&file)?
-                        .bytes()
-                        .to_vec()
-                        .into_boxed_slice(),
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let snapshot = self.store.sync_workspace_inputs_for_workspace(
-            &self.snapshot.workspace_id,
-            "python",
-            self.snapshot.generation,
-            &members,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &configuration,
-            &[],
-            &[],
-        )?;
+            .map(
+                |(rel_path, cause)| crate::analyzer::store::UnavailableConfigurationInput {
+                    rel_path,
+                    cause,
+                },
+            )
+            .collect::<Vec<_>>();
+        let snapshot = self
+            .store
+            .sync_workspace_inputs_with_unavailable_configuration(
+                &self.snapshot.workspace_id,
+                "python",
+                self.snapshot.generation,
+                &members,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &configuration,
+                &unavailable,
+                &[],
+                &[],
+                &[],
+                None,
+            )?;
         let mut parser = tree_sitter::Parser::new();
         parser
             .set_language(

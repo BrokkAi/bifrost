@@ -210,7 +210,8 @@ pub struct GuardEdgeKill {
 
 /// The automatic comparison barriers Rust publishes in its guard facts, as
 /// edge kills. A predicate establishes the barrier only on one arm; the other
-/// arm keeps the value exactly as ordinary value flow would.
+/// arm keeps the value exactly as ordinary value flow would. A guard on a
+/// computed value, such as `x % 4096 == 0`, bounds only that value and not `x`.
 pub fn guard_edge_kills(procedure: &ProcedureHandle) -> Vec<GuardEdgeKill> {
     let origins = crate::analyzer::semantic::BindingOriginIndex::new(procedure);
     let mut kills = Vec::new();
@@ -237,7 +238,7 @@ pub fn guard_edge_kills(procedure: &ProcedureHandle) -> Vec<GuardEdgeKill> {
         let Some(subject) = guard.subject else {
             continue;
         };
-        let binding = origins.unique_binding_origin(subject).unwrap_or(subject);
+        let binding = origins.tested_binding(subject);
         let value = procedure
             .value_handle(binding)
             .expect("a guard subject names a live semantic value");

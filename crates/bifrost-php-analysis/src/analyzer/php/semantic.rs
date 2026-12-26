@@ -22,6 +22,7 @@ use brokk_bifrost_analysis::analyzer::semantic::structural_identity::{
 };
 use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
 
+use brokk_bifrost_semantic::analyzer::semantic::lowering::DerivedValueHooks;
 use brokk_bifrost_semantic::analyzer::semantic::lowering::ShortCircuitKind;
 
 use brokk_bifrost_semantic::analyzer::semantic::lowering::field_matches;
@@ -1288,6 +1289,41 @@ fn lower_procedure<'tree, 'targets>(
         cancellation,
         |builder, work, stack| context.step(builder, work, stack),
     )
+}
+
+impl<'tree, 'targets> DerivedValueHooks<'tree, 'targets, Vec<Work<'tree>>>
+    for LoweringContext<'tree, 'targets>
+{
+    type Error = PhpLoweringError;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+        &mut self.session
+    }
+
+    fn derived_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<Option<ValueId>, PhpLoweringError> {
+        self.expression_value(
+            builder,
+            node,
+            expression_value_kind(self.prepared.source(), node),
+        )
+        .map(Some)
+    }
+
+    fn schedule_operands(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        operands: &[Node<'tree>],
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut Vec<Work<'tree>>,
+    ) -> Result<(), PhpLoweringError> {
+        self.schedule_expressions(builder, entry, operands, next, scope, stack)
+    }
 }
 
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
@@ -3923,27 +3959,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             node,
             expression_value_kind(self.prepared.source(), node),
         )?;
-        let operands = parts
-            .iter()
-            .map(|part| {
-                self.expression_value(
-                    builder,
-                    *part,
-                    expression_value_kind(self.prepared.source(), *part),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.session
-            .append_language_defined_value_flows(builder, terminal, operands, result)?;
-        self.session.add_target_edge(builder, terminal, next)?;
-        self.schedule_expressions(
-            builder,
-            entry,
-            &parts,
-            EdgeTarget::normal(terminal),
-            scope,
-            stack,
-        )
+        self.derive_from_operands(builder, result, &parts, entry, terminal, next, scope, stack)
     }
 
     /// A `.` whose operands are proven not to be objects converts them to

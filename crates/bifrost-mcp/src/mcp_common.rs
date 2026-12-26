@@ -337,6 +337,9 @@ pub(crate) const CODEX_MCP_CLIENT_NAME: &str = "codex-mcp-client";
 pub(crate) const CODEX_SANDBOX_STATE_META_CAPABILITY: &str = "codex/sandbox-state-meta";
 pub(crate) const AGENTS_GUIDANCE_TEXT: &str =
     include_str!("../resources/agent-guidance/bifrost-agents.md");
+/// The resource that carries the `query_code` step reference. The wire tool
+/// and `steps` descriptions name it instead of repeating the reference.
+pub(crate) const QUERY_STEP_REFERENCE_URI: &str = "bifrost://query-code/steps";
 
 #[doc(hidden)]
 pub const BENCHMARK_PROFILE_BOUNDARY_METHOD: &str = "bifrost/benchmark-profile-boundary";

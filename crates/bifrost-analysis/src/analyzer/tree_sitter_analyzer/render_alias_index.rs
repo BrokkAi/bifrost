@@ -340,6 +340,42 @@ impl RenderAliasIndex {
             Clear
         }
     }
+
+    /// Whether a listed or omitted native path other than `prefix` itself may
+    /// be displayed as `prefix` or as a path below it. A literal path scope
+    /// matches displayed paths, so a file named `foo.go\x.js` on Unix is in
+    /// the scope `foo.go`.
+    pub(super) fn lookup_prefix(&self, prefix: &str) -> RenderAliasEvidence {
+        use RenderAliasEvidence::*;
+        use std::ops::Bound;
+        if !self.complete || self.globally_unknown || prefix.is_empty() {
+            return Unknown;
+        }
+        if self.aliases.is_none() && self.omissions.is_none() {
+            return Clear;
+        }
+        // Keys such as `foo.go-x` sort between `foo.go` and `foo.go/x`, so the
+        // key itself and the keys below it are separate lookups.
+        let below = format!("{prefix}/");
+        fn holds<V>(map: &BTreeMap<String, V>, prefix: &str, below: &str) -> bool {
+            map.contains_key(prefix)
+                || map
+                    .range::<str, _>((Bound::Included(below), Bound::Unbounded))
+                    .next()
+                    .is_some_and(|(key, _)| key.starts_with(below))
+        }
+        let aliased = self
+            .aliases
+            .as_ref()
+            .is_some_and(|aliases| holds(&aliases.counts, prefix, &below));
+        let omitted = self.omissions.as_ref().is_some_and(|omissions| {
+            holds(&omissions.prefixes, prefix, &below)
+                || prefix
+                    .match_indices('/')
+                    .any(|(index, _)| omissions.prefixes.contains_key(&prefix[..index]))
+        });
+        if aliased || omitted { Ambiguous } else { Clear }
+    }
 }
 
 #[cfg(test)]
@@ -658,5 +694,69 @@ mod tests {
             }
             current = next;
         }
+    }
+
+    #[test]
+    fn prefix_lookup_covers_every_path_displayed_below_a_file() {
+        use RenderAliasEvidence::*;
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        let omission = |path: &str, reason| WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::from(path),
+            reason,
+            bounded: None,
+        };
+        let link = |path| omission(path, WorkspaceFileOmissionReason::SymlinkToDirectory);
+        let lookup = |files: &[&str], omissions, prefix| {
+            RenderAliasIndex::build(Some(&listing(files, omissions)), &budget).lookup_prefix(prefix)
+        };
+        assert_eq!(lookup(&["foo.go", "foo.go-other"], vec![], "foo.go"), Clear);
+        assert_eq!(lookup(&["foo.go"], vec![], ""), Unknown);
+        for path in ["compaction.go", "internal/cache/clockpro.go"] {
+            let links = vec![link("internal/mkbench/testdata/data-symlink")];
+            assert_eq!(lookup(&[path], links, path), Clear, "{path}");
+        }
+        for (omitted, prefix, expected) in [
+            ("a", "a/foo.go", Ambiguous),
+            ("foo.go", "foo.go", Ambiguous),
+            ("foo.go/sub", "foo.go", Ambiguous),
+            ("foo.go-other", "foo.go", Clear),
+        ] {
+            assert_eq!(
+                lookup(&[], vec![link(omitted)], prefix),
+                expected,
+                "{omitted}"
+            );
+        }
+        let unknown = vec![omission("", WorkspaceFileOmissionReason::Unknown)];
+        assert_eq!(lookup(&["foo.go"], unknown, "foo.go"), Unknown);
+        assert_eq!(RenderAliasIndex::default().lookup_prefix("foo.go"), Unknown);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prefix_lookup_finds_backslash_names_past_sorted_neighbors() {
+        use RenderAliasEvidence::*;
+        let budget = RetentionBudget::for_test_capacity(1024 * 1024);
+        for (file, expected) in [
+            (r"foo.go\extra.js", Ambiguous),
+            (r"foo.go-other\extra.js", Clear),
+            (r"a\foo.go", Clear),
+        ] {
+            // `foo.go-x/y` sorts between `foo.go` and `foo.go/extra.js`.
+            let files = listing(&["foo.go", r"foo.go-x\y", file], vec![]);
+            let index = RenderAliasIndex::build(Some(&files), &budget);
+            assert_eq!(index.lookup_prefix("foo.go"), expected, "{file}");
+        }
+        let omitted = WorkspaceFileOmission {
+            directory_entries: None,
+            link_target: None,
+            path: PathBuf::from(r"foo.go\sub"),
+            reason: WorkspaceFileOmissionReason::SymlinkToDirectory,
+            bounded: None,
+        };
+        let index = RenderAliasIndex::build(Some(&listing(&["foo.go"], vec![omitted])), &budget);
+        assert_eq!(index.lookup_prefix("foo.go"), Ambiguous);
     }
 }

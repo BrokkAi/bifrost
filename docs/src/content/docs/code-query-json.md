@@ -149,7 +149,7 @@ In JSON, a single-target role takes a pattern object, a list role takes an array
 
 Every ordered-list role reads the same way: each listed pattern must match a distinct edge of that role in source order, but the matches need not be contiguous and do not assert exact arity. So `"args": [a, b]` needs two different arguments with `a` before `b`, and `"decorators": [a, a]` needs two decorators rather than one matched twice. Use the `arity` field to fix the count: an exact number, or inclusive `min` and `max` bounds. There is no positional-index operator; to pin a position, narrow the surrounding source shape in a follow-up query.
 
-`kwargs` support is adapter-specific. Python, PHP, Scala, C#, Ruby, and Kotlin expose normalized named arguments. Java and Rust expose them only for annotation and attribute arguments, so a Java or Rust `call` with `kwargs` matches nothing. Languages without that role return a capability diagnostic.
+`kwargs` support is adapter-specific. Python, PHP, Scala, C#, Ruby, and Kotlin expose normalized named arguments. Java and Rust expose them only for annotation and attribute arguments. A Java `call` with `kwargs` matches nothing, because Java calls have no named arguments. A Rust `call` with `kwargs` returns a capability diagnostic, because macro invocations can name arguments that the adapter does not record. Languages without that role return a capability diagnostic.
 
 ## Captures And Results
 
@@ -782,7 +782,7 @@ Row predicates and policy selectors read their semantic scalar values before pre
 
 `member_family` emits exactly one row per input declaration: `outcome` (`proven`, `no_family`, `incomplete`, or `unsupported`), the typed `reason` when it is not proven, the measured `capability`, the `coverage`, the `family_id` when the family is proven, and the per-relation edge counts. `family_id` is a digest of this member's own proven family roots. Two members carry the same ID exactly when their root closures are the same. A member that redeclares one root shares that root's ID. A member that redeclares several roots, such as a class method that implements the same method from two interfaces, carries an ID of its own.
 
-`family_edges` returns the forward `overrides` and `implements` edges the analyzer proves from the real hierarchy walk, plus the inverse `overridden_by` and `implemented_by` edges. The same two declarations appear from either end with the relation reversed. `family_id` is the ID of the row's own member, so both ends match only when both members prove the same roots. `proof` is `proven` when the ancestor held exactly one member with that name and recorded arity, and `unproven` when only recorded parameter-type spellings separated an overload set. Edges are emitted only from a proven family.
+`family_edges` returns the forward `overrides` and `implements` edges the analyzer proves from the real hierarchy walk, plus the inverse `overridden_by` and `implemented_by` edges. The same two declarations appear from either end with the relation reversed. `family_id` is the ID of the row's own member, so both ends match only when both members prove the same roots. `proof` is `proven` when the ancestor held exactly one member with that name and recorded arity, and `unproven` when only recorded parameter-type spellings separated an overload set. A family with open coverage can still have proven edges. Those edges carry no `family_id`.
 
 `candidate_hierarchy` returns the hierarchy hops through which each traced member candidate was found. Each row's `candidate_id` equals the `id` of its `resolution_candidate` row, so the two domains join on that field. A direct candidate emits no hop rows, and neither does a candidate recorded without member attribution. Zero rows never claim that no hierarchy was walked; the per-occurrence outcome is `member_selection`'s.
 
@@ -851,7 +851,6 @@ Each row carries the whole access in `site` (`m.count = 42`, the initializer `co
 The answer is complete only when all of these hold; otherwise the rows found are still returned and a typed incomplete diagnostic names what is open:
 
 - the usage scan is complete and every usage is proven, and every usage lies in a lowered procedure;
-- candidate procedures come from usage analysis, so a procedure whose only occurrence of the field is a member access on a receiver of unresolved type, for which usage analysis returns a complete empty result, is not seen (known limit, #13759);
 - every candidate file has field-memory support (`semantic_capability_unsupported` otherwise);
 - no semantic gap in a candidate procedure can hide an access: for writes, one that impacts heap writes, aliasing, value flow, call evaluation or dispatch coverage; for reads, heap reads in place of heap writes. Implicit drop glue and omitted exceptional exits that never rejoin the body are not counted;
 - the procedure has no unsupported pointer operation (`addr_of_mut!`, `&raw`) or unsupported macro expansion, and no address of the field is taken (`&mut s.f`);

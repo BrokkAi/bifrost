@@ -894,7 +894,10 @@ fn decode_string_content(
     let mut position = node.start_byte();
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        assert_eq!(child.kind(), "escape_sequence");
+        // Error recovery can put a comment inside a string.
+        if child.kind() != "escape_sequence" {
+            return Err("unsupported-string-segment");
+        }
         assert!(position <= child.start_byte());
         if position < child.start_byte() {
             let plain = source

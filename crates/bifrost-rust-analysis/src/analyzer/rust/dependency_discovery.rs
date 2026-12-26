@@ -650,12 +650,127 @@ pub fn resolve_rust_semantic_pack_dependencies(
     )
 }
 
+type UnavailableRows =
+    BTreeMap<String, brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause>;
+
+pub(super) enum SelectedRustActivationBarriers<'a> {
+    Cancelled,
+    StoreUnavailable,
+    Admitted {
+        unavailable: UnavailableRows,
+        support: Option<&'a dyn brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport>,
+    },
+}
+
+impl Default for SelectedRustActivationBarriers<'_> {
+    fn default() -> Self {
+        Self::Admitted {
+            unavailable: BTreeMap::new(),
+            support: None,
+        }
+    }
+}
+
+impl SelectedRustActivationBarriers<'_> {
+    pub(super) fn from_store_error(
+        error: &brokk_bifrost_core::analyzer::store_error::StoreError,
+    ) -> Self {
+        if error.is_cancelled() {
+            Self::Cancelled
+        } else {
+            Self::StoreUnavailable
+        }
+    }
+    pub(super) fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+    pub(super) fn is_store_unavailable(&self) -> bool {
+        matches!(self, Self::StoreUnavailable)
+    }
+    pub(super) fn unavailable(
+        &self,
+    ) -> Option<
+        &BTreeMap<String, brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause>,
+    > {
+        if let Self::Admitted { unavailable, .. } = self {
+            Some(unavailable)
+        } else {
+            None
+        }
+    }
+    pub(super) fn unavailable_cause(
+        &self,
+        key: &str,
+    ) -> Option<brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause> {
+        self.unavailable()?.get(key).copied()
+    }
+    pub(super) fn has_cargo_unavailable(&self) -> bool {
+        self.is_store_unavailable()
+            || self.unavailable().is_some_and(|rows| {
+                rows.keys()
+                    .any(|key| super::file_dependency_evidence::cargo_input(Path::new(key)))
+            })
+    }
+    pub(super) fn has_cargo_config_or_manifest_unavailable(&self) -> bool {
+        self.is_store_unavailable()
+            || self.unavailable().is_some_and(|rows| {
+                rows.keys().any(|key| {
+                    let path = Path::new(key);
+                    super::file_dependency_evidence::cargo_input(path)
+                        && path.file_name() != Some(std::ffi::OsStr::new("Cargo.lock"))
+                })
+            })
+    }
+    pub(super) fn has_root_toolchain_unavailable(&self) -> bool {
+        self.is_store_unavailable()
+            || self.unavailable_cause("rust-toolchain").is_some()
+            || self.unavailable_cause("rust-toolchain.toml").is_some()
+    }
+    pub(super) fn input_max_bytes(&self, path: &Path) -> Option<u64> {
+        let Self::Admitted {
+            support: Some(support),
+            ..
+        } = self
+        else {
+            return None;
+        };
+        support
+            .configuration_input_max_bytes(path)
+            .map(|value| u64::try_from(value).unwrap_or(u64::MAX))
+    }
+    #[cfg(test)]
+    pub(super) fn unavailable_mut(&mut self) -> &mut UnavailableRows {
+        match self {
+            Self::Admitted { unavailable, .. } => unavailable,
+            _ => panic!("expected admitted barriers"),
+        }
+    }
+}
+
 pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
     config: &RustAnalyzerConfig,
     project: &dyn Project,
     limits: &DependencyPackLimits,
     cancellation: Option<&CancellationToken>,
     recorded: Option<&brokk_bifrost_rust::cargo_config::RustCargoConfiguration>,
+) -> DependencyDiscoveryOutcome {
+    resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+        config,
+        project,
+        limits,
+        cancellation,
+        recorded,
+        None,
+    )
+}
+
+pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+    config: &RustAnalyzerConfig,
+    project: &dyn Project,
+    limits: &DependencyPackLimits,
+    cancellation: Option<&CancellationToken>,
+    recorded: Option<&brokk_bifrost_rust::cargo_config::RustCargoConfiguration>,
+    barriers: Option<&SelectedRustActivationBarriers>,
 ) -> DependencyDiscoveryOutcome {
     let mut cargo_rows = CargoResolveView::from_rows(Vec::new(), Vec::new());
     let mut dependencies = Vec::new();
@@ -664,10 +779,54 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
     let mut dependencies_considered = 0_usize;
     let mut evidence_bytes_read = 0_u64;
     let mut cancelled = false;
-
+    let mut cancellation_reported = false;
+    use super::file_dependency_evidence as cargo_evidence;
+    let preselected = if let Some(barriers) = barriers {
+        if is_cancelled(cancellation) || barriers.is_cancelled() {
+            refuse_external_discovery_reads();
+            let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
+            outcome.complete = false;
+            outcome.cancelled = true;
+            return outcome;
+        }
+        let selected =
+            cargo_evidence::acquire_cargo_activation_rows_with_configuration_and_barriers(
+                project,
+                limits,
+                cancellation,
+                recorded,
+                Some(barriers),
+            );
+        if selected.0.cancelled || is_cancelled(cancellation) {
+            refuse_external_discovery_reads();
+            let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
+            outcome.complete = false;
+            outcome.cancelled = true;
+            return outcome;
+        }
+        Some(selected)
+    } else {
+        None
+    };
+    // Capture caps bound the selected generation; host-supplied evidence uses
+    // its own discovery limits and external-read receipts after the Cargo gate.
     for configured in &config.dependency_api_evidence {
+        if barriers.is_some() && is_cancelled(cancellation) {
+            cancelled = true;
+            cancellation_reported = true;
+            refuse_external_discovery_reads();
+            diagnostics.push(cancelled_diagnostic(None));
+            break;
+        }
+        if preselected
+            .as_ref()
+            .is_some_and(|selected| selected.4.cargo_barrier_triggered)
+        {
+            break;
+        }
         if is_cancelled(cancellation) {
             cancelled = true;
+            cancellation_reported = true;
             diagnostics.push(cancelled_diagnostic(None));
             break;
         }
@@ -710,26 +869,49 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
                 Err(diagnostic) => diagnostics.push(diagnostic),
             },
             Err(diagnostic) => {
-                cancelled |= diagnostic.code == "artifact.cancelled"
+                let diagnostic_cancelled = diagnostic.code == "artifact.cancelled"
                     || diagnostic.code == "rust.evidence.cancelled";
+                cancelled |= diagnostic_cancelled;
+                cancellation_reported |= diagnostic_cancelled;
                 diagnostics.push(diagnostic);
             }
         }
     }
 
-    let (lock_outcome, _, _, configuration) =
-        super::file_dependency_evidence::acquire_cargo_activation_rows_with_configuration(
-            project,
-            limits,
-            cancellation,
-            recorded,
-        );
+    if !cancelled
+        && barriers.is_some()
+        && (is_cancelled(cancellation) || barriers.is_some_and(|b| b.is_cancelled()))
+    {
+        cancelled = true;
+        cancellation_reported = true;
+        refuse_external_discovery_reads();
+        diagnostics.push(cancelled_diagnostic(None));
+    }
+    if barriers.is_some() && is_cancelled(cancellation) {
+        cancelled = true;
+    }
+    if barriers.is_some() && cancelled {
+        dependencies.clear();
+        cargo_rows = CargoResolveView::from_rows(Vec::new(), Vec::new());
+    }
+    let (lock_outcome, _, selected_inputs, configuration, barrier_outcome) = preselected
+        .unwrap_or_else(|| {
+            cargo_evidence::acquire_cargo_activation_rows_with_configuration_and_barriers(
+                project,
+                limits,
+                cancellation,
+                recorded,
+                None,
+            )
+        });
+    let cargo_blocked = barrier_outcome.cargo_barrier_triggered;
     // Acquisition already bounds the declaration rows and their bytes. Retain
     // only Cargo aliases as boundary evidence before strict activation drops
     // declarations that lack a matching exact lock coordinate.
     let mut declared_crate_roots: Vec<_> = lock_outcome
         .dependencies
         .iter()
+        .filter(|_| barriers.is_none() || (!cancelled && !cargo_blocked))
         .filter(|row| {
             row.provenance
                 .iter()
@@ -742,19 +924,30 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
     declared_crate_roots.sort_unstable();
     declared_crate_roots.dedup();
     if !cancelled {
+        // The activation projection normally retains only limit diagnostics.
+        // Selected unavailable Cargo inputs must also remain visible here.
+        let unavailable_diagnostics = lock_outcome
+            .diagnostics
+            .iter()
+            .filter(|entry| entry.code == "rust.cargo.unavailable")
+            .cloned()
+            .collect::<Vec<_>>();
         let (mut locked, lock_diagnostics, lock_cancelled, ambiguous) =
             super::file_dependency_evidence::cargo_lock_activation_rows_from_outcome(lock_outcome);
-        dependencies.append(&mut locked);
-        brokk_bifrost_analysis::analyzer::dependency_support::block_ambiguous_packages(
-            &mut dependencies,
-            "cargo",
-            &ambiguous,
-        );
-        for lock_diagnostic in lock_diagnostics {
+        if !cargo_blocked && !cancelled {
+            dependencies.append(&mut locked);
+            brokk_bifrost_analysis::analyzer::dependency_support::block_ambiguous_packages(
+                &mut dependencies,
+                "cargo",
+                &ambiguous,
+            );
+        }
+        for lock_diagnostic in lock_diagnostics.into_iter().chain(unavailable_diagnostics) {
             diagnostics.push(lock_diagnostic);
         }
         if lock_cancelled {
             cancelled = true;
+            cancellation_reported = true;
             diagnostics.push(cancelled_diagnostic(None));
         }
     }
@@ -767,6 +960,13 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
             &mut evidence_bytes_read,
             cancellation,
             &configuration,
+            barriers,
+            if barriers.is_some() && !barrier_outcome.selection_incomplete && !cargo_blocked {
+                Some(&selected_inputs)
+            } else {
+                None
+            },
+            barriers.is_some() && (barrier_outcome.selection_incomplete || cargo_blocked),
         ) {
             Ok(RustStdlibBinding::OtherRelease { channel }) => {
                 stdlib_expectation =
@@ -808,7 +1008,9 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
                 ));
             }
             Err(diagnostic) => {
-                cancelled |= diagnostic.code == "rust.evidence.cancelled";
+                let diagnostic_cancelled = diagnostic.code == "rust.evidence.cancelled";
+                cancelled |= diagnostic_cancelled;
+                cancellation_reported |= diagnostic_cancelled;
                 // A cancelled read answers nothing about the pack; every other
                 // refusal is the exact reason the pack is not selected.
                 if !cancelled {
@@ -823,9 +1025,22 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
         }
     }
 
+    if barriers.is_some() && is_cancelled(cancellation) {
+        cancelled = true;
+        refuse_external_discovery_reads();
+        dependencies.clear();
+        cargo_rows = CargoResolveView::from_rows(Vec::new(), Vec::new());
+        stdlib_expectation = None;
+        if !cancellation_reported {
+            diagnostics.push(cancelled_diagnostic(None));
+        }
+    }
     dependencies.sort_by(|left, right| left.id.cmp(&right.id));
     dependencies.dedup();
-    let (diagnostics, suppressed_diagnostics) = diagnostics.finish();
+    let (diagnostics, mut suppressed_diagnostics) = diagnostics.finish();
+    suppressed_diagnostics.errors = suppressed_diagnostics
+        .errors
+        .saturating_add(barrier_outcome.suppressed_barrier_errors);
     let mut outcome = DependencyDiscoveryOutcome {
         incomplete_reason: None,
         profile: DependencyDiscoveryProfile {
@@ -839,13 +1054,14 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
         complete: diagnostics
             .iter()
             .all(|entry| entry.code == "rust.stdlib.mixed_compile_contexts")
+            && (barriers.is_none() || (suppressed_diagnostics.errors == 0 && !cargo_blocked))
             && !cancelled,
         dependencies,
         diagnostics,
         suppressed_diagnostics,
         cancelled,
     };
-    if !declared_crate_roots.is_empty() {
+    if !declared_crate_roots.is_empty() && (barriers.is_none() || (!cancelled && !cargo_blocked)) {
         outcome.profile.informational_evidence.push(
             crate::analyzer::semantic_model::DependencyDiscoveryInformationalEvidence::RustDeclaredCrateRoots(declared_crate_roots),
         );
@@ -853,7 +1069,7 @@ pub(super) fn resolve_rust_semantic_pack_dependencies_with_configuration(
     if let Some(expectation) = stdlib_expectation {
         outcome.expect_standard_library_pack(expectation);
     }
-    if !cargo_rows.is_empty() {
+    if !cargo_rows.is_empty() && (barriers.is_none() || (!cancelled && !cargo_blocked)) {
         match RustSelectedCargoGraph::from_cargo_resolve(cargo_rows) {
             Ok(graph) => {
                 brokk_bifrost_analysis::analyzer::semantic_model::publish_rust_selected_cargo_graph(
@@ -887,35 +1103,107 @@ fn resolve_rust_stdlib_dependency(
     cancellation: Option<&CancellationToken>,
 ) -> Result<RustStdlibBinding, DependencyPackDiagnostic> {
     let acquired = super::cargo_configuration_acquisition::acquire(project, &[], limits);
-    resolve_rust_stdlib_dependency_with_configuration(
+    resolve_rust_stdlib_dependency_without_admitted(
         project,
         limits,
         evidence_bytes_read,
         cancellation,
         &acquired.configuration,
+        None,
     )
 }
 
+#[cfg(test)]
+fn resolve_rust_stdlib_dependency_without_admitted(
+    project: &dyn Project,
+    limits: &DependencyPackLimits,
+    evidence_bytes_read: &mut u64,
+    cancellation: Option<&CancellationToken>,
+    configuration: &brokk_bifrost_rust::cargo_config::RustCargoConfiguration,
+    barriers: Option<&SelectedRustActivationBarriers>,
+) -> Result<RustStdlibBinding, DependencyPackDiagnostic> {
+    resolve_rust_stdlib_dependency_with_configuration(
+        project,
+        limits,
+        evidence_bytes_read,
+        cancellation,
+        configuration,
+        barriers,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn resolve_rust_stdlib_dependency_with_configuration(
     project: &dyn Project,
     limits: &DependencyPackLimits,
     evidence_bytes_read: &mut u64,
     cancellation: Option<&CancellationToken>,
     configuration: &brokk_bifrost_rust::cargo_config::RustCargoConfiguration,
+    barriers: Option<&SelectedRustActivationBarriers>,
+    admitted: Option<
+        &[(
+            brokk_bifrost_core::analyzer::ProjectFile,
+            brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot,
+        )],
+    >,
+    census_blocked: bool,
 ) -> Result<RustStdlibBinding, DependencyPackDiagnostic> {
+    if barriers.is_some()
+        && (is_cancelled(cancellation) || barriers.is_some_and(|b| b.is_cancelled()))
+    {
+        refuse_external_discovery_reads();
+        return Err(cancelled_diagnostic(None));
+    }
     let path = project.root().join("rust-toolchain.toml");
+    let check_unavailable = |name: &str| -> Result<(), DependencyPackDiagnostic> {
+        if let Some(barriers) = barriers {
+            if barriers.is_store_unavailable() {
+                refuse_external_discovery_reads();
+                return Err(diagnostic(
+                    "rust.toolchain.metadata",
+                    Some(&path),
+                    "selected Rust configuration state could not be read",
+                ));
+            }
+            if let Some(cause) = barriers.unavailable_cause(name) {
+                refuse_external_discovery_reads();
+                return Err(diagnostic(
+                    "rust.toolchain.metadata",
+                    Some(&project.root().join(name)),
+                    format!("{name} is unavailable ({cause:?})"),
+                ));
+            }
+        }
+        Ok(())
+    };
+    if barriers.is_some() {
+        check_unavailable("rust-toolchain")?;
+    }
+    check_unavailable("rust-toolchain.toml")?;
     let toolchain_bytes = if project.host_external_context().is_some() {
         let remaining = limits
             .max_total_artifact_bytes
             .saturating_sub(*evidence_bytes_read)
             .min(limits.producer.max_artifact_bytes);
         let read = |name: &str| {
+            let cap = barriers
+                .and_then(|barriers| barriers.input_max_bytes(Path::new(name)))
+                .map_or(remaining, |cap| remaining.min(cap));
             brokk_bifrost_analysis::analyzer::dependency_support::read_project_bounded_bytes(
                 project,
                 Path::new(name),
-                remaining,
+                cap,
             )
-            .map_err(|error| diagnostic("rust.toolchain.metadata", Some(&path), error))
+            .map_err(|error| {
+                let location = if barriers.is_some() {
+                    project.root().join(name)
+                } else {
+                    path.clone()
+                };
+                diagnostic("rust.toolchain.metadata", Some(&location), error)
+            })
         };
         match read("rust-toolchain.toml")? {
             Some(bytes) => {
@@ -923,6 +1211,7 @@ fn resolve_rust_stdlib_dependency_with_configuration(
                 bytes
             }
             None => {
+                check_unavailable("rust-toolchain")?;
                 if read("rust-toolchain")?.is_some() {
                     refuse_external_discovery_reads();
                     return Err(diagnostic(
@@ -931,6 +1220,7 @@ fn resolve_rust_stdlib_dependency_with_configuration(
                         "rust-toolchain declares a pin; exact stdlib discovery requires rust-toolchain.toml",
                     ));
                 }
+                // Recorded reads: both toolchain paths were observed absent through Project.
                 return Err(recorded_reads_diagnostic(
                     "rust.toolchain.missing",
                     Some(&path),
@@ -941,22 +1231,32 @@ fn resolve_rust_stdlib_dependency_with_configuration(
             }
         }
     } else {
-        match std::fs::metadata(&path) {
-            Ok(metadata) if !metadata.is_file() => {
+        let root = brokk_bifrost_core::contained_read::ContainedRoot::open(project.root())
+            .map_err(|error| {
                 refuse_external_discovery_reads();
-                return Err(diagnostic(
-                    "rust.toolchain.not_file",
+                diagnostic(
+                    "rust.toolchain.metadata",
                     Some(&path),
-                    "rust-toolchain.toml is not a regular file",
+                    format!("could not inspect rust-toolchain.toml: {error}"),
+                )
+            })?;
+        let relative = Path::new("rust-toolchain.toml");
+        let file = match root.open_file(relative) {
+            Ok(file) => file,
+            Err(error)
+                if error.kind() == ErrorKind::NotFound
+                    && brokk_bifrost_core::contained_read::refusal(&error).is_none()
+                    && !brokk_bifrost_core::contained_read::NonRegularFile::is(&error) =>
+            {
+                report_external_discovery_read(ExternalDiscoveryRead::contained_absent_file(
+                    project.root(),
+                    relative,
+                    false,
                 ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
-                    absolute_path: path.clone(),
-                });
-                let legacy_path = project.root().join("rust-toolchain");
-                match std::fs::symlink_metadata(&legacy_path) {
+                check_unavailable("rust-toolchain")?;
+                let legacy = Path::new("rust-toolchain");
+                let legacy_path = project.root().join(legacy);
+                match root.symlink_metadata(legacy) {
                     Ok(_) => {
                         refuse_external_discovery_reads();
                         return Err(diagnostic(
@@ -965,10 +1265,17 @@ fn resolve_rust_stdlib_dependency_with_configuration(
                             "rust-toolchain declares a pin; exact stdlib discovery requires rust-toolchain.toml",
                         ));
                     }
-                    Err(error) if error.kind() == ErrorKind::NotFound => {
-                        report_external_discovery_read(ExternalDiscoveryRead::AbsentFile {
-                            absolute_path: legacy_path.clone(),
-                        });
+                    Err(error)
+                        if error.kind() == ErrorKind::NotFound
+                            && brokk_bifrost_core::contained_read::refusal(&error).is_none() =>
+                    {
+                        report_external_discovery_read(
+                            ExternalDiscoveryRead::contained_absent_file(
+                                project.root(),
+                                legacy,
+                                true,
+                            ),
+                        );
                     }
                     Err(error) => {
                         refuse_external_discovery_reads();
@@ -979,8 +1286,8 @@ fn resolve_rust_stdlib_dependency_with_configuration(
                         ));
                     }
                 }
-                // Recorded reads: both toolchain files were recorded absent above; any other
-                // metadata failure refused the external reads.
+                // Recorded reads: both contained toolchain paths were recorded absent above;
+                // any other metadata failure refused the external reads.
                 return Err(recorded_reads_diagnostic(
                     "rust.toolchain.missing",
                     Some(&path),
@@ -991,24 +1298,100 @@ fn resolve_rust_stdlib_dependency_with_configuration(
             }
             Err(error) => {
                 refuse_external_discovery_reads();
+                let code = if brokk_bifrost_core::contained_read::NonRegularFile::is(&error) {
+                    "rust.toolchain.not_file"
+                } else {
+                    "rust.toolchain.metadata"
+                };
                 return Err(diagnostic(
-                    "rust.toolchain.metadata",
+                    code,
                     Some(&path),
                     format!("could not inspect rust-toolchain.toml: {error}"),
                 ));
             }
+        };
+        let metadata = file.metadata().map_err(|error| {
+            refuse_external_discovery_reads();
+            diagnostic(
+                "rust.toolchain.metadata",
+                Some(&path),
+                format!("could not inspect rust-toolchain.toml: {error}"),
+            )
+        })?;
+        let remaining = limits
+            .max_total_artifact_bytes
+            .saturating_sub(*evidence_bytes_read);
+        let path_cap = barriers
+            .and_then(|barriers| barriers.input_max_bytes(Path::new("rust-toolchain.toml")));
+        let cap = remaining.min(limits.producer.max_artifact_bytes);
+        let cap = path_cap.map_or(cap, |limit| cap.min(limit));
+        let path_limit_binds = path_cap.is_some_and(|limit| limit < remaining);
+        let over_limit = |observed: u64| {
+            report_external_discovery_read(ExternalDiscoveryRead::OverBudgetFile {
+                absolute_path: path.clone(),
+                size: metadata.len().max(observed),
+            });
+            if !path_limit_binds
+                && (remaining == 0 || remaining < limits.producer.max_artifact_bytes)
+            {
+                diagnostic(
+                    "limit.total_artifact_bytes",
+                    Some(&path),
+                    format!(
+                        "Rust dependency evidence exceeds the {} byte aggregate limit",
+                        limits.max_total_artifact_bytes
+                    ),
+                )
+            } else {
+                diagnostic(
+                    "limit.artifact_bytes",
+                    Some(&path),
+                    format!("exact artifact exceeds {} bytes", cap),
+                )
+            }
+        };
+        if remaining == 0 || metadata.len() > cap {
+            return Err(over_limit(0));
         }
-        let artifact = read_external_evidence_file_with_budget(
-            "Rust",
-            &path,
-            limits,
-            evidence_bytes_read,
-            cancellation,
-        )?;
-        artifact.bytes().to_vec()
+        if is_cancelled(cancellation) {
+            refuse_external_discovery_reads();
+            return Err(cancelled_diagnostic(Some(&path)));
+        }
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        let mut reader = file.take(cap.saturating_add(1));
+        let mut buffer = [0_u8; 8192];
+        loop {
+            if is_cancelled(cancellation) {
+                refuse_external_discovery_reads();
+                return Err(cancelled_diagnostic(Some(&path)));
+            }
+            let read = reader.read(&mut buffer).map_err(|error| {
+                refuse_external_discovery_reads();
+                diagnostic(
+                    "rust.toolchain.metadata",
+                    Some(&path),
+                    format!("could not read rust-toolchain.toml: {error}"),
+                )
+            })?;
+            if read == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        if bytes.len() as u64 > cap {
+            return Err(over_limit(bytes.len() as u64));
+        }
+        *evidence_bytes_read = evidence_bytes_read.saturating_add(bytes.len() as u64);
+        report_external_discovery_read(ExternalDiscoveryRead::contained_file(
+            project.root(),
+            relative,
+            &bytes,
+        ));
+        bytes
     };
     let source = std::str::from_utf8(&toolchain_bytes).map_err(|error| {
-        // Recorded reads: decided from the bytes read_external_evidence_file_with_budget recorded.
+        // Recorded reads: decided from the contained toolchain bytes.
         recorded_reads_diagnostic(
             "rust.toolchain.invalid_utf8",
             Some(&path),
@@ -1016,7 +1399,7 @@ fn resolve_rust_stdlib_dependency_with_configuration(
         )
     })?;
     let file: RustToolchainFile = toml::from_str(source).map_err(|error| {
-        // Recorded reads: decided from the bytes read_external_evidence_file_with_budget recorded.
+        // Recorded reads: decided from the contained toolchain bytes.
         recorded_reads_diagnostic(
             "rust.toolchain.invalid_toml",
             Some(&path),
@@ -1044,6 +1427,8 @@ fn resolve_rust_stdlib_dependency_with_configuration(
         evidence_bytes_read,
         cancellation,
         configuration,
+        admitted,
+        census_blocked,
     )?;
     if declared.release != RUST_STDLIB_TOOLCHAIN_CHANNEL {
         // The declaration is readable and names another release (#13869). The
@@ -1318,6 +1703,21 @@ fn rust_host_unit_census(
     evidence_bytes_read: &mut u64,
     cancellation: Option<&CancellationToken>,
 ) -> RustHostUnitCensus {
+    rust_host_unit_census_with_admitted(project, limits, evidence_bytes_read, cancellation, None)
+}
+
+fn rust_host_unit_census_with_admitted(
+    project: &dyn Project,
+    limits: &DependencyPackLimits,
+    evidence_bytes_read: &mut u64,
+    cancellation: Option<&CancellationToken>,
+    admitted: Option<
+        &[(
+            brokk_bifrost_core::analyzer::ProjectFile,
+            brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot,
+        )],
+    >,
+) -> RustHostUnitCensus {
     use brokk_bifrost_rust::selected_context::{
         RustCallerTargetKind, RustSelectedManifestMount,
         rust_selected_workspace_profiles_from_paths,
@@ -1370,6 +1770,18 @@ fn rust_host_unit_census(
         .iter()
         .map(|file| file.rel_path())
         .collect::<std::collections::BTreeSet<_>>();
+    let admitted = admitted.map(|admitted| {
+        admitted
+            .iter()
+            .filter(|(input, _)| {
+                input
+                    .rel_path()
+                    .file_name()
+                    .is_some_and(|name| name == "Cargo.toml")
+            })
+            .map(|(input, snapshot)| (input.rel_path(), snapshot.source()))
+            .collect::<std::collections::HashMap<_, _>>()
+    });
     let mut manifests = BTreeMap::new();
     for file in files.iter().filter(|file| {
         file.rel_path()
@@ -1379,25 +1791,35 @@ fn rust_host_unit_census(
         if manifests.len() >= limits.max_source_files_per_artifact || is_cancelled(cancellation) {
             return unknown;
         }
-        let remaining = limits
-            .max_total_artifact_bytes
-            .saturating_sub(*evidence_bytes_read)
-            .min(limits.producer.max_artifact_bytes)
-            .min(usize::MAX as u64) as usize;
-        if remaining == 0 {
-            return unknown;
-        }
-        let Ok(Some(snapshot)) = project.read_source_snapshot_limited(file, remaining) else {
-            return unknown;
+        let owned;
+        let source = if let Some(admitted) = admitted.as_ref() {
+            let Some(&source) = admitted.get(file.rel_path()) else {
+                refuse_external_discovery_reads();
+                return unknown;
+            };
+            source
+        } else {
+            let remaining = limits
+                .max_total_artifact_bytes
+                .saturating_sub(*evidence_bytes_read)
+                .min(limits.producer.max_artifact_bytes)
+                .min(usize::MAX as u64) as usize;
+            if remaining == 0 {
+                return unknown;
+            }
+            let Ok(Some(snapshot)) = project.read_source_snapshot_limited(file, remaining) else {
+                return unknown;
+            };
+            *evidence_bytes_read =
+                evidence_bytes_read.saturating_add(snapshot.source().len() as u64);
+            report_external_discovery_read(ExternalDiscoveryRead::file(
+                &file.abs_path(),
+                snapshot.source().as_bytes(),
+            ));
+            owned = snapshot;
+            owned.source()
         };
-        *evidence_bytes_read = evidence_bytes_read.saturating_add(snapshot.source().len() as u64);
-        report_external_discovery_read(ExternalDiscoveryRead::file(
-            &file.abs_path(),
-            snapshot.source().as_bytes(),
-        ));
-        let Ok(manifest) =
-            RustSelectedManifestMount::from_source(file.rel_path(), snapshot.source())
-        else {
+        let Ok(manifest) = RustSelectedManifestMount::from_source(file.rel_path(), source) else {
             return unknown;
         };
         if let Some(build) = manifest
@@ -1485,6 +1907,7 @@ fn rust_host_unit_census(
 }
 
 /// Use the same acquired/recorded view as package and toolchain evidence.
+#[allow(clippy::too_many_arguments)]
 fn rust_stdlib_targets(
     project: &dyn Project,
     host: Option<&str>,
@@ -1492,6 +1915,13 @@ fn rust_stdlib_targets(
     evidence_bytes_read: &mut u64,
     cancellation: Option<&CancellationToken>,
     configuration: &brokk_bifrost_rust::cargo_config::RustCargoConfiguration,
+    admitted: Option<
+        &[(
+            brokk_bifrost_core::analyzer::ProjectFile,
+            brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot,
+        )],
+    >,
+    census_blocked: bool,
 ) -> Result<RustStdlibActivation, DependencyPackDiagnostic> {
     use brokk_bifrost_rust::cargo_config::{RustStdlibBuildMode, builtin_target_platform};
     let (mut targets, defining) = configuration.configured_build_targets(Path::new(""));
@@ -1579,7 +2009,19 @@ fn rust_stdlib_targets(
         ));
     }
     let census = if targets.len() == 1 && host != Some(targets[0].as_str()) {
-        rust_host_unit_census(project, limits, evidence_bytes_read, cancellation)
+        if census_blocked {
+            RustHostUnitCensus::HostOrUnknownUnits
+        } else if let Some(admitted) = admitted {
+            rust_host_unit_census_with_admitted(
+                project,
+                limits,
+                evidence_bytes_read,
+                cancellation,
+                Some(admitted),
+            )
+        } else {
+            rust_host_unit_census(project, limits, evidence_bytes_read, cancellation)
+        }
     } else {
         RustHostUnitCensus::HostOrUnknownUnits
     };
@@ -3581,12 +4023,13 @@ mod tests {
                 Some(&home),
                 Vec::new(),
             );
-            resolve_rust_stdlib_dependency_with_configuration(
+            resolve_rust_stdlib_dependency_without_admitted(
                 &project,
                 &DependencyPackLimits::default(),
                 &mut 0,
                 None,
                 &acquired.configuration,
+                None,
             )
             .unwrap()
             .into_pack()
@@ -4526,5 +4969,1439 @@ mod approximation_reason_tests {
             assert!(reasons.contains(ApproximationReason::StdlibBuildUnverified));
             assert!(!reasons.target_unknown_only());
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod contained_rust_toolchain_regression {
+    use super::*;
+    use crate::analyzer::semantic_model::{
+        DependencyDiscoveryEvidence, DependencyDiscoveryOutcome,
+    };
+    use brokk_bifrost_analysis::analyzer::dependency_support::capture_external_discovery_reads;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22318: Rust toolchain receipts stay contained and retain their identity"
+    )]
+    fn toolchain_pin_containment_and_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pin = root.join("rust-toolchain.toml");
+        let text = format!("[toolchain]\nchannel = \\\"{RUST_STDLIB_TOOLCHAIN_CHANNEL}\\\"\n")
+            .replace("\\\"", "\"");
+        std::fs::write(&pin, &text).unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        let run = || {
+            capture_external_discovery_reads(|| {
+                resolve_rust_stdlib_dependency_without_admitted(
+                    &project,
+                    &DependencyPackLimits::default(),
+                    &mut 0,
+                    None,
+                    &Default::default(),
+                    None,
+                )
+            })
+        };
+        let (result, capture) = run();
+        assert!(matches!(result, Ok(RustStdlibBinding::Pack(_))));
+        let receipt = capture.keys.iter().find(|read| matches!(read, ExternalDiscoveryRead::ContainedFile { absolute_path, .. } if absolute_path == &pin)).unwrap();
+        assert_eq!(capture.keys.iter().filter(|read| matches!(read, ExternalDiscoveryRead::ContainedFile { absolute_path, .. } if absolute_path == &pin)).count(), 1);
+        let identity = |key| {
+            DependencyDiscoveryEvidence::from_outcome(&DependencyDiscoveryOutcome::complete(
+                Vec::new(),
+            ))
+            .with_external_reads(vec![key], true)
+            .external_read_identity
+        };
+        assert_eq!(
+            identity(receipt.clone()),
+            identity(ExternalDiscoveryRead::file(&pin, text.as_bytes()))
+        );
+        std::fs::rename(&pin, root.join("pin-inside")).unwrap();
+        std::os::unix::fs::symlink("pin-inside", &pin).unwrap();
+        assert!(run().0.is_ok());
+        std::fs::remove_file(&pin).unwrap();
+        std::fs::write(outside.path().join("pin"), &text).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("pin"), &pin).unwrap();
+        let (result, capture) = run();
+        assert!(result.is_err());
+        assert!(capture.is_refused());
+        std::fs::remove_file(&pin).unwrap();
+        std::os::unix::fs::symlink(outside.path().join("pin"), root.join("rust-toolchain"))
+            .unwrap();
+        let (result, capture) = run();
+        assert!(result.is_err());
+        assert!(capture.is_refused());
+        std::fs::remove_file(root.join("rust-toolchain")).unwrap();
+        std::fs::write(&pin, &text).unwrap();
+        let mut tight = DependencyPackLimits::default();
+        tight.producer.max_artifact_bytes = 4;
+        let (result, capture) = capture_external_discovery_reads(|| {
+            resolve_rust_stdlib_dependency_without_admitted(
+                &project,
+                &tight,
+                &mut 0,
+                None,
+                &Default::default(),
+                None,
+            )
+        });
+        assert_eq!(
+            result.err().expect("oversized pin must fail").code,
+            "limit.artifact_bytes"
+        );
+        assert!(
+            capture
+                .keys
+                .iter()
+                .any(|read| matches!(read, ExternalDiscoveryRead::OverBudgetFile { .. }))
+        );
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22318: bounded toolchain cancellation and limit receipts preserve discovery semantics"
+    )]
+    fn toolchain_cancellation_and_over_budget_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("rust-toolchain.toml");
+        let bytes = format!("[toolchain]\nchannel = \"{RUST_STDLIB_TOOLCHAIN_CHANNEL}\"\n");
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(root.join("main.rs"), "fn main() {}\n").unwrap();
+        let project = FilesystemProject::new(&root).unwrap();
+        for (total, producer, used, expected) in [
+            (10, 100, 10, "limit.total_artifact_bytes"),
+            (12, 100, 3, "limit.total_artifact_bytes"),
+            (1000, 4, 3, "limit.artifact_bytes"),
+        ] {
+            let mut limits = DependencyPackLimits {
+                max_total_artifact_bytes: total,
+                ..Default::default()
+            };
+            limits.producer.max_artifact_bytes = producer;
+            let mut consumed = used;
+            let (result, capture) = capture_external_discovery_reads(|| {
+                resolve_rust_stdlib_dependency_without_admitted(
+                    &project,
+                    &limits,
+                    &mut consumed,
+                    None,
+                    &Default::default(),
+                    None,
+                )
+            });
+            assert_eq!(result.err().unwrap().code, expected);
+            assert_eq!(consumed, used);
+            assert!(!capture.is_refused());
+            assert!(capture.keys.iter().any(|key| matches!(key, ExternalDiscoveryRead::OverBudgetFile { absolute_path, size } if absolute_path == &path && *size == bytes.len() as u64) && !key.still_matches()));
+        }
+        let token = CancellationToken::cancel_after_checks_for_test(2);
+        let mut consumed = 7;
+        let (result, capture) = capture_external_discovery_reads(|| {
+            resolve_rust_stdlib_dependency_without_admitted(
+                &project,
+                &DependencyPackLimits::default(),
+                &mut consumed,
+                Some(&token),
+                &Default::default(),
+                None,
+            )
+        });
+        assert_eq!(result.err().unwrap().code, "rust.evidence.cancelled");
+        assert_eq!(consumed, 7);
+        assert!(capture.is_refused());
+        assert!(
+            !capture
+                .keys
+                .iter()
+                .any(|key| matches!(key, ExternalDiscoveryRead::ContainedFile { .. }))
+        );
+
+        let mut found_pin_cancel = false;
+        for checks in 1..128 {
+            let token = CancellationToken::cancel_after_checks_for_test(checks);
+            let (outcome, capture) = capture_external_discovery_reads(|| {
+                resolve_rust_semantic_pack_dependencies_with_configuration(
+                    &RustAnalyzerConfig::default(),
+                    &project,
+                    &DependencyPackLimits::default(),
+                    Some(&token),
+                    Some(&Default::default()),
+                )
+            });
+            if outcome.diagnostics.iter().any(|entry| {
+                entry.code == "rust.evidence.cancelled"
+                    && entry
+                        .location
+                        .as_deref()
+                        .is_some_and(|location| location.ends_with("rust-toolchain.toml"))
+            }) {
+                assert!(capture.is_refused());
+                assert!(outcome.cancelled);
+                assert_eq!(outcome.standard_library_pack_expectations().count(), 0);
+                found_pin_cancel = true;
+                break;
+            }
+        }
+        assert!(
+            found_pin_cancel,
+            "caller must reach cancellation at the pin"
+        );
+    }
+}
+
+#[cfg(test)]
+mod selected_activation_barrier_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::dependency_support::capture_external_discovery_reads;
+    use brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause;
+    use brokk_bifrost_core::analyzer::ProjectFile;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+    use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+    use std::collections::BTreeSet;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: opted-out discovery must retain its zero-diagnostic completeness semantics"
+    )]
+    fn opted_out_zero_diagnostics_preserves_master_completeness() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(root.path().join("rust-toolchain.toml"), "not valid toml [").unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let limits = DependencyPackLimits {
+            max_diagnostics: 0,
+            ..Default::default()
+        };
+        let outcome = resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+            &RustAnalyzerConfig::default(),
+            &project,
+            &limits,
+            None,
+            None,
+            None,
+        );
+        assert!(outcome.complete, "{outcome:?}");
+        assert!(outcome.suppressed_diagnostics.errors > 0, "{outcome:?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable legacy toolchain must block a readable TOML selector"
+    )]
+    fn unavailable_legacy_toolchain_blocks_readable_toml() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            format!("[toolchain]\nchannel='{RUST_STDLIB_TOOLCHAIN_CHANNEL}'\n"),
+        )
+        .unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let mut barriers = SelectedRustActivationBarriers::default();
+        barriers.unavailable_mut().insert(
+            "rust-toolchain".into(),
+            UnavailableConfigurationCause::Refused,
+        );
+        let (result, capture) = capture_external_discovery_reads(|| {
+            resolve_rust_stdlib_dependency_without_admitted(
+                &project,
+                &DependencyPackLimits::default(),
+                &mut 0,
+                None,
+                &Default::default(),
+                Some(&barriers),
+            )
+        });
+        assert_eq!(result.err().unwrap().code, "rust.toolchain.metadata");
+        assert!(capture.is_refused());
+        assert!(capture.keys.is_empty());
+    }
+
+    #[test]
+    fn cancelled_selected_store_never_reports_unavailability() {
+        use super::super::file_dependency_evidence as cargo_evidence;
+        let root = tempfile::tempdir().unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let barriers = SelectedRustActivationBarriers::Cancelled;
+        let limits = DependencyPackLimits::default();
+        let (cargo, _, _, _, suppressed) =
+            cargo_evidence::acquire_cargo_activation_rows_with_configuration_and_barriers(
+                &project,
+                &limits,
+                None,
+                None,
+                Some(&barriers),
+            );
+        assert!(cargo.cancelled && !cargo.complete);
+        assert!(cargo.diagnostics.is_empty());
+        assert_eq!(suppressed.suppressed_barrier_errors, 0);
+        let result = resolve_rust_stdlib_dependency_without_admitted(
+            &project,
+            &limits,
+            &mut 0,
+            None,
+            &Default::default(),
+            Some(&barriers),
+        );
+        assert_eq!(result.err().unwrap().code, "rust.evidence.cancelled");
+        let outcome = resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+            &RustAnalyzerConfig::default(),
+            &project,
+            &limits,
+            None,
+            None,
+            Some(&barriers),
+        );
+        assert!(outcome.cancelled && !outcome.complete);
+        assert_eq!(outcome.standard_library_pack_expectations().count(), 0);
+        assert!(outcome.diagnostics.iter().all(|d| {
+            d.code != "rust.cargo.unavailable" && d.code != "rust.toolchain.metadata"
+        }));
+    }
+
+    #[test]
+    fn selected_live_cancellation_reports_one_diagnostic() {
+        use brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot;
+        struct CancelOnLanguages {
+            inner: FilesystemProject,
+            token: CancellationToken,
+        }
+        impl Project for CancelOnLanguages {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                let languages = self.inner.analyzer_languages();
+                self.token.cancel();
+                languages
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.inner.all_files_with_omissions()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(path)
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max: usize,
+            ) -> std::io::Result<Option<ProjectSourceSnapshot>> {
+                self.inner.read_source_snapshot_limited(file, max)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget='1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("Cargo.lock"),
+            concat!(
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+                "dependencies=['widget']\n[[package]]\nname='widget'\nversion='1.0.0'\n",
+                "source='registry+https://github.com/rust-lang/crates.io-index'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            format!("[toolchain]\nchannel='{RUST_STDLIB_TOOLCHAIN_CHANNEL}'\n"),
+        )
+        .unwrap();
+        let recorded =
+            brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_files(Vec::new())
+                .with_acquisition_complete(true);
+        let token = CancellationToken::default();
+        let project = CancelOnLanguages {
+            inner: FilesystemProject::new(root.path()).unwrap(),
+            token: token.clone(),
+        };
+        let barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: BTreeMap::new(),
+            support: None,
+        };
+        let (outcome, capture) = capture_external_discovery_reads(|| {
+            resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+                &RustAnalyzerConfig::default(),
+                &project,
+                &DependencyPackLimits::default(),
+                Some(&token),
+                Some(&recorded),
+                Some(&barriers),
+            )
+        });
+        assert!(outcome.cancelled, "{outcome:?}");
+        assert!(!outcome.complete, "{outcome:?}");
+        assert!(outcome.dependencies.is_empty(), "{outcome:?}");
+        assert_eq!(outcome.standard_library_pack_expectations().count(), 0);
+        assert_eq!(
+            outcome
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.code == "rust.evidence.cancelled")
+                .count(),
+            1,
+            "{outcome:?}"
+        );
+        assert!(capture.is_refused());
+    }
+
+    #[test]
+    fn zero_diagnostic_budget_preserves_unavailable_errors() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='x'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            format!("[toolchain]\nchannel='{RUST_STDLIB_TOOLCHAIN_CHANNEL}'\n"),
+        )
+        .unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let limits = DependencyPackLimits {
+            max_diagnostics: 0,
+            ..Default::default()
+        };
+        for path in [
+            "Cargo.toml",
+            "Cargo.lock",
+            "rust-toolchain.toml",
+            "store",
+            "cargo-cap",
+            "toolchain-cap",
+        ] {
+            let cap = TestCap {
+                path: if path == "cargo-cap" {
+                    "Cargo.toml"
+                } else {
+                    "rust-toolchain.toml"
+                },
+                max: 0.into(),
+            };
+            let mut barriers = SelectedRustActivationBarriers::default();
+            match path {
+                "store" => barriers = SelectedRustActivationBarriers::StoreUnavailable,
+                "cargo-cap" => {
+                    barriers = SelectedRustActivationBarriers::Admitted {
+                        unavailable: BTreeMap::new(),
+                        support: Some(&cap),
+                    }
+                }
+                "toolchain-cap" => {
+                    barriers = SelectedRustActivationBarriers::Admitted {
+                        unavailable: BTreeMap::new(),
+                        support: Some(&cap),
+                    }
+                }
+                _ => {
+                    barriers
+                        .unavailable_mut()
+                        .insert(path.into(), UnavailableConfigurationCause::Oversized);
+                }
+            }
+            let outcome = resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+                &RustAnalyzerConfig::default(),
+                &project,
+                &limits,
+                None,
+                None,
+                Some(&barriers),
+            );
+            assert!(!outcome.complete, "{path}: {outcome:?}");
+            assert!(
+                outcome.suppressed_diagnostics.errors > 0,
+                "{path}: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_diagnostic_budget_preserves_mixed_context_warning_completeness() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::create_dir_all(root.path().join(".cargo")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(root.path().join("build.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='x'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("Cargo.lock"), "version=3\n").unwrap();
+        std::fs::write(
+            root.path().join(".cargo/config.toml"),
+            "[build]\ntarget='aarch64-unknown-linux-gnu'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            format!(
+                "[toolchain]\nchannel='{RUST_STDLIB_TOOLCHAIN_CHANNEL}-x86_64-unknown-linux-gnu'\n"
+            ),
+        )
+        .unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let limits = DependencyPackLimits {
+            max_diagnostics: 0,
+            ..Default::default()
+        };
+        let outcome = resolve_rust_semantic_pack_dependencies(
+            &RustAnalyzerConfig::default(),
+            &project,
+            &limits,
+            None,
+        );
+        assert!(outcome.complete, "{outcome:?}");
+        assert_eq!(outcome.suppressed_diagnostics.errors, 0);
+        assert_eq!(outcome.suppressed_diagnostics.warnings, 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: host-unit census must not reread an unadmitted manifest"
+    )]
+    fn r3_census_reuses_only_admitted_manifest_snapshots() {
+        use brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot;
+        use brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot;
+        use std::sync::Mutex;
+        struct Spy {
+            inner: FilesystemProject,
+            project_reads: ProjectReadSlot,
+            reads: Mutex<Vec<std::path::PathBuf>>,
+        }
+        impl Project for Spy {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn project_read_slot(&self) -> Option<&ProjectReadSlot> {
+                Some(&self.project_reads)
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                self.inner.all_files_with_omissions()
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(path)
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max: usize,
+            ) -> std::io::Result<Option<ProjectSourceSnapshot>> {
+                self.reads
+                    .lock()
+                    .unwrap()
+                    .push(file.rel_path().to_path_buf());
+                self.inner.read_source_snapshot_limited(file, max)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='x'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            format!(
+                "[toolchain]\nchannel='{RUST_STDLIB_TOOLCHAIN_CHANNEL}-x86_64-unknown-linux-gnu'\n"
+            ),
+        )
+        .unwrap();
+        let document =
+            brokk_bifrost_rust::cargo_config::RustCargoConfigDocument::from_source_bytes(
+                b"[build]\ntarget='aarch64-unknown-linux-gnu'\n",
+            )
+            .unwrap();
+        let configuration =
+            brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_files([(
+                ".cargo/config.toml".into(),
+                document,
+            )])
+            .with_acquisition_complete(true);
+        let project = Spy {
+            inner: FilesystemProject::new(root.path()).unwrap(),
+            project_reads: Default::default(),
+            reads: Default::default(),
+        };
+        let cap = TestCap {
+            path: "Cargo.toml",
+            max: 512.into(),
+        };
+        let barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: BTreeMap::new(),
+            support: Some(&cap),
+        };
+        let run = |limits: &DependencyPackLimits| {
+            resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+                &RustAnalyzerConfig::default(),
+                &project,
+                limits,
+                None,
+                Some(&configuration),
+                Some(&barriers),
+            )
+        };
+        let healthy = run(&DependencyPackLimits::default());
+        assert!(
+            healthy
+                .standard_library_pack_expectations()
+                .any(|e| !e.approximate()),
+            "{healthy:?}"
+        );
+        assert_eq!(
+            project
+                .reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_path() == Path::new("Cargo.toml"))
+                .count(),
+            1
+        );
+        project.reads.lock().unwrap().clear();
+        std::fs::write(root.path().join("Cargo.lock"), "version=3\n").unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "x".repeat(4096)).unwrap();
+        let limits = DependencyPackLimits {
+            max_source_files_per_artifact: 1,
+            ..Default::default()
+        };
+        let limited = run(&limits);
+        assert!(!limited.complete, "{limited:?}");
+        assert!(
+            limited
+                .standard_library_pack_expectations()
+                .all(|e| e.approximate()),
+            "{limited:?}"
+        );
+        assert_eq!(
+            project
+                .reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|p| p.as_path() == Path::new("Cargo.toml"))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable Cargo inputs must suppress configured evidence and graph publication"
+    )]
+    fn r3_configured_evidence_is_staged_until_all_inputs_are_admitted() {
+        configured_evidence_fixture(false);
+    }
+
+    #[test]
+    fn configured_external_host_root_evidence_remains_available() {
+        configured_evidence_fixture(true);
+    }
+
+    fn configured_evidence_fixture(use_host_root: bool) {
+        use brokk_bifrost_analysis::analyzer::semantic_model::dependency as capture_api;
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::config::{
+            RustDependencyApiEvidence, RustPackageApiArtifact, RustSelectedTarget,
+        };
+        use brokk_bifrost_core::analyzer::project::ProjectFileSnapshot;
+        use brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot;
+        use brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot;
+        use std::sync::Arc;
+        struct Filtered {
+            inner: FilesystemProject,
+            project_reads: ProjectReadSlot,
+            host: Option<brokk_bifrost_core::analyzer::tree_identity::HostExternalContext>,
+        }
+        impl Project for Filtered {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn project_read_slot(&self) -> Option<&ProjectReadSlot> {
+                Some(&self.project_reads)
+            }
+            fn host_external_context(
+                &self,
+            ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext>
+            {
+                self.host.as_ref()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(self
+                    .inner
+                    .all_files()?
+                    .into_iter()
+                    .filter(|f| !f.rel_path().starts_with("ignored"))
+                    .collect())
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                Ok(
+                    brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                        Arc::new(self.all_files()?),
+                        Arc::new(Vec::new()),
+                    ),
+                )
+            }
+            fn analyzable_files(
+                &self,
+                language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(language)
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(path)
+            }
+            fn read_file_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max: usize,
+            ) -> std::io::Result<Option<ProjectFileSnapshot>> {
+                self.inner.read_file_snapshot_limited(file, max)
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                file: &ProjectFile,
+                max: usize,
+            ) -> std::io::Result<Option<ProjectSourceSnapshot>> {
+                self.inner.read_source_snapshot_limited(file, max)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::create_dir_all(root.path().join("ignored")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='consumer'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let ignored = root.path().join("ignored/Cargo.lock");
+        std::fs::write(&ignored, "x".repeat(64)).unwrap();
+        let metadata = external.path().join("metadata.json");
+        let lockfile = external.path().join("Cargo.lock");
+        let rustdoc = external.path().join("widget.json");
+        let package_id = "registry+https://github.com/rust-lang/crates.io-index#widget@1.2.3";
+        let consumer = "path+file:///workspace#consumer@0.1.0";
+        std::fs::write(
+            &lockfile,
+            concat!(
+                "version=4\n[[package]]\nname='widget'\nversion='1.2.3'\n",
+                "source='registry+https://github.com/rust-lang/crates.io-index'\n",
+                "checksum='abc123'\n"
+            ),
+        )
+        .unwrap();
+        let dependency = serde_json::json!({
+            "name": "renamed_widget", "pkg": package_id,
+            "dep_kinds": [{"kind": null, "target": null}]
+        });
+        let metadata_json = serde_json::json!({
+            "version": CARGO_METADATA_FORMAT_VERSION,
+            "packages": [
+                {"id": consumer, "name": "consumer", "version": "0.1.0", "source": null,
+                 "targets": [{"name": "consumer", "kind": ["lib"]}]},
+                {"id": package_id, "name": "widget", "version": "1.2.3",
+                 "source": "registry+https://github.com/rust-lang/crates.io-index",
+                 "targets": [{"name": "widget", "kind": ["lib"]}]}],
+            "resolve": {"nodes": [
+                {"id": consumer, "features": [], "deps": [dependency]},
+                {"id": package_id, "features": ["derive"], "deps": []}]}
+        });
+        std::fs::write(&metadata, serde_json::to_vec(&metadata_json).unwrap()).unwrap();
+        let doc = rustdoc_types::Crate {
+            root: rustdoc_types::Id(0),
+            crate_version: Some("1.2.3".into()),
+            includes_private: false,
+            index: Default::default(),
+            paths: Default::default(),
+            external_crates: Default::default(),
+            target: rustdoc_types::Target {
+                triple: "x86_64-unknown-linux-gnu".into(),
+                target_features: Vec::new(),
+            },
+            format_version: rustdoc_types::FORMAT_VERSION,
+        };
+        std::fs::write(&rustdoc, serde_json::to_vec(&doc).unwrap()).unwrap();
+        let evidence = RustDependencyApiEvidence {
+            metadata_path: metadata.clone(),
+            lockfile_path: lockfile.clone(),
+            target: "x86_64-unknown-linux-gnu".into(),
+            configuration: "library".into(),
+            selected_targets: vec![RustSelectedTarget {
+                package_id: consumer.into(),
+                target_name: "consumer".into(),
+                target_kind: "lib".into(),
+            }],
+            packages: vec![RustPackageApiArtifact {
+                package_id: package_id.into(),
+                crate_name: "widget".into(),
+                enabled_features: vec!["derive".into()],
+                rustdoc_json_path: rustdoc.clone(),
+                rustdoc_toolchain: "nightly-2026-07-14".into(),
+                rustdoc_format_version: rustdoc_types::FORMAT_VERSION,
+                rustdoc_cfgs: Vec::new(),
+                approximation: None,
+            }],
+        };
+        let project = Filtered {
+            inner: FilesystemProject::new(root.path()).unwrap(),
+            project_reads: Default::default(),
+            host: use_host_root.then(|| {
+                brokk_bifrost_core::analyzer::tree_identity::HostExternalContext::
+                    for_committed_revision(Some(external.path().to_path_buf()))
+            }),
+        };
+        assert!(
+            !project
+                .all_files()
+                .unwrap()
+                .iter()
+                .any(|file| file.rel_path() == Path::new("ignored/Cargo.lock"))
+        );
+        let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(
+            Arc::new(FilesystemProject::new(root.path()).unwrap()),
+            Default::default(),
+        )
+        .unwrap();
+        let recorded =
+            brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_files(Vec::new())
+                .with_acquisition_complete(true);
+        let config = |entries| RustAnalyzerConfig {
+            dependency_api_evidence: entries,
+        };
+        let limits = DependencyPackLimits::default();
+        let capture = |config: &RustAnalyzerConfig, barriers: &SelectedRustActivationBarriers| {
+            capture_api::capture_dependency_discovery(
+                workspace.analyzer(),
+                &Default::default(),
+                limits,
+                || {
+                    resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+                        config,
+                        &project,
+                        &limits,
+                        None,
+                        Some(&recorded),
+                        Some(barriers),
+                    )
+                },
+            )
+        };
+        let host_cap = TestCap {
+            path: "Cargo.lock",
+            max: 4.into(),
+        };
+        let clean = SelectedRustActivationBarriers::Admitted {
+            unavailable: BTreeMap::new(),
+            support: use_host_root.then_some(
+                &host_cap as &dyn brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport,
+            ),
+        };
+        let baseline = capture(&config(vec![evidence.clone()]), &clean);
+        assert!(
+            baseline.outcome.dependencies.iter().any(|d| d
+                .evidence
+                .package
+                .as_ref()
+                .is_some_and(|p| p.name == "widget")),
+            "{baseline:?}"
+        );
+        assert!(format!("{baseline:?}").contains("rust_cargo_graph: Some("));
+        let store_error = brokk_bifrost_core::analyzer::store_error::StoreError::corrupt("fixture");
+        let cancelled = brokk_bifrost_core::analyzer::store_error::StoreError::cancelled("fixture");
+        let unavailable = SelectedRustActivationBarriers::from_store_error(&store_error);
+        assert!(unavailable.is_store_unavailable());
+        assert!(!unavailable.is_cancelled());
+        for barriers in [
+            SelectedRustActivationBarriers::Admitted {
+                unavailable: [("Cargo.lock".into(), UnavailableConfigurationCause::Refused)]
+                    .into_iter()
+                    .collect(),
+                support: None,
+            },
+            unavailable,
+            SelectedRustActivationBarriers::from_store_error(&cancelled),
+        ] {
+            let captured = capture(&config(vec![evidence.clone()]), &barriers);
+            assert!(
+                !captured
+                    .outcome
+                    .dependencies
+                    .iter()
+                    .any(|d| d.evidence.package.is_some()),
+                "{captured:?}"
+            );
+            assert!(format!("{captured:?}").contains("rust_cargo_graph: None"));
+            if barriers.is_cancelled() {
+                assert!(captured.outcome.cancelled);
+                assert_eq!(
+                    captured
+                        .outcome
+                        .standard_library_pack_expectations()
+                        .count(),
+                    0
+                );
+            }
+            assert!(!captured.external_reads.keys.iter().any(|read| match read {
+                ExternalDiscoveryRead::File { absolute_path, .. } =>
+                    absolute_path == &metadata
+                        || absolute_path == &lockfile
+                        || absolute_path == &rustdoc,
+                _ => false,
+            }));
+        }
+    }
+
+    #[test]
+    fn store_error_classification_distinguishes_cancellation() {
+        use brokk_bifrost_core::analyzer::store_error::StoreError;
+        let failure = SelectedRustActivationBarriers::from_store_error(&StoreError::corrupt("io"));
+        assert!(failure.is_store_unavailable());
+        assert!(failure.has_cargo_unavailable());
+        assert!(!failure.is_cancelled());
+        let cancelled =
+            SelectedRustActivationBarriers::from_store_error(&StoreError::cancelled("x"));
+        assert!(cancelled.is_cancelled());
+        assert!(!cancelled.is_store_unavailable());
+    }
+
+    #[test]
+    fn oversized_toolchain_keeps_healthy_cargo_activation() {
+        toolchain_limit_preserves_cargo(4, 64, None);
+    }
+
+    #[test]
+    fn producer_toolchain_limit_keeps_healthy_cargo_activation() {
+        toolchain_limit_preserves_cargo(512, 400, Some(300));
+    }
+
+    fn toolchain_limit_preserves_cargo(cap_bytes: usize, size: usize, producer: Option<u64>) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget='1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("Cargo.lock"),
+            concat!(
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+                "dependencies=['widget']\n[[package]]\nname='widget'\nversion='1.0.0'\n",
+                "source='registry+https://github.com/rust-lang/crates.io-index'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.path().join("rust-toolchain.toml"), "x".repeat(size)).unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let cap = TestCap {
+            path: "rust-toolchain.toml",
+            max: cap_bytes.into(),
+        };
+        let barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: BTreeMap::new(),
+            support: Some(&cap),
+        };
+        let recorded =
+            brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_files(Vec::new())
+                .with_acquisition_complete(true);
+        let mut limits = DependencyPackLimits::default();
+        if let Some(producer) = producer {
+            limits.producer.max_artifact_bytes = producer;
+        }
+        let outcome = resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+            &RustAnalyzerConfig::default(),
+            &project,
+            &limits,
+            None,
+            Some(&recorded),
+            Some(&barriers),
+        );
+        assert!(
+            outcome.dependencies.iter().any(|d| d
+                .evidence
+                .package
+                .as_ref()
+                .is_some_and(|p| p.name == "widget")),
+            "{outcome:?}"
+        );
+        assert!(!outcome.complete, "{outcome:?}");
+        assert!(
+            !outcome
+                .dependencies
+                .iter()
+                .any(|d| d.id.starts_with("rust:stdlib:") || d.evidence.toolchain.is_some())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omitted_directory_keeps_cargo_activation_and_incomplete_census() {
+        let root = tempfile::tempdir().unwrap();
+        let omitted = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget='1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("Cargo.lock"),
+            concat!(
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+                "dependencies=['widget']\n[[package]]\nname='widget'\nversion='1.0.0'\n",
+                "source='registry+https://github.com/rust-lang/crates.io-index'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            omitted.path().join("Cargo.toml"),
+            "[package]\nname='hidden'\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(omitted.path(), root.path().join("linked")).unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            format!(
+                "[toolchain]\nchannel='{RUST_STDLIB_TOOLCHAIN_CHANNEL}-x86_64-unknown-linux-gnu'\n"
+            ),
+        )
+        .unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let document =
+            brokk_bifrost_rust::cargo_config::RustCargoConfigDocument::from_source_bytes(
+                b"[build]\ntarget='aarch64-unknown-linux-gnu'\n",
+            )
+            .unwrap();
+        let recorded = brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_files([(
+            ".cargo/config.toml".into(),
+            document,
+        )])
+        .with_acquisition_complete(true);
+        let barriers = SelectedRustActivationBarriers::default();
+        let limits = DependencyPackLimits::default();
+        let (selected, _, _, _, state) = super::super::file_dependency_evidence::
+            acquire_cargo_activation_rows_with_configuration_and_barriers(
+                &project, &limits, None, Some(&recorded), Some(&barriers),
+            );
+        assert!(
+            selected
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "rust.files.omitted")
+        );
+        assert!(state.selection_incomplete);
+        assert!(!state.cargo_barrier_triggered);
+        let outcome = resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+            &RustAnalyzerConfig::default(),
+            &project,
+            &limits,
+            None,
+            Some(&recorded),
+            Some(&barriers),
+        );
+        assert!(
+            outcome.dependencies.iter().any(|d| d
+                .evidence
+                .package
+                .as_ref()
+                .is_some_and(|p| p.name == "widget")),
+            "{outcome:?}"
+        );
+        assert!(
+            outcome
+                .standard_library_pack_expectations()
+                .any(|e| e.approximate())
+        );
+    }
+
+    struct TestCap {
+        path: &'static str,
+        max: std::sync::atomic::AtomicUsize,
+    }
+    impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for TestCap {
+        fn configuration_input_max_bytes(&self, path: &Path) -> Option<usize> {
+            (path == Path::new(self.path))
+                .then(|| self.max.load(std::sync::atomic::Ordering::Relaxed))
+        }
+    }
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable Cargo configuration cannot preserve exact stdlib"
+    )]
+    fn r2_unavailable_cargo_config_withholds_complete_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("src")).unwrap();
+        std::fs::write(root.path().join("src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='x'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("rust-toolchain.toml"),
+            format!(
+                "[toolchain]\nchannel='{RUST_STDLIB_TOOLCHAIN_CHANNEL}-x86_64-unknown-linux-gnu'\n"
+            ),
+        )
+        .unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let recorded = brokk_bifrost_rust::cargo_config::RustCargoConfiguration::for_test_recorded(
+            Path::new(""),
+        );
+        let baseline = resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+            &RustAnalyzerConfig::default(),
+            &project,
+            &DependencyPackLimits::default(),
+            None,
+            Some(&recorded),
+            None,
+        );
+        assert!(
+            baseline
+                .standard_library_pack_expectations()
+                .any(|e| !e.approximate()),
+            "{baseline:?}"
+        );
+        for path in [".cargo/config", ".cargo/config.toml"] {
+            let mut barriers = SelectedRustActivationBarriers::default();
+            barriers
+                .unavailable_mut()
+                .insert(path.into(), UnavailableConfigurationCause::Refused);
+            let outcome = resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+                &RustAnalyzerConfig::default(),
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+                Some(&recorded),
+                Some(&barriers),
+            );
+            assert!(!outcome.complete, "{outcome:?}");
+            assert!(
+                outcome
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "rust.cargo.unavailable")
+            );
+            assert!(
+                outcome
+                    .standard_library_pack_expectations()
+                    .any(|e| e.approximate()),
+                "{outcome:?}"
+            );
+            let (_, _, _, configuration, _) = super::super::file_dependency_evidence::
+                acquire_cargo_activation_rows_with_configuration_and_barriers(
+                    &project, &DependencyPackLimits::default(), None, Some(&recorded),
+                    Some(&barriers),
+                );
+            let binding = resolve_rust_stdlib_dependency_without_admitted(
+                &project,
+                &DependencyPackLimits::default(),
+                &mut 0,
+                None,
+                &configuration,
+                Some(&barriers),
+            )
+            .unwrap();
+            let RustStdlibBinding::Pack(binding) = binding else {
+                panic!("expected stdlib pack")
+            };
+            assert_eq!(
+                binding.approximation,
+                Some(RustStdlibApproximation::BuildModeUnknown)
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22308: unavailable Cargo inputs can hide conflicting package versions"
+    )]
+    fn r2_unavailable_workspace_withholds_healthy_cargo_activation() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("healthy/src")).unwrap();
+        std::fs::write(root.path().join("healthy/src/lib.rs"), "pub fn item() {}\n").unwrap();
+        std::fs::write(
+            root.path().join("healthy/Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n[dependencies]\nwidget='1'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("healthy/Cargo.lock"),
+            concat!(
+                "version=4\n[[package]]\nname='app'\nversion='0.1.0'\n",
+                "dependencies=['widget']\n[[package]]\nname='widget'\nversion='1.0.0'\n",
+                "source='registry+https://github.com/rust-lang/crates.io-index'\n"
+            ),
+        )
+        .unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let recorded =
+            brokk_bifrost_rust::cargo_config::RustCargoConfiguration::from_files(Vec::new())
+                .with_acquisition_complete(true);
+        let run = |barriers| {
+            resolve_rust_semantic_pack_dependencies_with_configuration_and_barriers(
+                &RustAnalyzerConfig::default(),
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+                Some(&recorded),
+                barriers,
+            )
+        };
+        let baseline = run(None);
+        assert!(
+            baseline.dependencies.iter().any(|d| d
+                .evidence
+                .package
+                .as_ref()
+                .is_some_and(|p| p.name == "widget")),
+            "{baseline:?}"
+        );
+        let mut barriers = SelectedRustActivationBarriers::default();
+        barriers.unavailable_mut().insert(
+            "broken/Cargo.lock".into(),
+            UnavailableConfigurationCause::Refused,
+        );
+        let outcome = run(Some(&barriers));
+        assert!(!outcome.complete);
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "rust.cargo.unavailable")
+        );
+        assert!(
+            !outcome.dependencies.iter().any(|d| d
+                .evidence
+                .package
+                .as_ref()
+                .is_some_and(|p| p.name == "widget")),
+            "{outcome:?}"
+        );
+    }
+
+    struct TreeView {
+        inner: FilesystemProject,
+        host: brokk_bifrost_core::analyzer::tree_identity::HostExternalContext,
+        limits: std::sync::Mutex<Vec<usize>>,
+    }
+    impl Project for TreeView {
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+        fn host_external_context(
+            &self,
+        ) -> Option<&brokk_bifrost_core::analyzer::tree_identity::HostExternalContext> {
+            Some(&self.host)
+        }
+        fn analyzer_languages(&self) -> BTreeSet<Language> {
+            self.inner.analyzer_languages()
+        }
+        fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.inner.all_files()
+        }
+        fn analyzable_files(&self, language: Language) -> std::io::Result<BTreeSet<ProjectFile>> {
+            self.inner.analyzable_files(language)
+        }
+        fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+            self.inner.file_by_rel_path(path)
+        }
+        fn lookup_literal(&self, path: &Path) -> (Option<ProjectFile>, WorkspacePathKind) {
+            self.inner.lookup_literal(path)
+        }
+        fn read_file_snapshot_limited(
+            &self,
+            file: &ProjectFile,
+            max: usize,
+        ) -> std::io::Result<Option<brokk_bifrost_core::analyzer::project::ProjectFileSnapshot>>
+        {
+            self.limits.lock().unwrap().push(max);
+            self.inner.read_file_snapshot_limited(file, max)
+        }
+    }
+
+    #[test]
+    fn selected_toolchain_tree_limit_is_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = format!("[toolchain]\nchannel = \"{RUST_STDLIB_TOOLCHAIN_CHANNEL}\"\n")
+            .replace("\\\"", "\"");
+        std::fs::write(root.path().join("rust-toolchain.toml"), &bytes).unwrap();
+        let project = TreeView {
+            inner: FilesystemProject::new(root.path()).unwrap(),
+            host: Default::default(),
+            limits: Default::default(),
+        };
+        let cap = TestCap {
+            path: "rust-toolchain.toml",
+            max: bytes.len().into(),
+        };
+        let barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: BTreeMap::new(),
+            support: Some(&cap),
+        };
+        let run = |barriers: &SelectedRustActivationBarriers| {
+            resolve_rust_stdlib_dependency_without_admitted(
+                &project,
+                &DependencyPackLimits::default(),
+                &mut 0,
+                None,
+                &Default::default(),
+                Some(barriers),
+            )
+        };
+        assert!(run(&barriers).is_ok());
+        cap.max
+            .store(bytes.len() - 1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            run(&barriers).err().unwrap().code,
+            "rust.toolchain.metadata"
+        );
+        assert_eq!(
+            *project.limits.lock().unwrap(),
+            vec![bytes.len(), bytes.len() - 1]
+        );
+    }
+
+    #[test]
+    fn selected_toolchain_barriers_and_live_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rust-toolchain.toml");
+        let bytes = format!("[toolchain]\nchannel = \"{RUST_STDLIB_TOOLCHAIN_CHANNEL}\"\n");
+        std::fs::write(&path, &bytes).unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let run = |barriers: &SelectedRustActivationBarriers| {
+            capture_external_discovery_reads(|| {
+                resolve_rust_stdlib_dependency_without_admitted(
+                    &project,
+                    &DependencyPackLimits::default(),
+                    &mut 0,
+                    None,
+                    &Default::default(),
+                    Some(barriers),
+                )
+            })
+        };
+        let cap = TestCap {
+            path: "rust-toolchain.toml",
+            max: usize::MAX.into(),
+        };
+        let mut barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: BTreeMap::new(),
+            support: Some(&cap),
+        };
+        barriers.unavailable_mut().insert(
+            "rust-toolchain.toml".into(),
+            UnavailableConfigurationCause::Oversized,
+        );
+        let (result, capture) = run(&barriers);
+        assert_eq!(result.err().unwrap().code, "rust.toolchain.metadata");
+        assert!(capture.is_refused());
+        barriers.unavailable_mut().clear();
+        barriers = SelectedRustActivationBarriers::StoreUnavailable;
+        assert_eq!(
+            run(&barriers).0.err().unwrap().code,
+            "rust.toolchain.metadata"
+        );
+        barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: BTreeMap::new(),
+            support: Some(&cap),
+        };
+        cap.max
+            .store(bytes.len(), std::sync::atomic::Ordering::Relaxed);
+        assert!(run(&barriers).0.is_ok());
+        cap.max
+            .store(bytes.len() - 1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(run(&barriers).0.err().unwrap().code, "limit.artifact_bytes");
+        std::fs::remove_file(path).unwrap();
+        barriers.unavailable_mut().insert(
+            "rust-toolchain".into(),
+            UnavailableConfigurationCause::Refused,
+        );
+        let (result, capture) = run(&barriers);
+        assert_eq!(result.err().unwrap().code, "rust.toolchain.metadata");
+        assert!(capture.is_refused());
+    }
+
+    #[test]
+    fn selected_toolchain_path_cap_reports_artifact_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let toolchain = "x".repeat(20);
+        std::fs::write(root.path().join("rust-toolchain.toml"), &toolchain).unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let mut limits = DependencyPackLimits {
+            max_total_artifact_bytes: 100,
+            ..Default::default()
+        };
+        limits.producer.max_artifact_bytes = 100;
+        let cap = TestCap {
+            path: "rust-toolchain.toml",
+            max: 10.into(),
+        };
+        let barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: BTreeMap::new(),
+            support: Some(&cap),
+        };
+        let mut consumed = 70_u64;
+        let result = resolve_rust_stdlib_dependency_without_admitted(
+            &project,
+            &limits,
+            &mut consumed,
+            None,
+            &Default::default(),
+            Some(&barriers),
+        );
+        assert_eq!(result.err().unwrap().code, "limit.artifact_bytes");
+        assert_eq!(consumed, 70);
     }
 }

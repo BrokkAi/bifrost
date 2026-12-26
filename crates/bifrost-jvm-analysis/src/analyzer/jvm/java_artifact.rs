@@ -3229,22 +3229,6 @@ pub(crate) fn hierarchy_type_nodes(container: Node<'_>) -> Option<Vec<Node<'_>>>
     (!result.is_empty()).then_some(result)
 }
 
-fn source_reference_is_in_type_header(node: Node<'_>) -> bool {
-    std::iter::successors(node.parent(), |ancestor| ancestor.parent())
-        .find(|ancestor| source_type_kind(ancestor.kind()).is_some())
-        .is_some_and(|owner| {
-            !owner.child_by_field_name("body").is_some_and(|body| {
-                body.start_byte() <= node.start_byte() && node.end_byte() <= body.end_byte()
-            }) && !(owner.kind() == "record_declaration"
-                && owner
-                    .child_by_field_name("parameters")
-                    .is_some_and(|parameters| {
-                        parameters.start_byte() <= node.start_byte()
-                            && node.end_byte() <= parameters.end_byte()
-                    }))
-        })
-}
-
 // A type variable may select a member of its bound (T.Member), but this
 // source census does not retain those bound relationships. In particular a
 // method parameter T must not fall through to an enclosing member type T.
@@ -3278,10 +3262,11 @@ fn source_qualified_type_variable(
                     return true;
                 }
                 return owner_parameters.iter().any(|parameter| parameter == name)
-                    && (source_reference_is_in_type_header(node)
-                        || resolution
-                            .direct_innermost_member(first, source, name)
-                            .is_none());
+                    && (brokk_bifrost_jvm::java::declarations::source_reference_is_in_type_header(
+                        node,
+                    ) || resolution
+                        .direct_innermost_member(first, source, name)
+                        .is_none());
             }
             "scoped_identifier" | "scoped_type_identifier" => {
                 let Some(child) = first.named_child(0) else {
@@ -3466,7 +3451,8 @@ fn source_type_ref_with_certified_base(
                 && std::iter::successors(node.parent(), |parent| parent.parent())
                     .find(|ancestor| source_type_kind(ancestor.kind()).is_some())
                     .is_some_and(|owner| source_type_parameters(owner, source).contains(&name));
-            let in_type_header = source_reference_is_in_type_header(node);
+            let in_type_header =
+                brokk_bifrost_jvm::java::declarations::source_reference_is_in_type_header(node);
             if member_parameter || (own_parameter && in_type_header) {
                 Some(TypeRef::TypeParameter { name })
             } else if own_parameter {

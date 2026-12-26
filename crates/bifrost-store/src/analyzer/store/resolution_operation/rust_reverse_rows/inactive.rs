@@ -169,7 +169,7 @@ WITH names(name) AS (
  WHERE q.blob_id=?1
 )
 SELECT DISTINCT s.site,s.site_kind,s.namespace,s.start_byte,s.unqualified,n.name,json(c.cfg_condition)
-FROM nominated n JOIN resolution_sites s ON s.blob_id=?1 AND s.site=n.site AND s.role=0
+FROM nominated n JOIN resolution_sites s ON s.blob_id=?1 AND s.site=n.site AND s.role=0 AND s.site_kind IS NOT NULL -- a synthetic reference publishes no site
 LEFT JOIN resolution_rust_reference_contexts c ON c.blob_id=s.blob_id AND c.semantic_key=s.site
 ORDER BY s.site,n.name
 "#;

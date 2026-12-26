@@ -1,9 +1,19 @@
 //! Narrow dynamic member observations. Syntax nominates; consumers prove API authority.
 use super::*;
-use crate::structural::PYTHON_STRUCTURAL_SPEC;
+use crate::bindings::python_semantic_name;
+use crate::source_facts::PythonDynamicHazards;
+use crate::structural::{
+    PYTHON_STRUCTURAL_SPEC, python_assignment_name_node, python_unwrap_parenthesized,
+};
 use crate::syntax::is_python_member_path;
 use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 use std::collections::VecDeque;
+
+/// The expression that a call invokes, past grouping parentheses.
+fn callee(call: Node<'_>) -> Option<Node<'_>> {
+    call.child_by_field_name("function")
+        .map(python_unwrap_parenthesized)
+}
 
 fn named_form(node: Node<'_>, source: &str) -> Option<PythonMemberForm> {
     let name = match node.kind() {
@@ -15,34 +25,17 @@ fn named_form(node: Node<'_>, source: &str) -> Option<PythonMemberForm> {
         "getattr" => Some(PythonMemberForm::Getattr),
         "setattr" => Some(PythonMemberForm::Setattr),
         "delattr" => Some(PythonMemberForm::Delattr),
-        "__setattr__" | "__delattr__"
-            if node.kind() == "attribute"
-                && node.child_by_field_name("object").is_some_and(|object| {
-                    (object.kind() == "identifier"
-                        && object.utf8_text(source.as_bytes()) == Ok("type"))
-                        || (object.kind() == "attribute"
-                            && object.child_by_field_name("attribute").is_some_and(|name| {
-                                name.utf8_text(source.as_bytes()) == Ok("type")
-                            })
-                            && object
-                                .child_by_field_name("object")
-                                .is_some_and(|receiver| {
-                                    receiver.kind() == "identifier"
-                                        && receiver.utf8_text(source.as_bytes()) == Ok("builtins")
-                                }))
-                }) =>
-        {
-            if name.utf8_text(source.as_bytes()) == Ok("__setattr__") {
-                Some(PythonMemberForm::Setattr)
-            } else {
-                Some(PythonMemberForm::Delattr)
-            }
-        }
+        // The object may be an unbound type (`object.__setattr__(x, ...)`) or
+        // the written value itself (`x.__setattr__(...)`); `setter_operands`
+        // tells them apart by argument count.
+        "__setattr__" if node.kind() == "attribute" => Some(PythonMemberForm::Setattr),
+        "__delattr__" if node.kind() == "attribute" => Some(PythonMemberForm::Delattr),
         "patch" => Some(PythonMemberForm::PatchPath),
         "object"
             if node.kind() == "attribute"
                 && node
                     .child_by_field_name("object")
+                    .map(python_unwrap_parenthesized)
                     .and_then(|object| {
                         if object.kind() == "identifier" {
                             Some(object)
@@ -58,22 +51,98 @@ fn named_form(node: Node<'_>, source: &str) -> Option<PythonMemberForm> {
     }
 }
 
-fn bound_scope(
+/// `getattr` for the binding `g` in `from m import getattr as g`. Any module may
+/// re-export a member API under its own name, so the module does not matter.
+fn imported_member(binding: Node<'_>) -> Option<Node<'_>> {
+    let import = binding
+        .parent()
+        .filter(|import| import.kind() == "aliased_import")?;
+    if import.child_by_field_name("alias") != Some(binding)
+        || import.parent()?.kind() != "import_from_statement"
+    {
+        return None;
+    }
+    let name = import.child_by_field_name("name")?;
+    // `from m import getattr.x as g` is malformed and imports no `getattr`.
+    (name.named_child_count() == 1)
+        .then(|| name.named_child(0))
+        .flatten()
+}
+
+/// The value that an assignment or walrus binds to its own target. Every target
+/// of `g = h = getattr` takes the innermost value; `values` keeps it for the rest
+/// of the chain.
+fn assigned_value<'tree>(
+    node: Node<'tree>,
+    values: &mut HashMap<usize, Node<'tree>>,
+) -> Option<Node<'tree>> {
+    let mut chain = Vec::new();
+    let mut value = node;
+    while matches!(value.kind(), "assignment" | "named_expression") {
+        if let Some(known) = values.get(&value.id()) {
+            value = *known;
+            break;
+        }
+        chain.push(value.id());
+        value = value
+            .child_by_field_name("right")
+            .or_else(|| value.child_by_field_name("value"))
+            .map(python_unwrap_parenthesized)?;
+    }
+    values.extend(chain.into_iter().map(|id| (id, value)));
+    Some(value)
+}
+
+/// The scope and semantic name of a binding.
+type BoundName = (ResolutionScopeId, String);
+
+/// The binding that an identifier reads. In a scope of `redirects`, `global` or
+/// `nonlocal` selects a binding elsewhere.
+fn bound_name(
     parents: &[Option<ResolutionScopeId>],
     bindings: &HashMap<ResolutionScopeId, HashSet<String>>,
-    scope: ResolutionScopeId,
-    name: &str,
-) -> ResolutionScopeId {
-    find_scope_in_chain(
-        Some(scope),
+    redirects: &HashMap<BoundName, ResolutionScopeId>,
+    t: &Typed<'_, '_, '_, '_>,
+    identifier: Node<'_>,
+) -> BoundName {
+    let name = python_semantic_name(identifier, t.p.source).into_owned();
+    let scope = find_scope_in_chain(
+        Some(t.scopes[&identifier.id()]),
         |scope| parents[scope.index()],
         |scope| {
             bindings
                 .get(&scope)
-                .is_some_and(|names| names.contains(name))
+                .is_some_and(|names| names.contains(&name))
         },
     )
-    .unwrap_or(ResolutionScopeId::new(0))
+    .unwrap_or(ResolutionScopeId::new(0));
+    let mut key = (scope, name);
+    if let Some(target) = redirects.get(&key) {
+        key.0 = *target;
+    }
+    key
+}
+
+/// The name whose member forms `node` takes: `p` for both `p` and `p.object`.
+/// The flag tells whether `node` reads `object` from that name.
+fn form_source<'tree>(node: Node<'tree>, source: &str) -> Option<(Node<'tree>, bool)> {
+    if node.kind() == "identifier" {
+        return Some((node, false));
+    }
+    let member = node.child_by_field_name("attribute")?;
+    let object = python_unwrap_parenthesized(node.child_by_field_name("object")?);
+    (object.kind() == "identifier" && member.utf8_text(source.as_bytes()) == Ok("object"))
+        .then_some((object, true))
+}
+
+/// The form that a reader selected by `form_source` takes from a name holding
+/// `form`. Of the member APIs, only `patch` has an `object` attribute that is one.
+fn taken_form(form: PythonMemberForm, through_object: bool) -> Option<PythonMemberForm> {
+    match (form, through_object) {
+        (form, false) => Some(form),
+        (PythonMemberForm::PatchPath, true) => Some(PythonMemberForm::PatchObject),
+        (_, true) => None,
+    }
 }
 
 fn reference(t: &Typed<'_, '_, '_, '_>, node: Node<'_>) -> Option<ResolutionSiteId> {
@@ -129,6 +198,7 @@ fn callee_binding_reference(
 }
 
 fn names(t: &mut Typed<'_, '_, '_, '_>, node: Node<'_>) -> PythonMemberNames {
+    let node = python_unwrap_parenthesized(node);
     let literal = PYTHON_STRUCTURAL_SPEC.string_literal_value(node, t.p.source);
     // An empty literal (`getattr(x, "")`) names no member: it stays dynamic.
     if let Some(name) = literal.and_then(|literal| t.p.facts.intern_name(&mut t.p.names, &literal))
@@ -179,7 +249,7 @@ fn actual<'tree>(
             )
         })
     {
-        return Some(*argument);
+        return Some(python_unwrap_parenthesized(*argument));
     }
     let keyword = keyword?;
     args.iter().find_map(|arg| {
@@ -191,24 +261,26 @@ fn actual<'tree>(
                 == keyword)
             .then(|| arg.child_by_field_name("value"))
             .flatten()
+            .map(python_unwrap_parenthesized)
     })
 }
 
-fn dictionary_owner<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
-    if node.kind() == "call"
-        && node
-            .child_by_field_name("function")
-            .is_some_and(|function| {
-                function.kind() == "identifier"
-                    && function.utf8_text(source.as_bytes()) == Ok("vars")
-            })
-    {
-        return call_arguments(node).first().copied().filter(|argument| {
-            !matches!(
-                argument.kind(),
-                "keyword_argument" | "list_splat" | "dictionary_splat"
-            )
-        });
+/// The object whose namespace dictionary this expression reads, or
+/// `Some(None)` when `vars(*args)` reads one that syntax does not show. The
+/// hazard graph recognizes `vars` through aliases, imports and local
+/// definitions.
+fn dictionary_owner<'tree>(
+    node: Node<'tree>,
+    source: &str,
+    hazards: &PythonDynamicHazards,
+) -> Option<Option<Node<'tree>>> {
+    if node.kind() == "call" && hazards.may_read_namespace(node) {
+        let argument = *call_arguments(node).first()?;
+        return match argument.kind() {
+            "keyword_argument" | "dictionary_splat" => None,
+            "list_splat" => Some(None),
+            _ => Some(Some(argument)),
+        };
     }
     (node.kind() == "attribute"
         && node
@@ -217,7 +289,265 @@ fn dictionary_owner<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree
             .ok()?
             == "__dict__")
         .then(|| node.child_by_field_name("object"))
-        .flatten()
+}
+
+/// Whether an expression is a target that its statement stores to or deletes.
+fn is_store_target(node: Node<'_>) -> bool {
+    let mut target = node;
+    while let Some(parent) = target.parent() {
+        match parent.kind() {
+            "tuple_pattern"
+            | "pattern_list"
+            | "list_pattern"
+            | "list_splat_pattern"
+            | "splat_pattern"
+            | "as_pattern_target"
+            | "tuple"
+            | "list"
+            | "list_splat"
+            | "expression_list"
+            | "parenthesized_expression" => target = parent,
+            "delete_statement" => return true,
+            "assignment" | "augmented_assignment" | "for_statement" | "for_in_clause" => {
+                return parent.child_by_field_name("left") == Some(target);
+            }
+            "as_pattern" => return parent.child_by_field_name("alias") == Some(target),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The expression that consumes this value, past grouping parentheses.
+fn consumer<'tree>(node: Node<'tree>) -> Option<(Node<'tree>, Node<'tree>)> {
+    let mut value = node;
+    while let Some(parent) = value.parent() {
+        if parent.kind() != "parenthesized_expression" {
+            return Some((value, parent));
+        }
+        value = parent;
+    }
+    None
+}
+
+/// Whether a comparison cannot pass `value` to other code. `==` passes it to
+/// the other operand's `__eq__`, and `value in items` to the `__eq__` of each
+/// item. `is` and `key in value` pass it to nothing.
+fn comparison_only_reads(
+    value: Node<'_>,
+    comparison: Node<'_>,
+    source: &str,
+    hazards: &PythonDynamicHazards,
+) -> bool {
+    let mut cursor = comparison.walk();
+    let operators = comparison
+        .children_by_field_name("operators", &mut cursor)
+        .collect::<Vec<_>>();
+    let operands = named_children_iter(comparison)
+        .filter(|child| child.kind() != "comment")
+        .collect::<Vec<_>>();
+    let Some(index) = operands.iter().position(|operand| *operand == value) else {
+        return false;
+    };
+    if operands.len() != operators.len() + 1 {
+        return false;
+    }
+    // Another namespace, another setter or a literal has a builtin `__eq__`.
+    let builtin = |operand: Node<'_>| {
+        let operand = python_unwrap_parenthesized(operand);
+        dictionary_owner(operand, source, hazards).is_some()
+            || setter_object(operand, source).is_some()
+            || matches!(
+                operand.kind(),
+                "dictionary"
+                    | "list"
+                    | "tuple"
+                    | "set"
+                    | "string"
+                    | "integer"
+                    | "float"
+                    | "none"
+                    | "true"
+                    | "false"
+            )
+    };
+    let is_identity = |operator: Node<'_>| matches!(operator.kind(), "is" | "is not");
+    (index == 0
+        || is_identity(operators[index - 1])
+        || matches!(operators[index - 1].kind(), "in" | "not in")
+        || builtin(operands[index - 1]))
+        && (index + 1 == operands.len()
+            || is_identity(operators[index])
+            || (!matches!(operators[index].kind(), "in" | "not in")
+                && builtin(operands[index + 1])))
+}
+
+/// What a namespace dictionary's immediate consumer can do to it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DictionaryUse {
+    Read,
+    /// A keyed write or delete, which its own syntax names.
+    Write,
+    /// The mapping is mutated as a whole or outlives the expression, so any
+    /// name can be written later.
+    Escape,
+}
+
+fn dictionary_use(node: Node<'_>, source: &str, hazards: &PythonDynamicHazards) -> DictionaryUse {
+    let Some((value, parent)) = consumer(node) else {
+        return DictionaryUse::Escape;
+    };
+    match parent.kind() {
+        "subscript" if parent.child_by_field_name("value") == Some(value) => {
+            if is_store_target(parent) {
+                DictionaryUse::Write
+            } else {
+                DictionaryUse::Read
+            }
+        }
+        "dictionary_splat" | "expression_statement" | "interpolation" => DictionaryUse::Read,
+        "comparison_operator" if comparison_only_reads(value, parent, source, hazards) => {
+            DictionaryUse::Read
+        }
+        "for_statement" | "for_in_clause" if parent.child_by_field_name("right") == Some(value) => {
+            DictionaryUse::Read
+        }
+        // A condition only tests whether the mapping is empty.
+        "if_statement" | "elif_clause" | "while_statement"
+            if parent.child_by_field_name("condition") == Some(value) =>
+        {
+            DictionaryUse::Read
+        }
+        "not_operator" => DictionaryUse::Read,
+        "attribute" => {
+            let method = parent
+                .child_by_field_name("attribute")
+                .and_then(|name| name.utf8_text(source.as_bytes()).ok());
+            let called = consumer(parent).is_some_and(|(callee, call)| {
+                call.kind() == "call" && call.child_by_field_name("function") == Some(callee)
+            });
+            match method {
+                Some(
+                    "get" | "keys" | "values" | "items" | "copy" | "__contains__" | "__getitem__"
+                    | "__len__" | "__iter__",
+                ) if called => DictionaryUse::Read,
+                Some("update" | "setdefault" | "__setitem__" | "pop" | "__delitem__") if called => {
+                    DictionaryUse::Write
+                }
+                _ => DictionaryUse::Escape,
+            }
+        }
+        // `x.__dict__ |= other` also changes the mapping in place.
+        "augmented_assignment" => DictionaryUse::Escape,
+        // `x.__dict__ = value` writes the attribute and has its own row.
+        _ if is_store_target(node) => DictionaryUse::Read,
+        _ => DictionaryUse::Escape,
+    }
+}
+
+/// Whether an `exec` or `eval` call binds names only in a new dictionary:
+/// `globals` is a dictionary literal, and `locals` is one too or defaults to it.
+/// Any other argument, or one that unpacking can hide, keeps the call open.
+fn executes_in_new_namespace(call: Node<'_>, source: &str) -> bool {
+    let mut globals = None;
+    let mut locals = None;
+    for (index, argument) in call_arguments(call).into_iter().enumerate() {
+        let (name, value) = match argument.kind() {
+            "list_splat" | "dictionary_splat" => return false,
+            "keyword_argument" => (
+                argument
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source.as_bytes()).ok()),
+                argument.child_by_field_name("value"),
+            ),
+            _ => (
+                ["source", "globals", "locals"].get(index).copied(),
+                Some(argument),
+            ),
+        };
+        let kind = value.map(|value| python_unwrap_parenthesized(value).kind());
+        match name {
+            Some("source") => {}
+            Some("globals") => globals = kind,
+            Some("locals") => locals = kind,
+            _ => return false,
+        }
+    }
+    globals == Some("dictionary") && matches!(locals, None | Some("none" | "dictionary"))
+}
+
+/// Whether this expression runs in a class body and can bind that body's names:
+/// it runs `exec` or `eval`, or it changes or passes on the body's namespace.
+/// The hazard graph recognizes these builtins, as in `dictionary_owner`.
+fn binds_class_body_names(
+    t: &Typed<'_, '_, '_, '_>,
+    node: Node<'_>,
+    hazards: &PythonDynamicHazards,
+) -> bool {
+    if node.kind() != "call"
+        || t.p.facts.scopes[t.scopes[&node.id()].index()].kind != ResolutionScopeKind::TypeBody
+    {
+        return false;
+    }
+    if hazards.may_execute_code(node) {
+        return !executes_in_new_namespace(node, t.p.source);
+    }
+    hazards.may_read_namespace(node)
+        // `vars(x)` returns the namespace of `x`; `vars(*args)` can have no `x`.
+        && call_arguments(node)
+            .iter()
+            .all(|argument| matches!(argument.kind(), "list_splat" | "dictionary_splat"))
+        && dictionary_use(node, t.p.source, hazards) != DictionaryUse::Read
+}
+
+/// The object whose `__setattr__` or `__delattr__` this attribute reads.
+fn setter_object<'tree>(node: Node<'tree>, source: &str) -> Option<Node<'tree>> {
+    (node.kind() == "attribute"
+        && matches!(
+            node.child_by_field_name("attribute")?
+                .utf8_text(source.as_bytes()),
+            Ok("__setattr__" | "__delattr__")
+        ))
+    .then(|| node.child_by_field_name("object"))
+    .flatten()
+}
+
+/// The objects and names that a setter call can write.
+///
+/// `x.__setattr__(name, value)` writes `x`, but `T.__setattr__(x, name, value)`
+/// writes `x` through its class. Syntax cannot tell them apart: a class can
+/// define a setter with other parameters, and any name can hold an instance.
+/// So a call records both readings, unless its first argument is a string,
+/// which cannot be written, or no second argument can name the attribute.
+fn setter_operands<'tree>(
+    function: Node<'tree>,
+    args: &[Node<'tree>],
+    source: &str,
+) -> Vec<(Option<Node<'tree>>, Option<Node<'tree>>)> {
+    let object = setter_object(function, source);
+    let first = actual(args, 0, None, source);
+    let string_first = first.is_some_and(|first| {
+        PYTHON_STRUCTURAL_SPEC
+            .string_literal_value(first, source)
+            .is_some()
+    });
+    let mut operands = Vec::new();
+    // An alias (`put = x.__setattr__`) does not retain its object. The setter
+    // that was not called there already counts as a write of any name on `x`.
+    if object.is_some() || (function.kind() == "identifier" && string_first) {
+        operands.push((object, first));
+    }
+    let second = actual(args, 1, None, source);
+    let hidden = args.iter().any(|arg| {
+        matches!(
+            arg.kind(),
+            "keyword_argument" | "list_splat" | "dictionary_splat"
+        )
+    });
+    if object.is_some() && !string_first && (second.is_some() || hidden) {
+        operands.push((first, second));
+    }
+    operands
 }
 
 fn mapping_names(t: &mut Typed<'_, '_, '_, '_>, args: &[Node<'_>]) -> PythonMemberNames {
@@ -264,7 +594,7 @@ pub(super) fn produce(
     t: &mut Typed<'_, '_, '_, '_>,
     nodes: &[Node<'_>],
     events: &HashMap<usize, u32>,
-    hazards: &crate::source_facts::PythonDynamicHazards,
+    hazards: &PythonDynamicHazards,
 ) {
     let mut parents: Vec<_> = t.p.facts.scopes.iter().map(|scope| scope.parent).collect();
     for continuation in &t.p.facts.scope_continuations {
@@ -287,48 +617,84 @@ pub(super) fn produce(
     }
     // Edges come only from direct assignment events. Rebinding does not prove that
     // an alias is live; all of these observations still need forward selection.
-    let mut aliases: HashMap<(ResolutionScopeId, String), Vec<PythonMemberForm>> =
-        HashMap::default();
-    let mut edges: HashMap<(ResolutionScopeId, String), Vec<(ResolutionScopeId, String)>> =
-        HashMap::default();
+    let mut aliases: HashMap<BoundName, Vec<PythonMemberForm>> = HashMap::default();
+    // Each edge holds the flag of `form_source`.
+    let mut edges: HashMap<BoundName, Vec<(BoundName, bool)>> = HashMap::default();
+    // The two rules of the store's `lexical_parent`: a directive redirects reads
+    // in its scope and below, and a class-body name that is not bound yet falls
+    // back to the module, past any enclosing function.
+    let module = ResolutionScopeId::new(0);
+    let mut redirects = HashMap::default();
+    for directive in &t.p.facts.binding_directives {
+        let Some(name) = identifiers.get(&directive.reference) else {
+            continue;
+        };
+        let name = &t.p.facts.names[name.index()].spelling;
+        let scope = t.p.facts.sites[directive.reference.index()].scope;
+        let target = directive
+            .target
+            .map_or(module, |slot| t.p.facts.sites[slot.index()].scope);
+        bindings.entry(scope).or_default().insert(name.clone());
+        redirects.insert((scope, name.clone()), target);
+    }
+    for slot in &t.p.facts.binding_slots {
+        let scope = t.p.facts.sites[slot.declaration.index()].scope;
+        if slot.lookup == ResolutionBindingLookup::Ordered && scope != module {
+            let name = &t.p.facts.names[identifiers[&slot.declaration].index()].spelling;
+            edges
+                .entry((module, name.clone()))
+                .or_default()
+                .push(((scope, name.clone()), false));
+        }
+    }
+    let mut values = HashMap::default();
     for token in nodes
         .iter()
         .copied()
         .filter(|node| events.contains_key(&node.id()))
     {
         let event = t.p.facts.binding_events[events[&token.id()] as usize];
-        if event.kind != ResolutionBindingEventKind::Assign {
+        if !matches!(
+            event.kind,
+            ResolutionBindingEventKind::Assign | ResolutionBindingEventKind::Import
+        ) {
+            continue;
+        }
+        let target = (
+            t.p.facts.sites[event.slot.index()].scope,
+            python_semantic_name(token, t.p.source).into_owned(),
+        );
+        if event.kind == ResolutionBindingEventKind::Import {
+            if let Some(form) = imported_member(token).and_then(|m| named_form(m, t.p.source)) {
+                let forms = aliases.entry(target).or_default();
+                if !forms.contains(&form) {
+                    forms.push(form);
+                }
+            }
             continue;
         }
         let assignment = binding_operation(token).1;
-        if assignment.child_by_field_name("left") != Some(token) {
+        let binder = assignment
+            .child_by_field_name("left")
+            .and_then(python_assignment_name_node)
+            .or_else(|| assignment.child_by_field_name("name"));
+        if binder != Some(token) {
             continue;
         }
-        let Some(rhs) = assignment.child_by_field_name("right") else {
+        let Some(rhs) = assigned_value(assignment, &mut values) else {
             continue;
         };
-        let target = (
-            t.p.facts.sites[event.slot.index()].scope,
-            token
-                .utf8_text(t.p.source.as_bytes())
-                .expect("UTF-8 binding")
-                .to_owned(),
-        );
         if let Some(form) = named_form(rhs, t.p.source) {
             let forms = aliases.entry(target.clone()).or_default();
             if !forms.contains(&form) {
                 forms.push(form);
             }
         }
-        if rhs.kind() == "identifier" {
-            let name = rhs.utf8_text(t.p.source.as_bytes()).expect("UTF-8 alias");
+        if let Some((name, through_object)) = form_source(rhs, t.p.source) {
             edges
-                .entry((
-                    bound_scope(&parents, &bindings, t.scopes[&rhs.id()], name),
-                    name.to_owned(),
-                ))
+                .entry(bound_name(&parents, &bindings, &redirects, t, name))
                 .or_default()
-                .push(target);
+                .push((target, through_object));
         }
     }
     let mut queue: VecDeque<_> = aliases
@@ -336,7 +702,10 @@ pub(super) fn produce(
         .flat_map(|(key, forms)| forms.iter().map(|form| (key.clone(), *form)))
         .collect();
     while let Some((source, form)) = queue.pop_front() {
-        for target in edges.get(&source).into_iter().flatten() {
+        for (target, through_object) in edges.get(&source).into_iter().flatten() {
+            let Some(form) = taken_form(form, *through_object) else {
+                continue;
+            };
             let forms = aliases.entry(target.clone()).or_default();
             if !forms.contains(&form) {
                 forms.push(form);
@@ -403,26 +772,38 @@ pub(super) fn produce(
         if python_node_is_in_annotation(node) {
             continue;
         }
-        if crate::source_facts::python_module_dynamic_write_candidate(node, t.p.source, hazards) {
-            let site = t.p.site(
-                node,
-                t.scopes[&node.id()],
-                ResolutionSiteKind::UnsupportedRoute,
-            );
-            t.p.facts.add_route_gap(
-                site,
-                ResolutionRouteGap::UnknownBinder {
-                    scope: ResolutionScopeId::new(0),
-                    name: None,
-                    namespace: Some(ResolutionNamespace::Value),
-                    may_publish: true,
-                },
-            );
+        let module =
+            crate::source_facts::python_module_dynamic_write_candidate(node, t.p.source, hazards);
+        let class_body = binds_class_body_names(t, node, hazards);
+        if module || class_body {
+            let scope = t.scopes[&node.id()];
+            let site = t.p.site(node, scope, ResolutionSiteKind::UnsupportedRoute);
+            for scope in module
+                .then_some(ResolutionScopeId::new(0))
+                .into_iter()
+                .chain(class_body.then_some(scope))
+            {
+                t.p.facts.add_route_gap(
+                    site,
+                    ResolutionRouteGap::UnknownBinder {
+                        scope,
+                        name: None,
+                        namespace: Some(ResolutionNamespace::Value),
+                        may_publish: true,
+                    },
+                );
+            }
         }
         if node.kind() == "delete_statement" {
             use brokk_bifrost_core::analyzer::tree_walk::{WalkControl, walk_named_tree_preorder};
             let mut targets = Vec::new();
+            let mut malformed = Vec::new();
             walk_named_tree_preorder(node, false, |target| match target.kind() {
+                // `del a.b()` and `del a.` delete no named attribute.
+                "attribute" if python_call_callee(target) || named_attribute(target).is_none() => {
+                    malformed.push(target);
+                    WalkControl::SkipChildren
+                }
                 "attribute" => {
                     targets.push(target);
                     WalkControl::SkipChildren
@@ -430,6 +811,13 @@ pub(super) fn produce(
                 "subscript" => WalkControl::SkipChildren,
                 _ => WalkControl::Continue,
             });
+            for target in malformed {
+                t.p.gap(
+                    target,
+                    t.scopes[&target.id()],
+                    ResolutionGapKind::MalformedSyntax,
+                );
+            }
             for target in targets {
                 let output = t.expression(target);
                 let site = t.p.facts.type_slots[output.index()].site;
@@ -484,52 +872,61 @@ pub(super) fn produce(
             }
         }
         let mut observations = Vec::new();
+        let mut operation = node;
+        if let Some(owner) = dictionary_owner(node, t.p.source, hazards)
+            && dictionary_use(node, t.p.source, hazards) == DictionaryUse::Escape
+        {
+            observations.push((
+                PythonMemberForm::DictWrite,
+                owner,
+                node,
+                PythonMemberNames::Any,
+            ));
+        }
+        if let Some(object) = setter_object(node, t.p.source)
+            && !is_store_target(node)
+            && !consumer(node).is_some_and(|(value, parent)| {
+                (parent.kind() == "comparison_operator"
+                    && comparison_only_reads(value, parent, t.p.source, hazards))
+                    || (parent.kind() == "call"
+                        && parent.child_by_field_name("function") == Some(value))
+            })
+        {
+            // A setter that is not called here can write any name later.
+            observations.push((
+                named_form(node, t.p.source).expect("setter form"),
+                Some(object),
+                node,
+                PythonMemberNames::Any,
+            ));
+        }
         if node.kind() == "call" {
-            let Some(function) = node.child_by_field_name("function") else {
+            let Some(function) = callee(node) else {
                 continue;
             };
             let mut forms = named_form(function, t.p.source)
                 .into_iter()
                 .collect::<Vec<_>>();
-            if function.kind() == "identifier" {
-                let name = function
-                    .utf8_text(t.p.source.as_bytes())
-                    .expect("UTF-8 callee");
-                if let Some(local) = aliases.get(&(
-                    bound_scope(&parents, &bindings, t.scopes[&function.id()], name),
-                    name.to_owned(),
-                )) {
-                    for form in local {
-                        if !forms.contains(form) {
-                            forms.push(*form);
-                        }
+            if let Some((name, through_object)) = form_source(function, t.p.source) {
+                let held = aliases.get(&bound_name(&parents, &bindings, &redirects, t, name));
+                for form in held.into_iter().flatten() {
+                    if let Some(form) = taken_form(*form, through_object)
+                        && !forms.contains(&form)
+                    {
+                        forms.push(form);
                     }
                 }
-            } else if function.kind() == "attribute" {
+            }
+            if function.kind() == "attribute" {
                 let member = function
                     .child_by_field_name("attribute")
                     .expect("attribute name");
-                let object = function
-                    .child_by_field_name("object")
-                    .expect("attribute receiver");
-                if member.utf8_text(t.p.source.as_bytes()) == Ok("object")
-                    && object.kind() == "identifier"
-                {
-                    let name = object
-                        .utf8_text(t.p.source.as_bytes())
-                        .expect("UTF-8 alias");
-                    if aliases
-                        .get(&(
-                            bound_scope(&parents, &bindings, t.scopes[&object.id()], name),
-                            name.to_owned(),
-                        ))
-                        .is_some_and(|forms| forms.contains(&PythonMemberForm::PatchPath))
-                        && !forms.contains(&PythonMemberForm::PatchObject)
-                    {
-                        forms.push(PythonMemberForm::PatchObject);
-                    }
-                }
-                if let Some(receiver) = dictionary_owner(object, t.p.source) {
+                let object = python_unwrap_parenthesized(
+                    function
+                        .child_by_field_name("object")
+                        .expect("attribute receiver"),
+                );
+                if let Some(receiver) = dictionary_owner(object, t.p.source, hazards) {
                     let args = call_arguments(node);
                     match member
                         .utf8_text(t.p.source.as_bytes())
@@ -537,15 +934,15 @@ pub(super) fn produce(
                     {
                         "update" => observations.push((
                             PythonMemberForm::DictUpdate,
-                            Some(receiver),
+                            receiver,
                             node,
                             mapping_names(t, &args),
                         )),
-                        "setdefault" | "__setitem__" => {
+                        "setdefault" | "__setitem__" | "pop" | "__delitem__" => {
                             if let Some(name) = args.first() {
                                 observations.push((
                                     PythonMemberForm::DictWrite,
-                                    Some(receiver),
+                                    receiver,
                                     *name,
                                     names(t, *name),
                                 ));
@@ -569,7 +966,30 @@ pub(super) fn produce(
             } else {
                 call_arguments(node)
             };
-            for form in forms {
+            for mut form in forms {
+                if matches!(form, PythonMemberForm::Setattr | PythonMemberForm::Delattr) {
+                    // `monkeypatch.setattr("module.Owner.name", value)` names a
+                    // path, as `patch` does. No builtin setter accepts one.
+                    if setter_object(function, t.p.source).is_none()
+                        && actual(&args, 0, Some("target"), t.p.source)
+                            .and_then(|target| {
+                                PYTHON_STRUCTURAL_SPEC.string_literal_value(target, t.p.source)
+                            })
+                            .is_some_and(|target| is_python_member_path(&target))
+                    {
+                        form = PythonMemberForm::PatchPath;
+                    } else {
+                        let operands = setter_operands(function, &args, t.p.source);
+                        if !operands.is_empty() {
+                            for (receiver, name) in operands {
+                                let set =
+                                    name.map_or(PythonMemberNames::Any, |name| names(t, name));
+                                observations.push((form, receiver, name.unwrap_or(node), set));
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let path = form == PythonMemberForm::PatchPath;
                 let name_keyword = match form {
                     PythonMemberForm::PatchPath => Some("target"),
@@ -614,34 +1034,29 @@ pub(super) fn produce(
                 };
                 observations.push((form, receiver, name.unwrap_or(node), set));
             }
-        } else if matches!(node.kind(), "assignment" | "augmented_assignment")
-            && let Some(left) = node
-                .child_by_field_name("left")
-                .filter(|left| left.kind() == "subscript")
-            && let Some(receiver) = left
-                .child_by_field_name("value")
-                .and_then(|value| dictionary_owner(value, t.p.source))
-            && let Some(name) = left.child_by_field_name("subscript")
+        } else if node.kind() == "subscript"
+            && let Some(receiver) = node.child_by_field_name("value").and_then(|value| {
+                dictionary_owner(python_unwrap_parenthesized(value), t.p.source, hazards)
+            })
+            && let Some(name) = node.child_by_field_name("subscript")
+            && is_store_target(node)
         {
-            observations.push((
-                PythonMemberForm::DictWrite,
-                Some(receiver),
-                name,
-                names(t, name),
-            ));
+            operation = node
+                .parent()
+                .filter(|parent| matches!(parent.kind(), "assignment" | "augmented_assignment"))
+                .unwrap_or(node);
+            observations.push((PythonMemberForm::DictWrite, receiver, name, names(t, name)));
         }
         let callee_reference = (!observations.is_empty())
-            .then(|| {
-                node.child_by_field_name("function")
-                    .and_then(|callee| callee_binding_reference(t, callee))
-            })
+            .then(|| callee(node).and_then(|callee| callee_binding_reference(t, callee)))
             .flatten();
         for (form, receiver, name, names) in observations {
-            let mut receiver_reference = receiver.and_then(|receiver| reference(t, receiver));
+            let mut receiver_reference =
+                receiver.and_then(|receiver| reference(t, python_unwrap_parenthesized(receiver)));
             let receiver_slot = receiver.map(|receiver| t.expression(receiver));
             let site = t.p.site(
-                node,
-                t.scopes[&node.id()],
+                operation,
+                t.scopes[&operation.id()],
                 ResolutionSiteKind::UnsupportedExpression,
             );
             let name_site = t.p.site(

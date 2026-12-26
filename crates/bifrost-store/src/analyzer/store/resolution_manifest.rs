@@ -2,6 +2,7 @@
 
 use super::resolution_prepare::{resolution_rows::*, typed_rows::*};
 use crate::CancellationToken;
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
 pub use brokk_bifrost_resolution::operation::publication::BODY_MANIFEST_COLUMNS;
 
@@ -79,6 +80,24 @@ trait CanonicalCell {
         shared: &[[u8; 32]],
         cancellation: &CancellationToken,
     ) -> Option<()>;
+}
+impl CanonicalCell for TypeLayers {
+    fn encode(&self, out: &mut Vec<u8>, _: &[[u8; 32]], _: &CancellationToken) -> Option<()> {
+        let (depth, references, mutable) = encode_layers(*self);
+        for value in [depth, references].into_iter().chain(mutable) {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        Some(())
+    }
+}
+impl CanonicalCell for LayerChange {
+    fn encode(&self, out: &mut Vec<u8>, _: &[[u8; 32]], _: &CancellationToken) -> Option<()> {
+        let (depth, references, mutable) = encode_change(*self);
+        for value in [depth, references].into_iter().chain(mutable) {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        Some(())
+    }
 }
 impl CanonicalCell for i64 {
     fn encode(&self, out: &mut Vec<u8>, _: &[[u8; 32]], _: &CancellationToken) -> Option<()> {
@@ -234,8 +253,7 @@ canonical_row!(
     rule,
     target_slot,
     kind,
-    indirection_delta,
-    reference_indirection_delta,
+    change,
     value_transform,
     completion
 );
@@ -271,8 +289,7 @@ canonical_row!(
     application_slot,
     ordinal,
     argument_slot,
-    indirection_delta,
-    reference_indirection_delta
+    layers
 );
 canonical_row!(
     PreparedGenericTypeAliasParameterRow,
@@ -280,8 +297,7 @@ canonical_row!(
     ordinal,
     parameter_definition,
     target_slot,
-    indirection_delta,
-    reference_indirection_delta
+    layers
 );
 canonical_row!(
     PreparedGenericFormalRow,

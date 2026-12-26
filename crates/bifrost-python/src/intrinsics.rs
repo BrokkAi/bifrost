@@ -480,6 +480,47 @@ pub fn object_member(name: &str, version: Option<PythonVersion>) -> Availability
     }
 }
 
+/// Data descriptors that a class object finds through its metaclass (`type`, or
+/// `object` for `__class__`) before its own dictionary. This is the union over
+/// the audited versions: a name a version lacks only leaves its read open.
+/// `type.__dict__` and `object.__dict__` define the list.
+pub const TYPE_DATA_DESCRIPTORS: &[&str] = &[
+    "__abstractmethods__",
+    "__annotate__",
+    "__annotations__",
+    "__base__",
+    "__bases__",
+    "__basicsize__",
+    "__class__",
+    "__dict__",
+    "__dictoffset__",
+    "__doc__",
+    "__flags__",
+    "__itemsize__",
+    "__module__",
+    "__mro__",
+    "__name__",
+    "__qualname__",
+    "__text_signature__",
+    "__type_params__",
+    "__weakrefoffset__",
+];
+
+/// Non-data attributes of `type` that `object` does not define. A class object
+/// finds them through its metaclass only after its own MRO misses, so a class
+/// entry wins, but a miss is not a proven absence. This is the union over the
+/// audited versions: Python 3.9 lacks `__or__` and `__ror__`.
+pub const TYPE_NON_DATA_ATTRIBUTES: &[&str] = &[
+    "__call__",
+    "__instancecheck__",
+    "__or__",
+    "__prepare__",
+    "__ror__",
+    "__subclasscheck__",
+    "__subclasses__",
+    "mro",
+];
+
 /// Existing Python value-class policy shared by legacy and native member
 /// lookup. Their intrinsic dictionaries cannot acquire user-defined members;
 /// rebinding a name in the mutable builtins module is a separate operation.

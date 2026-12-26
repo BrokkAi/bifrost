@@ -4,9 +4,7 @@ use crate::analyzer::js_ts::providers;
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 use brokk_bifrost_analysis::delegate_inner_methods;
 use brokk_bifrost_core::analyzer::capabilities::TypeAliasProvider;
-use brokk_bifrost_core::analyzer::project::Project;
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use brokk_bifrost_core::analyzer::common::language_for_file as file_language;
 
@@ -178,10 +176,6 @@ pub type TypescriptAnalyzer = crate::analyzer::js_ts::analyzer::JsTsAnalyzer<Typ
 brokk_bifrost_analysis::impl_forward_query_provider!(TypescriptAnalyzer);
 
 impl TypescriptAnalyzer {
-    pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        self.clone_with_project_impl(project)
-    }
-
     delegate_inner_methods! { #[doc(hidden)] pub fn reset_full_hydration_count_for_test(&self); }
 
     delegate_inner_methods! { #[doc(hidden)] pub fn full_hydration_count_for_test(&self) -> usize; }
@@ -195,13 +189,6 @@ impl TypeAliasProvider for TypescriptAnalyzer {
 
 impl JsTsAdapterKind for TypescriptAdapter {
     const LANGUAGE: Language = Language::TypeScript;
-
-    fn clone_with_project(
-        analyzer: &JsTsAnalyzer<Self>,
-        project: Arc<dyn Project>,
-    ) -> JsTsAnalyzer<Self> {
-        TypescriptAnalyzer::clone_with_project(analyzer, project)
-    }
 
     fn diagnostics(
         analyzer: &JsTsAnalyzer<Self>,

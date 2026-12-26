@@ -125,6 +125,7 @@ fn gap_cause_label(cause: WorkspaceImportGapCause) -> &'static str {
         WorkspaceImportGapCause::RustImportOperationUnavailable => {
             "rust_import_operation_unavailable"
         }
+        WorkspaceImportGapCause::PythonImportRootUnavailable => "python_import_root_unavailable",
     }
 }
 

@@ -104,6 +104,7 @@ pub fn recordable_selection_evidence(
 
 pub(crate) fn record_evaluation_selection_read(key: &ReadKey) {
     if key.is_selection_authority()
+        && brokk_bifrost_core::analyzer::carried_context::records_evaluation_selection_reads()
         && let Some(evaluation) =
             brokk_bifrost_core::analyzer::carried_context::current_evaluation()
     {

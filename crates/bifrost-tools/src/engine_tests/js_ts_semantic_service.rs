@@ -398,6 +398,7 @@ mod js_ts_extraction_tests {
 
         file.write("export const value = 2;\n")
             .expect("rewrite fixture");
+        let analyzer = analyzer.update(&std::collections::BTreeSet::from([file.clone()]));
         let source_changed =
             current_artifact_key_with_lowerer(&analyzer, &baseline_lowerer, &file, usize::MAX)
                 .expect("updated source key lookup")

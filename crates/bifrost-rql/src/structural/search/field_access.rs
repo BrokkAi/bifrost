@@ -132,13 +132,7 @@ fn member_relation(member: &SemanticLocator, seed: &Seed<'_>, scan: &FileScan) -
     if member.is_artifact_independent_field() {
         // A Rust member locator carries only the field's spelling, as a
         // structured segment key.
-        let key = member
-            .declaration()
-            .segments()
-            .last()
-            .and_then(|segment| segment.name())
-            .and_then(|name| name.strip_prefix("rust-field:"));
-        let same = key.is_some_and(|key| {
+        let same = member.rust_field_key().is_some_and(|key| {
             key.strip_prefix("named:")
                 .or_else(|| key.strip_prefix("tuple:"))
                 .is_some_and(|spelling| spelling == seed.name)

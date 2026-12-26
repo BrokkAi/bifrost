@@ -35,6 +35,68 @@ pub fn before_masked_inventory_for_test(hook: impl FnOnce() + 'static) {
         .with(|slot| assert!(slot.borrow_mut().replace(Box::new(hook)).is_none()));
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod reverse_store_fault {
+    use brokk_bifrost_core::path_normalization::NormalizePath;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    // A policy can reach the selected reader on another worker or retry its unit.
+    static ACTIVE: Mutex<Vec<Arc<Fault>>> = Mutex::new(Vec::new());
+
+    struct Fault {
+        root: PathBuf,
+        identifier: String,
+        hits: AtomicUsize,
+    }
+
+    #[must_use]
+    pub struct Guard(Arc<Fault>);
+
+    impl Guard {
+        pub fn hits(&self) -> usize {
+            self.0.hits.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ACTIVE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .retain(|fault| !Arc::ptr_eq(fault, &self.0));
+        }
+    }
+
+    pub fn install(root: &Path, identifier: &str) -> Guard {
+        let fault = Arc::new(Fault {
+            root: root.canonicalize().expect("fixture workspace").normalize(),
+            identifier: identifier.to_owned(),
+            hits: AtomicUsize::new(0),
+        });
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Arc::clone(&fault));
+        Guard(fault)
+    }
+
+    pub(super) fn active(root: &Path, targets: &[super::CodeUnit]) -> bool {
+        let active = ACTIVE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(fault) = active.iter().find(|fault| {
+            fault.root == root && targets.iter().any(|t| t.identifier() == fault.identifier)
+        }) else {
+            return false;
+        };
+        fault.hits.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+}
+
 pub(crate) mod inactive;
 mod retained;
 use super::reverse::{ReverseBlobControl, execute_reverse_blobs, execute_reverse_partitions};
@@ -954,10 +1016,11 @@ const NON_SYNTHESIZING_BUILTIN_MACROS: &[&str] = &[
 /// because their expansion can introduce items of its own. Identifier-
 /// synthesizing macros and a target name present in the input or transcriber
 /// remain open.
-// This memo is owned by one pinned read only. `rust_item_macros` is global,
-// so it must never be retained in a selected-read receipt or across snapshots.
+// This memo is owned by one pinned read only. Its rows depend on every selected
+// mount, so it must never be retained in a selected-read receipt or across
+// snapshots.
 struct MacroDefinitionReadCache {
-    rows: HashMap<String, Vec<(i64, i64, bool)>>,
+    rows: HashMap<String, Vec<(i64, i64)>>,
     bytes: usize,
     limit: usize,
 }
@@ -975,25 +1038,19 @@ impl MacroDefinitionReadCache {
         &mut self,
         connection: &rusqlite::Connection,
         terminal: &str,
-    ) -> Result<Vec<(i64, i64, bool)>> {
+    ) -> Result<Vec<(i64, i64)>> {
         if let Some(rows) = self.rows.get(terminal) {
             return Ok(rows.clone());
         }
-        let mut statement = connection.prepare_cached(
-            "SELECT definition.blob_id,definition.declaration_id,definition.exported
-             FROM rust_item_macros AS definition
-             WHERE definition.macro_name=?1",
-        )?;
+        let mut statement = connection.prepare_cached(MACRO_FRONTIER_NAMED_DEFINITIONS_SQL)?;
         let rows = statement
-            .query_map([terminal], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<rusqlite::Result<Vec<(i64, i64, bool)>>>()?;
-        let bytes = std::mem::size_of::<(String, Vec<(i64, i64, bool)>)>()
+            .query_map([terminal], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(i64, i64)>>>()?;
+        let bytes = std::mem::size_of::<(String, Vec<(i64, i64)>)>()
             .saturating_add(terminal.len())
             .saturating_add(
                 rows.capacity()
-                    .saturating_mul(std::mem::size_of::<(i64, i64, bool)>()),
+                    .saturating_mul(std::mem::size_of::<(i64, i64)>()),
             )
             .saturating_add(64);
         if bytes <= self.limit.saturating_sub(self.bytes) {
@@ -1373,164 +1430,175 @@ fn macro_frontier_cannot_name_target(
     {
         return Ok(false);
     }
-    let definitions = if macro_name.contains("::") {
+    // A same-named selected definition can only veto. Nothing here proves
+    // that the invocation resolves to it (#22998), so the definitionless
+    // proofs below decide, and only while no namesake, whichever binding
+    // wins, can write a target name. This holds for qualified paths too.
+    let namesakes = definitions_cache.read(connection, terminal)?;
+    for &(blob, declaration) in &namesakes {
+        if !macro_definition_cannot_name_target(connection, blob, declaration, &target_names)? {
+            return Ok(false);
+        }
+    }
+    // An expression macro can only reach a name it was given. A format
+    // capture is text rather than an identifier token, so the literal's
+    // decoded value decides whether it spells a target. An escape form this
+    // decoder rejects keeps the frontier open.
+    let literal_names_target = literal_texts.iter().any(|text| {
+        rust_string_literal_value(text).is_none_or(|value| {
+            target_names
+                .iter()
+                .any(|target| value.contains(target.as_str()))
+        })
+    });
+
+    // An expression-position invocation is bounded by its input and does
+    // not consume the textual witness at all (#5517), so the recursive
+    // closure query is not run for it. That bound assumes no selected
+    // workspace macro supplies the call: with a namesake, only a path-proven
+    // route below may close the frontier.
+    if namesakes.is_empty() && origin == expression_origin && expression_position == Some(2) {
+        return Ok(!(nested_name_producer || literal_names_target || mounts_module));
+    }
+    // A reviewed census macro resolves unqualified names at the call site,
+    // so every such name is the same textual-scope hazard the invocation
+    // name is. The witness resolves the whole set once and both routes
+    // read it. Only routes that consume the witness reach this point.
+    let resolve_macro_names_json = macro_frontier_resolve_macro_names_json(terminal);
+    let macro_closure = if macro_name.contains("::") {
         Vec::new()
     } else {
-        definitions_cache.read(connection, terminal)?
+        // The caller only closes a frontier after establishing the
+        // non-expanded modular binding that justifies discharging
+        // macro-expanded hazards, so the witness is taken in that mode and
+        // each route checks its own binding below.
+        macro_textual_closure_rows(
+            connection,
+            blob_id,
+            invocation,
+            &macro_name,
+            host,
+            RUST_MACRO_FACTS_VERSION,
+            RUST_MACRO_CONTEXTS_VERSION,
+            &resolve_macro_names_json,
+            true,
+        )?
     };
-    if definitions.is_empty() {
-        // An expression macro can only reach a name it was given. A format
-        // capture is text rather than an identifier token, so the literal's
-        // decoded value decides whether it spells a target. An escape form this
-        // decoder rejects keeps the frontier open.
-        let literal_names_target = literal_texts.iter().any(|text| {
-            rust_string_literal_value(text).is_none_or(|value| {
-                target_names
-                    .iter()
-                    .any(|target| value.contains(target.as_str()))
-            })
-        });
-        // An expression-position invocation is bounded by its input and does
-        // not consume the textual witness at all (#5517), so the recursive
-        // closure query is not run for it.
-        if origin == expression_origin && expression_position == Some(2) {
-            return Ok(!(nested_name_producer || literal_names_target || mounts_module));
+    // The #6140 named-import route needs an authored (non-expanded) named
+    // import of the invocation name; `named_import_primary` states that.
+    let mut named_import_route = !macro_closure.is_empty();
+    for row in &macro_closure {
+        if !row.named_import_closed
+            || !import_declaration_is_primary(connection, blob_id, row.named_import_declaration)?
+        {
+            named_import_route = false;
+            break;
         }
-        // A reviewed census macro resolves unqualified names at the call site,
-        // so every such name is the same textual-scope hazard the invocation
-        // name is. The witness resolves the whole set once and both routes
-        // read it. Only routes that consume the witness reach this point.
-        let resolve_macro_names_json = macro_frontier_resolve_macro_names_json(terminal);
-        let macro_closure = if macro_name.contains("::") {
-            Vec::new()
-        } else {
-            // The caller only closes a frontier after establishing the
-            // non-expanded modular binding that justifies discharging
-            // macro-expanded hazards, so the witness is taken in that mode and
-            // each route checks its own binding below.
-            macro_textual_closure_rows(
-                connection,
-                blob_id,
-                invocation,
-                &macro_name,
-                host,
-                RUST_MACRO_FACTS_VERSION,
-                RUST_MACRO_CONTEXTS_VERSION,
-                &resolve_macro_names_json,
-                true,
-            )?
-        };
-        // The #6140 named-import route needs an authored (non-expanded) named
-        // import of the invocation name; `named_import_primary` states that.
-        let mut named_import_route = !macro_closure.is_empty();
+    }
+    if named_import_route {
+        let (call_site_macros, _) = reviewed_macro_call_site_names();
+        let include_test = input_attributes.iter().any(|attribute| {
+            attribute.path == "test" && !attribute.inner && !attribute.inert_builtin
+        });
         for row in &macro_closure {
-            if !row.named_import_closed
-                || !import_declaration_is_primary(
-                    connection,
-                    blob_id,
-                    row.named_import_declaration,
-                )?
+            let mut authored_names = vec![terminal];
+            authored_names.extend(call_site_macros.iter().copied());
+            if include_test {
+                authored_names.push("test");
+            }
+            if crate_authored_macro_definition_hazard(connection, row.summary_id, &authored_names)?
             {
                 named_import_route = false;
                 break;
             }
         }
-        if named_import_route {
-            let (call_site_macros, _) = reviewed_macro_call_site_names();
-            let include_test = input_attributes.iter().any(|attribute| {
-                attribute.path == "test" && !attribute.inner && !attribute.inert_builtin
-            });
-            for row in &macro_closure {
-                let mut authored_names = vec![terminal];
-                authored_names.extend(call_site_macros.iter().copied());
-                if include_test {
-                    authored_names.push("test");
-                }
-                if crate_authored_macro_definition_hazard(
-                    connection,
-                    row.summary_id,
-                    &authored_names,
-                )? {
-                    named_import_route = false;
-                    break;
-                }
-            }
-        }
-        let bounds_by_input =
-            origin == expression_origin && (macro_name.contains("::") || named_import_route);
-        if bounds_by_input {
-            return Ok(!(nested_name_producer || literal_names_target || mounts_module));
-        }
-        if !nested_name_producer
-            && !literal_names_target
-            && !mounts_module
-            && reviewed_external_macro_cannot_name_target(
-                connection,
-                blob_id,
-                invocation,
-                &macro_closure,
-                terminal,
-                &target_names,
-                &input_attributes,
-            )?
-        {
-            return Ok(true);
-        }
-        return Ok(NON_SYNTHESIZING_BUILTIN_MACROS.contains(&terminal));
     }
-    let imported = connection
-        .prepare_cached(
-            "SELECT 1
-             FROM source_rust_import_targets
-             WHERE blob_id=?1 AND bound_name=?2
-             LIMIT 1",
+    let bounds_by_input =
+        origin == expression_origin && (macro_name.contains("::") || named_import_route);
+    if bounds_by_input {
+        return Ok(!(nested_name_producer || literal_names_target || mounts_module));
+    }
+    // The reviewed census and the built-in allowlist each assume what the
+    // name binds. A selected namesake can shadow either one, and nothing here
+    // proves which binding wins.
+    if !namesakes.is_empty() {
+        return Ok(false);
+    }
+    if !nested_name_producer
+        && !literal_names_target
+        && !mounts_module
+        && reviewed_external_macro_cannot_name_target(
+            connection,
+            blob_id,
+            invocation,
+            &macro_closure,
+            terminal,
+            &target_names,
+            &input_attributes,
         )?
-        .exists(params![blob_id, terminal])?;
-    let mut checked_visible_definition = false;
-    for (definition_blob, declaration_id, exported) in definitions {
-        if definition_blob != blob_id && !exported && !imported {
-            continue;
-        }
-        checked_visible_definition = true;
-        let mut saw_arm = false;
-        let mut statement = connection.prepare_cached(
-            "SELECT transcriber_identifiers
+    {
+        return Ok(true);
+    }
+
+    Ok(NON_SYNTHESIZING_BUILTIN_MACROS.contains(&terminal))
+}
+
+/// Whether every arm of one stored `macro_rules!` definition has known
+/// transcriber identifiers that spell no target name and no identifier
+/// synthesizer. A definition without arms is unknown and fails.
+fn macro_definition_cannot_name_target(
+    connection: &rusqlite::Connection,
+    definition_blob: i64,
+    declaration_id: i64,
+    target_names: &std::collections::BTreeSet<String>,
+) -> Result<bool> {
+    let mut saw_arm = false;
+    let mut statement = connection.prepare_cached(
+        "SELECT transcriber_identifiers
              FROM source_rust_macro_arms
              WHERE blob_id=?1 AND declaration_id=?2",
-        )?;
-        let mut rows = statement.query(params![definition_blob, declaration_id])?;
-        while let Some(row) = rows.next()? {
-            saw_arm = true;
-            let Some(identifiers) =
-                crate::analyzer::store::stored_json_column::<_, Option<String>>(row, 0)?
-            else {
-                return Ok(false);
-            };
-            let identifiers = decode_macro_transcriber_identifiers(&identifiers)?;
-            if identifiers
-                .iter()
-                .any(|name| matches!(name.as_str(), "paste" | "concat_idents" | "format_ident"))
-            {
-                return Ok(false);
-            }
-            if identifiers
-                .iter()
-                .any(|name| target_names.contains(name.as_str()))
-            {
-                return Ok(false);
-            }
+    )?;
+    let mut rows = statement.query(params![definition_blob, declaration_id])?;
+    while let Some(row) = rows.next()? {
+        saw_arm = true;
+        let Some(identifiers) =
+            crate::analyzer::store::stored_json_column::<_, Option<String>>(row, 0)?
+        else {
+            return Ok(false);
+        };
+        let identifiers = decode_macro_transcriber_identifiers(&identifiers)?;
+        if identifiers
+            .iter()
+            .any(|name| matches!(name.as_str(), "paste" | "concat_idents" | "format_ident"))
+        {
+            return Ok(false);
         }
-        if !saw_arm {
+        if identifiers
+            .iter()
+            .any(|name| target_names.contains(name.as_str()))
+        {
             return Ok(false);
         }
     }
-    Ok(checked_visible_definition)
+
+    Ok(saw_arm)
 }
 
 pub(super) fn decode_macro_transcriber_identifiers(encoded: &str) -> Result<Vec<String>> {
     serde_json::from_str(encoded).map_err(|error| StoreError::corrupt(error.to_string()))
 }
 
+/// Every definition of one macro name in the files this read selected. The
+/// cache database also holds other workspaces and replaced file revisions,
+/// which must not decide a frontier (#21220). The whole selection is read, not
+/// the request's narrower mount scope: a macro can come from any member crate.
+pub(crate) const MACRO_FRONTIER_NAMED_DEFINITIONS_SQL: &str = "\
+SELECT definition.blob_id,definition.declaration_id
+FROM rust_item_macros AS definition
+WHERE definition.macro_name=?1
+  AND EXISTS (
+    SELECT 1 FROM temp.selected_resolution_mounts AS mount
+    WHERE mount.blob_id=definition.blob_id)";
 pub(crate) const MACRO_FRONTIER_BINDINGS_SQL: &str =
     include_str!("rust_reverse_macro_frontier_bindings.sql");
 pub(crate) const MACRO_FRONTIER_DECLARATIONS_SQL: &str =
@@ -3481,17 +3549,15 @@ impl SelectedResolutionOperation<'_, '_> {
                 )? {
                     SelectedRustSourceDefinitionProjection::Complete(mut rows) => {
                         match rows.pop().map(|(_, definition)| definition) {
-                            Some(SelectedRustSourceDefinition::Unit(unit, _)) => Some(unit),
-                            Some(
+                            Some(Ok(SelectedRustSourceDefinition::Unit(unit, _))) => Some(unit),
+                            Some(Ok(
                                 SelectedRustSourceDefinition::Lexical(_)
                                 | SelectedRustSourceDefinition::UniverseEntry
                                 | SelectedRustSourceDefinition::WithoutUnit { .. },
-                            )
+                            ))
                             | None => None,
+                            Some(Err(reason)) => return Ok(Outcome::Unavailable(reason)),
                         }
-                    }
-                    SelectedRustSourceDefinitionProjection::Unavailable(reason) => {
-                        return Ok(Outcome::Unavailable(reason));
                     }
                     SelectedRustSourceDefinitionProjection::Cancelled => {
                         return Ok(Outcome::Cancelled);
@@ -5725,6 +5791,151 @@ fn wrong_target_workspace_dependency(
     Ok(!current_has_alias && sibling_has_workspace_alias)
 }
 
+/// The syntax that can name a field which a value of its owner supplies.
+#[derive(Clone, Copy)]
+enum RustInstanceField {
+    /// A struct or union field: a dot access can select it.
+    DotSelectable,
+    /// A field of an enum variant: only a pattern or a variant expression names
+    /// it, never a dot access.
+    VariantOnly,
+}
+
+/// Classify a field target, or return `None` when no receiver value supplies it.
+///
+/// `CodeUnit::is_field` also covers associated constants, statics and enum
+/// variants. A field of an enum variant has the same member row as a struct
+/// field, but its owner is itself a constructor member of the enum.
+///
+/// Owner rows that were not read completely disprove nothing.
+fn rust_instance_field(
+    selected: &SelectedResolutionOperation<'_, '_>,
+    definition: SemanticId,
+    cancellation: &CancellationToken,
+) -> Result<Option<RustInstanceField>> {
+    use crate::analyzer::resolution::{
+        FactPageVisitor, LoweredMemberOwnerProperty, SelectedTypedFactSource, SelectedTypedRow,
+        TypedFactRequest,
+    };
+    use brokk_bifrost_core::analyzer::resolution_facts::{
+        ResolutionMemberAccess, ResolutionMemberKind,
+    };
+
+    let typed = selected.ready.typed_source();
+    // A field declaration has one owner, repeated for each selected mount.
+    let mut owner = None;
+    let mut read_owner = |rows: &[SelectedTypedRow<LoweredMemberOwnerProperty>]| {
+        owner = rows
+            .iter()
+            .map(|row| row.row())
+            .find(|row| row.access() == ResolutionMemberAccess::Instance)
+            .map(|row| row.owner_definition())
+            .or(owner);
+        Ok(!cancellation.is_cancelled())
+    };
+    let outcome = typed.visit_member_owner_pages_for_definitions(
+        TypedFactRequest::new(&[definition]),
+        cancellation,
+        &mut FactPageVisitor::new(&mut read_owner),
+    )?;
+    let Some(owner) = owner else {
+        let complete =
+            outcome.is_exhausted() && outcome.evidence() == &ResolutionCompletion::Complete;
+        return Ok((!complete).then_some(RustInstanceField::DotSelectable));
+    };
+    let mut variant_owner = false;
+    let mut read_variant = |rows: &[SelectedTypedRow<LoweredMemberOwnerProperty>]| {
+        variant_owner |= rows
+            .iter()
+            .any(|row| row.row().kind() == ResolutionMemberKind::Constructor);
+        Ok(!cancellation.is_cancelled())
+    };
+    typed.visit_member_owner_pages_for_definitions(
+        TypedFactRequest::new(&[owner]),
+        cancellation,
+        &mut FactPageVisitor::new(&mut read_variant),
+    )?;
+    Ok(Some(if variant_owner {
+        RustInstanceField::VariantOnly
+    } else {
+        RustInstanceField::DotSelectable
+    }))
+}
+
+/// Whether `reference` spells `field`.
+///
+/// Nomination also returns sites that spell the owner or an alias.
+fn reference_spells_field(
+    selected: &SelectedResolutionOperation<'_, '_>,
+    reference: SemanticId,
+    field: &str,
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    use crate::analyzer::resolution::{
+        FactPageVisitor, ResolutionLookupSemanticRecipe, SelectedQualifiedRoute,
+        SelectedTypedFactSource, TypedFactRequest,
+    };
+
+    let lookup =
+        ResolutionLookupSemanticRecipe::new(Language::Rust, ResolutionNamespace::Value, field)
+            .semantic(&selected.ready.shared_names());
+    let mut spelled = false;
+    let mut read_route = |routes: &[SelectedQualifiedRoute]| {
+        spelled |= routes
+            .iter()
+            .any(|route| route.row().source_lookup() == lookup);
+        Ok(!cancellation.is_cancelled())
+    };
+    selected
+        .ready
+        .typed_source()
+        .visit_qualified_route_pages_for_references(
+            TypedFactRequest::new(&[reference]),
+            cancellation,
+            &mut FactPageVisitor::new(&mut read_route),
+        )?;
+    Ok(spelled)
+}
+
+/// Whether an unbound site whose receiver was not decided can name the target.
+///
+/// The resolver closes such a site as a negative, which is not proof that the
+/// target is unused. A field target needs its own rule: a call does not name a
+/// field, and a record literal's owner was looked up by name.
+fn undecided_receiver_can_name_target(
+    selected: &SelectedResolutionOperation<'_, '_>,
+    locator: &SelectedSemanticLocator,
+    reference: SemanticId,
+    input: &RustReverseRetentionInput<'_>,
+    answer: &FactResolutionAnswer,
+    cancellation: &CancellationToken,
+) -> Result<bool> {
+    use crate::analyzer::resolution::DeclarationAccessDecision;
+
+    match input.instance_field {
+        None => Ok(crate::analyzer::resolution::undecided_callable_receiver(
+            answer,
+        )),
+        Some(RustInstanceField::VariantOnly) => Ok(false),
+        Some(RustInstanceField::DotSelectable) => Ok(
+            crate::analyzer::resolution::undecided_field_receiver(answer)
+                && reference_spells_field(
+                    selected,
+                    reference,
+                    input.target.identifier(),
+                    cancellation,
+                )?
+                && target_access_decision_at(
+                    selected,
+                    locator,
+                    input.definition,
+                    reference,
+                    cancellation,
+                )? != Some(DeclarationAccessDecision::Denied),
+        ),
+    }
+}
+
 /// Whether a trait member target's owner is not nameable at a rejected site.
 ///
 /// A rejected `Foo::f()` whose lookup found no `f` keeps the open member
@@ -6174,6 +6385,7 @@ struct RustReverseRetained {
 
 /// Target and structured prefix evidence that one partition must check.
 struct RustReverseRetentionInput<'a> {
+    instance_field: Option<RustInstanceField>,
     target: &'a CodeUnit,
     definition: SemanticId,
     inherent_target: bool,
@@ -6263,6 +6475,7 @@ fn prepare_reference_partition(
             target: retention.target,
             definition,
             inherent_target: retention.inherent_target,
+            instance_field: retention.instance_field,
             type_terminal_references: &type_terminals,
             type_prefix_references: &type_prefixes,
             auxiliary_type_prefix_references: &auxiliary_prefixes,
@@ -6347,6 +6560,7 @@ impl reverse::ReverseFileHooks<()> for RustReferenceFiles<'_, '_, '_, '_> {
                 target: self.retention.target,
                 definition: self.retention.definition,
                 inherent_target: self.retention.inherent_target,
+                instance_field: self.retention.instance_field,
                 type_terminal_references: self.retention.type_terminal_references,
                 type_prefix_references: self.retention.type_prefix_references,
                 auxiliary_type_prefix_references: self.retention.auxiliary_type_prefix_references,
@@ -6950,7 +7164,14 @@ impl RustReverseQueries<'_, '_, '_> {
             answer_bound = true;
             binding = Some(candidate_binding);
         } else if !answer.external_unindexed_receiver()
-            && crate::analyzer::resolution::undecided_callable_receiver(&answer)
+            && undecided_receiver_can_name_target(
+                selected,
+                locator,
+                reference,
+                input,
+                &answer,
+                cancellation,
+            )?
         {
             let completion =
                 candidate_binding
@@ -7138,6 +7359,17 @@ impl RustReverseQueries<'_, '_, '_> {
         if wrong_target_dependency {
             completion = ResolutionCompletion::Complete;
         }
+        // `x.f()` names a method whatever type `x` has. Calling a field needs
+        // `(x.f)()`, which does not lower to a member call.
+        let method_call_excludes_field = !answer_bound
+            && input.instance_field.is_some()
+            && answer.site_metadata().is_some_and(|metadata| {
+                metadata.site_kind() == ResolutionSiteKind::MemberReference
+                    && metadata.namespace() == ResolutionNamespace::Callable
+            });
+        if method_call_excludes_field {
+            completion = ResolutionCompletion::Complete;
+        }
         let concrete_prefix = (wrong_target_dependency || !answer_targets.is_empty())
             && (completion == ResolutionCompletion::Complete
                 || (answer_bound
@@ -7155,7 +7387,8 @@ impl RustReverseQueries<'_, '_, '_> {
             || wrong_target_dependency
             || target_inaccessible
             || owner_excluded
-            || sysroot_excluded;
+            || sysroot_excluded
+            || method_call_excludes_field;
         // Inventory completion tracks whether this source site
         // was accounted for. The retained binding carries its
         // own forward uncertainty and does not make the scan
@@ -7444,6 +7677,10 @@ impl RustReverseQueries<'_, '_, '_> {
         }
         if let Some(reason) = &self.unavailable {
             return Ok(SelectedRustReverseBatchOutcome::Unavailable(reason.clone()));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if reverse_store_fault::active(self.selected.ready.project.root(), targets) {
+            return Err(StoreError::new("injected raw reverse failure #22903"));
         }
         let mut site_line_sources: HashMap<ProjectFile, Option<(String, Vec<usize>)>> =
             HashMap::default();
@@ -8088,12 +8325,18 @@ impl RustReverseQueries<'_, '_, '_> {
                 }
                 sink.rows
             };
+            let instance_field = if target.is_field() {
+                rust_instance_field(self.selected, definition, self.cancellation)?
+            } else {
+                None
+            };
             let Some(retained) = self.project_reference_partitions(
                 &admitted_sites,
                 RustReverseRetentionInput {
                     target,
                     definition,
                     inherent_target: self.inherent_targets.get(target).copied().unwrap_or(false),
+                    instance_field,
                     type_terminal_references: &type_terminal_prefixes.keys().copied().collect(),
                     type_prefix_references: &type_prefix_references,
                     auxiliary_type_prefix_references: &auxiliary_type_prefix_references,
@@ -9581,21 +9824,18 @@ mod tests {
     #[test]
     fn macro_definition_read_cache_reuses_rows_and_refuses_over_budget() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE rust_item_macros(blob_id INTEGER, declaration_id INTEGER, exported BOOLEAN, macro_name TEXT); INSERT INTO rust_item_macros VALUES(1, 2, 1, 'foo');").unwrap();
+        connection.execute_batch("CREATE TABLE rust_item_macros(blob_id INTEGER, declaration_id INTEGER, exported BOOLEAN, macro_name TEXT); INSERT INTO rust_item_macros VALUES(1, 2, 1, 'foo'), (5, 6, 1, 'foo'); CREATE TEMP TABLE selected_resolution_mounts(blob_id INTEGER); INSERT INTO selected_resolution_mounts VALUES(1), (3);").unwrap();
         let mut cached = MacroDefinitionReadCache::new(4096);
         let mut refused = MacroDefinitionReadCache::new(0);
-        assert_eq!(cached.read(&connection, "foo").unwrap(), vec![(1, 2, true)]);
-        assert_eq!(
-            refused.read(&connection, "foo").unwrap(),
-            vec![(1, 2, true)]
-        );
+        assert_eq!(cached.read(&connection, "foo").unwrap(), vec![(1, 2)]);
+        assert_eq!(refused.read(&connection, "foo").unwrap(), vec![(1, 2)]);
         connection
             .execute("INSERT INTO rust_item_macros VALUES(3, 4, 0, 'foo')", [])
             .unwrap();
-        assert_eq!(cached.read(&connection, "foo").unwrap(), vec![(1, 2, true)]);
+        assert_eq!(cached.read(&connection, "foo").unwrap(), vec![(1, 2)]);
         assert_eq!(
             refused.read(&connection, "foo").unwrap(),
-            vec![(1, 2, true), (3, 4, false)]
+            vec![(1, 2), (3, 4)]
         );
         assert!(refused.rows.is_empty());
         assert!(cached.read(&connection, "missing").unwrap().is_empty());
@@ -10030,6 +10270,39 @@ mod tests {
                     "{state:?}: {name} must not sort a request-local name set: {plan:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn macro_frontier_named_definitions_probe_the_selection() {
+        let store = crate::analyzer::store::AnalyzerStore::open_ephemeral().unwrap();
+        let connection = store.conn.lock().unwrap();
+        store
+            .select_writer_workspace_snapshots(&connection, &HashMap::default())
+            .unwrap();
+        prepare_pin_context(&connection);
+        for state in PlannerStatisticsState::BOTH {
+            state.install(&connection);
+            let plan = explain_pin(
+                &connection,
+                &pinned("rust_reverse_macro_frontier_named_definitions"),
+            );
+            // Macro definitions are far fewer than mounted files, so the
+            // definitions drive and each match probes the selection.
+            let scans = plan
+                .iter()
+                .filter(|line| line.starts_with("SCAN "))
+                .collect::<Vec<_>>();
+            assert!(
+                matches!(scans[..], [scan] if scan.starts_with("SCAN macro")),
+                "{state:?}: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|line| line.contains(
+                    "SEARCH mount EXISTS USING COVERING INDEX selected_resolution_mounts_blob_ordinal (blob_id=?)"
+                )),
+                "{state:?}: {plan:?}"
+            );
         }
     }
 

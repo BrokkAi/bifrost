@@ -354,6 +354,7 @@ impl brokk_bifrost_resolution::store_declaration_api::AnalyzerStoreDeclarationIn
         package_edges: &[WorkspacePackageEdgeRow],
         anchors: &[WorkspaceAnchorRow],
         inventory: Option<&WorkspaceFileDefinitionInventory>,
+        withheld_identity: bool,
         refusal: Option<(&str, &WorkspaceSourceRefusalRow)>,
         rust_listing: Option<&RustListingInput>,
     ) -> Result<WorkspaceSnapshots> {
@@ -372,6 +373,7 @@ impl brokk_bifrost_resolution::store_declaration_api::AnalyzerStoreDeclarationIn
             package_edges,
             anchors,
             inventory,
+            withheld_identity,
             refusal,
             rust_listing,
         )

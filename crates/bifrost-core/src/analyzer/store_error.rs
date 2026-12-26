@@ -21,6 +21,8 @@ pub enum StoreErrorKind {
     SqliteInterrupted,
     Cancelled,
     ResourceBound,
+    /// Selected source content has no established workspace declaration anchor.
+    UnresolvedAnchor,
     Corrupt,
     /// A Rust derivation disagreed with a fresh derivation and its content key is already published.
     RustDerivationVerifyMismatch,
@@ -72,6 +74,20 @@ impl StoreError {
     #[doc(hidden)]
     pub fn retained_message_capacity(&self) -> usize {
         self.message.capacity()
+    }
+
+    #[doc(hidden)]
+    pub fn unresolved_anchor(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            kind: StoreErrorKind::UnresolvedAnchor,
+            missing_required_source_facts: false,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn is_unresolved_anchor(&self) -> bool {
+        self.kind == StoreErrorKind::UnresolvedAnchor
     }
 
     pub fn new(message: impl Into<String>) -> Self {

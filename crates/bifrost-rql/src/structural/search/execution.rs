@@ -284,7 +284,21 @@ pub(super) fn execute_plan(
             .is_only_code(CodeQueryDiagnosticCode::QualifyingTypeUnresolved);
         if !only_qualifying_sites {
             execution.gap_receipt = execution.gap_receipt.forget_file_attribution();
-            execution.gap_evidence = execution.gap_evidence.forget_file_attribution();
+            execution.gap_evidence = if matches!(
+                plan.logical_node(current_node_id).operator(),
+                LogicalQueryOperator::Step {
+                    step: QueryStep::CandidatesOf(_)
+                        | QueryStep::CandidateTarget
+                        | QueryStep::Filter(_),
+                    ..
+                }
+            ) {
+                execution
+                    .gap_evidence
+                    .forget_file_attribution_preserving_open_candidates()
+            } else {
+                execution.gap_evidence.forget_file_attribution()
+            };
         }
         if matches!(
             plan.logical_node(current_node_id).operator(),
@@ -316,8 +330,32 @@ pub(super) fn execute_plan(
         }
         if !passes_input_rows_through(plan, continuation.node_id) {
             execution.gap_receipt = execution.gap_receipt.forget_file_attribution();
-            execution.gap_evidence = execution.gap_evidence.forget_file_attribution();
+            execution.gap_evidence = if matches!(
+                operator,
+                LogicalQueryOperator::Step {
+                    step: QueryStep::CandidatesOf(_)
+                        | QueryStep::CandidateTarget
+                        | QueryStep::Filter(_),
+                    ..
+                }
+            ) {
+                execution
+                    .gap_evidence
+                    .forget_file_attribution_preserving_open_candidates()
+            } else {
+                execution.gap_evidence.forget_file_attribution()
+            };
             forget_withheld_rows_paths(&mut diagnostics[chain_diagnostic_start..]);
+        }
+        if matches!(
+            operator,
+            LogicalQueryOperator::Step {
+                step: QueryStep::CandidatesOf(_),
+                ..
+            }
+        ) && !matches!(execution.gap_receipt, GapReceipt::NoGap)
+        {
+            execution.gap_evidence.clear_open_candidate_sites();
         }
         execution = execute_plan_node(
             plan,
@@ -404,9 +442,19 @@ pub(super) fn cross_domain_code_complete(
 }
 
 fn except_operand_gap_accounted(
+    plan: &PhysicalQueryPlan,
+    node: PhysicalQueryNodeId,
     operand: &PlanExecution,
     diagnostics: &[CodeQueryDiagnostic],
 ) -> bool {
+    if branch_maps_open_candidates_to_target_declarations(plan, node)
+        && operand
+            .gap_evidence
+            .certified_open_candidate_sites(diagnostics)
+            .is_some()
+    {
+        return true;
+    }
     match &operand.gap_receipt {
         GapReceipt::NoGap => true,
         GapReceipt::Gap(GapAttribution::Unknown) => false,
@@ -477,6 +525,7 @@ fn forget_withheld_rows_paths(diagnostics: &mut [CodeQueryDiagnostic]) {
 enum ExceptIncompleteExclusion {
     None,
     RetainCompleteBindings(HashSet<BindingKey>),
+    RetainDeclarations(std::collections::HashSet<CodeUnit>),
     WithholdPaths(HashSet<String>),
     WithholdPathsOrRetainBindings {
         paths: HashSet<String>,
@@ -611,15 +660,86 @@ impl BindingSeedFilterChain<'_> {
     }
 }
 
+fn branch_maps_open_candidates_to_target_declarations(
+    plan: &PhysicalQueryPlan,
+    node: PhysicalQueryNodeId,
+) -> bool {
+    use crate::query::{
+        CandidateOutcomeLabel, QueryRowLiteral, QueryRowPredicateOp, QueryRowPredicateOperand,
+    };
+    let mut pending = vec![(node, false, false, false)];
+    let mut visited = HashSet::default();
+    while let Some((node, saw_target, selected, below)) = pending.pop() {
+        if !visited.insert((node, saw_target, selected, below)) {
+            continue;
+        }
+        let deps = plan.node(node).dependencies();
+        if below {
+            if matches!(
+                plan.logical_node(node).operator(),
+                LogicalQueryOperator::Step {
+                    step: QueryStep::CandidatesOf(_),
+                    ..
+                }
+            ) {
+                return false;
+            }
+            pending.extend(deps.iter().map(|&dep| (dep, false, false, true)));
+            continue;
+        }
+        match plan.logical_node(node).operator() {
+            LogicalQueryOperator::Set {
+                op: SetOperator::Union,
+                ..
+            } if !deps.is_empty() => {
+                pending.extend(deps.iter().map(|&dep| (dep, saw_target, selected, false)))
+            }
+            LogicalQueryOperator::Step {
+                step: QueryStep::Filter(predicates),
+                ..
+            } if deps.len() == 1 => {
+                let selected = selected || (saw_target && predicates.iter().any(|p| p.field == "outcome" && p.op == QueryRowPredicateOp::Eq && matches!(&p.operand, QueryRowPredicateOperand::Literal(QueryRowLiteral::String(s) | QueryRowLiteral::ConstrainedEnum(s)) if s == "selected")));
+                pending.push((deps[0], saw_target, selected, false));
+            }
+            LogicalQueryOperator::Step {
+                step: QueryStep::CandidateTarget,
+                ..
+            } if !saw_target && deps.len() == 1 => pending.push((deps[0], true, false, false)),
+            LogicalQueryOperator::Step {
+                step: QueryStep::CandidatesOf(filter),
+                ..
+            } if saw_target
+                && (selected
+                    || filter.outcomes.as_slice() == [CandidateOutcomeLabel::Selected]) =>
+            {
+                pending.extend(deps.iter().map(|&dep| (dep, false, false, true)));
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+thread_local! { static TEST_EXCEPT_OPTIONAL_PRESSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "combines independent branch proof inputs"
+)]
 fn except_incomplete_exclusion(
     plan: &PhysicalQueryPlan,
     node_id: PhysicalQueryNodeId,
     right_deps: &[PhysicalQueryNodeId],
     right_diagnostics: &[Vec<CodeQueryDiagnostic>],
     right_receipts: &[environment::BindingReceipts],
+    right_branches: &[PlanExecution],
+    cancellation: &CancellationToken,
     left_rows: &[PipelineRow],
-    analyzer: &dyn IAnalyzer,
+    state: &mut QueryExecutionState<'_>,
+    proof_reservation: &mut Option<MemoryReservation>,
 ) -> ExceptIncompleteExclusion {
+    let analyzer = state.analyzer;
     use ExceptIncompleteExclusion::{
         GlobalClear, RetainCompleteBindings, WithholdPaths, WithholdPathsOrRetainBindings,
     };
@@ -671,6 +791,132 @@ fn except_incomplete_exclusion(
                     )
                 });
         }
+    }
+    if plan.logical_node(node_id).output_kind() == crate::query::QueryValueKind::Declaration
+        && incomplete_branches.iter().all(|&index| {
+            right_branches[index]
+                .gap_evidence
+                .certified_open_candidate_sites(&right_diagnostics[index])
+                .is_some()
+                && branch_maps_open_candidates_to_target_declarations(plan, right_deps[index])
+        })
+    {
+        let mut required = 128usize * 1024;
+        for &index in &incomplete_branches {
+            for (path, _, _, spelling) in right_branches[index]
+                .gap_evidence
+                .certified_open_candidate_sites(&right_diagnostics[index])
+                .expect("checked")
+            {
+                required = required
+                    .saturating_add(512)
+                    .saturating_add(path.as_str().len())
+                    .saturating_add(spelling.len());
+            }
+        }
+        #[cfg(test)]
+        let _test_pressure = TEST_EXCEPT_OPTIONAL_PRESSURE.with(|enabled| {
+            enabled.get().then(|| {
+                let available = state.memory_budget.available_optional_bytes();
+                state
+                    .memory_budget
+                    .try_reserve_optional(available.saturating_sub(1024))
+                    .expect("test pressure reservation")
+            })
+        });
+        let mut has_python_field = false;
+        for row in left_rows {
+            let PipelineValue::Declaration(decl) = &row.value else {
+                return GlobalClear;
+            };
+            if decl.unit.source().declaration_language() == Language::Python && decl.unit.is_field()
+            {
+                has_python_field = true;
+                required = required.saturating_add(
+                    3usize.saturating_mul(
+                        512usize
+                            .saturating_add(decl.unit.fq_name_str().len())
+                            .saturating_add(decl.unit.source().rel_path().as_os_str().len()),
+                    ),
+                );
+            }
+        }
+        if !has_python_field {
+            return GlobalClear;
+        }
+        let proof = (|| {
+            let proof_cancel = cancellation.child_stopping_at_soft_deadline();
+            if proof_cancel.is_cancelled() {
+                return None;
+            }
+            let reservation = state.memory_budget.try_reserve_optional(required).ok()?;
+            let mut sites = BTreeSet::new();
+            let mut path_bytes = 0usize;
+            for &index in &incomplete_branches {
+                for (path, start, end, spelling) in right_branches[index]
+                    .gap_evidence
+                    .certified_open_candidate_sites(&right_diagnostics[index])
+                    .expect("checked")
+                {
+                    let site = (path, *start, *end, spelling);
+                    if !sites.contains(&site) {
+                        if sites.len()
+                            >= brokk_bifrost_rql_api::structural::results::MAX_OPEN_CANDIDATE_SITES
+                        {
+                            return Some((None, reservation));
+                        }
+                        path_bytes = path_bytes.saturating_add(path.as_str().len());
+                        if path_bytes > 64 * 1024 {
+                            return Some((None, reservation));
+                        }
+                        sites.insert(site);
+                    }
+                }
+            }
+            let mut targets = HashSet::default();
+            for row in left_rows {
+                if let PipelineValue::Declaration(decl) = &row.value
+                    && decl.unit.source().declaration_language() == Language::Python
+                    && decl.unit.is_field()
+                {
+                    targets.insert(decl.unit.clone());
+                }
+            }
+            let sites = sites
+                .into_iter()
+                .map(|(path, start, end, spelling)| {
+                    (
+                        std::path::PathBuf::from(path.as_str()),
+                        start,
+                        end,
+                        spelling.clone(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let excluded = analyzer.exclude_open_candidate_sites(
+                &targets.into_iter().collect::<Vec<_>>(),
+                &sites,
+                &proof_cancel,
+            )?;
+            Some((Some(excluded), reservation))
+        })();
+        let Some((excluded, mut reservation)) = proof else {
+            // dual-write: state
+            state.mark_execution_dependent();
+            return GlobalClear;
+        };
+        let Some(excluded) = excluded else {
+            return GlobalClear;
+        };
+        let retained = excluded.iter().fold(0usize, |bytes, unit| {
+            bytes
+                .saturating_add(512)
+                .saturating_add(unit.fq_name_str().len())
+                .saturating_add(unit.source().rel_path().as_os_str().len())
+        });
+        reservation.release(required.saturating_sub(retained));
+        *proof_reservation = Some(reservation);
+        return ExceptIncompleteExclusion::RetainDeclarations(excluded);
     }
     let receipt_eligible =
         |index: usize| use_receipt_eligible[index] || seed_chains[index].is_some();
@@ -1446,7 +1692,14 @@ fn execute_plan_node(
                     GapCapture::forget_identical_body_owners();
                 }
                 let child_complete = matches!(child_gap_receipt, GapReceipt::NoGap);
-                let child_gap_evidence = child.gap_evidence;
+                let mut child_gap_evidence = child.gap_evidence;
+                if matches!(step, QueryStep::CandidatesOf(_)) {
+                    if child_complete {
+                        child_gap_evidence.begin_open_candidate_sites();
+                    } else {
+                        child_gap_evidence.clear_open_candidate_sites();
+                    }
+                }
                 let child_coverage = child.consumed_coverage;
                 let child_gap_sites = child.gap_sites;
                 let mut withholding = child.withholding;
@@ -1466,6 +1719,25 @@ fn execute_plan_node(
                     None
                 };
                 let applied_demand = std::cell::Cell::new(false);
+                let mut input = child.rows;
+                let mut input_reservation = child.reservation;
+                let python_call_demands = physical_node.python_call_demands();
+                if !python_call_demands.is_empty() {
+                    let written = input.len();
+                    python_rule_facts::retain_python_calls_meeting_demands(
+                        state.analyzer,
+                        &mut state.environment_cache,
+                        &mut input,
+                        &mut input_reservation,
+                        python_call_demands,
+                        limits
+                            .max_pipeline_rows
+                            .saturating_sub(state.budget.pipeline_rows),
+                        state.cancellation,
+                    );
+                    // An empty step no longer means its own relation is empty.
+                    applied_demand.set(input.len() < written);
+                }
                 let mut stepped = apply_plan_step(
                     step,
                     plan.logical_node(node_id).site_filter(),
@@ -1481,9 +1753,9 @@ fn execute_plan_node(
                     physical_node.derived_layer_request(),
                     physical_node.diagnostic_relevance_predicates(),
                     *final_in_authored_suffix,
-                    child.rows,
+                    input,
                     child_truncated,
-                    child.reservation,
+                    input_reservation,
                     state,
                     limits,
                     plan.logical_node(node_id)
@@ -2008,9 +2280,11 @@ fn execute_plan_node(
                         .iter()
                         .skip(1)
                         .zip(branch_diagnostics.iter().skip(1))
-                        .any(|(branch, diagnostics)| {
-                            !except_operand_gap_accounted(branch, diagnostics)
+                        .zip(dependencies.iter().skip(1))
+                        .any(|((branch, diagnostics), &node)| {
+                            !except_operand_gap_accounted(plan, node, branch, diagnostics)
                         });
+                let mut proof_reservation = None;
                 let incomplete_exclusion = if *op != SetOperator::Except {
                     ExceptIncompleteExclusion::None
                 } else if byte_refusal
@@ -2022,16 +2296,20 @@ fn execute_plan_node(
                 {
                     ExceptIncompleteExclusion::GlobalClear
                 } else {
+                    let cancellation = state.cancellation.cloned().unwrap_or_default();
                     except_incomplete_exclusion(
                         plan,
                         node_id,
                         &dependencies[1..],
                         branch_diagnostics.get(1..).unwrap_or_default(),
                         branch_binding_receipts.get(1..).unwrap_or_default(),
+                        branches.get(1..).unwrap_or_default(),
+                        &cancellation,
                         branches
                             .first()
                             .map_or(&[], |branch| branch.rows.as_slice()),
-                        state.analyzer,
+                        state,
+                        &mut proof_reservation,
                     )
                 };
                 // Preserve only receipts which already prove every diagnostic path.
@@ -2229,6 +2507,7 @@ fn execute_plan_node(
                                 if retained.contains(&binding.set_difference_key()))
                         };
                     let mut incomplete_rows_discarded = match incomplete_exclusion {
+                        ExceptIncompleteExclusion::RetainDeclarations(retained) => withholding.retain_rows(rows, |row| matches!(&row.value, PipelineValue::Declaration(decl) if retained.contains(&decl.unit))),
                         ExceptIncompleteExclusion::RetainCompleteBindings(retained_bindings) => {
                             withholding.retain_rows(rows, |row| {
                                 binding_is_retained(row, &retained_bindings)
@@ -2670,6 +2949,9 @@ fn execute_plan_node(
         GapCapture::forget_identical_body_owners();
     }
     if matches!(own_receipt, GapReceipt::Gap(GapAttribution::Unknown))
+        && own_evidence
+            .certified_open_candidate_sites(own_diagnostics)
+            .is_none()
         && !(own_evidence.qualifying_file_overflow()
             && !self_truncated
             && own_evidence.accounts_for_qualifying_diagnostics(own_diagnostics))
@@ -2712,6 +2994,10 @@ fn execute_plan_node(
         execution.gap_receipt,
         GapReceipt::Gap(GapAttribution::Unknown)
     ) && !execution.gap_evidence.qualifying_file_overflow()
+        && execution
+            .gap_evidence
+            .certified_open_candidate_sites(diagnostics)
+            .is_none()
     {
         execution.gap_evidence = execution.gap_evidence.unknown_preserving_dispatch();
     }
@@ -3544,6 +3830,428 @@ mod diagnostic_origin_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: Python member occurrence spelling is the attribute token"
+    )]
+    fn python_member_position_raw_spelling_is_the_attribute_token() {
+        use crate::analyzer::TestProject;
+        use crate::analyzer::structural::occurrence_rows::occurrences_for_file;
+        use brokk_bifrost_python_analysis::PythonAnalyzer;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let file = ProjectFile::new(root.clone(), "main.py");
+        let source = "obj.foo\nobj.__x\n";
+        file.write(source).unwrap();
+        let analyzer = PythonAnalyzer::from_project(TestProject::new(root, Language::Python));
+        let rows = occurrences_for_file(&analyzer, &file, &CancellationToken::default())
+            .unwrap()
+            .rows;
+        for expected in ["foo", "__x"] {
+            let row = rows
+                .iter()
+                .find(|row| {
+                    row.role == OccurrenceRole::MemberPosition && row.raw_spelling == expected
+                })
+                .expect("member occurrence");
+            assert_eq!(&source[row.range.start_byte..row.range.end_byte], expected);
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: open Python member candidates preserve disjoint class fields"
+    )]
+    fn except_22034_preserves_disjoint_python_class_fields() {
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .with_git()
+            .file(".gitignore", ".bifrost/cache/\n")
+            .file("app.py", "from missing import *\nclass Router:\n    routes = []\n    def add(self, route):\n        self.__dict__.update(state)\n        setattr(obj, name, 1)\n        self.routes.append(route)\n")
+            .file("sheet.py", "class SameFileOther:\n    items = []\nclass Sheet:\n    cells = []\n    class Cursor:\n        @property\n        @vendor.hook\n        def setup(self):\n            self.cells = []\n")
+            .build();
+        let project = fixture.project_dyn();
+        let workspace = WorkspaceAnalyzer::build_persisted(project.clone(), Default::default())
+            .expect("cold persisted workspace");
+        let query = CodeQuery::from_sexp(r#"(except
+          (enclosing-decl (language python (assignment :left (identifier) :right (collection_literal))))
+          (candidate-target (filter :where ((outcome eq selected)) (candidates-of
+            (occurrences-in :class reference :role member_position (language python
+              (inside (assignment :left (field_access :object (identifier (name "self"))))
+                      (field_access :object (identifier (name "self"))))))))))"#).unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        let names: Vec<_> = result
+            .results
+            .iter()
+            .filter_map(|row| match &row.value {
+                CodeQueryResultValue::Declaration { value } => Some(value.fq_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            names.iter().any(|s| s.ends_with("Router.routes")),
+            "{result:#?}"
+        );
+        assert!(
+            names.iter().any(|s| s.ends_with("SameFileOther.items")),
+            "{result:#?}"
+        );
+        assert!(
+            !names.iter().any(|s| s.ends_with("Sheet.cells")),
+            "{result:#?}"
+        );
+        assert!(
+            matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+            "{result:#?}"
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == CodeQueryDiagnosticCode::ResolutionTraceIncomplete),
+            "{result:#?}"
+        );
+        let cold_names: Vec<_> = names.iter().map(|s| (*s).to_owned()).collect();
+        let cold_diagnostics: Vec<_> = result.diagnostics.iter().map(|d| d.code()).collect();
+        drop(workspace);
+        let reopened = WorkspaceAnalyzer::build_persisted(project, Default::default())
+            .expect("reopen persisted workspace");
+        let warm = execute_workspace(
+            &reopened,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        let warm_names: Vec<_> = warm
+            .results
+            .iter()
+            .filter_map(|row| match &row.value {
+                CodeQueryResultValue::Declaration { value } => Some(value.fq_name.clone()),
+                _ => None,
+            })
+            .collect();
+        let warm_diagnostics: Vec<_> = warm.diagnostics.iter().map(|d| d.code()).collect();
+        assert_eq!(cold_names, warm_names);
+        assert_eq!(cold_diagnostics, warm_diagnostics);
+        assert!(matches!(
+            warm.completion(),
+            CodeQueryCompletion::Incomplete { .. }
+        ));
+
+        let multiple = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "class Router:\n    routes = []\nclass Sheet:\n    cells = []\nclass Other:\n    items = []\n")
+            .file("first.py", "class Cursor:\n    @property\n    @vendor.hook\n    def f(self):\n        self.cells = []\n")
+            .file("second.py", "class Cursor:\n    @property\n    @vendor.hook\n    def f(self):\n        self.items = []\n")
+            .build();
+        let multiple_workspace = multiple.workspace_analyzer(Default::default());
+        let union = execute_workspace(
+            &multiple_workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        let union_names: Vec<_> = union
+            .results
+            .iter()
+            .filter_map(|row| match &row.value {
+                CodeQueryResultValue::Declaration { value } => Some(value.fq_name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            union_names
+                .iter()
+                .any(|name| name.ends_with("Router.routes")),
+            "{union:#?}"
+        );
+        assert!(
+            !union_names
+                .iter()
+                .any(|name| name.ends_with("Sheet.cells") || name.ends_with("Other.items")),
+            "{union:#?}"
+        );
+        assert!(
+            matches!(union.completion(), CodeQueryCompletion::Incomplete { .. }),
+            "{union:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: optional proof memory refusal stays incomplete without truncation and does not poison a later query"
+    )]
+    fn except_22034_optional_memory_refusal_recovers() {
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let mut app = String::from("class Router:\n");
+        for n in 0..32 {
+            app.push_str(&format!("    field_{n} = []\n"));
+        }
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("app.py", app)
+            .file("sheet.py", "class Sheet:\n    cells = []\n    class Cursor:\n        @property\n        @vendor.hook\n        def setup(self):\n            self.cells = []\n")
+            .build();
+        let workspace = fixture.workspace_analyzer(Default::default());
+        let query = CodeQuery::from_sexp(r#"(except
+          (enclosing-decl (language python (assignment :left (identifier) :right (collection_literal))))
+          (candidate-target (filter :where ((outcome eq selected)) (candidates-of
+            (occurrences-in :class reference :role member_position (language python
+              (inside (assignment :left (field_access :object (identifier (name "self"))))
+                      (field_access :object (identifier (name "self"))))))))))"#).unwrap();
+        let flow = brokk_bifrost_flow::FlowWorkspaceState::new();
+        let run = |budget| {
+            execute_code_query_unit(
+                workspace.analyzer(),
+                &flow,
+                Some(&workspace),
+                &query,
+                CodeQueryExecutionLimits::default(),
+                None,
+                CodeQueryExecutionScope::whole_workspace().with_execution_memory_budget(budget),
+            )
+        };
+        let roomy = ExecutionMemoryBudget::new(64 * 1024 * 1024, None);
+        let baseline = run(roomy);
+        assert_eq!(baseline.rows.len(), 32, "{baseline:#?}");
+        drop(baseline);
+        let budget = ExecutionMemoryBudget::new(64 * 1024 * 1024, None);
+        TEST_EXCEPT_OPTIONAL_PRESSURE.with(|enabled| enabled.set(true));
+        let tight = run(budget.clone());
+        TEST_EXCEPT_OPTIONAL_PRESSURE.with(|enabled| enabled.set(false));
+        assert!(!tight.truncated && tight.rows.is_empty(), "{tight:#?}");
+        assert_eq!(tight.reuse, EXECUTION_DEPENDENT);
+        assert!(
+            !tight
+                .diagnostics
+                .iter()
+                .any(|d| d.code == CodeQueryDiagnosticCode::ExecutionMemoryBudgetExhausted),
+            "{tight:#?}"
+        );
+        drop(tight);
+        assert_eq!(budget.local_live_bytes(), 0);
+        let recovered = run(ExecutionMemoryBudget::new(64 * 1024 * 1024, None));
+        assert_eq!(recovered.rows.len(), 32, "{recovered:#?}");
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: unsupported Python member spellings keep differences globally open"
+    )]
+    fn except_22034_nonordinary_members_fail_closed() {
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        let query = CodeQuery::from_sexp(r#"(except
+          (enclosing-decl (language python (assignment :left (identifier) :right (collection_literal))))
+          (candidate-target (filter :where ((outcome eq selected)) (candidates-of
+            (occurrences-in :class reference :role member_position (language python
+              (inside (assignment :left (field_access :object (identifier (name "self"))))
+                      (field_access :object (identifier (name "self"))))))))))"#).unwrap();
+        for spelling in ["\u{1d4b8}\u{1d452}\u{1d4c1}\u{1d4c1}\u{1d4c8}", "__x"] {
+            let sheet = format!(
+                "class \u{1d49e}:\n    @property\n    @vendor.hook\n    def setup(self):\n        self.{spelling} = []\n"
+            );
+            let fixture = InlineTestProject::with_language(Language::Python)
+                .file("app.py", "class Router:\n    routes = []\n")
+                .file("sheet.py", sheet)
+                .build();
+            let workspace = fixture.workspace_analyzer(Default::default());
+            let result = execute_workspace(
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::new(),
+                &query,
+            );
+            assert!(result.results.is_empty(), "{spelling}: {result:#?}");
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code() == CodeQueryDiagnosticCode::ResolutionTraceIncomplete),
+                "{spelling}: {result:#?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: selected target branches cannot certify nested candidate traces"
+    )]
+    fn except_22034_branch_shapes_require_selected_non_nested_candidates() {
+        let seed = "(occurrences-in :class reference :role member_position (language python (field_access)))";
+        let selected = format!(
+            "(candidate-target (filter :where ((outcome eq selected)) (candidates-of {seed})))"
+        );
+        let without_selection = format!("(candidate-target (candidates-of {seed}))");
+        let nested = format!(
+            "(candidate-target (filter :where ((outcome eq selected)) (candidates-of (occurrences-in :class reference :role member_position (file-of {selected})))))"
+        );
+        for (source, expected) in [
+            (selected, true),
+            (without_selection, false),
+            (nested, false),
+        ] {
+            let query = CodeQuery::from_sexp(&source).unwrap();
+            let plan = PhysicalQueryPlan::select(LogicalQueryPlan::lower(&query).unwrap());
+            let mut root = plan.root();
+            while matches!(
+                plan.logical_node(root).operator(),
+                LogicalQueryOperator::Limit { .. }
+            ) {
+                root = plan.node(root).dependencies()[0];
+            }
+            assert_eq!(
+                branch_maps_open_candidates_to_target_declarations(&plan, root),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: unsupported open candidate branches cannot retain declarations"
+    )]
+    fn except_22034_unsupported_branches_clear_results() {
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "class Router:\n    routes = []\n")
+            .file("sheet.py", "class Sheet:\n    cells = []\n    class Cursor:\n        @property\n        @vendor.hook\n        def setup(self):\n            self.cells = []\n")
+            .build();
+        let workspace = fixture.workspace_analyzer(Default::default());
+        let left = "(enclosing-decl (language python (assignment :left (identifier) :right (collection_literal))))";
+        let seed = "(occurrences-in :class reference :role member_position (language python (inside (assignment :left (field_access :object (identifier (name \"self\")))) (field_access :object (identifier (name \"self\"))))))";
+        let selected = format!(
+            "(candidate-target (filter :where ((outcome eq selected)) (candidates-of {seed})))"
+        );
+        let unsupported = [
+            format!("(occurrence-target {seed})"),
+            format!(
+                "(candidate-target (filter :where ((outcome eq selected)) (candidates-of (occurrences-in :class reference :role member_position (file-of {selected})))))"
+            ),
+        ];
+        for right in unsupported {
+            let query = CodeQuery::from_sexp(&format!("(except {left} {right})")).unwrap();
+            let result = execute_workspace(
+                &workspace,
+                &brokk_bifrost_flow::FlowWorkspaceState::new(),
+                &query,
+            );
+            assert!(result.results.is_empty(), "{right}: {result:#?}");
+            assert!(
+                matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+                "{right}: {result:#?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: more than 256 open member sites cannot certify exclusions"
+    )]
+    fn except_22034_open_site_overflow_clears_results() {
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        let mut sheet = String::from(
+            "class Sheet:\n    cells = []\n    class Cursor:\n        @property\n        @vendor.hook\n        def setup(self):\n",
+        );
+        for _ in 0..257 {
+            sheet.push_str("            self.cells = []\n");
+        }
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "class Router:\n    routes = []\n")
+            .file("sheet.py", sheet)
+            .build();
+        let workspace = fixture.workspace_analyzer(Default::default());
+        let query = CodeQuery::from_sexp(r#"(except
+          (enclosing-decl (language python (assignment :left (identifier) :right (collection_literal))))
+          (candidate-target (filter :where ((outcome eq selected)) (candidates-of
+            (occurrences-in :class reference :role member_position (language python
+              (inside (assignment :left (field_access :object (identifier (name "self"))))
+                      (field_access :object (identifier (name "self"))))))))))"#).unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        assert!(result.results.is_empty(), "{result:#?}");
+        assert!(
+            matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+            "{result:#?}"
+        );
+        assert!(
+            result
+                .diagnostics
+                .iter()
+                .any(|d| d.code() == CodeQueryDiagnosticCode::ResolutionTraceIncomplete),
+            "{result:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: value reference gaps cannot certify member candidates"
+    )]
+    fn except_22034_non_member_reference_gap_clears_results() {
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("app.py", "class Router:\n    routes = []\n")
+            .file(
+                "site.py",
+                "from missing import *\ndef f():\n    return missing_name\n",
+            )
+            .build();
+        let workspace = fixture.workspace_analyzer(Default::default());
+        let query = CodeQuery::from_sexp(r#"(except
+          (enclosing-decl (language python (assignment :left (identifier) :right (collection_literal))))
+          (candidate-target (filter :where ((outcome eq selected)) (candidates-of
+            (occurrences-in :class reference :role value_reference
+              (language python (identifier (name "missing_name"))))))))"#).unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        assert!(result.results.is_empty(), "{result:#?}");
+        assert!(
+            matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+            "{result:#?}"
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: reexported function aliases are not excluded by an open member site"
+    )]
+    fn except_22034_reexport_alias_is_withheld() {
+        use crate::structural::search::tests::inline_project::InlineTestProject;
+        let fixture = InlineTestProject::with_language(Language::Python)
+            .file("other.py", "def real_name():\n    return sentinel\n")
+            .file("m.py", "from other import real_name as alias\n")
+            .file("app.py", "import m\nm.alias()\nclass Sheet:\n    cells = []\n    class Cursor:\n        @property\n        @vendor.hook\n        def setup(self):\n            self.cells = []\n")
+            .build();
+        let workspace = fixture.workspace_analyzer(Default::default());
+        let left = "(enclosing-decl (language python (identifier (name \"sentinel\"))))";
+        let baseline = CodeQuery::from_sexp(left).unwrap();
+        let before = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &baseline,
+        );
+        assert!(before.results.iter().any(|r| matches!(&r.value, CodeQueryResultValue::Declaration { value } if value.fq_name.ends_with("other.real_name"))), "{before:#?}");
+        let query = CodeQuery::from_sexp(&format!(r#"(except {left}
+          (candidate-target (filter :where ((outcome eq selected)) (candidates-of
+            (occurrences-in :class reference :role member_position (language python (field_access)))))))"#)).unwrap();
+        let result = execute_workspace(
+            &workspace,
+            &brokk_bifrost_flow::FlowWorkspaceState::new(),
+            &query,
+        );
+        assert!(!result.results.iter().any(|r| matches!(&r.value, CodeQueryResultValue::Declaration { value } if value.fq_name.ends_with("other.real_name"))), "{result:#?}");
+        assert!(
+            matches!(result.completion(), CodeQueryCompletion::Incomplete { .. }),
+            "{result:#?}"
+        );
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

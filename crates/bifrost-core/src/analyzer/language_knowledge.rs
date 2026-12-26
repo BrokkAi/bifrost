@@ -128,6 +128,25 @@ pub trait LanguageKnowledge: Send + Sync {
         false
     }
 
+    /// An unclassified written call argument contributes exactly one runtime actual.
+    /// This says nothing about which formal it binds.
+    fn unclassified_call_argument_is_one_actual(&self) -> bool {
+        false
+    }
+
+    /// Whether an unclassified written call argument may name a place that the
+    /// call can assign, as a by-reference argument does.
+    fn unclassified_call_argument_may_update_in_place(&self) -> bool {
+        false
+    }
+
+    /// Whether a method call on a field can update that field's own slot
+    /// without a store the IR records. False when every receiver is a
+    /// reference, or when lowering records the receiver's addressed place.
+    fn method_receiver_may_be_updated_in_place(&self) -> bool {
+        false
+    }
+
     /// Bounded runtime syntax extraction for one source tree.
     fn runtime_reads(
         &self,
@@ -158,6 +177,27 @@ pub trait LanguageKnowledge: Send + Sync {
     /// shapes before calling this hook; language implementations classify
     /// names only, without repeating those shape checks.
     fn declared_type_is_referent_immutable(&self, canonical_type: &str) -> bool;
+
+    /// Whether the language's ordinary text values cannot change after they are
+    /// created, and their comparisons and methods run no user code. A policy may
+    /// state that a guarded operand is text only where this holds.
+    fn text_values_are_immutable(&self) -> bool {
+        false
+    }
+
+    /// Syntax kinds that a language's lowering records for an opaque condition
+    /// that is neither an equality nor an ordering, so a comparison guard has
+    /// nothing to decide there.
+    fn conditions_without_comparison(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The syntax kind a language's lowering records for an opaque condition
+    /// that is one call, whose guard subject is the call's result. The branch
+    /// tests the truth of that result.
+    fn opaque_call_condition(&self) -> Option<&'static str> {
+        None
+    }
 
     /// The string value denoted by a ConstantString payload produced by this
     /// language. The payload is a language-defined key, not necessarily decoded

@@ -26,10 +26,35 @@ use brokk_bifrost_core::analyzer::{CodeUnit, CodeUnitIndex, ProjectFile};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use std::sync::Arc;
 
+/// A single canonical load candidate and its available workspace authority.
+#[derive(Clone, Debug)]
+pub enum RequiredFileCandidate {
+    Indexed(ProjectFile),
+    UnindexedPresent(ProjectFile),
+    Unavailable(ProjectFile),
+    ProvenAbsent,
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for RequiredFileCandidate {
+    fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + match self {
+                Self::Indexed(file) | Self::UnindexedPresent(file) | Self::Unavailable(file) => {
+                    file.retained_bytes()
+                        .saturating_sub(std::mem::size_of::<ProjectFile>())
+                }
+                Self::ProvenAbsent => 0,
+            }
+    }
+}
+
 pub trait RubySource: CodeUnitIndex + TypeHierarchyProvider + ImportAnalysisProvider {
     fn retention_budget(&self) -> &brokk_bifrost_core::retention_budget::RetentionBudget;
     /// Probe one structurally selected load candidate, including absent paths.
     fn required_file_exists(&self, file: &ProjectFile) -> bool;
+
+    /// Classify a single-candidate load without treating unknown as absent.
+    fn required_file_candidate(&self, file: &ProjectFile) -> RequiredFileCandidate;
 
     /// Whether a load target that exists lies outside the indexed workspace,
     /// reporting it as unavailable structure when it does.
@@ -39,6 +64,11 @@ pub trait RubySource: CodeUnitIndex + TypeHierarchyProvider + ImportAnalysisProv
     /// incomplete. The default indexes every existing candidate.
     fn reports_unindexed_load_target(&self, _file: &ProjectFile) -> bool {
         false
+    }
+
+    /// Replay the unavailable candidate's typed cause on the current query.
+    fn report_unavailable_load_target(&self, file: &ProjectFile) {
+        self.reports_unindexed_load_target(file);
     }
 
     /// The analyzed live file set (`TreeSitterAnalyzer::all_files`).

@@ -968,6 +968,11 @@ hierarchy can expand the workspace family completely; otherwise the run keeps
 its typed incompleteness. Availability is proved by the resolver, not inferred
 from the syntax.
 
+For Go, the family of an interface contains each type `T` for which `T` or `*T`
+implements the interface. A type whose methods have pointer receivers is
+therefore in the family, although a plain `T` value cannot be assigned to the
+interface.
+
 The root must resolve to a source-backed workspace declaration. A model-only or
 external root, a missing hierarchy provider, or a hierarchy that cannot be
 obtained completely is a typed receiver-hierarchy incompleteness, never a
@@ -2188,6 +2193,16 @@ justified by the structured call site. `optimistic` preserves existing facts
 without introducing unseen-body transfers, while `require-model` abstains when
 no applicable model exists. Every fallback retains incomplete call-boundary
 evidence; none of these settings turns an unresolved call into proof of safety.
+
+Under `paranoid`, an unmodeled call can also write its arguments into the
+globals the analysis tracks. For Python, two kinds of global are exempt: a
+module variable assigned once to an immutable literal, and members of `os` and
+`os.path` that keep no data between calls, such as `os.path.join` and `os.sep`.
+Other modules are not exempt, because `cache.put(value)` can be read back by
+`cache.get()`. The exemption is withdrawn when a workspace file replaces the
+name. Replacement by code outside the workspace is not modeled, nor is data that
+`os.path.abspath` or `os.path.realpath` picks up from the working directory or
+from links in the file system.
 
 `:on-unknown` is a different question and is accepted on every analysis type:
 `:call-modeling` decides which facts cross an unmodeled call, while
@@ -4089,6 +4104,15 @@ identity contains no absolute path, revision, timestamp, or run-local
 handle, so the same finding in unchanged content produces the same identity
 at both revisions. The base revision is exported into a private temporary
 directory and analyzed there; the checkout is never touched.
+
+A taint or flow finding identity also covers its source and sink definitions.
+It hashes each selector as the policy author wrote it, before Bifrost binds a
+qualified name such as `core.panicking.panic_fmt` to a semantic-pack record.
+The bound record can change with the pack version, or when a pinned toolchain
+makes a pack an exact match instead of an approximate one. Neither change
+alters the identity of a finding in unchanged code. Editing the selector does.
+Cached results still follow the bound record, so they are recomputed when it
+changes.
 
 When `--sources` selects files, the base evaluates the same admitted paths
 that exist in that revision. Explicit selection overrides `.bifrostignore` on

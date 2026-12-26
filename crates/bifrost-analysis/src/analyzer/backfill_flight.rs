@@ -1,6 +1,8 @@
 //! Shared cancellation and progress state for detached backfill flights.
 use crate::CancellationToken;
 use crate::analyzer::store::{AnalyzerStore, PersistBatchTargets, StoreError};
+use brokk_bifrost_core::panic_report::AttributedPanic;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::time::Duration;
 const WAIT_POLL: Duration = Duration::from_millis(20);
 use crate::cancellation::CancellationWakeRegistration;
@@ -52,10 +54,36 @@ pub(super) struct CallerToken {
     pub(super) build: CancellationToken,
     wake: Option<CancellationWakeRegistration>,
 }
+/// Why a flight produced no outcome. A panic is not a store failure: a caller
+/// may answer around a store failure, but must not answer around a defect.
+#[derive(Debug, Clone)]
+pub(super) enum FlightFailure {
+    Store(StoreError),
+    Panicked(AttributedPanic),
+}
+
+impl From<StoreError> for FlightFailure {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl FlightFailure {
+    /// Return a store failure, or continue the panic on this thread. The
+    /// panic hook already reported the panic where it happened, and
+    /// `resume_unwind` does not run it again.
+    fn into_store_error(self) -> StoreError {
+        match self {
+            Self::Store(error) => error,
+            Self::Panicked(panic) => resume_unwind(Box::new(panic)),
+        }
+    }
+}
+
 pub(super) struct FlightProgress<T> {
     pub(super) completed: usize,
     pub(super) total: usize,
-    pub(super) finished: Option<Result<T, StoreError>>,
+    pub(super) finished: Option<Result<T, FlightFailure>>,
     pub(super) flight_cancellation: CancellationToken,
     flight_cancelled: bool,
     cancelled_prefix: usize,
@@ -215,7 +243,20 @@ pub(super) fn join<T: FlightOutcome>(flight: &Arc<Flight<T>>, build: &Cancellati
         return true;
     }
 }
+/// Run a flight's work on its own thread and finish the flight. A panic
+/// finishes it too, so no caller waits forever, and [`wait`] raises that panic
+/// again in every caller.
+pub(super) fn run_to_finish<T: FlightOutcome>(
+    flight: &Flight<T>,
+    context: &str,
+    work: impl FnOnce() -> Result<T, StoreError>,
+) {
+    complete(flight, catch_worker(context, work));
+}
 pub(super) fn finish<T: FlightOutcome>(flight: &Flight<T>, result: Result<T, StoreError>) {
+    complete(flight, result.map_err(FlightFailure::Store));
+}
+fn complete<T: FlightOutcome>(flight: &Flight<T>, result: Result<T, FlightFailure>) {
     let wakes = {
         let mut state = flight.0.lock().expect("backfill flight poisoned");
         state.finished = Some(result);
@@ -229,6 +270,8 @@ pub(super) fn finish<T: FlightOutcome>(flight: &Flight<T>, result: Result<T, Sto
     drop(wakes);
     T::on_finish();
 }
+/// Wait for the flight's outcome. If the flight panicked, this panics in the
+/// caller with the same [`AttributedPanic`].
 pub(super) fn wait<T: FlightOutcome>(
     flight: &Flight<T>,
     build: &CancellationToken,
@@ -239,22 +282,33 @@ pub(super) fn wait<T: FlightOutcome>(
         if build.is_cancelled() {
             return Ok(T::cancelled());
         }
-        {
-            let state = flight.0.lock().expect("backfill flight poisoned");
-            if let Some(result) = &state.finished {
-                return result.clone();
-            }
+        // Clone the result out first: a panic raised under the lock would
+        // poison the flight for its other callers.
+        let finished = flight
+            .0
+            .lock()
+            .expect("backfill flight poisoned")
+            .finished
+            .clone();
+        if let Some(result) = finished {
+            return result.map_err(FlightFailure::into_store_error);
         }
         let wait_cancelled = wait.is_cancelled();
         if wait_cancelled && build.is_cancelled() {
             return Ok(T::cancelled());
         }
         let state = flight.0.lock().expect("backfill flight poisoned");
+        // The flight can finish between the two checks. A caller whose wait
+        // expired does not take a late result (#21436), but it takes a panic.
+        if let Some(result) = &state.finished
+            && (!wait_cancelled || matches!(result, Err(FlightFailure::Panicked(_))))
+        {
+            let result = result.clone();
+            drop(state);
+            return result.map_err(FlightFailure::into_store_error);
+        }
         if wait_cancelled {
             return Ok(T::preparing(state.completed, state.total));
-        }
-        if let Some(result) = &state.finished {
-            return result.clone();
         }
         drop(
             flight
@@ -311,24 +365,41 @@ pub(super) fn restart_progress<T: FlightOutcome>(flight: &Flight<T>) {
     flight.0.lock().expect("backfill flight poisoned").completed = 0;
 }
 
-/// Apply the hosted resident panic contract before reporting a failed flight.
+/// Apply the hosted resident panic contract, then keep the panic for the
+/// flight's callers.
 pub(super) fn handle_worker_panic(
     context: &str,
     payload: Box<dyn std::any::Any + Send>,
-) -> StoreError {
-    let message = brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref());
+) -> AttributedPanic {
+    let panic = AttributedPanic::from_payload(payload);
     if brokk_bifrost_core::hosted_resident::enabled() {
+        let policy_id = panic.policy_id.as_deref().unwrap_or("");
+        let message = panic.message_with_file();
         if brokk_bifrost_core::hosted_resident::claim_retirement() {
             eprintln!(
-                "ERROR hosted-resident server retiring after a panic: context={context:?} policy_id=\"\" message={message:?}"
+                "ERROR hosted-resident server retiring after a panic: context={context:?} policy_id={policy_id:?} message={message:?}"
             );
             brokk_bifrost_core::hosted_resident::exit_retired();
         }
         eprintln!(
-            "ERROR additional panic while retiring: context={context:?} policy_id=\"\" message={message:?}"
+            "ERROR additional panic while retiring: context={context:?} policy_id={policy_id:?} message={message:?}"
         );
     }
-    StoreError::new(format!("{context} panicked: {message}"))
+    panic
+}
+
+/// Run work whose panic must reach the flight's callers, on a thread that none
+/// of them joins.
+fn catch_worker<R>(
+    context: &str,
+    work: impl FnOnce() -> Result<R, StoreError>,
+) -> Result<R, FlightFailure> {
+    match catch_unwind(AssertUnwindSafe(work)) {
+        Ok(result) => result.map_err(FlightFailure::Store),
+        Err(payload) => Err(FlightFailure::Panicked(handle_worker_panic(
+            context, payload,
+        ))),
+    }
 }
 
 /// Process-wide headroom for a publishing batch, an accumulating batch, and workers.
@@ -569,8 +640,8 @@ where
     let worker = Arc::new(worker);
     let size = Arc::new(size);
     enum PipelineEvent<L, T> {
-        Worker(Result<L, StoreError>, PendingPreparedBytesGuard),
-        Published(Result<Option<T>, StoreError>),
+        Worker(Result<L, FlightFailure>, PendingPreparedBytesGuard),
+        Published(Result<Option<T>, FlightFailure>),
     }
     let (tx, rx) = mpsc::channel::<PipelineEvent<L, T>>();
     let mut pending = Vec::new();
@@ -589,13 +660,12 @@ where
         let stop = pipeline_stop.clone();
         let tx = tx.clone();
         pool.spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = catch_worker(phase, || {
                 context.run(|| {
                     let _attribution = ReadAttribution::for_build_phase().install();
                     worker(item, &stop)
                 })
-            }))
-            .unwrap_or_else(|panic| Err(handle_worker_panic(phase, panic)));
+            });
             guard.update(result.as_ref().map_or(0, |result| size(result)));
             drop(tx.send(PipelineEvent::Worker(result, guard)));
         });
@@ -612,10 +682,7 @@ where
                     let outcome = if publisher_cancel.is_cancelled() {
                         Ok(Some(T::cancelled()))
                     } else {
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            publish(batch, &publisher_cancel)
-                        }))
-                        .unwrap_or_else(|panic| Err(handle_worker_panic(phase, panic)))
+                        catch_worker(phase, || publish(batch, &publisher_cancel))
                     };
                     drop(batch_guards);
                     if matches!(outcome, Ok(None)) {
@@ -631,7 +698,7 @@ where
                 }
             });
         });
-        let result = (|| {
+        let result = (|| -> Result<Option<T>, FlightFailure> {
             loop {
                 sync(flight);
                 if cancel.is_cancelled() {
@@ -719,8 +786,35 @@ where
         drop(pending);
         drop(guards);
         drop(pub_tx);
-        drop(rx);
-        result
+        // Work that already started can still panic after another failure or a
+        // cancellation ended the loop. Wait for it, because that panic is the
+        // more serious outcome. Every sender reports exactly once.
+        let mut panicked = None;
+        while in_flight > 0 || writer_busy {
+            let event = next
+                .take()
+                .unwrap_or_else(|| rx.recv().expect("sender retained"));
+            let failure = match event {
+                PipelineEvent::Worker(result, _guard) => {
+                    in_flight -= 1;
+                    result.err()
+                }
+                PipelineEvent::Published(outcome) => {
+                    writer_busy = false;
+                    outcome.err()
+                }
+            };
+            if let Some(FlightFailure::Panicked(panic)) = failure {
+                panicked.get_or_insert(panic);
+            }
+        }
+        // A panicked worker continues its panic here, on the flight thread.
+        match (result, panicked) {
+            (Err(FlightFailure::Panicked(panic)), _) | (_, Some(panic)) => {
+                resume_unwind(Box::new(panic))
+            }
+            (result, None) => result.map_err(FlightFailure::into_store_error),
+        }
     })
 }
 
@@ -897,6 +991,47 @@ mod pipeline_tests {
             "publisher was not cancelled"
         );
         assert_eq!(reserved.load(Ordering::SeqCst), 0);
+        assert_eq!(*GATE.current.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_panic_after_a_store_error_still_reaches_the_flight_thread() {
+        static GATE: PendingBytesGate = PendingBytesGate::new(4096);
+        let flight = new_flight::<Outcome>(2);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let panicking_started = Arc::new(std::sync::Barrier::new(2));
+        let payload = catch_unwind(AssertUnwindSafe(|| {
+            run_bounded_pipeline_on_pool::<_, _, usize, usize, _, _, _, _>(
+                &pool,
+                &GATE,
+                &flight,
+                [(0, 1024), (1, 1024)].into(),
+                PersistBatchTargets::PRODUCTION,
+                "late panic test",
+                ReservationTracker::default(),
+                move |item, stop| {
+                    panicking_started.wait();
+                    if item == 0 {
+                        return Err(StoreError::new("worker error sentinel"));
+                    }
+                    // The stop proves that the error already ended the loop.
+                    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                    while !stop.is_cancelled() && std::time::Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    assert!(stop.is_cancelled(), "the error must stop this worker");
+                    panic!("late panic");
+                },
+                |_| 1024,
+                |item| Ok(PipelineItem::Prepared(item, 1, 1024)),
+                |_, _| Ok(None),
+            )
+        }))
+        .expect_err("the panic must win over the store error");
+        assert_eq!(AttributedPanic::from_payload(payload).message, "late panic");
         assert_eq!(*GATE.current.lock().unwrap(), 0);
     }
 
@@ -1322,5 +1457,29 @@ mod pipeline_tests {
             ),
             "flight must have finished during the unlocked wait poll"
         );
+    }
+
+    #[test]
+    fn a_panic_during_an_observed_wait_timeout_reaches_every_caller() {
+        let flight = new_flight::<Outcome>(1);
+        let build = CancellationToken::new();
+        assert!(join(&flight, &build));
+        let expired_wait = CancellationToken::default().with_timeout(Duration::ZERO);
+        let wake_flight = Arc::clone(&flight);
+        let _wake_guard = expired_wait.register_cancel_wake(move || {
+            run_to_finish(&wake_flight, "wait test", || panic!("flight panic"));
+        });
+
+        // The first caller's expired wait is what runs the flight. The second
+        // proves that raising the panic did not poison the flight.
+        for caller in 0..2 {
+            let payload = catch_unwind(AssertUnwindSafe(|| wait(&flight, &build, &expired_wait)))
+                .expect_err("the flight's panic must reach the caller");
+            assert_eq!(
+                AttributedPanic::from_payload(payload).message,
+                "flight panic",
+                "caller {caller}"
+            );
+        }
     }
 }

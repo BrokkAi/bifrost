@@ -112,3 +112,26 @@
 # #13791: track dropped pointees and initialization writes.
 13791-rust-drop-in-place
 3726-rust-log-dispatch-native
+
+# #16954: grammar 0.24.9 parses `safe` as an identifier outside item modifiers.
+16954-rust-grammar-0-24-9-safe-contextual
+# #22648: declarations, imports, trait impls and references inside recovered
+# syntax no longer prove ownership in the module that recovery left them in.
+22648-recovered-item-placement
+# #22792: a declared Rust field locator also spells its field key, so a caller that knows only the key can be compared with it.
+22792-rust-declared-key-field-match
+# #15847: an external route keeps the written path after a dotted import claim,
+# and a `use a::b::{self}` claim names the module `a.b`.
+15847-rust-dotted-import-claim
+# #22745: a field with no written type is malformed, and a repeated receiver is
+# neither a receiver nor a formal.
+22745-missing-field-type-and-repeated-receiver
+# #22745: a comment before a dereferenced operand, a method call without a name,
+# and `await` outside an async function no longer fail or misread a lowering.
+22745-comment-operand-and-rejected-ir
+# #16739: a prelude type or value under an unindexed module-level glob is not
+# proven std.
+16739-rust-prelude-glob-guard
+# #22914: an external route keeps the written path after an import that a
+# workspace module re-exports, and never follows a module that a block import shadows.
+22914-rust-reexported-module-suffix

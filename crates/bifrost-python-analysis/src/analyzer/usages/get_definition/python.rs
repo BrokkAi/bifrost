@@ -212,7 +212,9 @@ use brokk_bifrost_core::analyzer::capabilities::ImportAnalysisProvider;
 
 use brokk_bifrost_python::source_support::resolve_module_code_unit;
 
-use brokk_bifrost_python::source_support::retain_modules_for_importer;
+use brokk_bifrost_python::source_support::{
+    module_lookup_may_be_withheld, retain_named_modules_for_importer,
+};
 
 use crate::analyzer::python::module_binding_mutation::PythonModuleMutationRequestMemo;
 use brokk_bifrost_core::analyzer::prepared_syntax::PreparedSyntaxSource;
@@ -231,7 +233,7 @@ use brokk_bifrost_python::imports::{
 #[cfg(test)]
 use brokk_bifrost_python::source_facts::PythonModuleMutationFacts;
 use brokk_bifrost_python::source_support::PythonSource;
-pub(crate) use brokk_bifrost_python::syntax::python_static_attribute_path_bounded;
+use brokk_bifrost_python::syntax::python_static_value_path_bounded;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
@@ -352,15 +354,15 @@ impl<'a> PythonDefinitionProvider<'a> {
     /// containing root owns keeps every candidate and therefore no unique
     /// identity, which is the honest answer for an interactive lookup.
     fn module_code_unit(&self, importer: &ProjectFile, module: &str) -> Option<CodeUnit> {
-        let mut candidates = self.module_candidates(module);
-        retain_modules_for_importer(
-            self.python.project(),
-            importer,
-            &mut candidates,
-            CodeUnit::source,
-        );
-        let candidate = unique_python_candidate(candidates)?;
-        candidate.is_module().then_some(candidate)
+        let candidates = self.module_candidates(module);
+        if !self.scope_step() {
+            return None;
+        }
+        self.session.query(|| {
+            retain_named_modules_for_importer(self.python, importer, module, candidates, || {
+                self.scope_step()
+            })
+        })?
     }
 
     fn module_candidates(&self, module: &str) -> Vec<CodeUnit> {
@@ -428,7 +430,7 @@ pub(crate) fn python_namespace_imported_class_name_bounded(
     root: Node<'_>,
     expression: Node<'_>,
 ) -> Option<String> {
-    let path = python_static_attribute_path_bounded(expression, || support.scope_step())?;
+    let path = python_static_value_path_bounded(expression, || support.scope_step()).flatten()?;
     if path.len() < 2 {
         return None;
     }
@@ -489,7 +491,7 @@ fn python_namespace_imported_module_path_bounded(
     root: Node<'_>,
     expression: Node<'_>,
 ) -> Option<Box<[Box<str>]>> {
-    let path = python_static_attribute_path_bounded(expression, || support.scope_step())?;
+    let path = python_static_value_path_bounded(expression, || support.scope_step()).flatten()?;
     let local_name = python_slice(*path.first()?, source);
     if local_name.is_empty()
         || python_namespace_root_shadowed_bounded(support, local_name, expression, source)?
@@ -544,7 +546,7 @@ pub(crate) fn python_external_imported_symbol_bounded(
             .external_symbol_bounded(support)
             .filter(|_| support.python.indexed_source_matches(file, source));
     }
-    let path = python_static_attribute_path_bounded(expression, || support.scope_step())?;
+    let path = python_static_value_path_bounded(expression, || support.scope_step()).flatten()?;
     let local_name = python_slice(*path.first()?, source);
     if !support
         .module_binding_unmutated_from_source_bounded(file, root, source, local_name, expression)?
@@ -633,6 +635,12 @@ pub(crate) fn python_external_model_namespace_available(
         && support.fqn(module).is_empty()
         && support.fqn(&format!("{module}.{member}")).is_empty()
         && support.scope_step()
+        && support
+            .session
+            .query(|| {
+                !module_lookup_may_be_withheld(support.python, module, || support.scope_step())
+            })
+            .unwrap_or(false)
 }
 
 fn python_complete_external_module(
@@ -660,6 +668,12 @@ fn python_complete_external_module(
         .session
         .query(|| support.python.path_module_fqn(module))??;
     if !workspace_modules.is_empty() || !support.fqn(module).is_empty() || !support.scope_step() {
+        return None;
+    }
+    if support
+        .session
+        .query(|| module_lookup_may_be_withheld(support.python, module, || support.scope_step()))?
+    {
         return None;
     }
     Some(())
@@ -1564,7 +1578,8 @@ pub(crate) fn python_local_imported_symbol_bounded(
     if !support.python.indexed_source_matches(file, source) {
         return None;
     }
-    let Some(path) = python_static_attribute_path_bounded(expression, || support.scope_step())
+    let Some(path) =
+        python_static_value_path_bounded(expression, || support.scope_step()).flatten()
     else {
         return if support.session.observe_cancellation() {
             Some(None)
@@ -2187,6 +2202,8 @@ impl<'a> PythonDefinitionBatchOperation<'a> {
         )
     }
 
+    /// The definition selected at `range`, for a reader of its value: a member
+    /// whose value is unproven is incomplete.
     pub(crate) fn definition_at_range(
         &mut self,
         analyzer: &dyn IAnalyzer,
@@ -2203,7 +2220,7 @@ impl<'a> PythonDefinitionBatchOperation<'a> {
             analyzer,
             |state| {
                 let cancellation = state.cancellation.clone();
-                let result = crate::analyzer::python::native_request::definition_lookup::definition_at_range_with_request(
+                let result = crate::analyzer::python::native_request::definition_lookup::value_definition_at_range_with_request(
                     state.request_in_capture(cancellation.as_ref()), analyzer, file, source, tree, range, cancellation.as_ref(),
                 );
                 let clean = result.as_ref().is_ok_and(|value| {
@@ -3637,6 +3654,83 @@ mod batch_context_tests {
 
         assert_eq!(py.prepared_syntax_parse_count_for_test(&file), 1);
         assert!(ledgers.iter().all(|ledger| !ledger.is_empty()));
+    }
+
+    /// Both readers share one memoized answer for the same token. Neither order
+    /// may let the call reader see the value as proven, or the definition
+    /// reader see the declaration as open.
+    #[test]
+    #[hardwon("#21554: a call through a class-body value dispatched to its field as proven")]
+    fn definition_and_call_target_disagree_about_a_class_body_value() {
+        use DefinitionLookupStatus::{Incomplete, Resolved};
+        let source = Arc::<str>::from(
+            "class Tool: pass\nclass K:\n    factory = Tool\n    def work(self): pass\nk = K()\nK.factory()\nk.factory()\nk.work()\n",
+        );
+        for call_first in [false, true] {
+            let fixture =
+                AnalyzerFixture::new_for_language(Language::Python, &[("app.py", source.as_ref())]);
+            crate::prepare_python_workspace_for_test(&fixture.analyzer);
+            let file = ProjectFile::new(fixture.project_root(), "app.py");
+            let analyzer = fixture.analyzer.analyzer();
+            let requests = ["K.factory()", "k.factory()", "k.work()"].map(|call| {
+                let end = source.rfind(call).unwrap() + call.len() - "()".len();
+                let start = source[..end].rfind('.').unwrap() + 1;
+                DefinitionLookupRequest {
+                    file: file.clone(),
+                    line: None,
+                    column: None,
+                    start_byte: Some(start),
+                    end_byte: Some(end),
+                }
+            });
+            let scope = AnalyzerQueryScope::new(analyzer);
+            let project = |outcome: &DefinitionLookupOutcome| {
+                let [definition] = outcome.definitions.as_slice() else {
+                    panic!("one definition: {outcome:#?}");
+                };
+                (outcome.status, definition.fq_name().to_string())
+            };
+            let calls = || {
+                resolve_call_target_batch_with_source(
+                    analyzer,
+                    scope.token(),
+                    requests.to_vec(),
+                    file.clone(),
+                    Arc::clone(&source),
+                    None,
+                )
+                .iter()
+                .map(|target| project(&target.outcome))
+                .collect::<Vec<_>>()
+            };
+            let definitions = || {
+                resolve_definition_batch_with_source(
+                    analyzer,
+                    requests.to_vec(),
+                    file.clone(),
+                    Arc::clone(&source),
+                )
+                .iter()
+                .map(project)
+                .collect::<Vec<_>>()
+            };
+            let (calls, definitions) = if call_first {
+                let calls = calls();
+                (calls, definitions())
+            } else {
+                let definitions = definitions();
+                (calls(), definitions)
+            };
+            let expected = |value| {
+                [
+                    (value, "app.K.factory".to_owned()),
+                    (value, "app.K.factory".to_owned()),
+                    (Resolved, "app.K.work".to_owned()),
+                ]
+            };
+            assert_eq!(definitions, expected(Resolved), "call first: {call_first}");
+            assert_eq!(calls, expected(Incomplete), "call first: {call_first}");
+        }
     }
 
     /// #3496: one call-target batch keeps whatever its resolver proved about

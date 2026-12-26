@@ -69,3 +69,19 @@
 
 # #13453: projection impl subjects fail closed.
 13453-rust-projection-impl-self
+
+# #16954: grammar 0.24.9 parses `safe` as an identifier outside item modifiers.
+16954-rust-grammar-0-24-9-safe-contextual
+# #22717: a `use` path starts at the scope of its own import.
+22717-rust-local-use-head-scope
+
+# #16378: Rust type resolution distinguishes shared and mutable references.
+16378-rust-reference-mutability
+
+# #15915: a literal method receiver takes the type its token fixes.
+15915-rust-literal-receiver-type
+# #22832: a result declared as an impl or trait parameter is open until the call binds that parameter.
+22832-rust-owner-type-param-result-gap
+
+# #22924: a Rust field expression publishes its receiver origin.
+22924-rust-field-access-receiver-origin

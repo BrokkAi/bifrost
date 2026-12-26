@@ -107,9 +107,10 @@ To learn a declared CPython version, Bifrost also reads `.python-version`, the
 
 Two dependency-discovery modes run a tool:
 
-- A CLI policy run (`bifrost scan` or the policy flags) turns on Go discovery,
-  which runs `go list`. An MCP server with a bound workspace, `--tool`,
-  `--query-file`, and `--repl` do not run it.
+- Go discovery runs `go env` and `go list` when Bifrost indexes or updates a Go
+  workspace. It uses the host's Go and ignores version-manager files in the
+  repository, such as `.tool-versions`. It needs Go 1.20 or newer. On Windows,
+  it does not run if `PATH` contains a relative entry, such as `.`.
 - JVM discovery runs Maven and Gradle only in its offline build-tools mode,
   which only a Rust embedding selects. By default it reads build files.
 

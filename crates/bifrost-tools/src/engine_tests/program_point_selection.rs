@@ -12,6 +12,24 @@ const SOURCE: &str = "struct Marker;\n\nasync fn work() -> i64 {\n    7\n}\n\nas
 
 const CSHARP: &str = "class Cleanup {\n    static void Close() {}\n    static int Run(bool flag) {\n        try {\n            if (flag) {\n                return 1;\n            }\n            return 2;\n        } finally {\n            Close();\n        }\n    }\n}\n";
 
+/// Point selection reads persisted semantic IR, which its callers prepare.
+fn prepared_fixture(language: Language, files: &[(&str, &str)]) -> AnalyzerFixture {
+    let fixture = AnalyzerFixture::new_for_language(language, files);
+    let live = CancellationToken::default();
+    let outcome = fixture
+        .analyzer
+        .ensure_semantic_ir_for_languages(&[language], &live, &live)
+        .expect("fixture semantic IR");
+    assert!(
+        matches!(
+            outcome,
+            brokk_bifrost_analysis::analyzer::SemanticIrEnsureOutcome::Ready(_)
+        ),
+        "{outcome:?}"
+    );
+    fixture
+}
+
 fn select(
     position: SourcePosition,
     role: SiteRole,
@@ -26,7 +44,7 @@ fn select_in(
     position: SourcePosition,
     role: SiteRole,
 ) -> Result<crate::program_point_selection::SelectedProgramPoint, PointSelectionRefusal> {
-    let fixture = AnalyzerFixture::new_for_language(language, &[(path, source)]);
+    let fixture = prepared_fixture(language, &[(path, source)]);
     let file = ProjectFile::new(fixture.project_root(), path);
     select_program_point(
         &fixture.analyzer,
@@ -165,7 +183,7 @@ const LINES: &str = "fn a() -> i64 {\n    1\n}\n\nfn b(p: i64, q: i64, r: i64, s
 #[test]
 #[hardwon("#20264: a column past the end of a line selected the next line")]
 fn a_column_past_the_end_of_a_line_is_refused_not_carried_to_the_next_line() {
-    let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("src/lib.rs", LINES)]);
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", LINES)]);
     let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
     let cancellation = CancellationToken::default();
     let at = |line, column| SourcePosition::LineColumn { line, column };
@@ -204,7 +222,7 @@ fn a_column_past_the_end_of_a_line_is_refused_not_carried_to_the_next_line() {
 #[test]
 fn a_syntax_error_does_not_hide_the_enclosing_nodes() {
     const BROKEN: &str = "fn a(v: i64) -> i64 {\n    let x = foo(1 @ 2);\n    v\n}\n";
-    let fixture = AnalyzerFixture::new_for_language(Language::Rust, &[("src/lib.rs", BROKEN)]);
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", BROKEN)]);
     let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
     let at = SourcePosition::ByteOffset(BROKEN.find('@').expect("the stray token"));
     let select = |role| {
@@ -387,4 +405,904 @@ fn scala_bare_return_selects_local_return_and_refuses_nonlocal() {
         matches!(refusal, PointSelectionRefusal::UnsupportedNode(_)),
         "{refusal:?}"
     );
+}
+
+#[test]
+#[hardwon("#20450: refusal hints must select the same point across source spans and roles")]
+fn point_candidate_hints_round_trip() {
+    use crate::program_point_selection::point_candidates;
+    let source = "package main\nfunc f(x int) int {\n\tif x, err := g(\n x,\n 2); err != nil { return x }; return x\n}\nfunc g(a, b int) (int, error) { return a, nil }\n";
+    let fixture = prepared_fixture(Language::Go, &[("main.go", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "main.go");
+    let cancel = CancellationToken::default();
+    let expected_call = select_program_point(
+        &fixture.analyzer,
+        &file,
+        SourcePosition::ByteOffset(source.find("g(\n").unwrap()),
+        SiteRole::Call,
+        &cancel,
+    )
+    .expect("call point");
+    for (line, role) in [
+        (3, SiteRole::Call),
+        (5, SiteRole::Call),
+        (5, SiteRole::Value),
+        (5, SiteRole::Binding),
+        (5, SiteRole::Return),
+    ] {
+        let hints = point_candidates(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::LineColumn { line, column: 1 },
+            &role,
+            &cancel,
+        )
+        .unwrap()
+        .expect("available");
+        if matches!(role, SiteRole::Call) {
+            assert!(!hints.candidates.is_empty(), "line {line}: {hints:?}");
+        }
+        for candidate in hints.candidates {
+            let selected = select_program_point(
+                &fixture.analyzer,
+                &file,
+                SourcePosition::LineColumn {
+                    line: candidate.line,
+                    column: candidate.column,
+                },
+                role.clone(),
+                &cancel,
+            )
+            .expect("hint must select");
+            assert_eq!(selected.node_kind, candidate.kind);
+            if matches!(role, SiteRole::Call) {
+                assert_eq!(selected.point.id(), expected_call.point.id());
+                assert_eq!(
+                    selected.point.procedure().durable_key(),
+                    expected_call.point.procedure().durable_key()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[hardwon("#20450: point hints must bound work and report truncated lines")]
+fn point_candidate_hints_bounds() {
+    use crate::program_point_selection::{MAX_HINT_LINE_BYTES, point_candidates};
+    let calls = |n| format!("fn g() {{}}\nfn f() {{ {} }}\n\n", "g(); ".repeat(n));
+    for n in [8, 9] {
+        let source = calls(n);
+        let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", &source)]);
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        let cancel = CancellationToken::default();
+        let result = point_candidates(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::LineColumn { line: 2, column: 1 },
+            &SiteRole::Call,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.candidates.len(), 8, "{result:?}");
+        assert_eq!(result.truncated, n == 9);
+        let blank = point_candidates(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::LineColumn { line: 3, column: 1 },
+            &SiteRole::Call,
+            &cancel,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(blank.candidates.is_empty() && !blank.truncated);
+    }
+    let source = format!("fn f() {{ {} }}\n", " ".repeat(MAX_HINT_LINE_BYTES + 1));
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", &source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let result = point_candidates(
+        &fixture.analyzer,
+        &file,
+        SourcePosition::LineColumn { line: 1, column: 1 },
+        &SiteRole::Call,
+        &CancellationToken::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(result.candidates.is_empty() && result.truncated);
+}
+
+#[test]
+#[hardwon("#20450: recovered and embedded structural nodes must not hide a visible call")]
+fn point_candidate_hints_recovered_and_embedded_nodes() {
+    use crate::program_point_selection::point_candidates;
+    for (language, path, source, line) in [
+        (
+            Language::Rust,
+            "src/lib.rs",
+            "fn f() { call(); let = ; }\nfn call() {}\n",
+            1,
+        ),
+        (
+            Language::Java,
+            "Example.java",
+            "class Example { void f() { java.util.regex.Pattern.compile(\"x+\"); } }\n",
+            1,
+        ),
+        (
+            Language::Rust,
+            "src/lib.rs",
+            "fn f() { call(\r\n 1); }\r\nfn call(_: i32) {}\r\n",
+            1,
+        ),
+    ] {
+        let fixture = prepared_fixture(language, &[(path, source)]);
+        let file = ProjectFile::new(fixture.project_root(), path);
+        let cancel = CancellationToken::default();
+        let result = point_candidates(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::LineColumn { line, column: 1 },
+            &SiteRole::Call,
+            &cancel,
+        )
+        .unwrap()
+        .expect("available");
+        assert!(!result.candidates.is_empty(), "{language:?}: {result:?}");
+        for candidate in result.candidates {
+            assert!(!candidate.text.contains('\r') && !candidate.text.contains('\n'));
+            let selected = select_program_point(
+                &fixture.analyzer,
+                &file,
+                SourcePosition::LineColumn {
+                    line: candidate.line,
+                    column: candidate.column,
+                },
+                SiteRole::Call,
+                &cancel,
+            )
+            .expect("candidate round-trips");
+            assert_eq!(candidate.kind, selected.node_kind);
+        }
+    }
+}
+
+#[test]
+#[hardwon("#20450: dense lines must not expose candidates from an incomplete node window")]
+fn point_candidate_hints_dense_lines_fail_closed() {
+    use crate::program_point_selection::point_candidates;
+    let source = format!("fn g() {{}}\nfn f() {{ {} }}\n", "g();".repeat(513));
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", &source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let result = point_candidates(
+        &fixture.analyzer,
+        &file,
+        SourcePosition::LineColumn { line: 2, column: 1 },
+        &SiteRole::Call,
+        &CancellationToken::default(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        result.candidates.is_empty() && result.truncated,
+        "{result:?}"
+    );
+}
+
+#[test]
+#[hardwon("#20450: refusal hints reuse selection facts and preserve retryable points")]
+fn selection_with_hints_matches_selection_and_retries_refusals() {
+    use crate::program_point_selection::select_program_point_with_hints;
+    let source = "struct Marker; fn f() { g(); } fn g() {}\n";
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let cancellation = CancellationToken::default();
+    let call = SourcePosition::ByteOffset(source.find("g();").unwrap());
+    let ordinary = select_program_point(
+        &fixture.analyzer,
+        &file,
+        call,
+        SiteRole::Call,
+        &cancellation,
+    )
+    .unwrap();
+    let hinted = select_program_point_with_hints(
+        &fixture.analyzer,
+        &file,
+        call,
+        SiteRole::Call,
+        &SiteRole::Call,
+        |_| true,
+        &cancellation,
+    )
+    .unwrap();
+    assert_eq!(ordinary.point.id(), hinted.point.id());
+    assert_eq!(
+        ordinary.point.procedure().durable_key(),
+        hinted.point.procedure().durable_key()
+    );
+    for (position, role, unsupported) in [
+        (SourcePosition::ByteOffset(0), SiteRole::Call, false),
+        (
+            SourcePosition::ByteOffset(source.find("Marker").unwrap()),
+            SiteRole::Value,
+            true,
+        ),
+    ] {
+        let failure = select_program_point_with_hints(
+            &fixture.analyzer,
+            &file,
+            position,
+            role.clone(),
+            &role,
+            |_| true,
+            &cancellation,
+        )
+        .unwrap_err();
+        if unsupported {
+            assert!(matches!(
+                failure.refusal,
+                PointSelectionRefusal::UnsupportedNode(_)
+            ));
+        } else {
+            assert!(matches!(
+                failure.refusal,
+                PointSelectionRefusal::NoNodeAtPosition
+            ));
+        }
+        let hints = failure.hints.unwrap().unwrap();
+        assert!(!hints.candidates.is_empty(), "{hints:?}");
+        for candidate in hints.candidates {
+            let result = select_program_point(
+                &fixture.analyzer,
+                &file,
+                SourcePosition::LineColumn {
+                    line: candidate.line,
+                    column: candidate.column,
+                },
+                role.clone(),
+                &cancellation,
+            )
+            .expect("hint selects");
+            assert_eq!(result.node_kind, candidate.kind);
+        }
+    }
+}
+
+#[test]
+#[hardwon("#20450: hint filtering respects caller-supplied endpoint predicate")]
+fn selection_with_hints_respects_accept_hint_predicate() {
+    use crate::program_point_selection::select_program_point_with_hints;
+    let source = "package main\ntype R struct{}\nfunc (r R) m(x int) {}\nfunc f() {}\nfunc g(x int) {}\nfunc run(r R, x int) { f(); g(x); r.m(x) }\n";
+    let fixture = prepared_fixture(Language::Go, &[("main.go", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "main.go");
+    let cancel = CancellationToken::default();
+    let unfiltered = select_program_point_with_hints(
+        &fixture.analyzer,
+        &file,
+        SourcePosition::LineColumn { line: 6, column: 1 },
+        SiteRole::Receiver,
+        &SiteRole::Receiver,
+        |_| true,
+        &cancel,
+    )
+    .unwrap_err()
+    .hints
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        unfiltered
+            .candidates
+            .iter()
+            .map(|hint| hint.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["f()", "g(x)", "r.m(x)"]
+    );
+    let filtered = select_program_point_with_hints(
+        &fixture.analyzer,
+        &file,
+        SourcePosition::LineColumn { line: 6, column: 1 },
+        SiteRole::Receiver,
+        &SiteRole::Receiver,
+        |point| {
+            point
+                .procedure()
+                .semantics()
+                .call_sites()
+                .iter()
+                .any(|call| call.point == point.id() && call.receiver.is_some())
+        },
+        &cancel,
+    )
+    .unwrap_err()
+    .hints
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        filtered
+            .candidates
+            .iter()
+            .map(|hint| hint.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["r.m(x)"]
+    );
+}
+
+#[test]
+#[hardwon("#20450: batched await and method-call mappings must match point selection")]
+fn point_candidate_hints_batch_await_and_method_parity() {
+    use crate::program_point_selection::point_candidates;
+    let source = "struct R; impl R { async fn method(&self) -> i32 { 1 } async fn run(&self) { let a = self.method().await; let b = self.method().await; } }\n";
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let cancel = CancellationToken::default();
+    let hints = point_candidates(
+        &fixture.analyzer,
+        &file,
+        SourcePosition::LineColumn { line: 1, column: 1 },
+        &SiteRole::Value,
+        &cancel,
+    )
+    .unwrap()
+    .unwrap();
+    let method_pos = source.find("self.method().await").unwrap() + "self.".len();
+    let await_pos = source.find(".await;").unwrap() + 1;
+    let method = select_program_point(
+        &fixture.analyzer,
+        &file,
+        SourcePosition::ByteOffset(method_pos),
+        SiteRole::Value,
+        &cancel,
+    )
+    .expect("method fallback");
+    let await_point = select_program_point(
+        &fixture.analyzer,
+        &file,
+        SourcePosition::ByteOffset(await_pos),
+        SiteRole::Value,
+        &cancel,
+    )
+    .expect("await point");
+    let mut has_await = false;
+    let mut has_call = false;
+    for hint in hints.candidates {
+        let result = select_program_point(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::LineColumn {
+                line: hint.line,
+                column: hint.column,
+            },
+            SiteRole::Value,
+            &cancel,
+        )
+        .expect("hint round trip");
+        assert_eq!(result.node_kind, hint.kind);
+        has_await |= result.point.id() == await_point.point.id()
+            && result.point.procedure().durable_key()
+                == await_point.point.procedure().durable_key();
+        has_call |= result.point.id() == method.point.id()
+            && result.point.procedure().durable_key() == method.point.procedure().durable_key();
+    }
+    assert!(
+        has_await && has_call,
+        "await and method call must be emitted"
+    );
+}
+
+#[test]
+#[hardwon("#20388: callable origins select the innermost enclosing entry")]
+fn enclosing_entry_selects_signatures_body_and_closures() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    use crate::site_context::NotAnalyzedCause;
+    let source = "// café\nfn outer() {\n    let x = 0;\n    \n    let f = || {\n        let s = \"é\";\n        x\n    };\n}\n";
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let token = CancellationToken::default();
+    let entry = |position| {
+        select_enclosing_procedure_entry(&fixture.analyzer, &file, position, &token)
+            .expect("enclosing entry")
+    };
+    let outer = entry(SourcePosition::ByteOffset(source.find("outer").unwrap()));
+    let blank = entry(SourcePosition::LineColumn { line: 4, column: 3 });
+    let inner = entry(SourcePosition::ByteOffset(source.find("é\";").unwrap()));
+    let inner_column = entry(SourcePosition::LineColumn {
+        line: 6,
+        column: 18,
+    });
+    assert_eq!(outer.point.procedure().id(), blank.point.procedure().id());
+    assert_ne!(outer.point.procedure().id(), inner.point.procedure().id());
+    assert_eq!(
+        inner.point.procedure().id(),
+        inner_column.point.procedure().id()
+    );
+    assert!(matches!(
+        select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(source.len()),
+            &token
+        ),
+        Err(PointSelectionRefusal::NoNodeAtPosition)
+    ));
+    token.cancel();
+    assert!(matches!(
+        select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(0),
+            &token
+        ),
+        Err(PointSelectionRefusal::ProcedureUnavailable(
+            NotAnalyzedCause::Cancelled
+        ))
+    ));
+    let python = "def helper():\n    return 1\n\nvalue = helper()\n";
+    let fixture = prepared_fixture(Language::Python, &[("app.py", python)]);
+    let file = ProjectFile::new(fixture.project_root(), "app.py");
+    assert!(matches!(
+        select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(python.find("value =").unwrap()),
+            &CancellationToken::default()
+        ),
+        Err(PointSelectionRefusal::NoNodeAtPosition)
+    ));
+}
+
+#[test]
+fn enclosing_entry_trims_line_terminators_and_handles_last_line() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    for newline in ["\n", "\r\n"] {
+        let source =
+            format!("fn first() {{{newline}    let x = 0;{newline}}}{newline}fn last() {{}}\n");
+        let source = source.trim_end_matches('\n');
+        let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+        for (needle, expected) in [("first", "fn first() {"), ("last", "fn last() {}")] {
+            let selected = select_enclosing_procedure_entry(
+                &fixture.analyzer,
+                &file,
+                SourcePosition::ByteOffset(source.find(needle).unwrap()),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+            let SiteLocation::Source { text, .. } = selected.site.site else {
+                panic!("source site")
+            };
+            assert_eq!(text, expected);
+        }
+    }
+}
+
+#[test]
+#[hardwon("#20388: enclosing entry selection must honor source_range_holes")]
+fn enclosing_entry_excludes_nested_class_body_holes() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    let source = "def outer():\n    class Inner:\n        x = 1\n        def method(self):\n            return 2\n    return 3\n";
+    let fixture = prepared_fixture(Language::Python, &[("app.py", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "app.py");
+    let token = CancellationToken::default();
+    let select = |needle: &str| {
+        select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(source.find(needle).unwrap()),
+            &token,
+        )
+    };
+    assert!(matches!(
+        select("x = 1"),
+        Err(PointSelectionRefusal::NoNodeAtPosition)
+    ));
+    for (position, expected) in [
+        ("return 2", "def method(self):"),
+        ("return 3", "def outer():"),
+    ] {
+        let selected = select(position).expect("enclosing entry");
+        let SiteLocation::Source { text, .. } = selected.site.site else {
+            panic!("source site")
+        };
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+#[hardwon("#20388: enclosing entry selection must reject Rust nested const and impl items")]
+fn enclosing_entry_rejects_nested_rust_items() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    let source = "fn outer() {\n    const X: i32 = { 1 };\n    struct S;\n    impl S {\n        fn method(&self) {\n            let m = 2;\n        }\n    }\n    let y = 3;\n    \n    target();\n}\nfn target() {}\n";
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let token = CancellationToken::default();
+    let select = |offset| {
+        select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(offset),
+            &token,
+        )
+    };
+    for pos in [
+        source.find("1 }").unwrap(),
+        source.find("impl S").unwrap() + 5,
+    ] {
+        assert!(matches!(
+            select(pos),
+            Err(PointSelectionRefusal::NoNodeAtPosition)
+        ));
+    }
+    for (pos, expected) in [
+        (source.find("let m").unwrap(), "fn method(&self) {"),
+        (source.find("let y").unwrap(), "fn outer() {"),
+        (source.find("    \n    target").unwrap() + 2, "fn outer() {"),
+    ] {
+        let selected = select(pos).expect("enclosing entry");
+        let SiteLocation::Source { text, .. } = selected.site.site else {
+            panic!("source site")
+        };
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+#[hardwon("#20388: compile-time expressions are not callable body origins")]
+fn enclosing_entry_refuses_compile_time_regions() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    let source = "fn outer() {\n    const X: i32 = { 1 };\n    let n = const {   2 };\n    enum E { A = { 3 } }\n    struct S;\n    impl S {\n        fn method(&self) { let m = 4; }\n    }\n    let y = 5;\n    \n    target();\n}\nfn target() {}\n";
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let token = CancellationToken::default();
+    let select = |offset| {
+        select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(offset),
+            &token,
+        )
+    };
+    for pos in [
+        source.find("1 }").unwrap(),
+        source.find("2 }").unwrap(),
+        source.find("const {   2").unwrap(),
+        source.find("{   2").unwrap() + 2,
+        source.find("3 }").unwrap(),
+        source.find("impl S").unwrap() + 5,
+    ] {
+        assert!(
+            matches!(select(pos), Err(PointSelectionRefusal::NoNodeAtPosition)),
+            "offset {pos}: {:?}",
+            select(pos)
+        );
+    }
+    for (offset, expected) in [
+        (
+            source.find("let m").unwrap(),
+            "fn method(&self) { let m = 4; }",
+        ),
+        (source.find("let y").unwrap(), "fn outer() {"),
+        (source.find("    \n    target").unwrap() + 2, "fn outer() {"),
+    ] {
+        let selected = select(offset).unwrap_or_else(|e| panic!("offset {offset}: {e:?}"));
+        let SiteLocation::Source { text, .. } = selected.site.site else {
+            panic!("source site")
+        };
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+#[hardwon("#20388: Go local consts are not callable body origins")]
+fn enclosing_entry_go_const_and_blank_lines() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    let source = "package p\nfunc outer() {\n    const N = 1\n\n    a()\n\n    b()\n}\nfunc a() {}\nfunc b() {}\n";
+    let fixture = prepared_fixture(Language::Go, &[("main.go", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "main.go");
+    let token = CancellationToken::default();
+    let select = |offset| {
+        select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(offset),
+            &token,
+        )
+    };
+    assert!(matches!(
+        select(source.find("1\n").unwrap()),
+        Err(PointSelectionRefusal::NoNodeAtPosition)
+    ));
+    for offset in [
+        source.find("outer").unwrap(),
+        source.find("\n\n    a()").unwrap() + 1,
+        source.find("\n\n    b()").unwrap() + 1,
+        source.find("a()\n").unwrap() + 1,
+    ] {
+        let selected = select(offset).unwrap_or_else(|e| panic!("offset {offset}: {e:?}"));
+        let SiteLocation::Source { text, .. } = selected.site.site else {
+            panic!("source site")
+        };
+        assert_eq!(text, "func outer() {");
+    }
+}
+
+#[test]
+#[hardwon("#20388: enclosing entry selection must not impose 1 MiB statement cap")]
+fn enclosing_entry_large_source() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    let source = format!(
+        "// {}\nfunc outer() {{\n\n    target()\n}}\nfunc target() {{}}\n",
+        "padding padding padding padding padding padding padding padding padding padding\n// "
+            .repeat(14_000)
+    );
+    let fixture = prepared_fixture(Language::Go, &[("main.go", &source)]);
+    let file = ProjectFile::new(fixture.project_root(), "main.go");
+    for offset in [
+        source.find("target()\n").unwrap() + "target".len(),
+        source.find("outer").unwrap(),
+        source.find("func outer").unwrap(),
+        source.find("\n\n    target").unwrap() + 1,
+    ] {
+        let selected = select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(offset),
+            &CancellationToken::default(),
+        )
+        .unwrap_or_else(|e| panic!("offset {offset}: {e:?}"));
+        let SiteLocation::Source { text, .. } = selected.site.site else {
+            panic!("source site")
+        };
+        assert_eq!(text, "func outer() {");
+    }
+}
+
+#[test]
+#[hardwon("#20388: direct callee ownership must not admit compile-time calls")]
+fn enclosing_entry_refuses_compile_time_callee() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    let source = "fn outer() { let n = const { sink() }; }\nconst fn sink() -> i32 { 1 }\n";
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    assert!(matches!(
+        select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(source.find("sink()").unwrap()),
+            &CancellationToken::default()
+        ),
+        Err(PointSelectionRefusal::NoNodeAtPosition)
+    ));
+}
+
+#[test]
+#[hardwon("#20388: nested callable headers select the inner procedure")]
+fn enclosing_entry_nested_callable_headers() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    for (language, file_name, source, needle, expected) in [
+        (
+            Language::Go,
+            "main.go",
+            "package p\nfunc outer() { inner := func() { sink() }; _ = inner }\nfunc sink() {}\n",
+            "func()",
+            "func() { sink() }",
+        ),
+        (
+            Language::Python,
+            "app.py",
+            "def outer():\n    def inner():\n        return 1\n    return inner()\n",
+            "inner():",
+            "def inner():",
+        ),
+    ] {
+        let fixture = prepared_fixture(language, &[(file_name, source)]);
+        let file = ProjectFile::new(fixture.project_root(), file_name);
+        let point = select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(source.find(needle).unwrap()),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        let SiteLocation::Source { text, .. } = point.site.site else {
+            panic!("source site")
+        };
+        assert_eq!(text, expected);
+    }
+}
+
+#[test]
+#[hardwon("#20388: nested declarations must not acquire their enclosing callable entry")]
+fn enclosing_entry_rejects_nested_declaration_names() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    for (language, path, source, needle) in [
+        (
+            Language::Rust,
+            "src/lib.rs",
+            "fn outer() { const X: i32 = 1; }\n",
+            "X:",
+        ),
+        (
+            Language::Rust,
+            "src/lib.rs",
+            "fn outer() { const outer: i32 = 1; }\n",
+            "outer:",
+        ),
+        (
+            Language::Python,
+            "app.py",
+            "def outer():\n    class Inner:\n        x = 1\n",
+            "Inner:",
+        ),
+    ] {
+        let fixture = prepared_fixture(language, &[(path, source)]);
+        let file = ProjectFile::new(fixture.project_root(), path);
+        let result = select_enclosing_procedure_entry(
+            &fixture.analyzer,
+            &file,
+            SourcePosition::ByteOffset(source.find(needle).unwrap()),
+            &CancellationToken::default(),
+        );
+        assert!(
+            matches!(result, Err(PointSelectionRefusal::NoNodeAtPosition)),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+#[hardwon("#20388: callable signatures do not authorize compile-time expressions")]
+fn enclosing_entry_narrow_signature_evidence() {
+    use crate::program_point_selection::select_enclosing_procedure_entry;
+    for (language, path, source, allowed, refused) in [
+        (
+            Language::Rust,
+            "src/lib.rs",
+            "const fn size() -> usize { 1 }\nfn outer(x: [u8; size()]) { target(); }\nfn target() {}\n",
+            vec!["outer(", "x:"],
+            vec!["size()]"],
+        ),
+        (
+            Language::Rust,
+            "src/lib.rs",
+            "fn outer(x: [u8; 1]) { target(); }\nfn target() {}\n",
+            vec!["outer(", "x:"],
+            vec!["1]"],
+        ),
+        (
+            Language::Rust,
+            "src/lib.rs",
+            "fn outer(x: [u8; const { 1 }]) -> i32 { 0 }\n",
+            vec!["outer(", "x:"],
+            vec!["const", "1 }", "i32"],
+        ),
+        (
+            Language::Go,
+            "main.go",
+            "package p\nfunc target() {}\nfunc outer(x [len(\"ab\")]int) { target() }\n",
+            vec!["func outer", "outer(", "target() }"],
+            vec!["x [", "len(", ")]int"],
+        ),
+        (
+            Language::Python,
+            "app.py",
+            "def make(): return 1\ndef target(): pass\ndef outer(x=make()):\n    target()\n",
+            vec!["def outer", "outer(", "target()\n"],
+            vec!["x=", "make()):"],
+        ),
+        (
+            Language::Kotlin,
+            "main.kt",
+            "fun helper() {}\nfun target() {}\nfun f(): Int {\n    helper()\n\n    target()\n    return 0\n}\n",
+            vec!["fun f()", "f():", "helper()\n", "target()\n"],
+            vec!["Int", "\n\n    target"],
+        ),
+    ] {
+        let fixture = prepared_fixture(language, &[(path, source)]);
+        let file = ProjectFile::new(fixture.project_root(), path);
+        let token = CancellationToken::default();
+        let select = |offset| {
+            select_enclosing_procedure_entry(
+                &fixture.analyzer,
+                &file,
+                SourcePosition::ByteOffset(offset),
+                &token,
+            )
+        };
+        for needle in allowed {
+            let offset = source.rfind(needle).unwrap();
+            let selected =
+                select(offset).unwrap_or_else(|error| panic!("{language:?} {needle}: {error:?}"));
+            let SiteLocation::Source { text, .. } = selected.site.site else {
+                panic!("source site")
+            };
+            assert!(
+                text.contains(if language == Language::Kotlin {
+                    "fun f()"
+                } else {
+                    "outer("
+                }),
+                "{text}"
+            );
+        }
+        for needle in refused {
+            let offset = source.rfind(needle).unwrap()
+                + if needle == ")]int" {
+                    2
+                } else {
+                    usize::from(needle.starts_with("\n\n"))
+                };
+            let result = select(offset);
+            assert!(
+                matches!(result, Err(PointSelectionRefusal::NoNodeAtPosition)),
+                "{language:?} {needle}: {result:?}"
+            );
+        }
+    }
+}
+
+/// The parameters of a compact record constructor stand in the record header,
+/// outside the extent of the constructor that owns their points.
+#[test]
+fn a_compact_constructor_parameter_selects_its_point() {
+    use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::dispatch::procedure_source_extent;
+    let source =
+        "record Point(int x) {\n    Point { check(x); }\n    static void check(int v) {}\n}\n";
+    let selected = select_in(
+        Language::Java,
+        "Point.java",
+        source,
+        SourcePosition::ByteOffset(source.find("int x").unwrap()),
+        SiteRole::Binding,
+    )
+    .expect("the parameter has one point");
+    let (start, end) = procedure_source_extent(selected.point.procedure().semantics());
+    assert_eq!(&source[start..end], "Point { check(x); }");
+}
+
+/// A position selects the body of its owner once, and of no other procedure:
+/// a refusal of an enclosing or a sibling body must not refuse the position.
+#[test]
+fn a_position_selects_only_its_owning_body_once() {
+    use crate::program_point_selection::{
+        select_enclosing_procedure_entry, select_program_point_with_hints,
+    };
+    use brokk_bifrost_analysis::analyzer::semantic::service::measure_candidate_selections;
+    let source = "fn g() -> bool { true }\nfn outer() {\n    let _a = matches!(g(), true);\n    let _f = || { let _b = matches!(g(), true); g() };\n}\nfn sibling() { let _c = matches!(g(), true); }\n";
+    let fixture = prepared_fixture(Language::Rust, &[("src/lib.rs", source)]);
+    let file = ProjectFile::new(fixture.project_root(), "src/lib.rs");
+    let token = CancellationToken::default();
+    let in_closure = source.find("g() };").unwrap();
+    let position = SourcePosition::ByteOffset(in_closure);
+    let (selected, selections) = measure_candidate_selections(|| {
+        select_program_point(&fixture.analyzer, &file, position, SiteRole::Call, &token)
+    });
+    selected.expect("the closure call has one point");
+    assert_eq!(selections, 1, "call in a closure");
+    let (selected, selections) = measure_candidate_selections(|| {
+        select_enclosing_procedure_entry(&fixture.analyzer, &file, position, &token)
+    });
+    selected.expect("the closure encloses the call");
+    assert_eq!(selections, 1, "entry of the closure");
+    // The macro call has no point of its own. Its refusal selected the body, and
+    // the hints of the line reuse it.
+    let refused = SourcePosition::ByteOffset(source.rfind("matches").unwrap());
+    let (result, selections) = measure_candidate_selections(|| {
+        select_program_point_with_hints(
+            &fixture.analyzer,
+            &file,
+            refused,
+            SiteRole::Call,
+            &SiteRole::Call,
+            |_| true,
+            &token,
+        )
+    });
+    let refusal = result.expect_err("the macro call has no point");
+    assert!(
+        matches!(refusal.refusal, PointSelectionRefusal::UnsupportedNode(_)),
+        "{refusal:?}"
+    );
+    assert_eq!(selections, 1, "{refusal:?}");
 }

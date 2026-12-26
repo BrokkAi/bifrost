@@ -912,6 +912,7 @@
 21894-ruby-possible-singleton-targets
 4683-python-local-lambda-creation
 21941-unresolved-external-extends-import-routing
+21396-pr1-go-world-forward-authority
 21621-jsts-folded-module-path-authority
 21607-go-predeclared-builtin-flow-state
 21956-go-withheld-declaration-inventory
@@ -926,9 +927,176 @@
 22050-ruby-possible-singleton-summaries
 21899-ts-erased-wrappers-eval-primitives
 21936-python-language-class-receiver-roles
+22098-call-shape-summary-alias
+22070-python-packaging-root-declarations
 22094-go-execution-boundary-stderr-cgo
 22124-multiroot-omission-certification
+22120-per-call-mapped-summary-authorization
+22101-portable-negative-path-equivalence
+22200-java-field-type-identity
+22207-java-inherited-open-supertype
+22157-pr1-heap-escape-actual-to-formal
 22125-jsts-resolution-inputs-blocker-and-hosted-fold
 22190-java-jvm-peer-member-tiers
 22124-pr2-jsts-covered-prefix-guard
 22191-java-static-import-field-owner
+22157-pr2-rql-effects-python-typeflow-formal-binding
+22254-go-downloading-stderr
+20816-refuse-non-exact-live-paths
+# #22169: get_definition on an annotation key `@Ann(x = 1)` resolves the element.
+22169-annotation-element-codeunits
+20910-python-config-read-keys
+22294-summary-formals-declaration-validation
+21069-go-workspace-path-omissions
+21881-pr2a-unavailable-configuration-inputs
+22101-pr2-js-ts-path-equivalence
+22244-call-relations-external-callee-evidence
+22248-java-creation-type-boundary
+22311-go-opaque-omission-absence-authority
+22318-live-declaration-containment
+22328-dirty-view-before-persisted-read
+22315-bounded-listing-path-equivalence
+22400-revision-image-path-equivalence
+22325-rust-non-exact-listing-omission
+21881-pr2b-typed-declarations
+22395-go-bounded-package-absence
+22308-pr1-bounded-config-capture
+21422-go-hierarchy-defined-type-closure
+
+# Selected generation scans exclude ignored writers and reject unpublished drift.
+22474-generation-scans
+
+# Python generation-bound module naming and scan
+22474-python-generation-scan
+22308-pr5-jvm-unavailable-configuration
+22624-go-canonical-intrinsic-alias-spelling
+21396-pr2-go-multiworld-method-family
+21422-pr2-go-method-family-embedding-closure
+22632-go-test-world-unit-summary-shortcut
+
+# #16954: grammar 0.24.9 parses `safe` as an identifier outside item modifiers.
+16954-rust-grammar-0-24-9-safe-contextual
+21446-go-replace-effective-module-version
+22308-rust-unavailable-configuration-capture
+22651-go-value-selector-package-fn-nonref
+22691-withheld-configuration-identity
+8042-python-reverse-inherited-reflection
+13443-rust-derive-proof-drop-clone
+22696-rust-unplaced-module-prefix-gap
+13876-rust-crate-context-bridge
+12618-python-paren-receivers
+15860-rust-external-glob-type-binding
+22680-go-outgoing-call-completeness
+22680-go-reverse-callers-completeness
+
+# #16378: Rust type resolution distinguishes shared and mutable references.
+16378-rust-reference-mutability
+21643-python-object-member-presence
+# #22833: reverse search for exported Go methods reads every indexed package.
+22833-go-exported-method-every-package-reverse
+
+# Source-less Go package members stay open unless an active pack declares them.
+10184-go-source-less-member-supply
+11292-guard-tested-binding
+8113-python-open-base-c3-order
+12533-python-cross-module-cell-writes
+
+# #14643: a foreign name behind a public conditional binding is open, so certificates change for unchanged inputs.
+14643-rust-conditional-binding-gap
+8100-python-decorated-class-value
+13550-open-rust-trait-member-families
+13550-rust-inventory-package-target-unavailable
+22705-python-annotation-only-member-role
+# A Go receiver whose written type no provider declares names its open external owner.
+8046-go-unindexed-external-owners
+# #22792: a declared Rust field locator also spells its field key, so a caller that knows only the key can be compared with it.
+22792-rust-declared-key-field-match
+16739-rust-prelude-glob-guard
+22809-rust-sparse-generic-formal-slots
+# #22717: a `use` path starts at the scope of its own import.
+22717-rust-local-use-head-scope
+22866-rust-local-use-hidden-prelude
+22731-usage-graph-scope-independence
+# #22792: a declared Rust field locator and a key-only one with the same key may name one field, so they add a possible flow.
+22792-rust-possible-field-match
+22767-rust-open-trait-path-calls
+22811-taint-unlowered-file-continuation
+# Rust block scopes stop waiting on outer scopes hidden by a failed named import, and nested extern-prelude lookups wait on every enclosing scope (#15632).
+15632-rust-block-scope-completeness
+# #15847: an external route keeps the written path after a dotted import claim,
+# and a `use a::b::{self}` claim names the module `a.b`.
+15847-rust-dotted-import-claim
+21739-ruby-operator-operand-flows
+16731-rust-authored-method-external-guard
+22737-python-receiver-field-joins
+15985-duplicate-placement-terminal-miss
+# #22745: a comment before a dereferenced operand no longer hides the operand from
+# Rust argument types and call conversion, so dispatch can change.
+22745-comment-operand-and-rejected-ir
+15915-rust-literal-receiver-type
+22647-completed-procedure-parts-settlement
+# #22626: Go method promotion settles each name once for the value and pointer method sets.
+22626-go-hierarchy-pointer-method-sets
+21220-rust-macro-definition-selection-scope
+22820-rust-modeled-block-trait-rivals
+22695-rust-shared-path-graph-projection
+# #22832: a result declared as an impl or trait parameter is open until the call binds that parameter.
+22832-rust-owner-type-param-result-gap
+22963-rust-block-local-trait-scope
+# #22914: an external route keeps the written path after an import that a
+# workspace module re-exports, and never follows a module that a block import shadows.
+22914-rust-reexported-module-suffix
+# #22955: Go if/switch/select statements and clauses are implicit blocks; receive and type-switch binders are local
+22955-go-implicit-block-scopes
+# Go reverse rows keep interface dispatch as unproven sites, not as an inventory gap.
+7392-go-interface-dispatch-reporting
+# Go reverse rows stay incomplete when a workspace package of the context lacks some of its source.
+22868-go-reverse-workspace-package-gaps
+# #22712: a class-object read of a name that `type` defines as a data descriptor is open.
+22712-python-type-descriptors
+# #22618: a `::` operator in Python and Scala no longer joins the external callee.
+22618-reference-site-double-colon-language
+# #22899: a failed read of cfg-inactive Rust trait sites was stored as an incomplete answer.
+22899-rust-inactive-site-store-error
+# #22755: a `use` in a nearer block outranks an outer named Rust import.
+22755-rust-nearer-block-use
+16938-certified-directory-links
+# #22626: Go type edges include types that satisfy an interface only through a pointer.
+22626-go-subtypes-include-pointer-receivers
+17963-rust-unplaced-source-half
+22998-rust-macro-frontier-namesake-veto
+# #23017: unaliased Go v2+ module imports now presume the package before the /vN suffix, so Go hierarchy answers change.
+23017-go-import-major-version-suffix
+# #22949: a Go type implements an interface through its pointer-receiver methods in packs and overlays.
+22949-go-pack-pointer-implements
+# #23055: Go point receiver anchors admit a package type only when the type reference lexically names it
+23055-go-receiver-anchor-lexical-types
+# #23079: staged capsule reference contexts carry the host invocation cfg instead of Always.
+23079-rust-capsule-host-invocation-cfg
+22765-python-module-mutation-scanner
+22898-rust-prefixed-literal-types
+13759-rust-unresolved-receiver-field-usage
+22924-rust-field-access-receiver-origin
+# #22965: a class-object miss of a non-data attribute of `type` is open.
+22965-python-type-nondata-attributes
+
+# #22915: a rustflags @file argument or [profile] rustflags may supply --extern, so the extern prelude opens and certificates change for unchanged inputs.
+22915-rust-cargo-argfile-profile-rustflags
+5320-trait-endpoint-owner-module
+22786-rust-generic-operator-primitive-filter
+21554-python-unrecorded-writes
+# #22787: a write through a class name with an unproven decorator is an open write.
+22787-python-decorated-class-write-open
+# A literal getattr is a certain Python use only when its callee is the builtin.
+22823-python-reverse-getattr-callee
+21554-python-class-attribute-identity
+22680-go-type-conversion-calls
+# #22989: an import is not proven after a builtins write, a module __class__ swap or a builtins.__import__ replacement.
+22989-python-preserves-import-builtins
+22747-rust-productive-cycle-decl-projection
+# #22918: valid Go build-file directives no longer fail Go discovery or withhold its context.
+22918-go-build-file-directives
+# #8046: a Go keyed literal whose owner no provider declares reports the unresolved owner again.
+8046-go-undeclared-literal-owner-reason
+# #13759: a Rust method call no longer leaves a same-named field's usage inventory open.
+13759-rust-method-call-excludes-field

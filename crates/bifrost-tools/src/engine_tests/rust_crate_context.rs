@@ -512,6 +512,217 @@ mod tests {
 
     #[test]
     #[hardwon(
+        "#14643: a renamed re-export through a glob facade over a cfg-unknown item reported a complete absence"
+    )]
+    fn rust_cfg_unknown_item_stays_open_through_a_renamed_glob_facade() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::*;
+        let member = |name: &str, dependency: &str| {
+            format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[dependencies]\n{dependency}\n"
+            )
+        };
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers=['provider','facade','client','app']\nresolver='2'\n",
+            )
+            .file("provider/Cargo.toml", member("provider", ""))
+            .file(
+                "provider/src/lib.rs",
+                r"
+                pub mod open {
+                    #[cfg(unknown_flag)]
+                    pub fn item() {}
+                }
+                pub mod closed {
+                    pub fn other() {}
+                }
+                pub mod plain {
+                    pub fn item() {}
+                }
+                ",
+            )
+            .file(
+                "facade/Cargo.toml",
+                member("facade", "provider={path='../provider'}"),
+            )
+            .file(
+                "facade/src/lib.rs",
+                r"
+                pub mod public_open { pub use provider::open::*; }
+                pub mod private_open { use provider::open::*; }
+                pub mod public_closed { pub use provider::closed::*; }
+                pub mod private_closed { use provider::closed::*; }
+                pub mod public_plain { pub use provider::plain::*; }
+                pub mod shadowed {
+                    pub use provider::open::*;
+                    pub fn item() {}
+                }
+                ",
+            )
+            .file(
+                "client/Cargo.toml",
+                member("client", "facade={path='../facade'}"),
+            )
+            .file(
+                "client/src/lib.rs",
+                r"
+                pub use facade::public_open::item as public_open;
+                pub use facade::private_open::item as private_open;
+                pub use facade::public_closed::item as public_closed;
+                pub use facade::private_closed::item as private_closed;
+                pub use facade::public_plain::item as public_plain;
+                pub use facade::shadowed::item as shadowed;
+                ",
+            )
+            .file("app/Cargo.toml", member("app", "client={path='../client'}"))
+            .file("app/src/lib.rs", "pub fn probe() {}")
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        let mut workspace = check_cfg_paths(
+            &project,
+            &workspace,
+            "app/src/lib.rs",
+            &[
+                ("client::public_open", Incomplete),
+                // No other crate can reach a name through a private glob.
+                ("client::private_open", NoDefinition),
+                ("client::public_closed", NoDefinition),
+                ("client::private_closed", NoDefinition),
+                ("client::public_plain", Resolved),
+                ("client::shadowed", Resolved),
+            ],
+        );
+
+        // The facade's published row alone decides the client's alias when the
+        // client is derived again. Only an intact row whose every witness is
+        // restricted, or belongs to another namespace, closes the name.
+        let client = project.file("client/src/lib.rs");
+        let client_source = std::fs::read_to_string(client.abs_path()).unwrap();
+        for (round, (module, detail, status)) in [
+            (
+                "private_open",
+                "jsonb_set(detail,'$.evidence[0].access_domain','bogus')",
+                Incomplete,
+            ),
+            (
+                "private_open",
+                "jsonb_set(detail,'$.evidence[0].access_domain','crate::unrelated')",
+                Incomplete,
+            ),
+            (
+                "private_open",
+                "jsonb_set(detail,'$.evidence[0].access_domain','crate::')",
+                Incomplete,
+            ),
+            (
+                "private_open",
+                "jsonb_set(detail,'$.evidence[0].access_domain',123)",
+                Incomplete,
+            ),
+            (
+                "private_open",
+                "jsonb_remove(detail,'$.evidence[0].access_domain')",
+                Incomplete,
+            ),
+            ("private_open", "jsonb('{}')", Incomplete),
+            (
+                "private_open",
+                r#"jsonb('{"evidence_count":1,"evidence":[]}')"#,
+                Incomplete,
+            ),
+            (
+                "private_open",
+                r#"jsonb('{"evidence_count":1,"evidence":[null]}')"#,
+                Incomplete,
+            ),
+            (
+                "private_open",
+                r#"jsonb('{"evidence_count":2,"evidence":[{"reason":"UnknownActivation","namespace":"value","access_domain":"crate"}]}')"#,
+                Incomplete,
+            ),
+            (
+                "private_open",
+                r#"jsonb('{"evidence_count":1,"evidence":[{"reason":"UnknownActivation","namespace":"bogus","access_domain":null}]}')"#,
+                Incomplete,
+            ),
+            // A glob over damaged evidence publishes these three fields only.
+            (
+                "private_open",
+                r#"jsonb('{"evidence_count":1,"evidence":[{"reason":"UnknownActivation","namespace":"value","access_domain":"crate"}]}')"#,
+                NoDefinition,
+            ),
+            (
+                "public_open",
+                r#"jsonb('{"evidence_count":1,"evidence":[{"reason":"UnknownActivation","namespace":"value","access_domain":null}]}')"#,
+                Incomplete,
+            ),
+            (
+                "public_open",
+                r#"jsonb('{"evidence_count":1,"evidence":[{"reason":"UnknownActivation","namespace":"type","access_domain":null}]}')"#,
+                NoDefinition,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                workspace.store().unwrap().as_ref(),
+            );
+            let changed = store
+                .conn
+                .execute(move |conn| {
+                    let _fixture =
+                        brokk_bifrost_store::analyzer::store::sealed_families::Fixture::new(conn);
+                    conn.execute(
+                        &format!(
+                            "UPDATE rust_resolution_unit_summary_gaps SET detail={detail}
+                             WHERE gap_kind='conditional_binding'
+                              AND subject='crate::{module}::item'"
+                        ),
+                        [],
+                    )
+                })
+                .unwrap();
+            assert_eq!(changed, 1, "{module}: {detail}");
+            client
+                .write(format!("{client_source}pub fn round_{round}() {{}}\n"))
+                .unwrap();
+            workspace = workspace.update(&std::collections::BTreeSet::from([client.clone()]));
+            super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+            eprintln!("{module}: {detail}");
+            workspace = check_cfg_paths(
+                &project,
+                &workspace,
+                "app/src/lib.rs",
+                &[(&format!("client::{module}"), status)],
+            );
+        }
+
+        // Deciding the flag in the provider must reach the client's alias
+        // through the facade on a warm store.
+        let provider = project.file("provider/src/lib.rs");
+        provider
+            .write("pub mod open { pub fn item() {} }\npub mod closed { #[cfg(unknown_flag)] pub fn item() {} }\npub mod plain {}\n")
+            .unwrap();
+        let workspace = workspace.update(&std::collections::BTreeSet::from([provider]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        let _ = check_cfg_paths(
+            &project,
+            &workspace,
+            "app/src/lib.rs",
+            &[
+                ("client::public_open", Resolved),
+                ("client::public_closed", Incomplete),
+                ("client::private_closed", NoDefinition),
+                ("client::public_plain", NoDefinition),
+            ],
+        );
+    }
+
+    #[test]
+    #[hardwon(
         "#15082: relative pub(in ...) visibility restrictions on cfg-unknown items and globs were treated as public"
     )]
     fn rust_cfg_relative_visibility_restrictions() {
@@ -1577,7 +1788,7 @@ mod tests {
             usize,
             brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus,
         )],
-    ) {
+    ) -> Vec<Vec<String>> {
         use brokk_bifrost_analysis::analyzer::resolution::ResolutionCompletion;
         use brokk_bifrost_analysis::analyzer::usages::get_definition::{
             DefinitionLookupRequest, DefinitionLookupStatus,
@@ -1617,6 +1828,498 @@ mod tests {
                     "{path} {answer:?}"
                 );
             }
+        }
+        results
+            .iter()
+            .map(|(answer, _)| {
+                answer
+                    .definitions
+                    .iter()
+                    .map(|definition| definition.fq_name())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The provider and consumer crates the function-local `use` cases read.
+    fn local_use_project(edition: &str, provider: &str) -> BuiltInlineTestProject {
+        InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers=['provider','consumer']\nresolver='2'\n",
+            )
+            .file(
+                "provider/Cargo.toml",
+                "[package]\nname='provider'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("provider/src/lib.rs", provider)
+            .file(
+                "consumer/Cargo.toml",
+                format!("[package]\nname='consumer'\nversion='0.1.0'\nedition='{edition}'\n[dependencies]\nprovider={{path='../provider'}}\n"),
+            )
+            .file("consumer/src/lib.rs", "")
+            .build()
+    }
+
+    /// Look up the name after `^` in each function body, with `items` beside
+    /// the functions at the crate root.
+    fn check_local_uses(
+        project: &BuiltInlineTestProject,
+        workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+        items: &str,
+        cases: &[(
+            &str,
+            brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus,
+            &[&str],
+        )],
+    ) -> brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer {
+        let file = project.file("consumer/src/lib.rs");
+        let mut source = format!("{items}\n");
+        let mut spans = Vec::new();
+        for (index, &(body, status, _)) in cases.iter().enumerate() {
+            let (before, after) = body.split_once('^').expect("one marked name");
+            source.push_str(&format!("pub fn case_{index}() {{ {before}"));
+            let start = source.len();
+            let name = after
+                .find(|next: char| !next.is_alphanumeric() && next != '_')
+                .expect("a name ends inside its body");
+            source.push_str(&format!("{after} }}\n"));
+            spans.push((body, start, start + name, status));
+        }
+        file.write(&source).unwrap();
+        let workspace = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        let targets = check_cfg_spans(&workspace, file, source, &spans);
+        for ((body, _, expected), targets) in cases.iter().zip(targets) {
+            assert_eq!(targets, *expected, "{body}");
+        }
+        workspace
+    }
+
+    #[test]
+    #[hardwon(
+        "#22717: the first segment of a function-local use skipped the names the function binds, which gave a wrong target or a complete absence"
+    )]
+    fn rust_function_local_use_starts_at_its_own_scope() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::*;
+        let project = local_use_project(
+            "2021",
+            "pub mod m { pub struct Gen; pub mod deep { pub struct D; } }\npub enum E { A }\npub struct Top;\n",
+        );
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        check_local_uses(
+            &project,
+            &workspace,
+            r"
+            pub struct Z;
+            pub mod k { pub struct Z; pub mod n { pub struct Y; } }
+            pub mod n { pub struct Wrong; }
+            pub mod inner { pub struct I; }
+            pub enum L { V, W }
+            use crate::k::n as outer;
+            pub mod same { pub fn same() {} pub fn other() {} }
+            pub mod x { pub struct T; pub struct OnlyX; }
+            pub mod y { pub struct T; }
+            pub mod v { pub fn provider() {} }
+            pub mod own { pub mod own { pub struct O; } }
+            pub mod twin { pub mod twin { pub mod twin {} } }
+            pub mod w { pub mod provider { pub enum E { B } } }
+            pub mod z { pub enum provider { Top } }
+            ",
+            &[
+                // An import in the same function hides the outer name.
+                ("use crate::k::Z; use ^Z as R;", Resolved, &["consumer.k.Z"]),
+                ("use crate::k::n; use n::^Y;", Resolved, &["consumer.k.n.Y"]),
+                // The import itself is unresolved, and says so.
+                ("use crate::k::n; use n::^Wrong;", Incomplete, &[]),
+                // An enclosing block binds the head for a nested block.
+                (
+                    "use provider::m; { use m::deep::^D; }",
+                    Resolved,
+                    &["provider.m.deep.D"],
+                ),
+                (
+                    "use crate::k as a; use a::n as b; use b::^Y;",
+                    Resolved,
+                    &["consumer.k.n.Y"],
+                ),
+                ("use provider::E; use E::^A;", Resolved, &["provider.E.A"]),
+                // An import binds only the namespaces its target has.
+                (
+                    "use same::same; use same::^other;",
+                    Resolved,
+                    &["consumer.same.other"],
+                ),
+                // A name the function binds hides a dependency of that name.
+                (
+                    "use crate::k as provider; use provider::^Z;",
+                    Resolved,
+                    &["consumer.k.Z"],
+                ),
+                (
+                    "use crate::w::provider; use provider::^E;",
+                    Resolved,
+                    &["consumer.w.provider.E"],
+                ),
+                (
+                    "mod provider { pub enum E {} } use provider::^E;",
+                    Incomplete,
+                    &[],
+                ),
+                (
+                    "use crate::v::provider; use provider::^E;",
+                    Resolved,
+                    &["provider.E"],
+                ),
+                // Only the first segment can name a dependency.
+                ("use crate::w as b; use b::provider::^m;", Incomplete, &[]),
+                (
+                    "use crate::z::provider; use provider::^Top;",
+                    Resolved,
+                    &["consumer.z.provider.Top"],
+                ),
+                // A local glob binds the head too.
+                ("use crate::k::*; use n::^Y;", Resolved, &["consumer.k.n.Y"]),
+                // A sibling import binds the head that this one rebinds.
+                (
+                    "use crate::same as x; use x::^other as x;",
+                    Incomplete,
+                    &["consumer.same.other"],
+                ),
+                // An import never names itself.
+                ("use own::^own;", Resolved, &["consumer.own.own"]),
+                (
+                    "use own::own; use own::^O;",
+                    Resolved,
+                    &["consumer.own.own.O"],
+                ),
+                // Two imports write one path, but only the second one sees
+                // the name that the first one binds.
+                (
+                    "use twin::^twin; use twin::twin as other;",
+                    Resolved,
+                    &["consumer.twin.twin"],
+                ),
+                (
+                    "use twin::twin; use twin::^twin as other;",
+                    Resolved,
+                    &["consumer.twin.twin.twin"],
+                ),
+                // `self` names the module before it.
+                (
+                    "use crate::k as a; use a::n::{^self as b};",
+                    Resolved,
+                    &["consumer.k.n"],
+                ),
+                // The solver publishes no route for an import without a name.
+                ("use crate::k as a; use a::^Z as _;", Incomplete, &[]),
+                // The module binds this head and the block does not.
+                ("use outer::^Y as _;", Resolved, &["consumer.k.n.Y"]),
+                ("{ use outer::^Y as _; }", Resolved, &["consumer.k.n.Y"]),
+                (
+                    "use crate::n as outer; { use outer::^Wrong as W; }",
+                    Resolved,
+                    &["consumer.n.Wrong"],
+                ),
+                // A path keyword and a leading `::` never read local names.
+                (
+                    "use crate::k::n; use self::n::^Wrong;",
+                    Resolved,
+                    &["consumer.n.Wrong"],
+                ),
+                (
+                    "use crate::k as provider; use ::provider::m::^Gen;",
+                    Resolved,
+                    &["provider.m.Gen"],
+                ),
+                // The crate rows place no item a function declares. Such an
+                // item still hides the outer one.
+                ("mod only { pub struct I; } use only::^I;", Incomplete, &[]),
+                (
+                    "mod inner { pub struct J; } use inner::^I;",
+                    Incomplete,
+                    &[],
+                ),
+                ("enum L { V } use L::^W;", Incomplete, &[]),
+                ("enum L { V } { use L::^V; }", Incomplete, &[]),
+                ("struct Z; use ^Z as R;", Incomplete, &[]),
+                // Both alternatives of an undecided cfg stay possible.
+                (
+                    "#[cfg(a)] use crate::x as c; #[cfg(not(a))] use crate::y as c; use c::^T;",
+                    Incomplete,
+                    &[],
+                ),
+            ],
+        );
+    }
+
+    /// The namespaces in which the standard prelude stays evidence for each
+    /// unanswered span, and whether the answer proves that the name reaches it.
+    fn prelude_evidence_at(
+        workspace: &brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer,
+        file: brokk_bifrost_core::analyzer::ProjectFile,
+        source: String,
+        spans: &[std::ops::Range<usize>],
+    ) -> Vec<(Vec<String>, bool)> {
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            ResolutionCompletion, ResolutionIncompleteReason,
+        };
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+            DefinitionLookupRequest, DefinitionLookupStatus,
+            trace::resolve_definition_batch_with_trace,
+        };
+        let requests = spans
+            .iter()
+            .map(|span| DefinitionLookupRequest {
+                file: file.clone(),
+                line: None,
+                column: None,
+                start_byte: Some(span.start),
+                end_byte: Some(span.end),
+            })
+            .collect();
+        resolve_definition_batch_with_trace(
+            workspace.analyzer(),
+            requests,
+            file,
+            std::sync::Arc::<str>::from(source),
+            &brokk_bifrost_core::cancellation::CancellationToken::new(),
+        )
+        .into_iter()
+        .map(|(answer, _)| {
+            assert!(answer.definitions.is_empty(), "{answer:?}");
+            assert!(
+                matches!(
+                    answer.status,
+                    DefinitionLookupStatus::Incomplete
+                        | DefinitionLookupStatus::UnresolvableImportBoundary
+                ),
+                "{answer:?}"
+            );
+            let namespaces = answer
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.kind == "rust_prelude_item")
+                .map(|diagnostic| {
+                    let evidence: serde_json::Value =
+                        serde_json::from_str(&diagnostic.message).unwrap();
+                    evidence["namespace"].as_str().unwrap().to_owned()
+                })
+                .collect();
+            let proven = matches!(
+                &answer.incomplete_evidence.as_ref().unwrap().completion,
+                ResolutionCompletion::Incomplete(reasons) if reasons.iter().any(|reason| matches!(
+                    reason,
+                    ResolutionIncompleteReason::OpenBoundary { provenance: Some(_), .. }
+                ))
+            );
+            (namespaces, proven)
+        })
+        .collect()
+    }
+
+    #[test]
+    #[hardwon(
+        "#22866: a function-local use kept the prelude item as evidence for a name that its own block binds"
+    )]
+    fn rust_function_local_use_drops_only_a_hidden_prelude_item() {
+        let project = local_use_project("2021", "");
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let cases: &[(&str, &[&str])] = &[
+            // The block binds the name in the namespace the prelude has it in.
+            ("struct Option; use ^Option as A;", &[]),
+            ("use ^Option as A; enum Option {}", &[]),
+            ("mod Option {} use ^Option as A;", &[]),
+            ("fn drop() {} use ^drop as A;", &[]),
+            ("struct Some; use ^Some as A;", &[]),
+            ("struct Option; { struct Z; { use ^Option as A; } }", &[]),
+            ("struct Option; fn g() { use ^Option as A; }", &[]),
+            ("#[cfg(all())] struct Option; use ^Option as A;", &[]),
+            // An outer block hides the prelude whatever an inner one binds.
+            (
+                "struct Option; { #[cfg(unk)] struct Option; use ^Option as A; }",
+                &[],
+            ),
+            ("struct Option; { use absent::*; use ^Option as A; }", &[]),
+            // The prelude also has a derive macro `Clone`.
+            ("trait Clone {} use ^Clone as A;", &["macro"]),
+            // The block binds the name in another namespace only.
+            ("struct drop {} use ^drop as A;", &["value"]),
+            ("mod drop {} use ^drop as A;", &["value"]),
+            ("enum Some {} use ^Some as A;", &["value"]),
+            ("fn Option() {} use ^Option as A;", &["type"]),
+            ("const Option: u8 = 0; use ^Option as A;", &["type"]),
+            // The block binding is inactive or undecided.
+            ("#[cfg(false)] struct Option; use ^Option as A;", &["type"]),
+            ("#[cfg(any())] fn drop() {} use ^drop as A;", &["value"]),
+            ("#[cfg(unk)] struct Option; use ^Option as A;", &["type"]),
+            ("use absent::Option; use ^Option as A;", &["type"]),
+            // Neither a sibling block nor the function around a module is a
+            // scope of the import.
+            ("{ struct Option; } use ^Option as A;", &["type"]),
+            ("struct Option; mod g { use ^Option as A; }", &["type"]),
+        ];
+        let file = project.file("consumer/src/lib.rs");
+        let mut source = String::new();
+        let mut spans = Vec::new();
+        for (index, (body, _)) in cases.iter().enumerate() {
+            let (before, after) = body.split_once('^').expect("one marked name");
+            source.push_str(&format!("pub fn case_{index}() {{ {before}"));
+            let start = source.len();
+            let name = after.find(' ').expect("a name ends inside its body");
+            source.push_str(&format!("{after} }}\n"));
+            spans.push(start..start + name);
+        }
+        file.write(&source).unwrap();
+        let workspace = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        let answers = prelude_evidence_at(&workspace, file, source, &spans);
+        assert_eq!(answers.len(), cases.len());
+        for ((body, expected), (namespaces, _)) in cases.iter().zip(answers) {
+            assert_eq!(namespaces, *expected, "{body}");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22866: a function-local use kept the prelude item as evidence for a name that its own block binds"
+    )]
+    fn rust_function_local_use_hides_the_prelude_per_crate() {
+        // Only `a` and `c` declare the feature that activates the block's item.
+        let source = "pub fn f() { #[cfg(feature = \"local\")] struct Option; use Option as A; }\n";
+        let start = source.find("use Option").unwrap() + "use ".len();
+        let span = start..start + "Option".len();
+        let manifest = |name: &str, features: &str| {
+            format!(
+                "[package]\nname='{name}'\nversion='0.1.0'\nedition='2021'\n[features]\n{features}"
+            )
+        };
+        let project = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers=['a','b','c']\nresolver='2'\n",
+            )
+            .file("a/Cargo.toml", manifest("a", "local=[]\n"))
+            .file("b/Cargo.toml", manifest("b", ""))
+            .file("c/Cargo.toml", manifest("c", "local=[]\n"))
+            .file(
+                "a/src/lib.rs",
+                "#[path = \"../../shared/a.rs\"] pub mod a;\n#[path = \"../../shared/ab.rs\"] pub mod ab;\n#[path = \"../../shared/ac.rs\"] pub mod ac;\n",
+            )
+            .file(
+                "b/src/lib.rs",
+                "#[path = \"../../shared/ab.rs\"] pub mod ab;\n#[path = \"../../shared/b.rs\"] pub mod b;\n",
+            )
+            .file(
+                "c/src/lib.rs",
+                "#[path = \"../../shared/ac.rs\"] pub mod ac;\n",
+            )
+            .file("shared/a.rs", source)
+            .file("shared/b.rs", source)
+            .file("shared/ab.rs", source)
+            .file("shared/ac.rs", source)
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(workspace.analyzer());
+        for (path, expected) in [
+            ("shared/a.rs", &[][..]),
+            ("shared/ac.rs", &[]),
+            ("shared/b.rs", &["type"]),
+            // `a` hides the prelude item and `b` still reaches it.
+            ("shared/ab.rs", &["type"]),
+        ] {
+            let [(namespaces, proven)] = prelude_evidence_at(
+                &workspace,
+                project.file(path),
+                source.to_owned(),
+                std::slice::from_ref(&span),
+            )
+            .try_into()
+            .expect("one answer");
+            assert_eq!(namespaces, expected, "{path}");
+            assert!(!proven, "{path}: some crate or cfg can bind the name");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22717: reading the names of the function first must not lose the module lookup of edition 2015 or of a name the function does not bind"
+    )]
+    fn rust_function_local_use_keeps_its_module_lookup() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::*;
+        const MODULES: &str = "pub mod m { pub struct R; } pub mod o { pub struct R; }";
+        for (edition, items, body, status, targets) in [
+            // In edition 2015 a `use` path starts at the crate root.
+            (
+                "2015",
+                MODULES,
+                "use o as m; use m::^R;",
+                Resolved,
+                ["consumer.m.R"],
+            ),
+            (
+                "2021",
+                MODULES,
+                "use o as m; use m::^R;",
+                Resolved,
+                ["consumer.o.R"],
+            ),
+            (
+                "2015",
+                MODULES,
+                "use o as m; use ^m as other;",
+                Incomplete,
+                ["consumer.m"],
+            ),
+            (
+                "2021",
+                MODULES,
+                "use o as m; use ^m as other;",
+                Resolved,
+                ["consumer.o"],
+            ),
+            // Only the module's glob reaches this name.
+            (
+                "2021",
+                "use provider::*;",
+                "use ^m as other;",
+                Incomplete,
+                ["provider.m"],
+            ),
+        ] {
+            let project = local_use_project(edition, "pub mod m { pub struct Gen; }");
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            check_local_uses(&project, &workspace, items, &[(body, status, &targets)]);
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#22717: an edit must move a function-local use to the binding a fresh analysis finds"
+    )]
+    fn rust_function_local_use_warm_edit_matches_fresh() {
+        use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus::*;
+        const ITEMS: &str = "pub mod m { pub struct Gen; }";
+        const LOCAL: &str = "use provider::m; use m::^Gen;";
+        const OUTER: &str = "use m::^Gen;";
+        const WITH: &str = "pub mod m { pub struct Gen; }";
+        const WITHOUT: &str = "pub mod m { pub struct Other; }";
+        let project = local_use_project("2021", WITH);
+        let mut workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let provider = project.file("provider/src/lib.rs");
+        for (source, body, status, targets) in [
+            (WITH, LOCAL, Resolved, &["provider.m.Gen"][..]),
+            (WITHOUT, LOCAL, Incomplete, &[]),
+            (WITHOUT, OUTER, Resolved, &["consumer.m.Gen"]),
+            (WITH, LOCAL, Resolved, &["provider.m.Gen"]),
+        ] {
+            provider.write(source).unwrap();
+            workspace = workspace.update(&std::collections::BTreeSet::from([provider.clone()]));
+            let cases = [(body, status, targets)];
+            workspace = check_local_uses(&project, &workspace, ITEMS, &cases);
+            let fresh = local_use_project("2021", source);
+            let fresh_workspace = fresh.workspace_analyzer(AnalyzerConfig::default());
+            check_local_uses(&fresh, &fresh_workspace, ITEMS, &cases);
         }
     }
 
@@ -6252,7 +6955,15 @@ mod tests {
                 (
                     // A proven built-in derive supplies `clone` as the exact
                     // standard trait item (#11325), so "derive" is a boundary.
-                    if matches!(label, "unindexed deref target" | "raw pointer deref") {
+                    // The blanket method call can reach the workspace trait's
+                    // own body, so it is not a boundary claim (#16731).
+                    if matches!(
+                        label,
+                        "blanket receiver"
+                            | "blanket where-clause"
+                            | "unindexed deref target"
+                            | "raw pointer deref"
+                    ) {
                         DefinitionLookupStatus::Incomplete
                     } else {
                         DefinitionLookupStatus::UnresolvableImportBoundary
@@ -7023,9 +7734,6 @@ mod tests {
                         text("Unbound"),
                         rusqlite::types::Value::Blob(rust_unit_summary_derivation_identity().to_vec()),
                     ],
-                    "rust_point_item_macro_decisions" => {
-                        vec![text(&blob_oid), text("src/lib.rs"), Value::Blob(Vec::new())]
-                    }
                     "rust_point_summary_importing_files" => {
                         vec![text(&target_blob_oid), text("src/inner.rs")]
                     }
@@ -7068,9 +7776,7 @@ mod tests {
                     "rust_point_scopes" => vec![int(blob), int(0)],
                     "rust_point_import_inventory" => vec![int(blob)],
                     "rust_point_modules" => vec![int(summary_id)],
-                    "rust_point_gaps" | "rust_point_summary_has_unresolved_import_gaps" => {
-                        vec![int(topology)]
-                    }
+                    "rust_point_summary_has_unresolved_import_gaps" => vec![int(topology)],
                     "rust_point_consulted_unresolved_import_gaps" => vec![
                         int(topology),
                         text("crate"),
@@ -7269,6 +7975,8 @@ mod tests {
                         int(0),
                         rusqlite::types::Value::Blob(rust_unit_summary_derivation_identity().to_vec()),
                     ],
+                    "rust_point_block_local_trait_scope" => vec![int(0), int(0), int(0), int(0)],
+                    "rust_point_other_block_local_trait_method" => vec![int(0), int(0), int(0)],
                     "rust_point_trait_impl_member_at" => vec![
                         int(0),
                         int(0),
@@ -7559,30 +8267,6 @@ mod tests {
                         assert!(
                             plan.iter().all(|step| !step.contains("SCAN selected")),
                             "{state:?}: placement proof cannot scan selected units: {plan:?}"
-                        );
-                    }
-                    if pin.name == "rust_point_item_macro_decisions" {
-                        assert!(
-                            plan.iter().any(|step| {
-                                step.contains("resolution_unit_summary_members_blob (blob_id=?")
-                                    || step.contains(
-                                        "resolution_unit_summary_members_path (rel_path=?",
-                                    )
-                            }),
-                            "{state:?}: item macro placements must seek members by blob or path: {plan:?}"
-                        );
-                        assert!(
-                            plan.iter().any(|step| {
-                                step.contains("SEARCH decided USING PRIMARY KEY (summary_id=? AND member_ordinal=? AND invocation_occurrence_id=?)")
-                            }),
-                            "{state:?}: macro decisions must seek the selected member invocation: {plan:?}"
-                        );
-                        assert!(
-                            plan.iter().all(|step| {
-                                !step.contains("rust_crate_decided_item_macros")
-                                    && !step.contains("rust_crate_topologies")
-                            }),
-                            "{state:?}: item macro decisions must use live summary rows: {plan:?}"
                         );
                     }
                     if pin.name == "rust_point_unresolved_trait_impl_files" {

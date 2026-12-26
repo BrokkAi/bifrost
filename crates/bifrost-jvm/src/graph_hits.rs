@@ -2,6 +2,7 @@ use brokk_bifrost_core::analyzer::usages::accumulator::UsageAccumulator;
 use brokk_bifrost_core::analyzer::usages::common::{
     SNIPPET_CONTEXT_LINES, classify_recursive_hit, usage_hit,
 };
+use brokk_bifrost_core::analyzer::usages::model::ReferenceSpelling;
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 use brokk_bifrost_core::text_utils::{find_line_index_for_offset, snippet_around_line};
 
@@ -36,6 +37,23 @@ impl<'a> HitRecorder<'a> {
         enclosing: CodeUnit,
         knowledge: &dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge,
     ) {
+        self.record_proven_with_spelling(
+            usages,
+            node,
+            enclosing,
+            knowledge,
+            ReferenceSpelling::Spelled,
+        );
+    }
+
+    pub(crate) fn record_proven_with_spelling(
+        &self,
+        usages: &mut UsageAccumulator,
+        node: tree_sitter::Node<'_>,
+        enclosing: CodeUnit,
+        knowledge: &dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge,
+        spelling: ReferenceSpelling,
+    ) {
         let start = node.start_byte();
         let end = node.end_byte();
         let line_idx = find_line_index_for_offset(self.line_starts, start);
@@ -51,7 +69,8 @@ impl<'a> HitRecorder<'a> {
                 line_idx,
                 SNIPPET_CONTEXT_LINES,
             ),
-        );
+        )
+        .with_spelling(spelling);
         let hit = if self.target.is_class() {
             Some(hit)
         } else {
@@ -68,6 +87,23 @@ impl<'a> HitRecorder<'a> {
         start: usize,
         end: usize,
         enclosing: Option<CodeUnit>,
+    ) {
+        self.record_unproven_with_spelling(
+            usages,
+            start,
+            end,
+            enclosing,
+            ReferenceSpelling::Spelled,
+        );
+    }
+
+    pub(crate) fn record_unproven_with_spelling(
+        &self,
+        usages: &mut UsageAccumulator,
+        start: usize,
+        end: usize,
+        enclosing: Option<CodeUnit>,
+        spelling: ReferenceSpelling,
     ) {
         let Some(enclosing) = enclosing else {
             return;
@@ -89,6 +125,6 @@ impl<'a> HitRecorder<'a> {
                 SNIPPET_CONTEXT_LINES,
             ),
         );
-        usages.insert_unproven_hit(hit);
+        usages.insert_unproven_hit(hit.with_spelling(spelling));
     }
 }

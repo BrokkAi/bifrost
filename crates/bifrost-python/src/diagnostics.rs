@@ -153,6 +153,18 @@ pub fn collect_python_semantic_diagnostics(
         return report;
     }
 
+    let module_name = match crate::declarations::python_module_name(py.project(), file) {
+        Ok(name) => name,
+        Err(unknown) => {
+            report.push_incomplete(
+                None,
+                vec![SemanticDiagnosticIncompleteReason::UnsupportedSemantics {
+                    detail: format!("Python module identity unavailable: {unknown:?}"),
+                }],
+            );
+            return report;
+        }
+    };
     let mut collector = PythonDiagnosticCollector {
         py,
         support,
@@ -160,7 +172,7 @@ pub fn collect_python_semantic_diagnostics(
         file,
         source,
         line_starts: &line_starts,
-        module_name: crate::declarations::python_module_name(py.project(), file),
+        module_name,
         module_binders: HashMap::default(),
         report,
     };

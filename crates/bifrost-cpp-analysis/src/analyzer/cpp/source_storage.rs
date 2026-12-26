@@ -260,16 +260,32 @@ pub trait CanonicalCppSourceFacts {
         file: &ProjectFile,
         lang: &str,
         cache: &CanonicalCppSourceCache,
-    ) -> Option<Arc<brokk_bifrost_cpp::source_facts::CppFileSourceFacts>>;
-}
+    ) -> Option<Arc<brokk_bifrost_cpp::source_facts::CppFileSourceFacts>> {
+        self.canonical_cpp_source_facts_with_oid(file, lang, cache)
+            .map(|(_, facts)| facts)
+    }
 
-impl<A: LanguageAdapter> CanonicalCppSourceFacts for TreeSitterAnalyzer<A> {
-    fn canonical_cpp_source_facts(
+    fn canonical_cpp_source_facts_with_oid(
         &self,
         file: &ProjectFile,
         lang: &str,
         cache: &CanonicalCppSourceCache,
-    ) -> Option<Arc<brokk_bifrost_cpp::source_facts::CppFileSourceFacts>> {
+    ) -> Option<(
+        Oid,
+        Arc<brokk_bifrost_cpp::source_facts::CppFileSourceFacts>,
+    )>;
+}
+
+impl<A: LanguageAdapter> CanonicalCppSourceFacts for TreeSitterAnalyzer<A> {
+    fn canonical_cpp_source_facts_with_oid(
+        &self,
+        file: &ProjectFile,
+        lang: &str,
+        cache: &CanonicalCppSourceCache,
+    ) -> Option<(
+        Oid,
+        Arc<brokk_bifrost_cpp::source_facts::CppFileSourceFacts>,
+    )> {
         let generation = self.language_generation(lang)?;
         let oid = self.resolve_live_oid_for_file(file)?;
         let key = self.file_read_key(file, oid, brokk_bifrost_core::gitblob::ParseVariant::Empty);
@@ -358,7 +374,7 @@ impl<A: LanguageAdapter> CanonicalCppSourceFacts for TreeSitterAnalyzer<A> {
             // file's complete source arena. Keep its ownership/failure checks
             // above the hit, just as for source facts hydrated from the store.
             if let Some(facts) = cached() {
-                return Some(facts);
+                return Some((oid, facts));
             }
             let declaration_units = Self::retained_source_declaration_units(state, || true)?;
             let mounted = Arc::new(brokk_bifrost_cpp::source_facts::CppFileSourceFacts::new(
@@ -382,10 +398,10 @@ impl<A: LanguageAdapter> CanonicalCppSourceFacts for TreeSitterAnalyzer<A> {
                     RequestFactsScope::Closed => unreachable!(),
                 }
             }
-            return Some(mounted);
+            return Some((oid, mounted));
         }
         if let Some(facts) = cached() {
-            return Some(facts);
+            return Some((oid, facts));
         }
         let facts = self.store_query_or_record(
             |sink| {
@@ -447,7 +463,7 @@ impl<A: LanguageAdapter> CanonicalCppSourceFacts for TreeSitterAnalyzer<A> {
                 RequestFactsScope::Closed => unreachable!(),
             }
         }
-        Some(facts)
+        Some((oid, facts))
     }
 }
 

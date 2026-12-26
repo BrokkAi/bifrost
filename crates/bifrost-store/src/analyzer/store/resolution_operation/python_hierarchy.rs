@@ -475,6 +475,15 @@ impl SelectedResolutionOperation<'_, '_> {
         else {
             return Ok(None);
         };
+        let root_creation_proven = projection.stop.is_none()
+            && operation
+                .implicit_base_inputs(definition)?
+                .is_some_and(|header| {
+                    header.creation == crate::analyzer::resolution::ClassCreationKind::Ordinary
+                        && header.written_inventory_complete
+                        && header.completion == ResolutionCompletion::Complete
+                        && header.decorators == ResolutionCompletion::Complete
+                });
         let owners = self.project_python_hierarchy_owners(&projection, cancellation, session)?;
         // An unbound base is external when native reaching-import selection
         // found exactly one absolute import that left the workspace for a
@@ -652,6 +661,7 @@ impl SelectedResolutionOperation<'_, '_> {
             decorated,
             base_preserving,
             parent_write_open,
+            root_creation_proven,
         }))
     }
 

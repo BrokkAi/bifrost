@@ -92,3 +92,15 @@
 # cargo and detached roster receipts stay complete for unchanged source, so a
 # warm store must rewrite them under the new meaning.
 20438-roster-membership-excludes-configuration-errors
+22308-rust-unavailable-configuration-capture
+# Rust block scopes stop waiting on outer scopes hidden by a failed named import, and nested extern-prelude lookups wait on every enclosing scope (#15632).
+15632-rust-block-scope-completeness
+
+# #14643: a foreign name behind a public conditional binding is open, so certificates change for unchanged inputs.
+14643-rust-conditional-binding-gap
+
+# #16938: a `..` after a name in a `#[path]` or `include!` literal, or out of an inline module directory, may follow a directory link, so the module target is unproven for unchanged inputs.
+16938-certified-directory-links
+# #22915: a rustflags @file argument or [profile] rustflags may supply --extern, so the extern prelude opens and certificates change for unchanged inputs.
+22915-rust-cargo-argfile-profile-rustflags
+5320-trait-endpoint-owner-module

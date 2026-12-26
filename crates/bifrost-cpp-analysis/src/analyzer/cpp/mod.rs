@@ -463,6 +463,10 @@ pub struct CppAnalyzer {
     using_guard_context_inspection_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     macro_composed_fields_build_count: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    macro_composed_fields_skip_count: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    macro_composed_fields_reparse_count: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     cpp_class_strength_parse_count: Arc<std::sync::atomic::AtomicUsize>,
     /// Identifier-index scans issued for reconciliation. One per member
@@ -548,6 +552,14 @@ impl CppAnalyzer {
     #[doc(hidden)]
     pub fn inner(&self) -> &TreeSitterAnalyzer<CppAdapter> {
         &self.inner
+    }
+
+    /// Drop every retained in-memory file state so the next read goes through
+    /// the live source, the way a freshly started process would.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn clear_retained_file_states_for_test(&mut self) {
+        self.inner.clear_retained_file_states_for_test();
     }
 
     pub fn read_capability(&self) -> brokk_bifrost_core::analyzer::project_reads::ReadCapability {
@@ -1031,6 +1043,25 @@ impl CppAnalyzer {
         })
     }
 
+    fn probe_certificate_proves_no_fields(
+        source: &brokk_bifrost_cpp::source_facts::CppFileSourceFacts,
+        seed: &HashMap<String, ObjectMacroReplacement>,
+    ) -> bool {
+        let Some(probes) = &source.facts.object_macro_probes else {
+            return false;
+        };
+        let hit = if probes.len() <= seed.len() {
+            probes.iter().any(|name| seed.contains_key(name))
+        } else {
+            seed.keys().any(|name| probes.binary_search(name).is_ok())
+        };
+        !hit && !source
+            .declaration_units
+            .values()
+            .flatten()
+            .any(|unit| unit.is_field() && unit.is_synthetic())
+    }
+
     fn compose_macro_fields(
         &self,
         owner_file: &ProjectFile,
@@ -1043,6 +1074,9 @@ impl CppAnalyzer {
         let mut queue = VecDeque::from([owner_file.clone()]);
         let mut macro_fields = HashMap::<String, ObjectMacroReplacement>::default();
         let mut blocked = HashSet::default();
+        let mut owner_facts = None;
+        let mut owner_declarations = Some(owner_declarations);
+        let mut observed_declarations = None;
         while let Some(file) = queue.pop_front() {
             if self
                 .inner
@@ -1057,8 +1091,20 @@ impl CppAnalyzer {
             if !visited.insert(file.clone()) {
                 continue;
             }
-            let includes =
-                CppSource::canonical_include_paths(self, token, &file).unwrap_or_default();
+            let includes = if file == *owner_file {
+                let lang = CppAdapter.storage_language_key_for_file(&file);
+                owner_facts = self.inner.canonical_cpp_source_facts_with_oid(
+                    &file,
+                    lang,
+                    &self.canonical_source_facts,
+                );
+                owner_facts
+                    .as_ref()
+                    .map(|(_, facts)| brokk_bifrost_cpp::imports::canonical_include_paths(facts))
+                    .unwrap_or_default()
+            } else {
+                CppSource::canonical_include_paths(self, token, &file).unwrap_or_default()
+            };
             for include in includes {
                 for target in
                     resolve_include_targets_with_index(&file, &include, &include_target_index)
@@ -1124,6 +1170,31 @@ impl CppAnalyzer {
         if macro_fields.is_empty() {
             return Vec::new();
         }
+        if let Some((oid, facts)) = &owner_facts
+            && Self::probe_certificate_proves_no_fields(facts, &macro_fields)
+        {
+            if self
+                .inner
+                .active_query_cancellation()
+                .is_some_and(|c| c.is_cancelled())
+            {
+                self.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
+                );
+                return Vec::new();
+            }
+            observed_declarations = Some(owner_declarations.take().unwrap()());
+            if matches!(self.inner.source_snapshot_limited(owner_file, usize::MAX), Ok(Some((snapshot_oid, _))) if snapshot_oid == *oid)
+            {
+                #[cfg(test)]
+                self.macro_composed_fields_skip_count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Vec::new();
+            }
+        }
+        #[cfg(test)]
+        self.macro_composed_fields_reparse_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let Some(prepared) = self.prepared_syntax(token, owner_file) else {
             return Vec::new();
         };
@@ -1153,7 +1224,8 @@ impl CppAnalyzer {
             declaration_units,
         ));
         assert!(source.charge_required_to_budget(self.retention_budget()));
-        let owners = owner_declarations()
+        let owners = observed_declarations
+            .unwrap_or_else(|| owner_declarations.take().unwrap()())
             .into_iter()
             .filter(|unit| unit.is_class())
             .collect::<Vec<_>>();
@@ -1218,11 +1290,6 @@ impl CppAnalyzer {
             .get(unit.fq_name_str())
             .and_then(|index| index.provisional_of.get(unit))
             .cloned()
-    }
-
-    #[doc(hidden)]
-    pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        Self::from_inner(self.inner.clone_with_project(project), self.memo_budget)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1445,6 +1512,10 @@ impl CppAnalyzer {
             using_guard_context_inspection_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             macro_composed_fields_build_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            macro_composed_fields_skip_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            #[cfg(test)]
+            macro_composed_fields_reparse_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             reconcile_candidate_scan_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -3351,6 +3422,9 @@ impl IAnalyzer for CppAnalyzer {
         end_streaming_file_read,
         ensure_resolution_for_tool,
         find_nearest_declaration,
+        indexed_source_files_of,
+        selected_generation_ignore_rules,
+        selected_generation_source,
         generation_membership,
         in_test_region,
         is_access_expression,
@@ -4936,20 +5010,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for CppA
         &self,
     ) -> &dyn brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider {
         self
-    }
-
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(CppAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(CppAnalyzer::clone_with_project(self, project))
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {

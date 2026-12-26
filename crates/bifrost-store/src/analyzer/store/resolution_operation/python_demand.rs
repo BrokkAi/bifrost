@@ -17,11 +17,17 @@
 //! demote every class read (#7362). The first parameter of a classmethod,
 //! __new__, __init_subclass__ or __class_getitem__ is a class object, so its
 //! writes are class receivers that do demote class reads (#21936).
+//! A class-body value is stricter than a method: a definition-only reply calls
+//! its declaration complete only if no unknown receiver writes that name
+//! exactly or by prefix (#21554). Computed names stay in the obligation.
 //!
-//! Deferred module-cell reads consider same-name (exact, prefix or unknown)
-//! reflective writes only through an imported module name or its bounded,
-//! cycle-safe direct-assignment alias chain. Binding rows select those names;
-//! no typed receiver evaluation participates in this test.
+//! Every module-cell read, immediate or deferred, asks the structural mutation
+//! inventory about that cell. A same-name (exact, prefix or unknown) write
+//! from any file opens the read as python_module_cell_written, in any order:
+//! no fact says which module the program starts from (#12533). The inventory
+//! covers writes through an imported module name or its bounded, cycle-safe
+//! direct-assignment alias chain. Binding rows select those names; no typed
+//! receiver evaluation participates in this test.
 //!
 //! globals()[N] and bare vars()[N] writes have no member-operation rows. The
 //! producer instead publishes a module-root UnknownBinder gap, which keeps the
@@ -290,7 +296,7 @@ pub(crate) const PYTHON_IMPORT_STARTS_SQL: &str = "WITH routes AS (
                     retained.importer_container,retained.target_container,retained.module_name,
                     retained.relative_level,retained.requested_name,retained.bound_name,retained.form,retained.state
                  FROM main.python_unit_summary_imports retained
-                 JOIN temp.selected_unit_member_mounts selected
+                 CROSS JOIN temp.selected_unit_member_mounts selected
                    ON selected.summary_id=retained.summary_id AND selected.member_ordinal=retained.member_ordinal) imports
                WHERE imports.summary_id=?1 AND imports.importer_container=?2 AND imports.import_site=?3
              ) SELECT CASE WHEN routes.form='module' AND routes.binds_head THEN binding.container_path WHEN routes.form='module' THEN loaded.container_path ELSE routes.target_container END,routes.form,routes.requested_name
@@ -331,7 +337,6 @@ type ImportRouteRows = Vec<(Option<String>, String, String)>;
 type SummaryImportRows = Vec<(String, String, String, String, String)>;
 type PrefixProviderRows = Vec<(String, std::path::PathBuf, String)>;
 type ImportRouteCache = RequestReadCache<(i64, String, u32, i64), std::sync::Arc<ImportRouteRows>>;
-type DeferredContainerCache = RequestReadCache<(i64, i64), std::sync::Arc<Vec<String>>>;
 
 /// What one selected operation has read from single Python modules, by blob,
 /// shared by every forward operation it runs.
@@ -492,7 +497,6 @@ pub(super) struct PythonRules<'a, 'store, 'input> {
     summary_imports:
         RefCell<RequestReadCache<(i64, String, u32), std::sync::Arc<SummaryImportRows>>>,
     prefix_providers: RefCell<RequestReadCache<(i64, String, String, String), PrefixProviderRows>>,
-    deferred_provider_containers: RefCell<DeferredContainerCache>,
     qualified_members: HashMap<
         crate::analyzer::resolution::QualifiedMemberId,
         super::member_access::QualifiedMemberSlot<
@@ -518,10 +522,6 @@ pub(super) struct PythonRules<'a, 'store, 'input> {
     dispatch_extensibility: &'a RefCell<HashMap<SemanticId, DispatchExtensibility>>,
     prepared_references: RefCell<HashMap<CandidatePathIdentity, SemanticId>>,
     universe_mutations: RefCell<HashMap<CandidatePathIdentity, UniverseMutationInputs>>,
-    module_mutations: RefCell<HashMap<CandidatePathIdentity, UniverseMutationInputs>>,
-    deferred_mutations: RefCell<
-        HashMap<CandidatePathIdentity, Vec<super::python_members::operations::ModuleMutation>>,
-    >,
     module_spaces: RefCell<HashMap<String, PythonModuleAttributeSpace>>,
     wildcard_inventories: RefCell<HashMap<String, (bool, bool)>>,
     reference_inputs: RefCell<HashMap<CandidatePathIdentity, PythonReferenceInputs>>,
@@ -538,13 +538,13 @@ pub(super) fn module_declaration_site(
 ) -> Result<Option<ResolutionSiteId>> {
     let sites = connection.prepare_cached(
         "SELECT semantic.source_site
-         FROM resolution_semantic_sites semantic
-         JOIN source_native_declaration_bridges bridge
-           ON bridge.blob_id=semantic.blob_id AND bridge.source_site=semantic.source_site
-         JOIN source_declarations declaration
+         FROM source_declarations declaration
+         CROSS JOIN source_native_declaration_bridges bridge
            ON declaration.blob_id=bridge.blob_id AND declaration.declaration_id=bridge.declaration_id
-         WHERE semantic.blob_id=?1 AND semantic.semantic_role='definition'
-           AND semantic.namespace=?2 AND declaration.name_occurrence_id IS NULL"
+         CROSS JOIN resolution_semantic_sites semantic
+           ON bridge.blob_id=semantic.blob_id AND bridge.source_site=semantic.source_site
+         WHERE declaration.blob_id=?1 AND declaration.name_occurrence_id IS NULL
+           AND semantic.semantic_role='definition' AND semantic.namespace=?2"
     )?.query_map(rusqlite::params![blob, ResolutionNamespace::Value.label()], |row| {
         row.get::<_, u32>(0).map(ResolutionSiteId::new)
     })?.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -929,8 +929,8 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
             "__new__",
         )
         .semantic(&self.ready.shared_names());
-        let order = match resume {
-            CloseResume::Start if runtime_class => None,
+        let (order, lookup_completion) = match resume {
+            CloseResume::Start if runtime_class => (None, ResolutionCompletion::Complete),
             CloseResume::Start => {
                 return Ok(CloseProgress::Members {
                     continuation: CloseContinuationId::issue(provenance),
@@ -963,12 +963,12 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
                     crate::profiling::note_with(|| {
                         format!(
                             "resolution::python_construction_order target={target:?} complete={} owners={:?}",
-                            provenance.order_status(order).complete,
+                            provenance.order_status(order).is_closed(),
                             selection.owners
                         )
                     });
                 }
-                selection.order
+                (selection.order, selection.completion.clone())
             }
         };
         let creation = match super::python_members::ordinary_class_creation(
@@ -977,13 +977,27 @@ impl crate::analyzer::resolution::QualifiedMemberProvider for PythonRules<'_, '_
             std::ops::ControlFlow::Break(completion) => {
                 return Ok(CloseProgress::Cancelled(completion));
             }
+            // An unknown base can replace the metaclass or `__new__`. The usual
+            // instance stays a candidate and keeps the lookup's open reasons.
+            std::ops::ControlFlow::Continue(super::python_members::ClassCreation::OpenBases(
+                mut creation,
+                _,
+            )) if order.is_some_and(|order| provenance.order_status(order).is_merged()) => {
+                creation.completion = creation.completion.combine(&lookup_completion);
+                if creation.completion == ResolutionCompletion::Complete {
+                    creation.completion = ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::UnsupportedSemantic(*target),
+                    ]);
+                }
+                creation
+            }
             std::ops::ControlFlow::Continue(
-                super::python_members::ClassCreation::OpenOrder(_)
+                super::python_members::ClassCreation::OpenBases(..)
                 | super::python_members::ClassCreation::Unproven,
             ) => {
                 if let Some(order) = order {
                     let status = provenance.order_status(order);
-                    if !status.complete {
+                    if !status.is_closed() {
                         let completion = if *status.completion == ResolutionCompletion::Complete {
                             ResolutionCompletion::incomplete([
                                 ResolutionIncompleteReason::UnsupportedSemantic(*target),
@@ -1760,7 +1774,6 @@ pub(super) struct PythonHalf<'a, 'store, 'input> {
     builtin_namespace_closed: bool,
     root_namespace_gap: Option<SemanticId>,
     import_aliases: std::rc::Rc<[PythonAliasTargets]>,
-    module_mutations: std::rc::Rc<[super::python_members::operations::ModuleMutation]>,
     completion: ResolutionCompletion,
     stopped: std::cell::Cell<bool>,
     /// Open module-attribute coverage of module reads that found no binding.
@@ -1804,7 +1817,6 @@ impl<'a, 'store, 'input> PythonHalf<'a, 'store, 'input> {
             builtin_namespace_closed: false,
             root_namespace_gap: None,
             import_aliases: Vec::new().into(),
-            module_mutations: Vec::new().into(),
             completion,
             stopped: std::cell::Cell::new(false),
             empty_module_read: RefCell::new(ResolutionCompletion::Complete),
@@ -1869,7 +1881,6 @@ struct PythonHalfInputs {
     builtin_namespace_closed: bool,
     root_namespace_gap: Option<SemanticId>,
     import_aliases: std::rc::Rc<[PythonAliasTargets]>,
-    module_mutations: std::rc::Rc<[super::python_members::operations::ModuleMutation]>,
     rendered_order: std::rc::Rc<std::cell::Cell<bool>>,
 }
 impl PythonHalfInputs {
@@ -1908,7 +1919,6 @@ impl PythonHalfInputs {
             builtin_namespace_closed: self.builtin_namespace_closed,
             root_namespace_gap: self.root_namespace_gap,
             import_aliases: std::rc::Rc::clone(&self.import_aliases),
-            module_mutations: std::rc::Rc::clone(&self.module_mutations),
             ..PythonHalf::new(
                 rules,
                 source,
@@ -2472,10 +2482,22 @@ impl PythonRules<'_, '_, '_> {
                 ResolutionSiteId::new(site),
                 lookup.namespace(),
             );
-        let token: Option<u32> = self.ready.inventory.connection().prepare_cached("SELECT local_key FROM resolution_semantic_catalog WHERE blob_id=?1 AND identity_digest=?2")?.query_row(
-            rusqlite::params![mount.blob_id(), token_identity.fragment_local_digest().as_slice()],
-            |row| row.get(0),
-        ).optional()?;
+        let token: Option<u32> = self
+            .ready
+            .inventory
+            .connection()
+            .prepare_cached(
+                "SELECT local_key FROM resolution_semantic_catalog
+                 WHERE blob_id=?1 AND likelihood(identity_digest=?2,0.000001)",
+            )?
+            .query_row(
+                rusqlite::params![
+                    mount.blob_id(),
+                    token_identity.fragment_local_digest().as_slice()
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
         let Some(token) = token else {
             return Ok(None);
         };
@@ -3878,187 +3900,11 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
                     .insert(*identity, reference_inputs);
             }
         }
-        for half in &frame.halves {
-            let (identity, token) = match half {
-                SelectedRootPathHalf::Reference {
-                    identity, token, ..
-                }
-                | SelectedRootPathHalf::Import {
-                    identity, token, ..
-                } => (*identity, *token),
-                SelectedRootPathHalf::Export { .. } => continue,
-            };
-            if self.module_mutations.borrow().contains_key(&identity) {
-                continue;
-            }
-            let mount = SelectedMountTable::new(&self.ready.inventory)
-                .mount_for_fragment(identity.fragment())?
-                .expect("a source half belongs to its selected mount");
-            let blob = self
-                .ready
-                .inventory
-                .mount_record_by_ordinal(mount.ordinal())?
-                .blob_id();
-            let needs_attributes = match half {
-                SelectedRootPathHalf::Import { .. } => {
-                    if let Some(site) = self.source_import_site(blob, identity, token)? {
-                        self.ready.inventory.connection().prepare_cached("SELECT EXISTS(SELECT 1 FROM (SELECT retained.summary_id,retained.member_ordinal,(SELECT dense.dense_id FROM temp.surface_dense dense WHERE dense.blob_id=selected.blob_id
-                      AND dense.id_space=1 AND dense.surface_ordinal=retained.import_surface_ordinal) AS import_site,
-                    retained.importer_container,retained.target_container,retained.module_name,
-                    retained.relative_level,retained.requested_name,retained.bound_name,retained.form,retained.state
-                 FROM main.python_unit_summary_imports retained
-                 JOIN temp.selected_unit_member_mounts selected
-                   ON selected.summary_id=retained.summary_id AND selected.member_ordinal=retained.member_ordinal)
-                             WHERE summary_id=?1 AND import_site=?2 AND form IN ('from','star')
-                             AND member_ordinal IN (SELECT member_ordinal FROM (SELECT retained.summary_id,retained.member_ordinal,retained.rel_path,selected.blob_id
-                 FROM main.resolution_unit_summary_members retained
-                 JOIN temp.selected_unit_member_mounts selected
-                   ON selected.summary_id=retained.summary_id AND selected.member_ordinal=retained.member_ordinal)
-                              WHERE summary_id=?1 AND blob_id=?3))")?.query_row(
-                            rusqlite::params![self.summary, site, blob], |row| row.get(0),
-                        )?
-                    } else {
-                        false
-                    }
-                }
-                SelectedRootPathHalf::Reference { .. } => {
-                    let reference = *self
-                        .prepared_references
-                        .borrow()
-                        .get(&identity)
-                        .expect("reference preparation precedes attribute prerequisites");
-                    self.ready.inventory.connection().prepare_cached("SELECT EXISTS(SELECT 1 FROM resolution_qualified_routes
-                         WHERE blob_id=?1 AND reference=(SELECT source_site FROM resolution_semantic_sites
-                          WHERE blob_id=?1 AND semantic_key=?2 AND semantic_role='reference'))")?.query_row(
-                        rusqlite::params![blob, reference.local_key()], |row| row.get::<_, bool>(0),
-                    )? || self.reference_inputs.borrow().get(&identity)
-                        .is_some_and(|inputs| inputs.deferred_module_scope.is_some())
-                }
-                SelectedRootPathHalf::Export { .. } => unreachable!(),
-            };
-            let deferred = self
-                .reference_inputs
-                .borrow()
-                .get(&identity)
-                .is_some_and(|inputs| inputs.deferred_module_scope.is_some());
-            let read = if deferred {
-                let scan_cpu = crate::profiling::enabled().then(crate::profiling::thread_cpu_time);
-                let scan_sql = brokk_bifrost_core::cache_db::sql_profile::totals_with_rows();
-                let reference = self.prepared_references.borrow()[&identity];
-                let name: String = self
-                    .ready
-                    .inventory
-                    .connection()
-                    .prepare_cached(
-                        crate::analyzer::store::python_member_rows::UNIVERSE_REFERENCE_NAME_SQL,
-                    )?
-                    .query_row(rusqlite::params![blob, reference.local_key()], |row| {
-                        row.get(0)
-                    })?;
-                let key = (self.summary, blob);
-                let containers = if let Some(rows) = self
-                    .deferred_provider_containers
-                    .borrow()
-                    .get(&key)
-                    .cloned()
-                {
-                    rows
-                } else {
-                    let rows = self.ready.inventory.connection().prepare_cached(
-                    "SELECT provider.container_path FROM python_unit_summary_providers provider
-                     JOIN (SELECT retained.summary_id,retained.member_ordinal,retained.rel_path,selected.blob_id
-                 FROM main.resolution_unit_summary_members retained
-                 JOIN temp.selected_unit_member_mounts selected
-                   ON selected.summary_id=retained.summary_id AND selected.member_ordinal=retained.member_ordinal) member ON member.summary_id=provider.summary_id AND member.member_ordinal=provider.member_ordinal
-                     WHERE provider.summary_id=?1 AND member.blob_id=?2 AND provider.state IN ('selected','alternative')"
-                )?.query_map(rusqlite::params![self.summary,blob], |row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-                    let rows = std::sync::Arc::new(rows);
-                    if !self.cancellation.is_cancelled() {
-                        self.deferred_provider_containers
-                            .borrow_mut()
-                            .insert(key, std::sync::Arc::clone(&rows));
-                    }
-                    rows
-                };
-                let (candidates, selected) =
-                    self.mutations.module_mutation_counts(&containers, &name)?;
-                self.observations.borrow_mut().push(format!("deferred module mutation scan name={name:?} candidates={candidates} structural={selected}"));
-                if let Some(start) = scan_cpu {
-                    let sql = scan_sql
-                        .zip(brokk_bifrost_core::cache_db::sql_profile::totals_with_rows())
-                        .map(|(before, after)| after.0 - before.0);
-                    crate::profiling::note_with(|| {
-                        format!(
-                            "resolution::python_deferred_module_mutation_scan reference={reference:?} name={name:?} cpu_ns={} sql={sql:?} candidates={candidates} structural={selected}",
-                            (crate::profiling::thread_cpu_time() - start).as_nanos(),
-                        )
-                    });
-                }
-                self.deferred_mutations.borrow_mut().insert(identity, (0..selected).map(|_| super::python_members::operations::ModuleMutation::structurally_selected()).collect());
-                Read::ready(Vec::new())
-            } else if needs_attributes {
-                if let Some(site) = self.source_import_site(blob, identity, token)? {
-                    super::python_members::operations::import_rows(self, blob, site)?
-                } else {
-                    // Qualified receivers are closed at their selected member
-                    // space; no environment-wide receiver tasks belong here.
-                    Read::ready(Vec::new())
-                }
-            } else {
-                Read::ready(Vec::new())
-            };
-            match read {
-                Read::Ready { value, completion } => {
-                    if needs_attributes {
-                        self.observations.borrow_mut().push(format!(
-                            "module mutation prerequisites half={} operations={}",
-                            if matches!(half, SelectedRootPathHalf::Import { .. }) {
-                                "import"
-                            } else {
-                                "reference"
-                            },
-                            value.len(),
-                        ));
-                    }
-                    self.module_mutations.borrow_mut().insert(
-                        identity,
-                        UniverseMutationInputs {
-                            operations: value,
-                            completion,
-                        },
-                    );
-                }
-                Read::Cancelled(completion) => return Ok(Read::Cancelled(completion)),
-                Read::Unavailable { reason, completion } => {
-                    return Ok(Read::Unavailable { reason, completion });
-                }
-            }
-        }
         Ok(Read::ready(Vec::new()))
     }
     fn prefix_operands(&self, frame: &RootFrame, caller: EnvironmentId) -> Vec<PrefixOperand> {
         let mut operands = default_prefix_operands(frame, caller);
         for (index, half) in frame.halves.iter().enumerate() {
-            let identity = match half {
-                SelectedRootPathHalf::Reference { identity, .. }
-                | SelectedRootPathHalf::Import { identity, .. } => identity,
-                SelectedRootPathHalf::Export { .. } => continue,
-            };
-            if let Some(mutations) = self.module_mutations.borrow().get(identity) {
-                operands.extend(
-                    mutations
-                        .operations
-                        .iter()
-                        .flat_map(|operation| operation.universe_prerequisites())
-                        .map(|reference| PrefixOperand {
-                            key: DemandReferenceKey {
-                                reference,
-                                environment: caller,
-                            },
-                            source_halves: Box::new([HalfId(index)]),
-                        }),
-                );
-            }
             let SelectedRootPathHalf::Reference {
                 identity,
                 prefix_reference,
@@ -4346,7 +4192,6 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
             universe_unmutated = mutations.completion == ResolutionCompletion::Complete;
             for operation in &mutations.operations {
                 match super::python_members::operations::prove(self, operation, inputs)? {
-                    super::python_members::operations::OperationProof::NoEffect => {}
                     super::python_members::operations::OperationProof::Reference(_)
                     | super::python_members::operations::OperationProof::Instance(_)
                     | super::python_members::operations::OperationProof::Possible { .. } => {
@@ -4452,21 +4297,6 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
             )
             .collect::<Vec<_>>()
             .into();
-        let mut module_mutations = self
-            .module_mutations
-            .borrow()
-            .get(&source.identity)
-            .into_iter()
-            .flat_map(|mutations| mutations.operations.iter())
-            .filter_map(|operation| operation.module_receiver(self, inputs).transpose())
-            .collect::<Result<Vec<_>>>()?;
-        if let Some(mutations) = self
-            .deferred_mutations
-            .borrow_mut()
-            .remove(&source.identity)
-        {
-            module_mutations.extend(mutations);
-        }
         let endpoint_completion = match import_site {
             Some(site) => self.import_route_completion(
                 mount_record.persisted_relative_path(),
@@ -4514,7 +4344,6 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
             builtin_namespace_closed,
             root_namespace_gap,
             import_aliases,
-            module_mutations: module_mutations.into(),
             rendered_order: std::rc::Rc::new(std::cell::Cell::new(false)),
         };
         let view = prepared.view(self, source, _reads, frame.completion.clone());
@@ -4573,7 +4402,6 @@ impl<'a, 'store, 'input> DemandRules for PythonRules<'a, 'store, 'input> {
                     }
                     self.prepared_references.borrow_mut().remove(identity);
                     self.universe_mutations.borrow_mut().remove(identity);
-                    self.module_mutations.borrow_mut().remove(identity);
                     self.reference_inputs.borrow_mut().remove(identity);
                 }
                 SelectedRootPathHalf::Export { .. } => unreachable!("source frame"),
@@ -4750,7 +4578,8 @@ impl PythonHalf<'_, '_, '_> {
         // Only a deferred lookup that reaches the module cell needs module
         // namespace closure. Local/cell bindings must not wait on these inputs.
         if let Some(module) = self.deferred_module_scope {
-            if self.module_attribute_space(&placement.container)? != ResolutionCompletion::Complete
+            if self.module_attribute_space(&placement.container, lookup.spelling())?
+                != ResolutionCompletion::Complete
             {
                 proofs.open_scopes.push(module);
             } else if self.completion == ResolutionCompletion::Complete
@@ -4976,8 +4805,14 @@ impl PythonHalf<'_, '_, '_> {
                 .insert(container.to_owned(), inventory);
             inventory
         };
+        // `from m import *` takes its names from `__all__` when m has one.
         if !policy_closed
-            || self.module_attribute_space(container)? != ResolutionCompletion::Complete
+            || self.module_object_attribute_space(container, name)?
+                != ResolutionCompletion::Complete
+            || self
+                .rules
+                .mutations
+                .module_cell_written(container, "__all__")?
         {
             return Ok(false);
         }
@@ -4990,12 +4825,64 @@ impl PythonHalf<'_, '_, '_> {
             )?)
     }
 
-    fn module_attribute_space(&self, container: &str) -> Result<ResolutionCompletion> {
+    /// A retained write to this module cell from any file leaves its value
+    /// open. Any module can be the program's entry point, so no file order
+    /// proves that such a write runs after this read (#12533).
+    fn module_cell_completion(&self, container: &str, name: &str) -> Result<ResolutionCompletion> {
+        if !self.rules.mutations.module_cell_written(container, name)? {
+            return Ok(ResolutionCompletion::Complete);
+        }
+        // The container is a digest; name the module's file to the reader.
+        let module = match self.rules.module_bindings(container)? {
+            Read::Ready {
+                value: Some((ordinal, _, _)),
+                ..
+            } => self
+                .rules
+                .ready
+                .inventory
+                .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?
+                .persisted_relative_path()
+                .to_owned(),
+            _ => "module without a source file".to_owned(),
+        };
+        let detail = format!("module={module}:name={name}");
+        let mut hash = CanonicalHasher::new(b"python-module-cell-written:v1");
+        hash.field("module", container.as_bytes());
+        hash.field("name", name.as_bytes());
+        Ok(open(
+            self.rules
+                .ready
+                .context_identities
+                .named_unaudited_semantic(
+                    hash.finish(),
+                    brokk_bifrost_store_api::resolution::FrozenLabel::PythonModuleCellWritten,
+                    &detail,
+                ),
+        ))
+    }
+
+    fn module_attribute_space(&self, container: &str, name: &str) -> Result<ResolutionCompletion> {
         let space = self.module_attribute_space_inputs(container)?;
         Ok(space
             .completion
+            .combine(&self.module_cell_completion(container, name)?)
             .combine(&space.hook_completion)
             .combine(&space.star_completion))
+    }
+
+    /// Attribute lookup on a module object also depends on the object's type
+    /// and, for a missing name, on its `__getattr__` (PEP 562). A bare name in
+    /// the module's own code reads the module dictionary and needs neither.
+    fn module_object_attribute_space(
+        &self,
+        container: &str,
+        name: &str,
+    ) -> Result<ResolutionCompletion> {
+        Ok(self
+            .module_attribute_space(container, name)?
+            .combine(&self.module_cell_completion(container, "__getattr__")?)
+            .combine(&self.module_cell_completion(container, "__class__")?))
     }
 
     fn module_attribute_space_for_read(
@@ -5098,7 +4985,7 @@ impl PythonHalf<'_, '_, '_> {
                     retained.importer_container,retained.target_container,retained.module_name,
                     retained.relative_level,retained.requested_name,retained.bound_name,retained.form,retained.state
                  FROM main.python_unit_summary_imports retained
-                 JOIN temp.selected_unit_member_mounts selected
+                 CROSS JOIN temp.selected_unit_member_mounts selected
                    ON selected.summary_id=retained.summary_id AND selected.member_ordinal=retained.member_ordinal) imports WHERE imports.summary_id=?1 AND imports.importer_container=?2 AND imports.form='star' AND (imports.state<>'activation_open' OR NOT EXISTS(SELECT 1 FROM python_unit_summary_providers provider WHERE provider.summary_id=imports.summary_id AND provider.container_path=imports.target_container AND provider.state IN ('selected','alternative') AND provider.member_ordinal IS NOT NULL)))")?.query_row(
                     rusqlite::params![self.rules.summary,container], |row|row.get(0))?;
                 self.rules.observations.borrow_mut().push(format!(
@@ -5139,21 +5026,6 @@ impl PythonHalf<'_, '_, '_> {
                 completion: cancelled_completion(),
                 ..space
             });
-        }
-        let owner = self.module_owner(container)?;
-        for mutation in self.module_mutations.iter() {
-            let incoming = if let Some(RouteLocation::Owner { definition, .. }) = owner {
-                mutation.completion(definition, self.rules)?
-            } else {
-                // A namespace portion has no authored module declaration.
-                mutation.namespace_completion(self.source.token, self.rules)?
-            };
-            if completion.include(&incoming, &mut cancelled).is_none() {
-                return Ok(PythonModuleAttributeSpace {
-                    completion: cancelled_completion(),
-                    ..space
-                });
-            }
         }
         space.completion = completion
             .finish(&mut cancelled)
@@ -5288,6 +5160,10 @@ impl PythonHalf<'_, '_, '_> {
     ) -> Result<Read<PythonModuleRead>> {
         let (view, registry_completion) = self.rules.imported_module_view(container)?;
         let container = view.as_str();
+        let registry_completion = registry_completion
+            .combine(&self.module_cell_completion(container, name)?)
+            .combine(&self.module_cell_completion(container, "__class__")?);
+        let hook_written = self.module_cell_completion(container, "__getattr__")?;
         let (ordinal, blob, rows) = match self.rules.module_bindings(container)? {
             Read::Ready {
                 value: Some(value), ..
@@ -5297,7 +5173,8 @@ impl PythonHalf<'_, '_, '_> {
                     value: PythonModuleRead::default(),
                     completion: self
                         .provider_completion(container)?
-                        .combine(&registry_completion),
+                        .combine(&registry_completion)
+                        .combine(&hook_written),
                 });
             }
             Read::Cancelled(completion) => return Ok(Read::Cancelled(completion)),
@@ -5337,7 +5214,10 @@ impl PythonHalf<'_, '_, '_> {
             if module_name_bound_unconditionally(&rows, root.scope, name, initializing_read) {
                 space.completion.clone()
             } else {
-                space.completion.combine(&space.hook_completion)
+                space
+                    .completion
+                    .combine(&space.hook_completion)
+                    .combine(&hook_written)
             };
         let namespace_completion =
             self.module_attribute_space_for_read(name, &proofs, &space, completion)?;
@@ -5410,7 +5290,7 @@ impl PythonHalf<'_, '_, '_> {
                         completion = completion.combine(&alias.completion);
                         if !alias.external_imports.is_empty() && rows.imports.iter().any(|import| import.binding_event == Some(event.event) && import.import_site.get() == alias.import_site) {
                         let selection_state = PythonExternalSelectionState::new(mount.fragment(), blob, &state.selection, selected);
-                        let namespace_closed = self.module_attribute_space(container)? == ResolutionCompletion::Complete;
+                        let namespace_closed = self.module_object_attribute_space(container, name)? == ResolutionCompletion::Complete;
                         let external_imports = alias.external_imports.iter().cloned().map(|mut selected| {
                             selected.remaining_member_path.extend_from_slice(remaining);
                             selected.completion = selected.completion.combine(&selection_state.completion).combine(&alias.completion);
@@ -5905,6 +5785,10 @@ impl HalfRules for PythonHalf<'_, '_, '_> {
             .any(|row| row.scope == scope.get() && row.parent.is_none());
         if module_tier {
             self.record_mutation(self.source.token)?;
+            let written = self.module_cell_completion(&placement.container, lookup.spelling())?;
+            if written != ResolutionCompletion::Complete {
+                state.open_module_scope(scope.get(), &written);
+            }
         }
         let before = state.selection.selected.len();
         python_lexical::lexical_tier(
@@ -6410,7 +6294,14 @@ impl HalfRules for PythonHalf<'_, '_, '_> {
                 let RouteLocation::Container { ref container, .. } = target else {
                     unreachable!()
                 };
-                completion.combine(&self.module_attribute_space(container)?)
+                completion.combine(
+                    &self.module_object_attribute_space(
+                        container,
+                        self.import_name
+                            .as_deref()
+                            .unwrap_or_else(|| self.source.demand.spelling()),
+                    )?,
+                )
             },
             coverage: ExportCoverage::default(),
         }))
@@ -6697,7 +6588,7 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for PythonRoute<'_, '_, '_> 
                     retained.importer_container,retained.target_container,retained.module_name,
                     retained.relative_level,retained.requested_name,retained.bound_name,retained.form,retained.state
                  FROM main.python_unit_summary_imports retained
-                 JOIN temp.selected_unit_member_mounts selected
+                 CROSS JOIN temp.selected_unit_member_mounts selected
                    ON selected.summary_id=retained.summary_id AND selected.member_ordinal=retained.member_ordinal) imports
                  LEFT JOIN main.python_unit_summary_providers provider
                    ON provider.summary_id=imports.summary_id AND provider.container_path=imports.target_container
@@ -7079,7 +6970,9 @@ impl<T: Clone + Eq + std::hash::Hash> RouteRules<T> for PythonRoute<'_, '_, '_> 
                 // Loading P.N sets P.N after P/__init__ has executed.
                 Read::Ready {
                     value: PythonModuleRead::default(),
-                    completion: self.half.module_attribute_space(container)?,
+                    completion: self
+                        .half
+                        .module_object_attribute_space(container, segment.spelling())?,
                 }
             } else if from_import_child {
                 self.half
@@ -8376,7 +8269,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     .expect("selected intrinsic root").identity_spelling
             });
             writeln!(output,"hierarchy {path}:site={site} creation={:?} written={} inventory={} implicit={root:?} complete={}",
-                inputs.creation,inputs.written_base_count,inputs.written_inventory_complete,inputs.completion==ResolutionCompletion::Complete).expect("String write");
+                inputs.creation,inputs.written_base_count,inputs.written_inventory_complete,inputs.completion==ResolutionCompletion::Complete && inputs.decorators==ResolutionCompletion::Complete).expect("String write");
         }
         if let Some(root) = brokk_bifrost_python::intrinsics::implicit_base(python_version) {
             let entry = universe::lookup(
@@ -8748,7 +8641,6 @@ impl SelectedResolutionOperation<'_, '_> {
                 import_routes: RefCell::new(RequestReadCache::default()),
                 summary_imports: RefCell::new(RequestReadCache::default()),
                 prefix_providers: RefCell::new(RequestReadCache::default()),
-                deferred_provider_containers: RefCell::new(RequestReadCache::default()),
                 qualified_members: HashMap::default(),
                 attribute_hooks: RefCell::new(HashMap::default()),
                 ordinary_keyword_namespaces: RefCell::new(HashSet::default()),
@@ -8758,8 +8650,6 @@ impl SelectedResolutionOperation<'_, '_> {
                 attribute_metaclass_fallbacks: RefCell::new(HashMap::default()),
                 prepared_references: RefCell::new(HashMap::default()),
                 universe_mutations: RefCell::new(HashMap::default()),
-                module_mutations: RefCell::new(HashMap::default()),
-                deferred_mutations: RefCell::new(HashMap::default()),
                 module_spaces: RefCell::new(HashMap::default()),
                 wildcard_inventories: RefCell::new(HashMap::default()),
                 reference_inputs: RefCell::new(HashMap::default()),
@@ -8956,26 +8846,31 @@ impl SelectedResolutionOperation<'_, '_> {
                             reply
                         } else { answer }
                     } else { answer };
-                    // A nested class reached through its owner is open only because its
-                    // ordinary creation is unproven: unresolved bases leave its metaclass
-                    // unknown. Whether a metaclass defines __get__ is a question about the
-                    // value, not about which declaration the name selects, so this
-                    // definition-only reply reports the class as the bare name does.
+                    // A class-body value or nested class reached through its owner is
+                    // open only because its value is unknown: it may define __get__. That
+                    // is a question about the value, not about which declaration the name
+                    // selects, so this definition-only reply reports the declaration as
+                    // the bare name does. Every route to the target must say so: a route
+                    // that may be replaced has the same reason identity.
                     let mut answer = answer;
                     if let ResolutionCompletion::Incomplete(_) = answer.binding().completion()
                         && let [target] = answer.binding().targets()
-                        && let Some(ResolutionCompletion::Incomplete(creation)) = answer
+                        && let Some(routes) = answer
                             .member_owners()
                             .iter()
-                            .find(|owner| owner.target() == *target)
-                            .and_then(|owner| owner.unproven_class_creation())
+                            .filter(|owner| owner.target() == *target)
+                            .map(|owner| owner.unproven_class_creation())
+                            .collect::<Option<Vec<_>>>()
+                        && let ResolutionCompletion::Incomplete(reasons) = routes
+                            .into_iter()
+                            .fold(ResolutionCompletion::Complete, |all, route| all.combine(route))
                     {
-                        // The creation reasons leave the binding's and the answer's
+                        // These reasons leave the binding's and the answer's
                         // completion; the member owners, rejections and obligations
                         // stay and still feed the resolution trace.
-                        let creation = creation.iter().copied().collect::<Vec<_>>();
+                        let reasons = reasons.iter().copied().collect::<Vec<_>>();
                         if answer
-                            .discharge_binding_reasons(&creation, &mut || cancellation.is_cancelled())
+                            .discharge_binding_reasons(&reasons, &mut || cancellation.is_cancelled())
                             .is_none()
                         {
                             return Ok(Err(cancelled_completion()));
@@ -9688,7 +9583,6 @@ mod capped_constructor_tests {
             import_routes: RefCell::new(RequestReadCache::default()),
             summary_imports: RefCell::new(RequestReadCache::default()),
             prefix_providers: RefCell::new(RequestReadCache::default()),
-            deferred_provider_containers: RefCell::new(RequestReadCache::default()),
             qualified_members: HashMap::default(),
             attribute_hooks: RefCell::new(HashMap::default()),
             ordinary_keyword_namespaces: RefCell::new(HashSet::default()),
@@ -9699,8 +9593,6 @@ mod capped_constructor_tests {
             dispatch_extensibility: &dispatch_extensibility,
             prepared_references: RefCell::new(HashMap::default()),
             universe_mutations: RefCell::new(HashMap::default()),
-            module_mutations: RefCell::new(HashMap::default()),
-            deferred_mutations: RefCell::new(HashMap::default()),
             module_spaces: RefCell::new(HashMap::default()),
             wildcard_inventories: RefCell::new(HashMap::default()),
             reference_inputs: RefCell::new(HashMap::default()),

@@ -51,7 +51,8 @@ SELECT input.key, (mount.mount_ordinal << 32)+ordinary.local_key,
 FROM json_each(?1) input
 CROSS JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=input.value->>0
 LEFT JOIN main.resolution_semantic_catalog ordinary
- ON ordinary.blob_id=mount.blob_id AND ordinary.identity_digest=unhex(input.value->>1)
+ ON ordinary.blob_id=mount.blob_id
+ AND likelihood(ordinary.identity_digest=unhex(input.value->>1),0.000001)
  AND input.value->>2=0
 "#;
 pub(in crate::analyzer::store) const NODES_SQL: &str = r#"

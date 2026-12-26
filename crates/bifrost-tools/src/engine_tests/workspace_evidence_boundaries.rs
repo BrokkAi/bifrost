@@ -258,12 +258,7 @@ fn source_snapshot_limit_counts_utf8_bytes() {
     {
         if index > 0 {
             file.write(source).expect("write changed TypeScript source");
-            workspace = workspace
-                .clone_with_project(Arc::new(TestProject::new(
-                    root.clone(),
-                    Language::TypeScript,
-                )))
-                .update(&BTreeSet::from([file.clone()]));
+            workspace = workspace.update(&BTreeSet::from([file.clone()]));
         }
         let fresh = WorkspaceAnalyzer::build_ephemeral_footgun(
             Arc::new(TestProject::new(root.clone(), Language::TypeScript)),

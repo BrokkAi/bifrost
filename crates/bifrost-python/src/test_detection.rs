@@ -1,4 +1,5 @@
 use crate::declarations::py_node_text;
+use crate::structural::python_unwrap_parenthesized;
 use crate::syntax::{decorator_callee, python_static_attribute_path};
 use brokk_bifrost_core::analyzer::ProjectFile;
 use brokk_bifrost_core::analyzer::model::{TestAssertionSmell, TestAssertionWeights};
@@ -91,7 +92,7 @@ impl TestSyntax for PythonTestSyntax {
     ) -> Option<AssertionShape<'tree>> {
         let mut operands = None;
         let kind = if node.kind() == "assert_statement" {
-            let expr = node.named_child(0).map(unparenthesized)?;
+            let expr = node.named_child(0).map(python_unwrap_parenthesized)?;
             match expr.kind() {
                 "true" | "false" => Some(CommonTestAssertionKind::ConstantTruth),
                 "comparison_operator" if expr.named_child_count() == 2 => {
@@ -105,7 +106,7 @@ impl TestSyntax for PythonTestSyntax {
                             operands = Some((left, right));
                             Some(CommonTestAssertionKind::Meaningful)
                         }
-                        "is" | "is not" if unparenthesized(right).kind() == "none" => {
+                        "is" | "is not" if python_unwrap_parenthesized(right).kind() == "none" => {
                             Some(CommonTestAssertionKind::NullnessOnly)
                         }
                         _ => Some(CommonTestAssertionKind::Meaningful),
@@ -151,14 +152,14 @@ impl TestSyntax for PythonTestSyntax {
                     ["self", "assertTrue"]
                         if args
                             .first()
-                            .is_some_and(|n| unparenthesized(*n).kind() == "true") =>
+                            .is_some_and(|n| python_unwrap_parenthesized(*n).kind() == "true") =>
                     {
                         Some(CommonTestAssertionKind::ConstantTruth)
                     }
                     ["self", "assertFalse"]
                         if args
                             .first()
-                            .is_some_and(|n| unparenthesized(*n).kind() == "false") =>
+                            .is_some_and(|n| python_unwrap_parenthesized(*n).kind() == "false") =>
                     {
                         Some(CommonTestAssertionKind::ConstantTruth)
                     }
@@ -204,17 +205,6 @@ impl TestSyntax for PythonTestSyntax {
     }
 }
 
-fn unparenthesized(mut node: Node<'_>) -> Node<'_> {
-    while node.kind() == "parenthesized_expression" {
-        let mut cursor = node.walk();
-        node = node
-            .named_children(&mut cursor)
-            .find(|child| !child.is_extra())
-            .expect("parenthesized expression has an operand");
-    }
-    node
-}
-
 fn is_python_literal(node: Node<'_>) -> bool {
     match node.kind() {
         "integer" | "float" | "true" | "false" | "none" => true,
@@ -224,7 +214,10 @@ fn is_python_literal(node: Node<'_>) -> bool {
                 && node
                     .child_by_field_name("argument")
                     .is_some_and(|argument| {
-                        matches!(unparenthesized(argument).kind(), "integer" | "float")
+                        matches!(
+                            python_unwrap_parenthesized(argument).kind(),
+                            "integer" | "float"
+                        )
                     })
         }
         "string" => {

@@ -86,6 +86,40 @@ pub(super) fn stable_completion(
     completion
 }
 
+pub(crate) const LISTING_ABSENCE_FACT_NAME: &str = "listing-absence";
+pub(crate) const BOUNDED_IMPORT_ABSENCE_FACT_PREFIX: &str = "bounded-import-absence:";
+pub(crate) const BOUNDED_DIR_ABSENCE_FACT_PREFIX: &str = "bounded-dir-absence:";
+
+/// What a listing can prove about package absence, by itself. A full listing
+/// proves it for the whole workspace; a bounded one only after a per-import or
+/// per-directory proof, so the two must never replay as the same answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListingAbsenceFactState {
+    Unsafe,
+    FullSafe,
+    BoundedManifestSafe,
+}
+
+pub(crate) fn listing_absence_fact_answer(state: ListingAbsenceFactState) -> StableDigest {
+    let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+        b"go-listing-absence:v2",
+    );
+    hash.value(&[match state {
+        ListingAbsenceFactState::Unsafe => 0u8,
+        ListingAbsenceFactState::FullSafe => 1u8,
+        ListingAbsenceFactState::BoundedManifestSafe => 2u8,
+    }]);
+    StableDigest::from_array(hash.finish())
+}
+
+pub(crate) fn listing_absence_answer(safe: bool) -> StableDigest {
+    let mut hash = brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(
+        b"go-listing-absence:v2",
+    );
+    hash.value(&[u8::from(safe)]);
+    StableDigest::from_array(hash.finish())
+}
+
 pub(super) fn profile_answer(value: Option<[u8; 32]>) -> StableDigest {
     let mut hash =
         brokk_bifrost_core::analyzer::canonical_hash::CanonicalHasher::new(b"go-build-profile-v1");
@@ -367,6 +401,12 @@ fn selected_domain_evidence(
     directory: &str,
     work: &str,
 ) -> Option<DomainEvidence> {
+    #[cfg(test)]
+    if let Some((root, scans)) = tests::SELECTED_DOMAIN_EVIDENCE_SCANS.get()
+        && go.inner.project().root() == root.as_path()
+    {
+        scans.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let rows = domain_membership_rows(go, snapshot, base, directory, work)?;
     let modules = rows.module_provider_directories();
     let standard = rows.standard_provider_directories();
@@ -827,6 +867,39 @@ pub(super) fn answer(
         (WorkspaceFactFamily::GoWorkspacePaths, FactSubject::Whole) => Some(
             StableDigest::from_array(go.workspace_path_index().read_answer()),
         ),
+        (WorkspaceFactFamily::GoWorkspacePaths, FactSubject::Named { name })
+            if name.as_ref() == LISTING_ABSENCE_FACT_NAME =>
+        {
+            let cancellation = go.inner.active_query_cancellation().unwrap_or_default();
+            go.listing_absence_fact_state(&cancellation)
+                .ok()
+                .flatten()
+                .map(listing_absence_fact_answer)
+        }
+        (WorkspaceFactFamily::GoWorkspacePaths, FactSubject::Named { name })
+            if name.starts_with(BOUNDED_IMPORT_ABSENCE_FACT_PREFIX) =>
+        {
+            let cancellation = go.inner.active_query_cancellation().unwrap_or_default();
+            go.bounded_import_absence_safe(
+                &name[BOUNDED_IMPORT_ABSENCE_FACT_PREFIX.len()..],
+                &cancellation,
+            )
+            .ok()
+            .flatten()
+            .map(listing_absence_answer)
+        }
+        (WorkspaceFactFamily::GoWorkspacePaths, FactSubject::Named { name })
+            if name.starts_with(BOUNDED_DIR_ABSENCE_FACT_PREFIX) =>
+        {
+            let cancellation = go.inner.active_query_cancellation().unwrap_or_default();
+            go.bounded_dir_absence_safe(
+                &name[BOUNDED_DIR_ABSENCE_FACT_PREFIX.len()..],
+                &cancellation,
+            )
+            .ok()
+            .flatten()
+            .map(listing_absence_answer)
+        }
         (WorkspaceFactFamily::GoImportFacts, FactSubject::Whole) => {
             go.try_import_facts().map(|facts| facts.answer)
         }
@@ -2387,12 +2460,11 @@ mod tests {
         let go = GoAnalyzer::new(project.project_dyn());
         go.set_profile(Some([41; 32]));
         go.set_selection_error("selected build refused".into());
-        let ((cloned, rebound), reads) = capture_query_reads(&go, || {
-            (go.clone(), go.clone_with_project(project.project_dyn()))
-        });
+        let (cloned, reads) = capture_query_reads(&go, || go.clone());
         assert!(reads.keys().is_empty(), "{:?}", reads.keys());
         assert_eq!(reads.unattributed_reads(), 0);
-        for copy in [cloned, rebound] {
+        {
+            let copy = cloned;
             assert_eq!(*copy.profile_read(), Some([41; 32]));
             assert_eq!(&*copy.selection_error_read(), "selected build refused");
             copy.set_profile(Some([42; 32]));
@@ -2602,6 +2674,93 @@ mod tests {
                 metadata_answers(&reads).contains("pkg/go.mod"),
                 "{:?}",
                 reads.keys()
+            );
+        }
+    }
+
+    // Count every scan of the fixture, even from a clone without a request memo.
+    pub(super) static SELECTED_DOMAIN_EVIDENCE_SCANS: std::sync::OnceLock<(
+        std::path::PathBuf,
+        std::sync::atomic::AtomicUsize,
+    )> = std::sync::OnceLock::new();
+
+    #[test]
+    #[hardwon("#21825: resolution readiness walked Go provider trees per policy unit")]
+    fn warm_ready_skips_membership_until_the_query_reads_the_profile() {
+        use brokk_bifrost_analysis::analyzer::read_ledger::EvaluationSelectionReads;
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, ResolutionEnsureOutcome};
+        use brokk_bifrost_core::analyzer::carried_context::EvaluationExecution;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let project = fixture("package repro\nimport _ \"errors\"\n");
+        let workspace = project.workspace_analyzer(Default::default());
+        let go =
+            brokk_bifrost_analysis::analyzer::resolve_analyzer::<GoAnalyzer>(workspace.analyzer())
+                .unwrap();
+        let token = brokk_bifrost_analysis::CancellationToken::new();
+        let ensure = || {
+            assert!(matches!(
+                workspace
+                    .ensure_resolution_for_languages(&[Language::Go], &token, &token)
+                    .unwrap(),
+                ResolutionEnsureOutcome::Ready(_)
+            ));
+        };
+        ensure();
+        let evaluation = std::sync::Arc::new(EvaluationExecution::default());
+        let _installed = evaluation.install();
+        let _scope = AnalyzerQueryScope::new(go);
+        let reads = evaluation.selection_reads::<EvaluationSelectionReads>();
+        let selection = || {
+            reads
+                .keys()
+                .into_iter()
+                .filter_map(|key| match key {
+                    ReadKey::Lookup {
+                        question:
+                            LookupQuestion::WorkspaceFact {
+                                family: WorkspaceFactFamily::GoBuildSelection,
+                                subject,
+                                ..
+                            },
+                        ..
+                    } => Some(subject),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (_, scans) = SELECTED_DOMAIN_EVIDENCE_SCANS
+            .get_or_init(|| (go.project().root().to_owned(), AtomicUsize::new(0)));
+        for _ in 0..3 {
+            ensure();
+        }
+        assert_eq!(scans.load(Ordering::Relaxed), 0);
+        assert!(selection().is_empty());
+        for _ in 0..3 {
+            assert!(go.native_context_base_profile().is_some());
+            assert_eq!(scans.load(Ordering::Relaxed), 1);
+        }
+        let subjects = selection();
+        for expected in ["profile", "domains"] {
+            assert!(
+                subjects.iter().any(|s| matches!(
+                    s, FactSubject::Named { name } if name.as_ref() == expected
+                )),
+                "{subjects:?}"
+            );
+        }
+        assert!(
+            subjects
+                .iter()
+                .any(|s| matches!(s, FactSubject::NamedMember { .. }))
+        );
+        if go_is_installed() {
+            assert!(
+                subjects.iter().any(|s| matches!(
+                    s, FactSubject::NameGroupMember { member, .. }
+                        if member.as_ref() == PROVIDER_STANDARD_MEMBER
+                )),
+                "{subjects:?}"
             );
         }
     }

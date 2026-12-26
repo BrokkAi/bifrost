@@ -12,6 +12,8 @@
 
 use std::sync::Arc;
 
+use crate::analyzer::scala::semantic::scala_type_name_is_language_defined;
+
 use tree_sitter::Node;
 
 use brokk_bifrost_semantic::analyzer::semantic::lowering::nonempty_node_text as nonempty_text;
@@ -23,16 +25,19 @@ use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
 use brokk_bifrost_core::analyzer::tree_walk::named_children;
 
 use brokk_bifrost_core::analyzer::Range;
-use brokk_bifrost_core::analyzer::model::ImportInfo;
+use brokk_bifrost_core::analyzer::model::{ImportInfo, ScalaExportSelector};
 use brokk_bifrost_core::analyzer::structural::adapter_helpers::{nearest_ancestor, node_range};
 use brokk_bifrost_core::analyzer::structural::occurrences::OccurrenceRole;
 use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
-use brokk_bifrost_core::hash::HashMap;
+use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_jvm::scala::ambient_use::scala_has_modifier;
 use brokk_bifrost_jvm::scala::graph::namespace::{
     scala_nearest_unindexed_type_owner, scala_unindexed_type_binding_shadows,
 };
-use brokk_bifrost_jvm::scala::imports::{scala_import_infos_from_node, scala_lexical_scope_path};
+use brokk_bifrost_jvm::scala::imports::{
+    scala_export_info_from_node, scala_import_infos_from_node, scala_lexical_scope_path,
+};
+use brokk_bifrost_jvm::scala::resolution::scala_identifier_spelling;
 use brokk_bifrost_jvm::scala::structural::{
     SCALA_KIND_TABLE, SCALA_STRUCTURAL_SPEC, scala_occurrence_role,
 };
@@ -74,6 +79,22 @@ pub(crate) enum ScalaTypeBinding<'tree> {
     Declaration(Node<'tree>),
     TypeParameter,
     Prelude,
+}
+
+/// See [`ScalaAdaptationCatalog::library_name`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LibraryName {
+    /// No other binding is visible.
+    Library,
+    /// None is visible, but a wildcard import or export, or the unread rest
+    /// of a large file, could supply one.
+    Unproven,
+    /// The file declares, imports or exports the name.
+    Rebound,
+}
+
+fn is_interpolation_name(name: &str) -> bool {
+    name == "StringContext" || scala_type_name_is_language_defined(name)
 }
 
 #[derive(Debug, Clone)]
@@ -184,6 +205,11 @@ pub(crate) struct ScalaAdaptationCatalog<'tree> {
     type_declarations: Vec<TypeDeclaration<'tree>>,
     imports: Vec<CatalogImport>,
     term_bindings: Vec<ScalaTermBinding<'tree>>,
+    /// The names string interpolation relies on that this file declares,
+    /// imports or exports, in any scope. See [`Self::library_name`].
+    rebound_interpolation_names: HashSet<Box<str>>,
+    /// Whether an export binds names that this file does not spell out.
+    has_open_export: bool,
     complete: bool,
 }
 
@@ -200,6 +226,8 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
         let mut imports = Vec::new();
         let mut term_bindings = Vec::new();
         let mut given_nodes = Vec::new();
+        let mut rebound_interpolation_names = HashSet::default();
+        let mut has_open_export = false;
         let mut stack = vec![root];
         let mut examined = 0_usize;
         let mut complete = true;
@@ -209,7 +237,22 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
                 complete = false;
                 break;
             }
-            if scala_occurrence_role(node, source) == Some(OccurrenceRole::Binder) {
+            let role = scala_occurrence_role(node, source);
+            let is_self_alias = node.kind() == "identifier"
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.kind() == "self_type");
+            if (is_self_alias
+                || matches!(
+                    role,
+                    Some(OccurrenceRole::Binder | OccurrenceRole::DeclarationName)
+                ))
+                && let Some(name) = nonempty_text(source, node).map(scala_identifier_spelling)
+                && is_interpolation_name(name)
+            {
+                rebound_interpolation_names.insert(name.into());
+            }
+            if role == Some(OccurrenceRole::Binder) {
                 let scope = scala_scope_for(node, root);
                 let Some(activation) =
                     SCALA_STRUCTURAL_SPEC.binding_activation(node, node_range(scope))
@@ -253,6 +296,29 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
                         type_declarations.push(declaration);
                     }
                 }
+                "export_declaration" => match scala_export_info_from_node(node, source) {
+                    Some(export) => {
+                        for selector in export.selectors {
+                            match selector {
+                                ScalaExportSelector::Named {
+                                    visible_name: Some(name),
+                                    ..
+                                } => {
+                                    let name = scala_identifier_spelling(&name);
+                                    if is_interpolation_name(name) {
+                                        rebound_interpolation_names.insert(name.into());
+                                    }
+                                }
+                                ScalaExportSelector::Named {
+                                    visible_name: None, ..
+                                } => {}
+                                ScalaExportSelector::Wildcard
+                                | ScalaExportSelector::GivenWildcard => has_open_export = true,
+                            }
+                        }
+                    }
+                    None => has_open_export = true,
+                },
                 "import_declaration" => {
                     let given_wildcard = import_is_given_wildcard(node, source);
                     imports.extend(scala_import_infos_from_node(node, source).into_iter().map(
@@ -310,6 +376,15 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
         for (import, shadowed) in imports.iter_mut().zip(shadowed_owners) {
             import.owner_shadowed = shadowed;
         }
+        rebound_interpolation_names.extend(
+            imports
+                .iter()
+                .filter(|import| !import.info.is_wildcard)
+                .filter_map(|import| import.info.local_name())
+                .map(scala_identifier_spelling)
+                .filter(|name| is_interpolation_name(name))
+                .map(Box::from),
+        );
         let mut catalog = Self {
             conversions,
             value_classes: Vec::new(),
@@ -317,6 +392,8 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
             type_declarations,
             imports,
             term_bindings,
+            rebound_interpolation_names,
+            has_open_export,
             complete,
         };
         // A given is the language's conversion only when its carrier binds the
@@ -500,6 +577,28 @@ impl<'tree> ScalaAdaptationCatalog<'tree> {
             return Ok(ScalaTypeBinding::Prelude);
         }
         Err(AdaptationFailure::Unresolved)
+    }
+
+    /// What this file shows about a name that string interpolation relies on.
+    /// A declaration or import counts in whichever scope it is, because the
+    /// type of an interpolated value can be written outside the scope that
+    /// interpolates it.
+    ///
+    /// Lowering reads one file and its products are keyed by that file, so a
+    /// declaration in another file of the package is not visible here. The
+    /// same holds for the names that `bind_nominal_type` binds to the prelude.
+    pub(crate) fn library_name(&self, name: &str) -> LibraryName {
+        assert!(is_interpolation_name(name), "{name} is not tracked");
+        if self.rebound_interpolation_names.contains(name) {
+            LibraryName::Rebound
+        } else if !self.complete
+            || self.has_open_export
+            || self.imports.iter().any(|import| import.info.is_wildcard)
+        {
+            LibraryName::Unproven
+        } else {
+            LibraryName::Library
+        }
     }
 
     fn types_match(

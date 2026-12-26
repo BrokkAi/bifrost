@@ -274,6 +274,8 @@ pub(crate) struct ProcedureSyntax {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProcedureSyntaxOpen {
     pub(crate) reason: &'static str,
+    pub(crate) minimum_source_bytes: Option<usize>,
+    pub(crate) cancelled: bool,
     reuse: ReuseVerdict,
 }
 
@@ -283,6 +285,8 @@ impl ProcedureSyntaxOpen {
     fn content(reason: &'static str) -> Self {
         Self {
             reason,
+            minimum_source_bytes: None,
+            cancelled: reason == derivation_reason::CANCELLED,
             reuse: ReuseVerdict::Content,
         }
     }
@@ -311,6 +315,20 @@ impl ProcedureSyntax {
         procedure: &ProcedureHandle,
         cancellation: Option<&CancellationToken>,
     ) -> Result<Self, ProcedureSyntaxOpen> {
+        Self::prepare_with_max_source_bytes(
+            workspace,
+            procedure,
+            MAX_STATEMENT_SOURCE_BYTES,
+            cancellation,
+        )
+    }
+
+    pub(crate) fn prepare_with_max_source_bytes(
+        workspace: &WorkspaceAnalyzer,
+        procedure: &ProcedureHandle,
+        max_source_bytes: usize,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Self, ProcedureSyntaxOpen> {
         let language = procedure.artifact().key().language().language();
         let roles = language_support_for_hook(language, "procedure_syntax_roles")
             .and_then(|support| support.procedure_syntax_roles())
@@ -330,7 +348,7 @@ impl ProcedureSyntax {
             .into_iter()
             .find(|provider| provider.structural_language() == language)
             .map(|provider| {
-                provider.structural_syntax_limited(&file, MAX_STATEMENT_SOURCE_BYTES, cancellation)
+                provider.structural_syntax_limited(&file, max_source_bytes, cancellation)
             });
         let syntax = match syntax {
             Some(StructuralSyntaxLimitedOutcome::Available(syntax)) => syntax,
@@ -347,7 +365,16 @@ impl ProcedureSyntax {
                         outcome.stop_reason().unwrap_or("source")
                     )
                 });
+                let minimum_source_bytes = match &outcome {
+                    StructuralSyntaxLimitedOutcome::Exceeded {
+                        minimum_source_bytes,
+                    } => Some(*minimum_source_bytes),
+                    _ => None,
+                };
+                let cancelled = matches!(&outcome, StructuralSyntaxLimitedOutcome::Stopped(stop) if stop.cause() == brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Cancelled);
                 return Err(ProcedureSyntaxOpen {
+                    minimum_source_bytes,
+                    cancelled,
                     reason: outcome
                         .stop_reason()
                         .unwrap_or(derivation_reason::SOURCE_BUDGET_EXHAUSTED),
@@ -367,6 +394,8 @@ impl ProcedureSyntax {
                 });
                 return Err(ProcedureSyntaxOpen {
                     reason: derivation_reason::PREPARED_SYNTAX_UNAVAILABLE,
+                    minimum_source_bytes: None,
+                    cancelled: false,
                     reuse: crate::analyzer::i_analyzer::execution_dependent(workspace.analyzer()),
                 });
             }

@@ -472,6 +472,9 @@ fn an_added_file_is_listed_and_then_reused() {
 #[test]
 fn a_listing_published_by_another_request_is_fenced_before_adoption() {
     let fixture = build_listing_fixture();
+    let cold_host =
+        WorkspaceAnalyzer::build_persisted(Arc::clone(&fixture.project), AnalyzerConfig::default())
+            .expect("cold persisted host");
     brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         fixture
             .second_handle()
@@ -481,9 +484,6 @@ fn a_listing_published_by_another_request_is_fenced_before_adoption() {
     )
     .mark_parsed_blob_incomplete_for_test(&fixture.blob_key("app.ts", "typescript:ts"));
     // A cold snapshot, so this request's probe finds nothing to validate.
-    let cold_host = fixture
-        .host
-        .clone_with_project(Arc::clone(&fixture.project));
     let other_request = cold_host.clone();
     let project = Arc::clone(&fixture.project);
     multi_analyzer(&cold_host).set_before_listing_fill_hook_for_test(move || {

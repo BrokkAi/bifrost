@@ -2,6 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::analyzer::semantic::BackingStoreOffset;
+
 use crate::analyzer::semantic::MemoryLocationId;
 
 use crate::analyzer::semantic::MemoryLocationKind;
@@ -13,6 +15,8 @@ use crate::analyzer::semantic::ProcedureSemantics;
 use crate::analyzer::semantic::SemanticEffect;
 
 use crate::analyzer::semantic::SemanticValueKind;
+
+use crate::analyzer::semantic::ValueFlowKind;
 
 use crate::analyzer::semantic::ValueId;
 
@@ -39,11 +43,23 @@ impl AddressedBindingOrigins {
     }
 }
 
+/// Whether the target of this flow holds the source's own value.
+fn copies_exact_value(kind: ValueFlowKind) -> bool {
+    match kind {
+        ValueFlowKind::Local | ValueFlowKind::Parameter | ValueFlowKind::Receiver => true,
+        ValueFlowKind::Transfer(transfer) => transfer.preserves_runtime_class(),
+        _ => false,
+    }
+}
+
 /// Structured value predecessors used to recover possible binding origins of
 /// address values. Joins are retained as may-origins; missing edges remain
 /// incomplete so callers can invalidate every address-taken binding.
 pub struct BindingOriginIndex {
     predecessors: HashMap<ValueId, Vec<ValueId>>,
+    /// The one value each target copies exactly. `None` marks a target that is
+    /// computed or has several sources.
+    exact_sources: HashMap<ValueId, Option<ValueId>>,
     values: HashMap<ValueId, SemanticValueKind>,
     binding_locations: HashMap<ValueId, MemoryLocationId>,
     address_values: Vec<ValueId>,
@@ -57,17 +73,48 @@ impl BindingOriginIndex {
 
     pub fn from_semantics(semantics: &ProcedureSemantics) -> Self {
         let mut predecessors = HashMap::<ValueId, Vec<ValueId>>::new();
+        let mut exact_sources = HashMap::new();
         for point in semantics.points() {
-            for event in &point.events {
-                match event.effect {
-                    SemanticEffect::Assignment { target, value }
-                    | SemanticEffect::ValueFlow {
-                        source: value,
+            for (position, event) in point.events.iter().enumerate() {
+                let (source, target, exact) = match event.effect {
+                    SemanticEffect::Assignment { target, value } => (value, target, true),
+                    SemanticEffect::ValueFlow {
+                        source,
                         target,
-                        ..
-                    } => predecessors.entry(target).or_default().push(value),
-                    _ => {}
-                }
+                        kind,
+                    } => {
+                        // A view of the same storage from its start copies
+                        // the value only where it annotates the Assignment
+                        // before it (Go's `(s)`). Alone it is a new value
+                        // (`s[:n]`).
+                        let exact = match kind {
+                            ValueFlowKind::BackingStore {
+                                offset: BackingStoreOffset::Zero,
+                            } => {
+                                let assignment = SemanticEffect::Assignment {
+                                    target,
+                                    value: source,
+                                };
+                                position > 0 && point.events[position - 1].effect == assignment
+                            }
+                            _ => copies_exact_value(kind),
+                        };
+                        (source, target, exact)
+                    }
+                    _ => continue,
+                };
+                predecessors.entry(target).or_default().push(source);
+                // A flow that computes the target also overrides the plain
+                // Assignment row that some adapters publish beside it.
+                let exact_source = exact.then_some(source);
+                exact_sources
+                    .entry(target)
+                    .and_modify(|prior| {
+                        if *prior != exact_source {
+                            *prior = None;
+                        }
+                    })
+                    .or_insert(exact_source);
             }
         }
         let values = semantics
@@ -90,6 +137,7 @@ impl BindingOriginIndex {
             .collect();
         let mut index = Self {
             predecessors,
+            exact_sources,
             values,
             binding_locations,
             address_values,
@@ -110,6 +158,32 @@ impl BindingOriginIndex {
     /// Structured predecessors for nomination; this alone does not prove a reaching definition.
     pub fn value_predecessors(&self, value: ValueId) -> impl Iterator<Item = ValueId> + '_ {
         self.predecessors.get(&value).into_iter().flatten().copied()
+    }
+
+    /// The binding whose value a guard on `tested` constrains: the first
+    /// binding on its chain of exact copies. A computed value such as
+    /// `x % 4096`, an address, and a join of several sources constrain no
+    /// binding, so they answer `tested` itself.
+    ///
+    /// [`Self::unique_binding_origin`] answers which binding a value depends
+    /// on, which says nothing about that binding's own value (#11292).
+    pub fn tested_binding(&self, tested: ValueId) -> ValueId {
+        let mut value = tested;
+        let mut visited = HashSet::new();
+        while let Some(kind) = self.values.get(&value) {
+            if kind.is_binding() {
+                return value;
+            }
+            // Some adapters publish `&x` as a plain Assignment from `x`.
+            if *kind == SemanticValueKind::Address || !visited.insert(value) {
+                break;
+            }
+            let Some(Some(source)) = self.exact_sources.get(&value) else {
+                break;
+            };
+            value = *source;
+        }
+        tested
     }
 
     pub fn unique_binding_origin(&self, subject: ValueId) -> Option<ValueId> {

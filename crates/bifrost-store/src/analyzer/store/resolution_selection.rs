@@ -1263,7 +1263,7 @@ pub struct SelectedResolutionMountInventory<'store> {
     rust_reason_coordinates:
         RefCell<super::resolution_operation::rust_reason_identity::BlobCoordinates>,
     #[doc(hidden)]
-    conn: ReaderGuard<'store>,
+    pub(super) conn: ReaderGuard<'store>,
     pub(in crate::analyzer::store) retained_macro_frontier:
         RefCell<Option<Box<super::resolution_operation::RetainedMacroFrontier>>>,
     /// Per-selection cache of body-only macro publication surface equality for
@@ -1389,6 +1389,9 @@ pub struct SelectedResolutionMountInventory<'store> {
             crate::analyzer::resolution::ResolutionLookupSemanticRecipe,
         >,
     >,
+    /// Python structural mutation scans that only this operation may read.
+    pub(super) python_operation_mutations:
+        super::resolution_operation::python_members::operations::PythonMutationMemo,
     pub(super) python_receiver_rows: RefCell<PythonReceiverRows>,
     pub(super) python_member_role_rows: RefCell<PythonMemberRoleRows>,
     pub(super) python_module_sites: RefCell<PythonModuleSites>,
@@ -1980,6 +1983,23 @@ pub struct RetainedResolutionSelection {
     rolled_back: Cell<bool>,
     // Keep pooled readers small when moved by value; this is fixed-size metadata.
     pub(super) interior_certificates: Box<SelectedInteriorCertificates>,
+    /// Python structural mutation scans that later operations may read too.
+    pub(super) python_mutation_memo:
+        Box<super::resolution_operation::python_members::operations::PythonMutationMemo>,
+}
+
+/// What a scan of the selected mounts and main rows read, for a later
+/// operation of the same reader.
+///
+/// The mount table is the only TEMP table such a scan may read. Its guards
+/// abort every write, so changing a row takes TEMP DDL, and every TEMP DDL
+/// moves the connection's own TEMP schema version. This holds whatever an
+/// operation between the scan and its reuse did; that operation's own epochs
+/// are gone by then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RetainedReadWitness {
+    publication: MainPublicationStamp,
+    full_temp_digest: [u8; 32],
 }
 
 pub(super) struct SelectedInteriorCertificates {
@@ -4477,6 +4497,32 @@ impl SelectedResolutionMountInventory<'_> {
         )))
     }
 
+    /// The witness a scan must run under, and be read under, to serve more than
+    /// one operation of this reader. `None` for an operation that staged rows,
+    /// whose epochs name nothing outside it, and for a connection that can
+    /// write main, whose own commits `data_version` does not count.
+    pub(super) fn retained_read_witness(&self) -> Result<Option<RetainedReadWitness>> {
+        if self.staged_read_epoch() != (0, 0)
+            || !self.retained().interior_certificates.main_is_readonly
+        {
+            return Ok(None);
+        }
+        let Some((_, _, _, full_temp_digest, _, stamp)) = self.selection_stable_read_epoch()?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(RetainedReadWitness {
+            publication: MainPublicationStamp {
+                main_data_version: stamp.main_data_version,
+                main_schema_version: stamp.main_schema_version,
+                // The stamp leaves out accounted DDL; a scan's reuse must not.
+                temp_schema_version: stamp.temp_schema_version
+                    + self.retained().committed_schema_changes.get(),
+            },
+            full_temp_digest,
+        }))
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
@@ -6268,6 +6314,7 @@ impl AnalyzerStore {
                             forward_candidate_rows: RefCell::default(),
                             closed_reason_reads: RefCell::default(),
                             identity_recipe_memo: RefCell::default(),
+                            python_operation_mutations: Default::default(),
                             python_receiver_rows: RefCell::default(),
                             python_member_role_rows: RefCell::default(),
                             python_module_sites: RefCell::default(),
@@ -6487,6 +6534,7 @@ impl AnalyzerStore {
                         lexical: Cell::new(None),
                         typed: Cell::new(None),
                     }),
+                    python_mutation_memo: Box::default(),
                 };
                 let mount_rebaser =
                     MountRebaser::for_persisted_mount_count(retained.ready.persisted_mount_count);
@@ -6553,6 +6601,7 @@ impl AnalyzerStore {
                         forward_candidate_rows: RefCell::default(),
                         closed_reason_reads: RefCell::default(),
                         identity_recipe_memo: RefCell::default(),
+                        python_operation_mutations: Default::default(),
                         python_receiver_rows: RefCell::default(),
                         python_member_role_rows: RefCell::default(),
                             python_module_sites: RefCell::default(),

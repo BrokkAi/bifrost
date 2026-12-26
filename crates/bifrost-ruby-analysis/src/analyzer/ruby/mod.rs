@@ -418,10 +418,6 @@ impl RubyAnalyzer {
         })
     }
 
-    pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        Self::from_inner(self.inner.clone_with_project(project), self.memo_budget)
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(project: Arc<dyn Project>) -> Self {
         Self::new_with_config(project, AnalyzerConfig::default())
@@ -816,6 +812,9 @@ impl IAnalyzer for RubyAnalyzer {
         end_query,
         ensure_resolution_for_tool,
         find_nearest_declaration,
+        indexed_source_files_of,
+        selected_generation_ignore_rules,
+        selected_generation_source,
         generation_membership,
         import_statements,
         in_test_region,
@@ -1584,7 +1583,7 @@ impl DeadCodeBulkProof for RubyDeadCodeBulk {
             analyzer,
             Language::Ruby,
             candidates,
-            |analyzer, nodes, _kinds| build_ruby_usage_edges(analyzer, nodes, |_| true),
+            |analyzer, nodes, _kinds, _units| build_ruby_usage_edges(analyzer, nodes, |_| true),
         )
     }
 }
@@ -1606,20 +1605,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for Ruby
         &self,
     ) -> &dyn brokk_bifrost_analysis::analyzer::semantic::provider::ProgramSemanticsProvider {
         self
-    }
-
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(RubyAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(RubyAnalyzer::clone_with_project(self, project))
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {

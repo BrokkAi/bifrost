@@ -315,6 +315,7 @@ pub(crate) struct JvmExternalIndexSlot {
     budget: brokk_bifrost_core::retention_budget::RetentionBudget,
     memo_budget: u64,
     _memo_handles: Arc<super::external::ExternalMemoHandles>,
+    _veto_memo_handles: Arc<super::dead_code_vetoes::DeadCodeVetoMemoHandles>,
 }
 
 impl JvmExternalIndexSlot {
@@ -357,6 +358,7 @@ impl JvmExternalIndexSlot {
             budget: budget.clone(),
             memo_budget,
             _memo_handles: Arc::new(super::external::external_memo_handles(budget)),
+            _veto_memo_handles: super::dead_code_vetoes::memo_handles(budget),
         }
     }
 
@@ -2696,23 +2698,36 @@ mod tests {
             AnalyzerConfig::default(),
         )
         .unwrap();
+        assert!(
+            workspace.source_publication_error().is_none(),
+            "indeterminate toolchain config must be captured without a publication error"
+        );
         let analyzer = workspace.analyzer();
         let java = resolve_analyzer::<crate::analyzer::java::JavaAnalyzer>(analyzer).unwrap();
-        let _scope = AnalyzerQueryScope::new(analyzer);
-        let (acquired, reads) =
-            capture_query_reads(analyzer, || java.external_declaration_acquisition());
-        assert!(
-            !java.external_index.is_built(),
-            "unbounded fill must not be retained"
-        );
-        assert!(
-            acquired.expect("acquisition completes").inputs.is_none(),
-            "unavailable wrapper must not produce a reusable witness"
-        );
-        assert!(
-            !reads.is_bounded(),
-            "unavailable wrapper must refuse the enclosing ledger"
-        );
+        // Per #8826 / #19515, an unattributed fill is retained with its
+        // unattributed receipt and must refuse witnesses and enclosing ledgers
+        // on both the cold fill and repeated warm hits without a store failure.
+        for _ in 0..2 {
+            let _scope = AnalyzerQueryScope::new(analyzer);
+            let (acquired, reads) =
+                capture_query_reads(analyzer, || java.external_declaration_acquisition());
+            assert!(
+                java.external_index.is_built(),
+                "unattributed fill retains its replayable receipt"
+            );
+            assert!(
+                acquired.expect("acquisition completes").inputs.is_none(),
+                "unavailable wrapper must not produce a reusable witness"
+            );
+            assert!(
+                !reads.is_bounded(),
+                "unavailable wrapper must refuse the enclosing ledger"
+            );
+            assert!(
+                !reads.store_failed(),
+                "indeterminate wrapper must not record a store failure"
+            );
+        }
     }
 
     #[test]

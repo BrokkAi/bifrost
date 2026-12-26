@@ -293,7 +293,8 @@ pub struct GoModulePackProducer;
 /// Bump when generated Go pack content changes for unchanged inputs.
 // #8264: package-local types take precedence over predeclared spellings.
 // #7509: an exported package type retains its package Module record.
-const GO_PACK_PRODUCER_VERSION: u32 = 3;
+// #22949: a type implements an interface through its pointer-receiver methods.
+const GO_PACK_PRODUCER_VERSION: u32 = 4;
 
 fn go_pack_producer_version() -> &'static str {
     static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -902,14 +903,15 @@ fn add_go_interface_relations(
         for (interface_index, required_methods) in &interfaces {
             if candidate_index == *interface_index
                 || !required_methods.iter().all(|required| {
+                    // `T` implements an interface when `T` or `*T` does, so
+                    // pointer-receiver methods count.
                     candidate_methods.iter().any(|candidate| {
-                        !candidate.receiver.is_some_and(|receiver| receiver.pointer)
-                            && go_method_signatures_match(
-                                &candidate.name,
-                                candidate.signature.as_ref(),
-                                &required.name,
-                                required.signature.as_ref(),
-                            )
+                        go_method_signatures_match(
+                            &candidate.name,
+                            candidate.signature.as_ref(),
+                            &required.name,
+                            required.signature.as_ref(),
+                        )
                     })
                 })
             {
@@ -3148,7 +3150,8 @@ type ValueBox struct { PointerOnly }
     }
 
     #[test]
-    fn producer_derives_structural_interface_relations_from_value_method_sets() {
+    #[hardwon("#22949: Go pack producer dropped implements edges for pointer-receiver method sets")]
+    fn producer_derives_structural_interface_relations_from_pointer_method_sets() {
         let (types, _, diagnostics) = facts(
             r#"
 package api
@@ -3180,7 +3183,7 @@ func (WrongResult) Read() string { return "" }
                 })
         };
         assert!(implements_reader("Good"));
-        assert!(!implements_reader("PointerOnly"));
+        assert!(implements_reader("PointerOnly"));
         assert!(!implements_reader("WrongResult"));
         let constraint = types
             .iter()

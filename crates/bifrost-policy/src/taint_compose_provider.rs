@@ -2541,9 +2541,9 @@ impl PolicyCompositionProvider<'_> {
             brokk_bifrost_flow_lib::value_flow::closed_call_arms_admissible(
                 row, handle.semantics().certified_call(row.id),
                 !answer.candidates().is_empty(), answer.coverage(), answer.boundaries().iter(),
-                |boundary| closed_call_summary_eligible(models.summaries.as_ref(), &boundary.kind),
+                |boundary| closed_call_summary_eligible(models.summaries.as_ref(), &raw.handle, &boundary.kind),
             ) && !answer.boundaries().iter().any(|boundary| {
-                models.summary_for_boundary(&boundary.kind).is_some_and(|(summary, _)|
+                models.summary_for_boundary(&raw.handle, &boundary.kind).is_some_and(|(summary, _)|
                     !brokk_bifrost_flow_lib::semantic_summary::closed_call_may_replace_summary_flows(summary))
             })
         });
@@ -3323,7 +3323,7 @@ impl<'a> PolicyCompositionProvider<'a> {
                     .map(|label| label.to_string())
                     .collect(),
             );
-            by_sanitizer.push(vec![guard.binding.kill.clone()]);
+            by_sanitizer.push(guard.binding.kills().cloned().collect());
         }
         if by_sanitizer.iter().all(Vec::is_empty) {
             return Ok(ConditionalPartitions {
@@ -5336,9 +5336,10 @@ fn permits_closed_call(selected_store: bool, completeness: &Completeness) -> boo
 /// exact target. A same-spelled sibling does not supply that binding.
 fn closed_call_summary_eligible(
     summaries: Option<&ExternalSemanticSummarySet>,
+    call: &CallSiteHandle,
     boundary: &DispatchBoundaryKind,
 ) -> bool {
-    summaries.and_then(|summaries| summaries.summary_for_boundary(boundary))
+    summaries.and_then(|summaries| summaries.summary_for_call_boundary(call, boundary))
         .is_some_and(|(summary, shape)| {
             shape.authority == brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryShapeAuthority::ResolverValidated
                 && matches!(summary.origin(), SummaryOrigin::External(_))
@@ -5506,9 +5507,10 @@ mod closed_call_eligibility_tests {
             UnmodeledCallBehavior::RequireModel,
         );
         let summaries =
-            ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+            ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
                 vec![],
-                vec![(binding, summary)],
+                vec![summary],
+                vec![brokk_bifrost_flow_api::dataflow::reusable_summary::CallAuthorizedUnmaterializedSummaryBinding::for_call(&call, brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Declared, binding)],
                 compatibility,
             )
             .unwrap();
@@ -5786,16 +5788,13 @@ impl brokk_bifrost_flow_lib::composition::CallModelSource for PolicyCompositionP
         Ok(Some(self.partial_flows(procedure, request)?))
     }
 
-    fn canonical_returned_field(
+    fn returns_field_owner(
         &self,
         callee: &DurableProcedureKey,
-        caller: &DurableProcedureKey,
-        declared: &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
+        field: &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
         request: &mut SemanticRequest<'_>,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::SemanticLocator> {
-        <Self as CompositionProvider>::canonical_returned_field(
-            self, callee, caller, declared, request,
-        )
+    ) -> bool {
+        <Self as CompositionProvider>::returns_field_owner(self, callee, field, request)
     }
 
     fn dispatch_model(
@@ -6388,39 +6387,28 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             .unwrap_or_default()
     }
 
-    fn canonical_returned_field(
+    fn returns_field_owner(
         &self,
         callee: &DurableProcedureKey,
-        caller: &DurableProcedureKey,
-        declared: &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
+        field: &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
         request: &mut SemanticRequest<'_>,
-    ) -> Option<brokk_bifrost_analysis::analyzer::semantic::SemanticLocator> {
-        if declared.language()
-            == brokk_bifrost_analysis::analyzer::semantic::SemanticLanguage::Standard(
-                brokk_bifrost_analysis::analyzer::Language::Go,
-            )
-        {
-            let handle = self.procedure(caller, request).ok()?;
-            return Some(brokk_bifrost_analysis::analyzer::semantic::partial_flow::caller_returned_member_locator(declared, &handle));
-        }
-        if declared.language()
-            != brokk_bifrost_analysis::analyzer::semantic::SemanticLanguage::Standard(
-                brokk_bifrost_analysis::analyzer::Language::Rust,
-            )
-        {
-            return None;
-        }
-        let handle = self.procedure(callee, request).ok()?;
+    ) -> bool {
+        let brokk_bifrost_analysis::analyzer::semantic::SemanticLanguage::Standard(language) =
+            field.language()
+        else {
+            return false;
+        };
+        let Ok(handle) = self.procedure(callee, request) else {
+            return false;
+        };
         let procedure = handle.semantics().locator();
-        let file = file_for_locator(self.workspace, procedure)?;
-        let source = self
-            .workspace
-            .analyzer()
-            .project()
-            .read_source(&file)
-            .ok()?;
-        language_support_for_hook(Language::Rust, "canonical_returned_field_member")?
-            .canonical_returned_field_member(&source, procedure, declared)
+        let Some(source) = file_for_locator(self.workspace, procedure)
+            .and_then(|file| self.workspace.analyzer().project().read_source(&file).ok())
+        else {
+            return false;
+        };
+        language_support_for_hook(language, "returns_field_owner")
+            .is_some_and(|support| support.returns_field_owner(&source, procedure, field))
     }
 
     fn has_value_type_barriers(&self) -> bool {
@@ -6567,7 +6555,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                 }
                 _ => return false,
             };
-            summaries.summary_for(locator).is_some_and(writes_storage)
+            procedure.call_site_handle(call).and_then(|call| summaries.summary_for_call_target(&call, brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Declared, locator)).is_some_and(|(summary, _)| writes_storage(summary))
         }) {
             return true;
         }
@@ -6575,7 +6563,7 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
             self.binder
                 .borrow()
                 .has_active_summary_member(&selection.member)
-                || summaries.entries().any(|(_, summary)| {
+                || summaries.all_summaries().any(|summary| {
                     writes_storage(summary)
                         && summary
                             .key()
@@ -6597,9 +6585,9 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
         call: CallSiteId,
         request: &mut SemanticRequest<'_>,
     ) -> Result<brokk_bifrost_analysis::analyzer::semantic::CallStorageSharing, Self::Error> {
-        use brokk_bifrost_analysis::analyzer::semantic::CallStorageSharing;
         use brokk_bifrost_analysis::analyzer::semantic::partial_flow::heap_selectors;
         use brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::heap_ports_overlap;
+        use brokk_bifrost_analysis::analyzer::semantic::{CallStorageSharing, FieldMatch};
         use brokk_bifrost_flow_lib::value_flow::{ValueFlowPlanLimits, caller_storage_locations};
 
         let row = procedure
@@ -6694,8 +6682,10 @@ impl CompositionProvider for PolicyCompositionProvider<'_> {
                         selectors: heap_selectors(written.location.path().selectors()),
                         tail: written.location.path().tail(),
                     };
-                    if heap_ports_overlap(&read_heap, &written_heap) {
-                        return Ok(CallStorageSharing::Shares);
+                    match heap_ports_overlap(&read_heap, &written_heap) {
+                        FieldMatch::Same => return Ok(CallStorageSharing::Shares),
+                        FieldMatch::OwnerUnproven => complete = false,
+                        FieldMatch::Different => {}
                     }
                 }
             }
@@ -7862,10 +7852,14 @@ impl PolicyCompositionProvider<'_> {
                     }
                 }
                 if artifact.is_none() {
-                    let outcome = self
-                        .workspace
-                        .materialize_program_semantics(&file, request)
-                        .map_err(TaintPolicyCompileError::semantic_provider)?;
+                    let outcome = match self.workspace.materialize_program_semantics(&file, request)
+                    {
+                        Err(error) if error.is_file_scoped() => {
+                            note("Go entry file could not be lowered");
+                            continue 'files;
+                        }
+                        outcome => outcome.map_err(TaintPolicyCompileError::semantic_provider)?,
+                    };
                     if !outcome.is_complete() {
                         note("Go entry semantic artifact incomplete");
                     }
@@ -8383,15 +8377,13 @@ impl PolicyCompositionProvider<'_> {
             {
                 targets.push(target.clone());
             }
-            if let Some(target) = boundary.unmaterialized_external_target()
-                && !unmaterialized.contains(target)
-            {
-                unmaterialized.push(target.clone());
-            }
-            if let Some(target) = boundary.executed_external_target()
-                && !unmaterialized.contains(target)
-            {
-                unmaterialized.push(target.clone());
+            for (slot, target) in [
+                (brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Declared, boundary.unmaterialized_external_target()),
+                (brokk_bifrost_flow_api::dataflow::reusable_summary::ExternalSummaryCallSlot::Executed, boundary.executed_external_target()),
+            ] {
+                if let Some(target) = target {
+                    unmaterialized.push(brokk_bifrost_flow_lib::semantic_summary::UnmaterializedExternalCallOccurrence::for_call(call, slot, target.clone()));
+                }
             }
         }
         let _timing =
@@ -8772,7 +8764,7 @@ fn continuation_quality(
                     })
                     && result.boundaries().iter().all(|boundary| {
                         models
-                            .summary_for_boundary(&boundary.kind)
+                            .summary_for_boundary(call, &boundary.kind)
                             .is_some_and(|(summary, _)| summary.effects().is_empty())
                     })))
     });
@@ -8883,7 +8875,7 @@ fn covering_model(
     // boundary. Keep the original candidates, dispatch and unmodeled residual.
     let mut partial = None;
     for boundary in result.boundaries() {
-        if let Some((summary, mapping)) = models.summary_for_boundary(&boundary.kind)
+        if let Some((summary, mapping)) = models.summary_for_boundary(call, &boundary.kind)
             && (!summary.completeness().is_complete() || mapping.is_possible_runtime_target())
             && partial
                 .replace((summary, mapping, boundary.kind.clone()))
@@ -8955,7 +8947,7 @@ fn covering_model(
         // The summary is looked up for every proven boundary, complete or
         // not: the resolver can close a boundary from the very summary that
         // carries the transfers.
-        match models.summary_for_boundary(&boundary.kind) {
+        match models.summary_for_boundary(call, &boundary.kind) {
             Some((summary, mapping)) => {
                 if covering.replace((summary, mapping)).is_some() {
                     return None;
@@ -9056,12 +9048,13 @@ impl CallModels {
     /// boundaries, with its actual-to-formal mapping.
     fn summary_for_boundary(
         &self,
+        call: &CallSiteHandle,
         boundary: &brokk_bifrost_analysis::analyzer::semantic::DispatchBoundaryKind,
     ) -> Option<(&SemanticProcedureSummary, SummaryCallBinding<'_>)> {
         let target = boundary.target_locator()?;
         self.summaries
             .as_ref()?
-            .summary_for_boundary(boundary)
+            .summary_for_call_boundary(call, boundary)
             .map(|(summary, shape)| (summary, SummaryCallBinding::new(target, shape)))
     }
 }

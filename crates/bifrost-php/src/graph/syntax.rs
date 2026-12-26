@@ -1358,6 +1358,7 @@ pub(crate) fn this_field_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a
     (object.kind() == "variable_name" && variable_identifier(object, source) == "this")
         .then(|| literal_member_identifier(name, source))
         .flatten()
+        .filter(|name| !name.is_empty())
 }
 
 pub(crate) fn static_self_field_name<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
@@ -1369,6 +1370,7 @@ pub(crate) fn static_self_field_name<'a>(node: Node<'_>, source: &'a str) -> Opt
     ((scope.eq_ignore_ascii_case("self") || scope.eq_ignore_ascii_case("static"))
         && name.kind() == "variable_name")
         .then(|| variable_identifier(name, source))
+        .filter(|name| !name.is_empty())
 }
 
 pub(crate) fn assignment_is_directly_in_constructor<F>(

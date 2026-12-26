@@ -429,11 +429,13 @@ pub fn python_is_type_parameter_binder(node: Node<'_>) -> bool {
 }
 
 pub(crate) fn python_type_parameter_binder_node(parameter: Node<'_>) -> Option<Node<'_>> {
-    if parameter.kind() == "identifier" {
+    let binder = if parameter.kind() == "identifier" {
         Some(parameter)
     } else {
         first_identifier_bounded(parameter, &mut || true).flatten()
-    }
+    };
+    // Error recovery fills an empty list with a MISSING name, which binds nothing.
+    binder.filter(|binder| !binder.is_missing())
 }
 
 /// Names whose lexical identity needs normalization or class-private mangling.

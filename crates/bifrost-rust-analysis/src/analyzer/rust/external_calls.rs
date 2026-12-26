@@ -8,9 +8,11 @@ use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationRea
 use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelOverlayStatus;
 use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_rows::RustAbsoluteRoot;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionNamespace;
+#[cfg(test)]
 use std::sync::Arc;
 
 use crate::analyzer::rust::native_points;
+use crate::analyzer::rust::std_types::RustTypeProofResolver;
 
 use crate::analyzer::rust::rust_import_binder_visible_at_byte;
 
@@ -314,7 +316,7 @@ pub(crate) fn classify_native_external_root_outcome(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn native_external_root_with_resolver(
+fn native_external_root_with_resolver(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
     source: &str,
@@ -1090,6 +1092,24 @@ fn selected_root_has_authored_core(
             return None;
         }
     }
+    selected_root_syntax(analyzer, root, selected, cancellation, |source| {
+        root_has_authored_core(
+            source.prepared.tree().root_node(),
+            source.prepared.source(),
+            cancellation,
+        )
+    })
+}
+
+fn selected_root_syntax(
+    analyzer: &dyn IAnalyzer,
+    root: &ProjectFile,
+    selected: git2::Oid,
+    cancellation: &CancellationToken,
+    check: impl FnOnce(
+        &brokk_bifrost_analysis::analyzer::usages::rust_source::PreparedRustSource,
+    ) -> Option<bool>,
+) -> Option<bool> {
     let source = match brokk_bifrost_analysis::analyzer::usages::rust_source::request_rust_source(
         analyzer,
         root,
@@ -1109,11 +1129,7 @@ fn selected_root_has_authored_core(
             return None;
         }
     };
-    match root_has_authored_core(
-        source.prepared.tree().root_node(),
-        source.prepared.source(),
-        cancellation,
-    ) {
+    match check(&source) {
         Some(answer) => Some(answer),
         None => {
             super::std_types::operational_proof_stop(
@@ -1168,21 +1184,82 @@ fn root_has_authored_core(
     (!cancellation.is_cancelled()).then_some(false)
 }
 
-fn selected_absolute_root_with_files(
+/// The crate roots that hold one file.
+struct CrateRoots {
+    /// Empty for a detached file, which no Cargo target reaches.
+    targets: Vec<ProjectFile>,
+    /// The selected imports of each target root, or of a detached file itself.
+    imports: Vec<(ProjectFile, Vec<ImportInfo>)>,
+    /// Whether the routes that found the roots are complete.
+    complete: bool,
+}
+
+/// The crate roots of `file`. The caller holds the operation's read frame.
+fn crate_roots(
     analyzer: &dyn IAnalyzer,
+    rust: &crate::analyzer::rust::RustAnalyzer,
     operation: &dyn RustSelectedOperation<'_>,
     file: &ProjectFile,
-    name: &str,
-    namespace: ResolutionNamespace,
     cancellation: Option<&CancellationToken>,
-) -> Option<(RustAbsoluteRoot, Vec<ProjectFile>, bool)> {
+) -> Option<CrateRoots> {
+    let keep_going = || !cancellation.is_some_and(CancellationToken::is_cancelled);
+    let routes = match rust.file_routes(file, Some(&keep_going)) {
+        Ok(routes) => routes,
+        Err(error) => {
+            crate::analyzer::rust::std_types::cargo_route_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootRoutesUnavailable,
+                &error,
+            );
+            return None;
+        }
+    };
+    let roots = routes.target_roots(file);
+    if !routes.is_complete() {
+        crate::analyzer::rust::std_types::unavailable_proof_input(
+            brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootRoutesIncomplete,
+        );
+    }
+    // No Cargo target reaches a detached file; it is its own crate root,
+    // and the complete routes just read prove that no target does.
+    let import_files = if roots.is_empty() {
+        std::slice::from_ref(file)
+    } else {
+        roots.as_slice()
+    };
+    let mut imports = Vec::new();
+    for root in import_files {
+        // The source key covers extern-crate binders and no_std, even
+        // when the import list itself is empty.
+        let selected = crate::analyzer::rust::std_types::selected_import_infos(
+            analyzer,
+            operation,
+            root,
+            &cancellation.cloned().unwrap_or_default(),
+        )?;
+        imports.push((root.clone(), selected));
+    }
+    Some(CrateRoots {
+        targets: roots,
+        imports,
+        complete: routes.is_complete(),
+    })
+}
+
+/// The crate roots of `file` for one exact selection. The caller must keep the
+/// returned read frame while it reads anything else about those roots.
+fn selected_crate_roots<'input>(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'input>,
+    file: &ProjectFile,
+    cancellation: Option<&CancellationToken>,
+) -> Option<(super::RetainedOperationReadFrame<'input>, CrateRoots)> {
     let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
         crate::analyzer::rust::RustAnalyzer,
     >(analyzer)
     .expect("Rust proof requires Rust analyzer");
     // Route derivations record Cargo configuration (including edition), target
     // membership and dependency names. Bind the lookup to this exact selection.
-    let _frame = match rust.retained_operation_read_frame(operation) {
+    let frame = match rust.retained_operation_read_frame(operation) {
         Ok(frame) => frame,
         Err(error) => {
             rust.inner.record_store_error(error);
@@ -1208,42 +1285,139 @@ fn selected_absolute_root_with_files(
         }
         return None;
     }
-    let keep_going = || !cancellation.is_some_and(CancellationToken::is_cancelled);
-    let (roots, routes_complete) = match rust.file_routes(file, Some(&keep_going)) {
-        Ok(routes) => {
-            let roots = routes.target_roots(file);
-            if !routes.is_complete() {
-                crate::analyzer::rust::std_types::unavailable_proof_input(
-                    brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootRoutesIncomplete,
-                );
-            }
-            // No Cargo target reaches a detached file; it is its own crate root,
-            // and the complete routes just read prove that no target does.
-            let import_files = if roots.is_empty() {
-                std::slice::from_ref(file)
-            } else {
-                roots.as_slice()
-            };
-            for root in import_files {
-                // The source key covers extern-crate binders and no_std, even
-                // when the import list itself is empty.
-                crate::analyzer::rust::std_types::selected_import_infos(
-                    analyzer,
-                    operation,
-                    root,
-                    &cancellation.cloned().unwrap_or_default(),
-                )?;
-            }
-            (roots, routes.is_complete())
-        }
-        Err(error) => {
-            crate::analyzer::rust::std_types::cargo_route_proof_stop(
-                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootRoutesUnavailable,
-                &error,
+    let roots = crate_roots(analyzer, rust, operation, file, cancellation)?;
+    Some((frame, roots))
+}
+
+/// Whether the crates that load `file` leave the standard derives in place.
+/// Callers must first resolve the derive name to the prelude at its token. That
+/// answer does not see the crate root's attributes and macro imports, a replaced
+/// `std` or `core`, or the bindings an included file inherits from its host.
+///
+/// Not covered: incomplete dependency names (#14436), qualified or computed
+/// `include!` calls (#22813), and attribute macros on `mod` declarations or in
+/// files between the crate root and `file` (#22828).
+pub(super) fn builtin_derive_context(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    file: &ProjectFile,
+    oid: git2::Oid,
+    cancellation: Option<&CancellationToken>,
+) -> bool {
+    use super::route_kinds::route_file;
+    use brokk_bifrost_core::analyzer::query_read_incomplete::{ProofStop, ProviderProofStop};
+    let cancellation = cancellation.cloned().unwrap_or_default();
+    let Some((_frame, roots)) =
+        selected_crate_roots(analyzer, operation, file, Some(&cancellation))
+    else {
+        return false;
+    };
+    // An empty root set does not prove no crate loads the file. For example,
+    // mod items in an inline include can be resolved relative to the wrong directory.
+    if !roots.complete || roots.targets.is_empty() {
+        return false;
+    }
+    let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+        super::RustAnalyzer,
+    >(analyzer)
+    .expect("Rust proof requires Rust");
+    let unavailable = |cancelled: bool| {
+        if cancelled || cancellation.is_cancelled() {
+            super::std_types::operational_proof_stop(ProofStop::Cancelled(
+                "derive source cancelled",
+            ));
+        } else {
+            super::std_types::unavailable_proof_input(
+                ProviderProofStop::StandardRootSourceUnavailable,
             );
-            return None;
+        }
+        false
+    };
+    let store_error = |error: brokk_bifrost_analysis::analyzer::store::StoreError| {
+        if !error.is_cancelled() {
+            rust.inner.record_store_error(error);
+            unavailable(false)
+        } else {
+            unavailable(true)
         }
     };
+    // Build scripts can change cfgs but cannot add --extern. Check both
+    // injected names without deciding whether no_std applies.
+    let targets = match operation.rust_file_configuration_targets(file.rel_path(), &cancellation) {
+        Ok(targets) if targets.membership_complete && !targets.targets.is_empty() => {
+            targets.targets
+        }
+        Ok(_) => return unavailable(false),
+        Err(error) => return store_error(error),
+    };
+    // Incomplete extern names alone remain allowed under #14436.
+    match native_points::target_extern_configuration(
+        rust,
+        operation,
+        targets.into_iter().map(Ok),
+        &["std", "core"],
+    ) {
+        Ok(facts) if !facts.rustflags_extern && !facts.matching_extern && !facts.config_gaps => (),
+        Ok(_) => return false,
+        Err(cause) => {
+            use brokk_bifrost_semantic::analyzer::semantic::derivation::UnavailableCause;
+            return unavailable(cause == UnavailableCause::Cancelled);
+        }
+    }
+    let path = route_file(file).into_string();
+    match operation.mount_table().blob_oid_for_path("rust", &path) {
+        Ok(Some(selected)) if selected == oid => {
+            analyzer.record_read(
+                brokk_bifrost_analysis::analyzer::read_ledger::ReadKey::file(
+                    brokk_bifrost_core::analyzer::Language::Rust,
+                    brokk_bifrost_core::path_utils::rel_path_string(file),
+                    oid,
+                    brokk_bifrost_core::gitblob::ParseVariant::Empty,
+                ),
+            );
+        }
+        Ok(_) => return unavailable(false),
+        Err(e) => return store_error(e),
+    }
+    // A file can be both included and declared. A synthetic root can also
+    // be included while the file itself is declared by that root.
+    for member in std::iter::once(file).chain(roots.targets.iter().filter(|root| *root != file)) {
+        if cancellation.is_cancelled() {
+            return unavailable(true);
+        }
+        match rust.inner.has_include_placement(member) {
+            Some(false) => (),
+            Some(true) => return false,
+            None => return unavailable(false),
+        }
+    }
+    roots.targets.iter().all(|root| {
+        let selected = match operation
+            .mount_table()
+            .blob_oid_for_path("rust", &route_file(root))
+        {
+            Ok(Some(oid)) => oid,
+            Ok(None) => return unavailable(false),
+            Err(e) => return store_error(e),
+        };
+        selected_root_syntax(analyzer, root, selected, &cancellation, |source| {
+            let clear = !source
+                .macro_inventory(source.prepared.tree())
+                .crate_root_may_replace_derives(source.prepared.source());
+            (!cancellation.is_cancelled()).then_some(clear)
+        }) == Some(true)
+    })
+}
+
+fn selected_absolute_root_with_files(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    file: &ProjectFile,
+    name: &str,
+    namespace: ResolutionNamespace,
+    cancellation: Option<&CancellationToken>,
+) -> Option<(RustAbsoluteRoot, Vec<ProjectFile>, bool)> {
+    let (_frame, roots) = selected_crate_roots(analyzer, operation, file, cancellation)?;
     let answer = match operation.rust_absolute_root(
         file,
         name,
@@ -1268,7 +1442,7 @@ fn selected_absolute_root_with_files(
         // because no read-closure proof covers that decision yet.
         crate::analyzer::rust::std_types::unavailable_proof_input(*reason);
     }
-    Some((answer, roots, routes_complete))
+    Some((answer, roots.targets, roots.complete))
 }
 
 pub(crate) fn absolute_external_components(
@@ -1290,6 +1464,110 @@ pub(crate) fn absolute_external_components(
         RustAbsoluteRoot::Indexed { .. }
         | RustAbsoluteRoot::CrateRootImport { .. }
         | RustAbsoluteRoot::Unavailable { .. } => None,
+    }
+}
+
+/// The crate that the relative path root `name` names, once the resolver has
+/// proven the root external. That is the written name, unless a crate root
+/// holds `extern crate a as name;`. The written name needs no Cargo evidence, so
+/// a detached file and an undeclared crate keep their answers. Incomplete
+/// routes may hide a crate root, so they prove neither answer.
+pub(crate) fn relative_external_components(
+    analyzer: &dyn IAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    file: &ProjectFile,
+    name: &str,
+    cancellation: Option<&CancellationToken>,
+) -> Option<Vec<String>> {
+    use brokk_bifrost_core::analyzer::model::StructuredImportPathKind;
+    use brokk_bifrost_rust::imports::rust_binding_name_matches;
+    let rust = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+        crate::analyzer::rust::RustAnalyzer,
+    >(analyzer)
+    .expect("Rust proof requires Rust analyzer");
+    let roots = {
+        let _frame = match rust.retained_operation_read_frame(operation) {
+            Ok(frame) => frame,
+            Err(error) => {
+                rust.inner.record_store_error(error);
+                crate::analyzer::rust::std_types::operational_proof_stop(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Provider(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootRouteFrameUnavailable));
+                return None;
+            }
+        };
+        crate_roots(analyzer, rust, operation, file, cancellation)?
+    };
+    if !roots.complete {
+        return None;
+    }
+    for (root, imports) in &roots.imports {
+        let renames = imports
+            .iter()
+            .filter(|import| {
+                import
+                    .local_name()
+                    .is_some_and(|local| rust_binding_name_matches(local, name))
+            })
+            .filter_map(|import| import.path.as_ref())
+            .filter(|path| path.kind == Some(StructuredImportPathKind::ExternCrate))
+            .filter(|path| {
+                !matches!(path.segments.as_slice(), [original] if rust_binding_name_matches(original, name))
+            })
+            .map(|path| path.declaration_start_byte)
+            .collect::<Vec<_>>();
+        if !renames.is_empty()
+            && crate_root_holds_item(analyzer, rust, operation, root, &renames, cancellation)?
+        {
+            return absolute_external_components(analyzer, operation, file, name, cancellation);
+        }
+    }
+    Some(vec![name.to_owned()])
+}
+
+/// Whether an item that starts at one of `starts` is an item of the crate root
+/// `root` itself. An `extern crate` in an inline module or a block binds its
+/// name there only and does not enter the extern prelude.
+fn crate_root_holds_item(
+    analyzer: &dyn IAnalyzer,
+    rust: &crate::analyzer::rust::RustAnalyzer,
+    operation: &dyn RustSelectedOperation<'_>,
+    root: &ProjectFile,
+    starts: &[usize],
+    cancellation: Option<&CancellationToken>,
+) -> Option<bool> {
+    let selected = operation
+        .selected_rust_import_infos(root, None, &cancellation.cloned().unwrap_or_default())
+        .unwrap_or_else(|error| {
+            rust.inner.record_store_error(error);
+            None
+        });
+    let source = brokk_bifrost_analysis::analyzer::usages::rust_source::request_rust_source(
+        analyzer,
+        root,
+        cancellation,
+    );
+    match (selected, source) {
+        (_, Err(_)) => {
+            crate::analyzer::rust::std_types::operational_proof_stop(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Cancelled(
+                    "crate root source cancelled",
+                ),
+            );
+            None
+        }
+        (Some((oid, _)), Ok(Some(source))) if source.prepared.source_oid() == oid => {
+            let tree = source.prepared.tree().root_node();
+            let mut cursor = tree.walk();
+            Some(tree.named_children(&mut cursor).any(|item| {
+                starts.contains(&brokk_bifrost_rust::syntax::unwrap_attributes(item).start_byte())
+            }))
+        }
+        _ => {
+            crate::analyzer::rust::std_types::unavailable_proof_input(
+                brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::AbsoluteRootContentUnavailable,
+            );
+            None
+        }
     }
 }
 
@@ -1349,14 +1627,14 @@ pub(crate) fn crate_root_import_file(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn canonical_rust_external_owner_components(
-    analyzer: &dyn IAnalyzer,
+fn canonical_rust_external_owner_components<'analyzer>(
+    analyzer: &'analyzer dyn IAnalyzer,
     file: &ProjectFile,
     source: &str,
     tree: &Tree,
     owners: &[Node<'_>],
     cancellation: Option<&CancellationToken>,
-    operation_factory: &native_points::RustDefinitionOperationFactory<'_>,
+    operation_factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
     operation: &mut dyn RustSelectedOperation<'_>,
 ) -> Vec<String> {
     if let Some(root) = owners
@@ -1385,19 +1663,23 @@ fn canonical_rust_external_owner_components(
         source,
         tree,
         owners,
-        cancellation,
-        |query| operation_factory.resolve(operation, query),
+        &*crate::analyzer::rust::std_types::model_proof_resolver(
+            analyzer,
+            operation_factory,
+            operation,
+            cancellation,
+        )
+        .expect("a selected operation always yields a proof resolver"),
     )
 }
 
-pub(crate) fn canonical_rust_external_owner_components_with_resolver(
+fn canonical_rust_external_owner_components_with_resolver(
     analyzer: &dyn IAnalyzer,
     file: &ProjectFile,
     source: &str,
     tree: &Tree,
     owners: &[Node<'_>],
-    cancellation: Option<&CancellationToken>,
-    resolve: impl FnOnce(BoundedReceiverQuery<'_>) -> BoundedResolution<DefinitionLookupOutcome>,
+    resolver: &(impl RustTypeProofResolver + ?Sized),
 ) -> Vec<String> {
     let components = owners
         .iter()
@@ -1426,67 +1708,292 @@ pub(crate) fn canonical_rust_external_owner_components_with_resolver(
         tree: Some(tree),
         site: &site,
         budget: crate::analyzer::rust::std_types::native_proof_budget(),
-        cancellation,
+        cancellation: resolver.cancellation(),
     };
-    let resolution = resolve(query);
+    let resolution = resolver.resolve(query);
     crate::analyzer::rust::std_types::observe_proof_resolution(&resolution);
-    let BoundedResolution::Complete { value, .. } = resolution else {
-        return if rust_path_is_leading_absolute(root) {
-            Vec::new()
-        } else {
-            components
-        };
-    };
-    if let Some(path) = crate::analyzer::rust::std_types::standard_wrapper_owner(&value) {
+    if let BoundedResolution::Complete { value, .. } = resolution
+        && let Some(path) =
+            external_path_of_name(analyzer, file, source, tree, root, &value, resolver)
+    {
         return path
             .into_iter()
             .chain(components.iter().skip(1).cloned())
             .collect();
-    }
-    if let Some(prelude) = crate::analyzer::rust::std_types::prelude_item_of(&value, "type")
-        && let Some(fact) = rust_std_type_fact(&prelude)
-    {
-        return fact
-            .path
-            .iter()
-            .map(|segment| (*segment).to_owned())
-            .chain(components.iter().skip(1).cloned())
-            .collect();
-    }
-    if let Some((crate_name, name)) =
-        crate::analyzer::rust::std_types::prelude_item_identity_of(&value, "type")
-        && let Some(module) = brokk_bifrost_rust::prelude::rust_prelude_trait_module(&name)
-    {
-        return [crate_name, module.to_owned(), name]
-            .into_iter()
-            .chain(components.iter().skip(1).cloned())
-            .collect();
-    }
-    if value.status == DefinitionLookupStatus::UnresolvableImportBoundary
-        && value.definitions.is_empty()
-        && value.lexical_definition.is_none()
-    {
-        let subjects = value
-            .diagnostics
-            .iter()
-            .filter_map(|diagnostic| diagnostic.claim.as_ref())
-            .filter(|claim| claim.kind == UnindexedClaimKind::ExternalBoundary)
-            .flat_map(|claim| claim.subjects.iter())
-            .collect::<Vec<_>>();
-        if let [subject] = subjects.as_slice() {
-            // This dotted identity belongs to the resolver, not source syntax.
-            if let Some(path) =
-                super::crate_identity::expand_import_reference(subject, &components[1..])
-            {
-                return path;
-            }
-        }
     }
     if rust_path_is_leading_absolute(root) {
         Vec::new()
     } else {
         components
     }
+}
+
+/// The external path that `name`, a whole bare name or the root of a longer
+/// path, stands for: the prelude item it names, the import its selected answer
+/// stopped at, or the item a module-level import binds.
+fn external_path_of_name(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+    name: Node<'_>,
+    answer: &DefinitionLookupOutcome,
+    resolver: &(impl RustTypeProofResolver + ?Sized),
+) -> Option<Vec<String>> {
+    if let Some(path) = crate::analyzer::rust::std_types::standard_wrapper_owner(answer) {
+        return Some(path);
+    }
+    if let Some((crate_name, item)) =
+        crate::analyzer::rust::std_types::prelude_item_identity_of(answer, "type")
+    {
+        if let Some(fact) = rust_std_type_fact(&item) {
+            return Some(fact.path.iter().map(|part| (*part).to_owned()).collect());
+        }
+        if let Some(module) = brokk_bifrost_rust::prelude::rust_prelude_trait_module(&item) {
+            return Some(vec![crate_name, module.to_owned(), item]);
+        }
+    }
+    if answer.status != DefinitionLookupStatus::UnresolvableImportBoundary
+        || !answer.definitions.is_empty()
+        || answer.lexical_definition.is_some()
+    {
+        return None;
+    }
+    match external_boundary_subjects(answer).as_slice() {
+        // This dotted identity belongs to the resolver, not source syntax.
+        [subject] => super::crate_identity::expand_import_reference(subject, &[]),
+        [] => external_import_type_path(analyzer, file, source, tree, name, answer, resolver),
+        _ => None,
+    }
+}
+
+/// The imports a selected answer names as the external boundary it stopped at.
+fn external_boundary_subjects(answer: &DefinitionLookupOutcome) -> Vec<&String> {
+    answer
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| diagnostic.claim.as_ref())
+        .filter(|claim| claim.kind == UnindexedClaimKind::ExternalBoundary)
+        .flat_map(|claim| claim.subjects.iter())
+        .collect()
+}
+
+/// The external path the type or trait name `head` denotes, given the
+/// selected `answer` for its terminal. `None` when no route is proven; the
+/// caller still has to find the path in an activated model.
+pub(crate) fn external_type_path(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+    head: Node<'_>,
+    answer: &DefinitionLookupOutcome,
+    resolver: &(impl RustTypeProofResolver + ?Sized),
+) -> Option<String> {
+    let segments = rust_path_segments(head)?;
+    if !matches!(head.kind(), "scoped_type_identifier" | "scoped_identifier") {
+        return external_path_of_name(analyzer, file, source, tree, head, answer, resolver)
+            .map(|path| path.join("."));
+    }
+    let written = segments
+        .iter()
+        .map(|segment| rust_node_text(*segment, source))
+        .collect::<Vec<_>>();
+    let root = *segments.first()?;
+    // An absolute path starts in the extern prelude, whatever the module
+    // imports under the same name.
+    if rust_path_is_leading_absolute(root)
+        && let Some(crate_path) = resolver.absolute_external_components(file, written[0])
+    {
+        return Some(format!(
+            "{}.{}",
+            crate_path.join("."),
+            written[1..].join(".")
+        ));
+    }
+    // The terminal's boundary claim names the binder its route stopped at,
+    // which for `use widget::sync;` then `sync::Lock` is the module
+    // `widget.sync`, not the type. A root that the selected resolver proves
+    // external carries the rest of the written path into that crate, as static
+    // calls through the same path do (#11324).
+    let components = canonical_rust_external_owner_components_with_resolver(
+        analyzer, file, source, tree, &segments, resolver,
+    );
+    if !components
+        .iter()
+        .map(String::as_str)
+        .eq(written.iter().copied())
+    {
+        return Some(components.join("."));
+    }
+    if let Some(path) = crate::analyzer::rust::std_types::standard_wrapper_owner(answer) {
+        return Some(path.join("."));
+    }
+    if let Some(prelude) = crate::analyzer::rust::std_types::prelude_item_of(answer, "type") {
+        return Some(rust_std_type_fact(&prelude)?.path.join("."));
+    }
+    match external_boundary_subjects(answer).as_slice() {
+        [subject] if answer.status == DefinitionLookupStatus::UnresolvableImportBoundary => {
+            return Some((*subject).clone());
+        }
+        [] => {}
+        _ => return None,
+    }
+    // A qualified type may have no terminal reference row. Prove its root
+    // through the selected resolver instead; the model must still publish the
+    // complete nominal identity.
+    let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
+    let token = brokk_bifrost_core::analyzer::query_token::QueryScope::token(&scope);
+    let imports = resolver.import_infos(file, token)?;
+    external_root_with_resolver(analyzer, file, source, tree, root, &imports, resolver)
+        .then(|| written.join("."))
+}
+
+/// Whether the resolver proves that `root` names an external crate.
+fn external_root_with_resolver(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+    root: Node<'_>,
+    imports: &[ImportInfo],
+    resolver: &(impl RustTypeProofResolver + ?Sized),
+) -> bool {
+    let root_name = rust_node_text(root, source);
+    native_external_root_with_resolver(
+        analyzer,
+        file,
+        source,
+        tree,
+        root,
+        resolver.cancellation(),
+        imports,
+        |import| {
+            resolver.glob_name_absent(
+                file,
+                import,
+                brokk_bifrost_rust::graph_support::RustGlobNamespace::Type,
+                root_name,
+            )
+        },
+        |query| resolver.resolve(query),
+    )
+}
+
+/// The external path of the type, trait or module that an import binds to the
+/// bare `name`: the one named import of it, or else the one glob that declares
+/// it, such as `Command` under `use std::process::*;` (#15860). The answer must
+/// have stopped at an unindexed import boundary, so the selected resolver has
+/// already ruled out every local and workspace item.
+fn external_import_type_path(
+    analyzer: &dyn IAnalyzer,
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+    name: Node<'_>,
+    answer: &DefinitionLookupOutcome,
+    resolver: &(impl RustTypeProofResolver + ?Sized),
+) -> Option<Vec<String>> {
+    if !matches!(name.kind(), "identifier" | "type_identifier")
+        || rust_path_is_leading_absolute(name)
+        || !answer.modeled_definitions.is_empty()
+        || !answer.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind
+                == brokk_bifrost_analysis::analyzer::usages::get_definition::RUST_UNINDEXED_IMPORT_BOUNDARY_DIAGNOSTIC_KIND
+        })
+    {
+        return None;
+    }
+    let overlay = analyzer.semantic_model_overlay_read().published()?;
+    let text = rust_node_text(name, source);
+    let scope = brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::new(analyzer);
+    let token = brokk_bifrost_core::analyzer::query_token::QueryScope::token(&scope);
+    let imports = resolver.import_infos(file, token)?;
+    // The module or item that a `use` path names, when it is in another crate.
+    // `extern crate a as b` makes that crate differ from the written root.
+    let external_path = |written: &brokk_bifrost_rust::imports::RustFocusedUsePath<'_>| {
+        let (root_name, rest) = written.segments.split_first()?;
+        let mut path = if rust_path_is_leading_absolute(written.root) {
+            resolver.absolute_external_components(file, root_name)?
+        } else if external_root_with_resolver(
+            analyzer,
+            file,
+            source,
+            tree,
+            written.root,
+            &imports,
+            resolver,
+        ) {
+            resolver.relative_external_components(file, root_name)?
+        } else {
+            return None;
+        };
+        path.extend_from_slice(rest);
+        Some(path)
+    };
+    let visible = |import: &&ImportInfo| {
+        import
+            .path
+            .as_ref()
+            .is_some_and(|path| rust_import_binder_visible_at_byte(path, name.start_byte(), tree))
+    };
+    let named = imports
+        .iter()
+        .filter(|import| !import.is_wildcard && import.local_name() == Some(text))
+        .filter(visible)
+        .collect::<Vec<_>>();
+    if !named.is_empty() {
+        let [import] = named.as_slice() else {
+            return None;
+        };
+        if brokk_bifrost_rust::lexical_scope::enclosing_block_use_may_bind(name, source, text) {
+            return None;
+        }
+        let (written, _) = import_path_in_tree(import, tree, source)?;
+        // An import that its `cfg` turns off leaves the name to a glob.
+        if !use_is_unconditional(written.root, source)?
+            && imports
+                .iter()
+                .filter(visible)
+                .any(|import| import.is_wildcard)
+        {
+            return None;
+        }
+        return external_path(&written);
+    }
+    // The root rule takes these names for the crate, whatever a glob exports: a
+    // standard crate, or a crate that a `use` of the same scope starts from
+    // (#16741). Asking the globs would only report evidence nothing needs.
+    if (matches!(text, "std" | "core" | "alloc")
+        || RustOverlayCrates::new(Some(&overlay))
+            .referenceable_owner(text)
+            .is_some())
+        && relative_extern_root_survives_globs_with(analyzer, tree, source, name, text, |_| false)
+    {
+        return None;
+    }
+    let mut route = external_glob_route(&imports, tree, source, name, |import, written| {
+        if let Some(module) = external_path(written) {
+            rust_glob_type_binding(&overlay, &module, text)
+        } else if resolver.glob_name_absent(
+            file,
+            import,
+            brokk_bifrost_rust::graph_support::RustGlobNamespace::Type,
+            text,
+        ) {
+            RustGlobBinding::Absent
+        } else {
+            RustGlobBinding::Open
+        }
+    })?;
+    if resolver
+        .cancellation()
+        .is_some_and(CancellationToken::is_cancelled)
+    {
+        return None;
+    }
+    route.module.push(text.to_owned());
+    Some(route.module)
 }
 
 fn external_call_proof_and_identity(
@@ -1592,7 +2099,7 @@ pub(crate) fn resolve_exact_rust_external_call_with_operation<'analyzer, 'factor
     source: &str,
     tree: &Tree,
     site: &ResolvedReferenceSite,
-    receiver_facts: impl FnOnce() -> Option<Arc<crate::analyzer::rust::semantic::RustReceiverTypeFacts>>,
+    receiver_facts: impl FnOnce() -> Option<native_points::ReceiverFacts>,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
     operation: &mut dyn RustSelectedOperation<'selection>,
@@ -1759,7 +2266,7 @@ fn resolve_exact_rust_external_call_with_operation_inner<'analyzer, 'factory, 's
     source: &str,
     tree: &Tree,
     site: &ResolvedReferenceSite,
-    receiver_facts: impl FnOnce() -> Option<Arc<crate::analyzer::rust::semantic::RustReceiverTypeFacts>>,
+    receiver_facts: impl FnOnce() -> Option<native_points::ReceiverFacts>,
     cancellation: Option<&CancellationToken>,
     operation_factory: &'factory native_points::RustDefinitionOperationFactory<'analyzer>,
     operation: &mut dyn RustSelectedOperation<'selection>,
@@ -2090,7 +2597,7 @@ pub(crate) fn exact_rust_external_type_call_with_operation<'analyzer>(
             .parent()
             .filter(|node| node.kind() == "call_expression")?;
         let actual = call.child_by_field_name("arguments")?.named_child(0)?;
-        let facts = factory.receiver_facts_for_source(analyzer, file, source, tree);
+        let facts = factory.receiver_facts_for_source(analyzer, file, source, tree, cancellation);
         owner = rust_expression_owner_with_operation(
             analyzer,
             file,
@@ -2163,7 +2670,7 @@ pub(crate) fn exact_rust_external_type_call_with_operation<'analyzer>(
             .parent()?
             .child_by_field_name("arguments")?
             .named_child(0)?;
-        let facts = factory.receiver_facts_for_source(analyzer, file, source, tree);
+        let facts = factory.receiver_facts_for_source(analyzer, file, source, tree, cancellation);
         let actual_owner = rust_expression_owner_with_operation(
             analyzer,
             file,
@@ -2651,37 +3158,13 @@ pub(crate) fn resolve_rust_glob_external_call_with_operation<'analyzer>(
     let overlay = analyzer.semantic_model_overlay_read().published()?;
     let selected_cancellation = cancellation.cloned().unwrap_or_default();
     let imports = selected_glob_imports(analyzer, operation, file, &selected_cancellation)?;
-    let mut selected: Option<RustPathRoute> = None;
-    for import in &imports {
-        let Some(path) = import.path.as_ref() else {
-            // A route-less glob names no module this proof could enumerate.
-            if import.is_wildcard {
-                return None;
-            }
-            continue;
+    let route = external_glob_route(&imports, tree, source, callee, |_, written| {
+        let Some((root_name, rest)) = written.segments.split_first() else {
+            return RustGlobBinding::Open;
         };
-        if !rust_import_binder_visible_at_byte(path, callee.start_byte(), tree) {
-            continue;
-        }
-        if !import.is_wildcard {
-            // An explicit import outranks every glob. Whether it binds a
-            // value is the named-binder route's question, not this one's.
-            // Only a same-name import can decide this call; an unrelated
-            // named import has no route to extract here (`{self}` has no
-            // binder span) and must not abort the glob proof.
-            if import.local_name() == Some(name) {
-                return None;
-            }
-            continue;
-        }
-        let (written, _) = import_path_in_tree(import, tree, source)?;
-        let declaration = enclosing_use_declaration(written.root)?;
-        if brokk_bifrost_rust::lexical_scope::rust_cfg_condition(declaration, source)
-            != brokk_bifrost_rust::lexical_scope::RustCfgCondition::Always
-        {
-            return None;
-        }
-        if !native_external_root(
+        let crate_path = if rust_path_is_leading_absolute(written.root) {
+            absolute_external_components(analyzer, &*operation, file, root_name, cancellation)
+        } else if native_external_root(
             analyzer,
             token,
             file,
@@ -2693,70 +3176,172 @@ pub(crate) fn resolve_rust_glob_external_call_with_operation<'analyzer>(
             operation_factory,
             &mut *operation,
         ) {
-            return None;
-        }
-        match rust_glob_value_binding(
+            relative_external_components(analyzer, &*operation, file, root_name, cancellation)
+        } else {
+            None
+        };
+        let Some(mut module) = crate_path else {
+            return RustGlobBinding::Open;
+        };
+        module.extend_from_slice(rest);
+        rust_glob_value_binding(
             analyzer,
             &overlay,
-            &written.segments,
+            &module,
             name,
             parameter_count,
             operation_factory,
             &mut *operation,
             cancellation,
-        ) {
-            RustGlobValueBinding::DeclaredFunction => match &selected {
-                // Two globs of one module bind one item.
-                Some(route) if route.segments == written.segments => {}
-                Some(_) => return None,
-                None => {
-                    selected = Some(RustPathRoute {
-                        segments: written.segments,
-                        written: written.full_path,
-                    });
-                }
-            },
-            RustGlobValueBinding::Absent => {}
-            RustGlobValueBinding::Open => return None,
-        }
-    }
-    let route = selected?;
+        )
+    })?;
     if cancellation.is_some_and(CancellationToken::is_cancelled) {
         return None;
     }
     let pair = external_call_proof_and_identity(
         analyzer,
-        &route.segments,
+        &route.module,
         name,
         parameter_count,
         cancellation,
     )?;
-    // Only `DeclaredFunction` selects a route, and it is a model declaration.
+    // Only `Declared` selects a route, and it is a model declaration.
     Some((
         RustExactProof::new(pair, RustExternalBasis::ModelDeclared),
         route.written,
     ))
 }
 
-/// One glob's module route: its segments and its written spelling.
+/// One glob's module: its path from the crate that holds it, and its written
+/// spelling. The two differ when `extern crate` renames the crate.
 struct RustPathRoute {
-    segments: Vec<String>,
+    module: Vec<String>,
     written: String,
 }
 
-/// What the enumerated surface of one glob's module says about one
-/// value-namespace name.
-enum RustGlobValueBinding {
-    /// An active model declares a free function of that name at the written
-    /// arity in the module, so a proof of it relies on that declaration.
-    DeclaredFunction,
-    /// The module's complete surface holds no value of that name: no member,
-    /// or only a module, type, trait or macro, which other namespaces hold.
+/// What the enumerated surface of one glob's module says about one name in
+/// the namespace being decided.
+enum RustGlobBinding {
+    /// An active model declares the name in the module at this path: for a
+    /// value, a free function at the written arity; for a type, a type, trait
+    /// or module.
+    Declared(Vec<String>),
+    /// The module's complete surface holds nothing of that name in the
+    /// namespace. For a value, a module, trait or macro of the name does not
+    /// count, because other namespaces hold it.
     Absent,
-    /// The surface cannot decide: no model declares the module, its surface is
-    /// partial or conflicting, or the name is a value other than a free
-    /// function of the written arity.
+    /// The surface cannot decide: no model declares the module, or its surface
+    /// is partial or conflicting.
     Open,
+}
+
+/// The one glob import that binds the external name written at `reference`.
+///
+/// `decide` answers for one glob, including whether its root is an external
+/// crate. Every glob visible at `reference` in its own module must be decided,
+/// and exactly one module may declare the name. An explicit import of the name
+/// outranks every glob; the named-import routes decide that binding, so it
+/// ends this proof. A glob under a `cfg` attribute is not decided. `imports`
+/// holds module-level imports only, so a `use` in an enclosing block that may
+/// bind the name leaves it open (#16629).
+fn external_glob_route(
+    imports: &[ImportInfo],
+    tree: &Tree,
+    source: &str,
+    reference: Node<'_>,
+    mut decide: impl FnMut(
+        &ImportInfo,
+        &brokk_bifrost_rust::imports::RustFocusedUsePath<'_>,
+    ) -> RustGlobBinding,
+) -> Option<RustPathRoute> {
+    let name = rust_node_text(reference, source);
+    let byte = reference.start_byte();
+    if brokk_bifrost_rust::lexical_scope::enclosing_block_use_may_bind(reference, source, name) {
+        return None;
+    }
+    let mut selected: Option<RustPathRoute> = None;
+    for import in imports {
+        let Some(path) = import.path.as_ref() else {
+            // A route-less glob names no module this proof could enumerate.
+            if import.is_wildcard {
+                return None;
+            }
+            continue;
+        };
+        if !rust_import_binder_visible_at_byte(path, byte, tree) {
+            continue;
+        }
+        if !import.is_wildcard {
+            // Only a same-name import can decide this name; an unrelated named
+            // import has no route to extract here (`{self}` has no binder
+            // span) and must not abort the glob proof.
+            if import.local_name() == Some(name) {
+                return None;
+            }
+            continue;
+        }
+        let (written, _) = import_path_in_tree(import, tree, source)?;
+        if !use_is_unconditional(written.root, source)? {
+            return None;
+        }
+        match decide(import, &written) {
+            RustGlobBinding::Declared(module) => match &selected {
+                // Two globs of one module bind one item.
+                Some(route) if route.module == module => {}
+                Some(_) => return None,
+                None => {
+                    selected = Some(RustPathRoute {
+                        module,
+                        written: written.full_path,
+                    });
+                }
+            },
+            RustGlobBinding::Absent => {}
+            RustGlobBinding::Open => return None,
+        }
+    }
+    selected
+}
+
+/// The type-namespace answer for one glob's module. A pack records a type as a
+/// top-level symbol, not as a member of its module, so absence needs both an
+/// empty lookup of the qualified name and a module surface that is complete.
+fn rust_glob_type_binding(
+    overlay: &brokk_bifrost_analysis::analyzer::semantic_model::overlay::SemanticModelOverlay,
+    module: &[String],
+    name: &str,
+) -> RustGlobBinding {
+    let crates = RustOverlayCrates::new(Some(overlay));
+    let Some(owner) = crates
+        .referenceable_owner(&RustOverlayCrates::pack_name(module))
+        .filter(|owner| owner.kind == SemanticModelSymbolKind::Module)
+    else {
+        return RustGlobBinding::Open;
+    };
+    let path = format!("{}.{name}", RustOverlayCrates::pack_name(module));
+    if crates.referenceable_owner(&path).is_some() {
+        return RustGlobBinding::Declared(module.to_vec());
+    }
+    let declared =
+        overlay.symbols_named_in_family(&path, "rust", RustReexportNamespace::TypeOrModule);
+    if declared.records.is_empty()
+        && !matches!(
+            declared.disposition,
+            SemanticModelOverlayDisposition::Open(_)
+        )
+        && matches!(
+            overlay.rust_reexport_lookup_recording(&path, RustReexportNamespace::TypeOrModule),
+            RustReexportLookup::Absent
+        )
+        && overlay.owner_surface(&owner).proves_absence()
+        && overlay
+            .gapped_member_surface(&owner.qualified_name, name)
+            .is_none()
+    {
+        RustGlobBinding::Absent
+    } else {
+        RustGlobBinding::Open
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2769,14 +3354,14 @@ fn rust_glob_value_binding<'analyzer>(
     operation_factory: &native_points::RustDefinitionOperationFactory<'analyzer>,
     operation: &mut dyn RustSelectedOperation<'_>,
     cancellation: Option<&CancellationToken>,
-) -> RustGlobValueBinding {
+) -> RustGlobBinding {
     let Some(owner) = RustOverlayCrates::new(Some(overlay))
         .referenceable_symbol(&RustOverlayCrates::pack_name(module))
     else {
-        return RustGlobValueBinding::Open;
+        return RustGlobBinding::Open;
     };
     if owner.kind != SemanticModelSymbolKind::Module {
-        return RustGlobValueBinding::Open;
+        return RustGlobBinding::Open;
     }
     // A declared public callable is a positive fact even in a partial pack: a
     // module's value namespace holds at most one item of a name.
@@ -2790,11 +3375,11 @@ fn rust_glob_value_binding<'analyzer>(
         false,
         cancellation,
     ) {
-        return RustGlobValueBinding::DeclaredFunction;
+        return RustGlobBinding::Declared(module.to_vec());
     }
     let members = overlay.member_target_on_owner(&owner.id, name);
     match members.disposition {
-        SemanticModelMemberTargetDisposition::Absent => RustGlobValueBinding::Absent,
+        SemanticModelMemberTargetDisposition::Absent => RustGlobBinding::Absent,
         SemanticModelMemberTargetDisposition::Unique => {
             let [member] = members.records.as_slice() else {
                 unreachable!("a unique member target has one record: {members:?}");
@@ -2819,26 +3404,33 @@ fn rust_glob_value_binding<'analyzer>(
                     .gapped_member_surface(&owner.qualified_name, name)
                     .is_none()
             {
-                RustGlobValueBinding::Absent
+                RustGlobBinding::Absent
             } else {
-                RustGlobValueBinding::Open
+                RustGlobBinding::Open
             }
         }
         SemanticModelMemberTargetDisposition::Incomplete
-        | SemanticModelMemberTargetDisposition::Conflict => RustGlobValueBinding::Open,
+        | SemanticModelMemberTargetDisposition::Conflict => RustGlobBinding::Open,
     }
 }
 
-/// The `use` declaration that contains one node of its route.
-fn enclosing_use_declaration(node: Node<'_>) -> Option<Node<'_>> {
-    let mut current = Some(node);
-    while let Some(candidate) = current {
-        if candidate.kind() == "use_declaration" {
-            return Some(candidate);
-        }
-        current = candidate.parent();
+/// The `use` declaration that contains `node`.
+fn enclosing_use_declaration(mut node: Node<'_>) -> Option<Node<'_>> {
+    while node.kind() != "use_declaration" {
+        node = node.parent()?;
     }
-    None
+    Some(node)
+}
+
+/// Whether the `use` declaration that contains one node of its route is free
+/// of `cfg` conditions.
+fn use_is_unconditional(node: Node<'_>, source: &str) -> Option<bool> {
+    Some(
+        brokk_bifrost_rust::lexical_scope::rust_cfg_condition(
+            enclosing_use_declaration(node)?,
+            source,
+        ) == brokk_bifrost_rust::lexical_scope::RustCfgCondition::Always,
+    )
 }
 
 /// The parser-backed route of one import binder, shared by member selection
@@ -2858,17 +3450,28 @@ pub(crate) fn import_path_in_tree<'tree>(
             path.declaration_start_byte,
             path.declaration_start_byte + 1,
         )?;
-        let mut pending = vec![declaration];
+        // The first node of `pub use` is the visibility, not the declaration.
+        let mut pending = vec![enclosing_use_declaration(declaration)?];
         while let Some(node) = pending.pop() {
             if node.kind() == "use_wildcard" {
                 let focused = node
                     .child_by_field_name("path")
                     .or_else(|| node.named_child(0))
-                    .or_else(|| node.parent()?.child_by_field_name("path"));
+                    .or_else(|| {
+                        // `{*}` puts a `use_list` between the glob and its path.
+                        let list = node.parent()?;
+                        list.child_by_field_name("path")
+                            .or_else(|| list.parent()?.child_by_field_name("path"))
+                    });
                 if let Some(focused) = focused
                     && let Some(written) = rust_focused_use_path(focused, source)
                     && written.segments == path.segments
                 {
+                    // `{a::*, ::a::*}` holds two globs that only the anchor
+                    // tells apart. Neither has a route of its own then.
+                    if rust_path_is_leading_absolute(written.root) != import.is_global {
+                        return None;
+                    }
                     let terminal = *rust_path_segments(focused)?.last()?;
                     return Some((written, terminal));
                 }

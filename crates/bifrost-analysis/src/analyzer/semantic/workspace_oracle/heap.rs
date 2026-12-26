@@ -223,6 +223,15 @@ pub trait ModeledFreshResultOracle: HeapOracle {
 /// boundary. A summary that declares an input escape also closes the caller's
 /// argument-evaluation gap: the external body is absent, but the reviewed
 /// summary accounts for the value crossing that boundary.
+fn summary_bindings_agree(
+    first: &CompiledProcedureSummary,
+    first_mapping: Option<&[u32]>,
+    other: &CompiledProcedureSummary,
+    other_mapping: Option<&[u32]>,
+) -> bool {
+    compiled_flow_claims_agree(first, other) && first_mapping == other_mapping
+}
+
 fn complete_external_summary_selection(
     oracle: &WorkspaceSemanticOracle<'_>,
     dispatch: &DispatchResult,
@@ -252,9 +261,14 @@ fn complete_external_summary_selection(
         SemanticModelMatchDisposition::Conflict => {
             let (first, rest) = matched.records.split_first()?;
             (!rest.is_empty()
-                && rest
-                    .iter()
-                    .all(|other| compiled_flow_claims_agree(&other.record, &first.record)))
+                && rest.iter().all(|other| {
+                    summary_bindings_agree(
+                        &first.record,
+                        first.actual_to_formal.as_deref(),
+                        &other.record,
+                        other.actual_to_formal.as_deref(),
+                    )
+                }))
             .then(|| first.clone())?
         }
         SemanticModelMatchDisposition::Empty | SemanticModelMatchDisposition::Open(_) => {
@@ -265,13 +279,6 @@ fn complete_external_summary_selection(
         && (!target_needs_override_claim(target.has_receiver(), false)
             || summary.record.covers_overrides))
         .then_some((summary, matched.disposition))
-}
-
-pub(crate) fn complete_external_summary(
-    oracle: &WorkspaceSemanticOracle<'_>,
-    dispatch: &DispatchResult,
-) -> Option<std::sync::Arc<CompiledProcedureSummary>> {
-    complete_external_summary_selection(oracle, dispatch).map(|(selected, _)| selected.record)
 }
 
 // Heap identity and update proofs must retire the same cleanup obligations
@@ -399,12 +406,34 @@ pub(crate) fn call_gap_discharges_value(
     {
         return Ok(true);
     }
-    let summary = complete_external_summary(oracle, dispatch);
-    let Some(summary) = summary else {
+    let Some((selected, _)) = complete_external_summary_selection(oracle, dispatch) else {
         return Ok(false);
     };
-    let preserves = complete_external_summary_preserves_receiver(&summary, call_row, value);
-    let escapes = complete_external_summary_escapes_value(&summary, call_row, value);
+    let [boundary] = dispatch.boundaries() else {
+        return Ok(false);
+    };
+    let Some(target) = boundary.unmaterialized_external_target() else {
+        return Ok(false);
+    };
+    let summary: &CompiledProcedureSummary = &selected.record;
+    let preserves = complete_external_summary_preserves_receiver(summary, call_row, value);
+    use crate::analyzer::semantic::workspace_oracle::heap::ExternalSummaryReceiverMode;
+    let receiver_mode = if target.receiver_is_first_argument() {
+        ExternalSummaryReceiverMode::FirstFormalExtension
+    } else if !target.has_receiver() {
+        ExternalSummaryReceiverMode::Receiverless
+    } else if target.implicit_receiver {
+        ExternalSummaryReceiverMode::ProvenImplicitInstance
+    } else {
+        ExternalSummaryReceiverMode::Instance
+    };
+    let escapes = complete_external_summary_escapes_value(
+        summary,
+        &call,
+        receiver_mode,
+        selected.actual_to_formal.as_deref(),
+        value,
+    );
     Ok(preserves || escapes)
 }
 
@@ -2182,7 +2211,8 @@ pub(crate) fn compute_incoming_actual_queries(
         SemanticValueKind::Receiver { .. } => ProcedurePortKind::Receiver,
         _ => return Ok(result),
     };
-    let mut caller_artifacts = Vec::new();
+    // `None` is a file that gave no artifact, which already left `result` open.
+    let mut caller_artifacts: Vec<(_, Option<Arc<SemanticArtifact>>)> = Vec::new();
     for site in &sites.sites {
         if cancellation.is_cancelled() {
             return Err(InterruptionOrProvider::Interruption(
@@ -2192,12 +2222,22 @@ pub(crate) fn compute_incoming_actual_queries(
         let artifact = if let Some((_, artifact)) =
             caller_artifacts.iter().find(|(file, _)| file == &site.file)
         {
+            let Some(artifact) = artifact else {
+                continue;
+            };
             Arc::clone(artifact)
         } else {
-            let materialized = oracle
+            let materialized = match oracle
                 .workspace
                 .materialize_program_semantics(&site.file, &mut staged.request(cancellation))
-                .map_err(InterruptionOrProvider::Provider)?;
+            {
+                Err(error) if error.is_file_scoped() => {
+                    result.open = true;
+                    caller_artifacts.push((site.file.clone(), None));
+                    continue;
+                }
+                materialized => materialized.map_err(InterruptionOrProvider::Provider)?,
+            };
             staged.work = staged.work.conservative_add(materialized.work());
             if let Some(exceeded) = materialized.budget_exceeded() {
                 return Err(InterruptionOrProvider::Interruption(Interruption::Budget(
@@ -2211,12 +2251,13 @@ pub(crate) fn compute_incoming_actual_queries(
             }
             let Some(artifact) = materialized.available_value().cloned() else {
                 result.open = true;
+                caller_artifacts.push((site.file.clone(), None));
                 continue;
             };
             // Artifact completeness is file-wide. Exact call handles, dispatch
             // quality, and selected-port binding quality below carry the
             // relevant proof for this incoming edge.
-            caller_artifacts.push((site.file.clone(), Arc::clone(&artifact)));
+            caller_artifacts.push((site.file.clone(), Some(Arc::clone(&artifact))));
             artifact
         };
         let (calls, calls_truncated) = incoming_semantic_call_handles(
@@ -5079,4 +5120,70 @@ pub fn gap_sweep_for_test(
         });
     *request.budget = staged.budget;
     result.map(|set| std::sync::Arc::new((*set).clone()))
+}
+
+#[cfg(test)]
+mod summary_binding_agreement_tests {
+    use super::*;
+    use crate::analyzer::semantic_model::{CompiledProcedureTarget, Completeness};
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22157: conflicting summary bindings must not collapse")]
+    fn matching_claims_require_matching_actual_to_formal() {
+        let summary = CompiledProcedureSummary {
+            id: "test".into(),
+            model_id: "test".into(),
+            contract_version: 1,
+            content_sha256: "a".repeat(64),
+            target: CompiledProcedureTarget {
+                path: "lib.py".into(),
+                symbol: "f".into(),
+                has_receiver: false,
+                variadic: false,
+                parameter_count: 3,
+                formals: Vec::new(),
+            },
+            completeness: Completeness::Complete,
+            ordinary_heap_unchanged: false,
+            no_concurrency_effects: false,
+            covers_overrides: false,
+            normal_continuation_absent: false,
+            normal_result_count: None,
+            locations: Vec::new(),
+            transfers: Vec::new(),
+            transfer_partitions: Vec::new(),
+            effects: Vec::new(),
+            concurrency_effects: Vec::new(),
+            returned_callables: Vec::new(),
+            declared_effects: Vec::new(),
+            subject_effects: Vec::new(),
+            lifecycle_coverage: Vec::new(),
+            preconditions: None,
+            result_contracts: Vec::new(),
+            result_use_obligations: Vec::new(),
+            conditional_result_refinements: Vec::new(),
+            conditional_indirect_writes: Vec::new(),
+            normal_return_refinements: Vec::new(),
+            normal_return_type_refinements: Vec::new(),
+            class_decorator_identity: None,
+        };
+        assert!(summary_bindings_agree(
+            &summary,
+            Some(&[0, 2]),
+            &summary,
+            Some(&[0, 2])
+        ));
+        assert!(!summary_bindings_agree(
+            &summary,
+            Some(&[0, 2]),
+            &summary,
+            Some(&[0, 1])
+        ));
+        assert!(!summary_bindings_agree(
+            &summary,
+            Some(&[0, 2]),
+            &summary,
+            None
+        ));
+    }
 }

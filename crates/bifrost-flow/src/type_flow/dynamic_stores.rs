@@ -5,13 +5,13 @@ pub use brokk_bifrost_flow_api::type_flow::site::DynamicWriteEvidence;
 use super::correlations::CorrelationError;
 use super::field_slots::{FieldSlotIndex, receiver_values};
 use super::plan::{ProcedureRefinements, TypeFlowDiscovery, TypeFlowPlanError};
-use super::refinement_sources::DefinitionSources;
+use super::refinement_sources::{DefinitionSources, EvidenceBoundary, EvidenceRead};
 use crate::analyzer::WorkspaceAnalyzer;
 use crate::analyzer::semantic::{
     CancellationToken, ClassAtom, ClassIdentity, DynamicFieldNameSet, IcfgProvider,
-    ProcedureHandle, ProcedurePortHandle, ProgramPointHandle, ProgramPointId, SemanticArtifact,
-    SemanticBudget, SemanticEffect, SemanticProcedureReference, SemanticRequest, SourceSite,
-    SourceSiteKind, TypeFlowAdapter, UnknownReason, ValueId, WorkspaceIcfgProvider,
+    ProcedureHandle, ProcedurePortHandle, ProgramPointId, SemanticArtifact, SemanticBudget,
+    SemanticEffect, SemanticProcedureReference, SemanticRequest, SourceSite, SourceSiteKind,
+    TypeFlowAdapter, UnknownReason, ValueId, WorkspaceIcfgProvider,
 };
 use crate::dataflow::{DataflowRequest, SolverBudget};
 use crate::hash::HashSet;
@@ -80,22 +80,19 @@ struct WriteObservationReference {
 }
 
 impl WriteObservationReference {
-    fn resolve(&self, procedure: &ProcedureHandle) -> WriteObservation {
-        let point = procedure
-            .point_handle(self.point)
-            .expect("same-revision write point is live");
+    fn resolve(&self, procedure: &ProcedureHandle) -> EvidenceRead {
         match self.event {
-            Some(event) => WriteObservation::Event {
-                point,
-                event,
-                carrier: ValueFlowCarrier::for_value(
-                    procedure
-                        .value_handle(self.receiver)
-                        .expect("same-revision write receiver is live"),
-                ),
-            },
-            None => WriteObservation::ReceiverEntry {
-                point,
+            Some(event) => EvidenceRead::of_value(
+                procedure,
+                self.point,
+                EvidenceBoundary::Before(event),
+                self.receiver,
+            ),
+            None => EvidenceRead {
+                point: procedure
+                    .point_handle(self.point)
+                    .expect("same-revision write point is live"),
+                boundary: EvidenceBoundary::After,
                 carrier: ValueFlowCarrier::Port(
                     ProcedurePortHandle::receiver(procedure.clone())
                         .expect("a proven receiver has an entry port"),
@@ -259,18 +256,6 @@ fn observation_point(write: &ResolvedDynamicWrite) -> Option<(ProgramPointId, us
             })
         })
     })
-}
-
-enum WriteObservation {
-    Event {
-        point: ProgramPointHandle,
-        event: usize,
-        carrier: ValueFlowCarrier,
-    },
-    ReceiverEntry {
-        point: ProgramPointHandle,
-        carrier: ValueFlowCarrier,
-    },
 }
 
 #[derive(Debug, Clone)]
@@ -458,14 +443,6 @@ fn prepare_write(
             &write.procedure,
             write.site.span,
         ),
-    }
-}
-
-impl WriteObservation {
-    fn point(&self) -> &ProgramPointHandle {
-        match self {
-            Self::Event { point, .. } | Self::ReceiverEntry { point, .. } => point,
-        }
     }
 }
 
@@ -1084,11 +1061,7 @@ pub(super) fn survey_references(
                         return None;
                     }
                     let procedure = discovered.procedure_reference(&write.procedure)?;
-                    let observation = facts.observation.as_ref()?.resolve(procedure);
-                    Some(match observation {
-                        WriteObservation::Event { carrier, .. }
-                        | WriteObservation::ReceiverEntry { carrier, .. } => carrier,
-                    })
+                    Some(facts.observation.as_ref()?.resolve(procedure).carrier)
                 })
                 .collect::<Vec<_>>();
             discovered
@@ -1187,9 +1160,9 @@ pub(super) fn survey_references(
             mark_unsurveyed(writes, &root, &mut caller_dependent);
             continue;
         }
-        // The evidence index is built for exactly the points this survey asks
+        // The evidence index is built for exactly the reads this survey asks
         // about, so the observation each write resolves to is settled first.
-        let mut queried = HashSet::default();
+        let mut reads = Vec::new();
         for (((procedure, observation), effect), structural_bound) in mounted
             .iter()
             .zip(&observations)
@@ -1203,10 +1176,10 @@ pub(super) fn survey_references(
                 && !effect.global
                 && let Some(observation) = observation
             {
-                queried.insert(observation.point().clone());
+                reads.push(observation.clone());
             }
         }
-        let evidence = match DefinitionSources::new(&result, queried, budget, cancellation) {
+        let evidence = match DefinitionSources::new(&result, reads, budget, cancellation) {
             Ok(evidence) => evidence,
             Err(CorrelationError::Cancelled { .. }) => return Err(TypeFlowPlanError::Cancelled),
             Err(CorrelationError::Budget(_)) => {
@@ -1236,23 +1209,7 @@ pub(super) fn survey_references(
                 );
                 continue;
             };
-            let observed = match observation {
-                WriteObservation::Event {
-                    point,
-                    event,
-                    carrier,
-                } => evidence.before(
-                    plan.value_flow(),
-                    point,
-                    *event,
-                    carrier,
-                    budget,
-                    cancellation,
-                ),
-                WriteObservation::ReceiverEntry { point, carrier } => {
-                    evidence.after(plan.value_flow(), point, carrier, budget, cancellation)
-                }
-            };
+            let observed = evidence.observe(plan.value_flow(), observation, budget, cancellation);
             let sources = match observed {
                 Ok(Some(sources)) => sources,
                 Ok(None) => {

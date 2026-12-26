@@ -513,9 +513,28 @@ mod js_ts_extraction_cache_tests {
         drop(continuation);
         drop(retained_source);
 
+        let javascript = brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+            brokk_bifrost_js_ts_analysis::JavascriptAnalyzer,
+        >(fixture.analyzer.analyzer())
+        .unwrap();
+        let selected_oid = javascript
+            .inner()
+            .live_snapshot()
+            .oid_for_path(&file)
+            .unwrap();
+        assert_eq!(
+            git2::Oid::hash_object(git2::ObjectType::Blob, source.as_bytes()).unwrap(),
+            selected_oid
+        );
+        let before = format!("{first_result:?}");
         file.write(source.replace("FIRST", "CHANGED"))
             .expect("edit source behind retained handle");
         let mut stale_budget = SemanticBudget::default();
+        let retained = javascript.inner().file_source(&file).unwrap();
+        assert_eq!(retained, source);
+        assert_ne!(retained, source.replace("FIRST", "CHANGED"));
+        // #22364: this generation retains its original source, so the same
+        // procedure returns the same ActivationMissing result after the edit.
         let stale = oracle
             .runtime_reads_for_procedure(
                 &first,
@@ -524,12 +543,8 @@ mod js_ts_extraction_cache_tests {
                     &cancellation,
                 ),
             )
-            .expect("stale source remains a typed result");
-        let stale_result = stale.available_value().expect("stale evidence result");
-        assert_eq!(
-            stale_result.limitations,
-            vec![RuntimeReadLimitation::StaleEvidence]
-        );
+            .expect("generation runtime result");
+        assert_eq!(format!("{:?}", stale.available_value().unwrap()), before);
     }
     #[test]
     #[hardwon("#3534: cancellation must not leave an incomplete runtime-syntax cache entry")]

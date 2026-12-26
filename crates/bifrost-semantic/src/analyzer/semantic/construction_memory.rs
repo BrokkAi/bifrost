@@ -60,13 +60,16 @@ impl ConstructionReservation {
         budget: Option<
             &std::sync::Arc<brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget>,
         >,
+        shared_artifact_construction: bool,
     ) -> Self {
         let admitted = budget.map_or_else(
             brokk_bifrost_core::execution_memory_budget::MemoryReservation::empty,
             |budget| {
-                brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(
-                    std::sync::Arc::clone(budget),
-                )
+                if shared_artifact_construction {
+                    brokk_bifrost_core::execution_memory_budget::MemoryReservation::new_shared_artifact_transient(std::sync::Arc::clone(budget))
+                } else {
+                    brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(std::sync::Arc::clone(budget))
+                }
             },
         );
         Self {
@@ -84,7 +87,13 @@ impl ConstructionReservation {
             std::sync::Arc<std::sync::Mutex<crate::analyzer::semantic::LoweringMemory>>,
         >,
     ) -> Self {
-        let mut reservation = Self::new(budget);
+        let shared = tracker.as_ref().is_some_and(|state| {
+            state
+                .lock()
+                .expect("lowering memory poisoned")
+                .shared_artifact_construction
+        });
+        let mut reservation = Self::new(budget, shared);
         reservation.tracker = tracker;
         reservation
     }
@@ -132,15 +141,15 @@ impl ConstructionReservation {
         self.release(self.bytes);
     }
 
-    pub(crate) fn absorb_admitted(
-        &mut self,
-        mut reservation: brokk_bifrost_core::execution_memory_budget::MemoryReservation,
-    ) {
-        self.bytes = self
-            .bytes
-            .checked_add(reservation.bytes())
-            .expect("construction reservation size overflow");
-        reservation.take_into(&mut self.admitted);
+    pub(crate) fn from_admitted(
+        admitted: brokk_bifrost_core::execution_memory_budget::MemoryReservation,
+    ) -> Self {
+        let bytes = admitted.bytes();
+        Self {
+            admitted,
+            bytes,
+            tracker: None,
+        }
     }
 
     /// Transfer a suffix of an aggregate parts charge without disturbing
@@ -327,8 +336,8 @@ mod tests {
     fn computed_reservations_match_with_and_without_admission() {
         let budget =
             brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::new(100, None);
-        let mut unbounded = ConstructionReservation::new(None);
-        let mut bounded = ConstructionReservation::new(Some(&budget));
+        let mut unbounded = ConstructionReservation::new(None, false);
+        let mut bounded = ConstructionReservation::new(Some(&budget), false);
         for bytes in [12, 17, 9] {
             unbounded.reserve(bytes).unwrap();
             bounded.reserve(bytes).unwrap();

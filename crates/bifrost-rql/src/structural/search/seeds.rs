@@ -363,7 +363,12 @@ pub(super) fn prepare_seed_access(
                 && files.len().saturating_mul(4) >= provider_file_count
         },
     );
-    if state.access_mode.uses_auto_index_admission() && ready_index.is_none() {
+    // Policy results are stored and replayed, and a scan can report a gap in a
+    // file the postings skip. The access path of a policy query must therefore
+    // follow from its own scope, never from whether another query has already
+    // built the index or is building it now (#22837).
+    let eager = state.access_mode == StructuralAccessMode::EagerAuto;
+    if state.access_mode.uses_auto_index_admission() && (eager || ready_index.is_none()) {
         if !auto_build_is_viable {
             return scan_access(state, scoped_file_count, None);
         }
@@ -375,7 +380,7 @@ pub(super) fn prepare_seed_access(
                 .defer_auto_build(cache, content_identity);
             return scan_access(state, scoped_file_count, None);
         }
-        if cache.build_in_flight(content_identity) {
+        if !eager && cache.build_in_flight(content_identity) {
             if let Some(profile) = &mut state.profile {
                 profile.access_path.index_build_in_flight_fallbacks = profile
                     .access_path
@@ -2378,7 +2383,10 @@ fn execute_seed_in_scope(
                     })
                 })
         };
+        // A policy query does not take this shortcut, because it exists only once
+        // some query has built the index (#22837).
         if unrestricted_explicit_scope
+            && state.access_mode != StructuralAccessMode::EagerAuto
             && !certified_selection
             && !plan.structural_access().terms().is_empty()
             && let Some(index) = ready_seed_index(provider, state)

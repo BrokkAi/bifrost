@@ -135,7 +135,7 @@ pub(super) fn linearize_with_budget<T: Clone + Eq + std::hash::Hash>(
         })
         .expect("an in-memory order has no store")
         .expect("an uncancellable order finishes");
-    if outcome.complete && outcome.completion == ResolutionCompletion::Complete {
+    if outcome.coverage == HierarchyOrderCoverage::Closed {
         Ok(outcome
             .owners
             .iter()

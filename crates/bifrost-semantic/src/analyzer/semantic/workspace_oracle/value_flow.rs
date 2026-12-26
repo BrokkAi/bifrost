@@ -2828,6 +2828,105 @@ fn canonical_closed_call_slot(
         }))
 }
 
+/// The slots of the named direct members of the object `value` holds, named as
+/// the snapshot projection names them.
+///
+/// Indexed elements are excluded: a fact about a whole string, such as its
+/// prefix, says nothing about one of its characters.
+///
+/// Both sides use the ordinary canonical origin walk. A value or a location
+/// with a summarized origin has no exact root, so it contributes no slot.
+#[doc(hidden)]
+pub fn named_member_slots(
+    procedure: &ProcedureHandle,
+    value: ValueId,
+    limits: crate::analyzer::semantic::OracleLimits,
+    cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    mut charge: impl FnMut(SemanticWork) -> Result<(), Interruption>,
+) -> Result<Vec<AbstractLocation>, Interruption> {
+    let semantics = procedure.semantics();
+    let handlers = HandlerBindings::derive(procedure, cancellation, &mut charge)?;
+    let facts = procedure_value_facts(
+        procedure,
+        handlers.binder_origins(),
+        &HashSet::new(),
+        cancellation,
+        &mut charge,
+    )?;
+    let bindings = BindingOriginIndex::from_semantics(semantics);
+    let exact_integer =
+        |value| exact_unsigned_integer_origin(semantics, &facts.load_origins, value);
+    let object = match walk_value_origin(
+        &facts.load_origins,
+        value,
+        &mut HashSet::new(),
+        exact_integer,
+        &[],
+        &mut 0,
+    ) {
+        ValueOriginWalk::Root {
+            value,
+            offset: Some(0),
+            summarized: false,
+        } => ValueOriginRoot::Value(value),
+        ValueOriginWalk::Port {
+            kind,
+            offset: Some(0),
+            summarized: false,
+        } => ValueOriginRoot::Port(kind),
+        _ => return Ok(Vec::new()),
+    };
+    let mut slots = Vec::new();
+    for location in semantics.memory_locations() {
+        if !matches!(location.kind, MemoryLocationKind::Field { .. }) {
+            continue;
+        }
+        let draft = match resolve_access_path(
+            location.id,
+            ValueOriginFacts {
+                load_origins: &facts.load_origins,
+                prefix_stores: &facts.prefix_stores,
+                binding_origins: Some(&bindings),
+            },
+            limits.access_path_length(),
+            cancellation,
+            |id| semantics.memory_location(id).map(|row| &row.kind),
+            exact_integer,
+            &mut charge,
+        ) {
+            Ok(AccessPathResolution::Resolved(draft)) => draft,
+            Ok(AccessPathResolution::Interrupted(stop)) => return Err(stop),
+            Err(_) => continue,
+        };
+        let same_object = match (&draft.root, &object) {
+            (AccessPathRootDraft::Value(root), ValueOriginRoot::Value(object)) => root == object,
+            (AccessPathRootDraft::ProcedurePort(root), ValueOriginRoot::Port(object)) => {
+                root == object
+            }
+            _ => false,
+        };
+        if !same_object
+            || draft.selectors.len() != 1
+            || draft.tail != AccessPathTail::Exact
+            || draft.opaque_prefix
+            || draft.original_cell.is_some()
+        {
+            continue;
+        }
+        if let Ok((slot, false)) = materialize_abstract_location(procedure, draft, limits)
+            && !slots.contains(&slot)
+        {
+            slots.push(slot);
+        }
+    }
+    Ok(slots)
+}
+
+enum ValueOriginRoot {
+    Value(ValueId),
+    Port(ProcedurePortKind),
+}
+
 /// Query-local proof state for stamped indexed writes. The stamp attests one
 /// unconditional builtin store and its allocation's closed, unaliased and
 /// unescaped source lifetime. It does not establish dynamic singleton or

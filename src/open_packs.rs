@@ -35,8 +35,8 @@ pub(crate) const SEMANTIC_BUNDLE_ENV: &str = "BIFROST_OPEN_SEMANTIC_PACK_BUNDLE"
 struct OpenPackRoots {
     semantic_bundle_root: Option<PathBuf>,
     policy: HostPolicyRoots,
-    /// Why acquisition selected nothing, when it ran and did.
-    unselected: Option<String>,
+    /// The receipt kind and explanation when acquisition selected nothing.
+    unselected: Option<(OpenPackFallbackKind, String)>,
 }
 
 /// Set once this process has committed to acquiring open packs.
@@ -91,6 +91,16 @@ pub(crate) enum AcquiredSemanticBundle {
     Selected(PathBuf),
 }
 
+/// Additional detail for a selection miss. The host activation report keeps
+/// its stable reason even when the downloader supplies a longer explanation.
+pub fn acquisition_miss_detail() -> Option<&'static str> {
+    let roots = OUTCOME.get()?.as_ref().ok()?;
+    roots
+        .unselected
+        .as_ref()
+        .map(|(_, message)| message.as_str())
+}
+
 /// What this process did about open-pack acquisition, for the host activation
 /// context. It never waits: a running acquisition reports as pending.
 pub fn acquisition_report() -> OpenPackAcquisition {
@@ -109,7 +119,8 @@ pub fn acquisition_report() -> OpenPackAcquisition {
         Some(Ok(roots)) => OpenPackAcquisition::SelectedEmpty {
             reason: roots
                 .unselected
-                .clone()
+                .as_ref()
+                .map(|(kind, _)| kind.to_string())
                 .unwrap_or_else(|| "the selected release has no semantic packs".to_owned()),
         },
     }
@@ -211,7 +222,7 @@ fn select_open_packs() -> Result<OpenPackRoots, String> {
                 );
             }
             Ok(OpenPackRoots {
-                unselected: Some(kind.to_string()),
+                unselected: Some((kind, message)),
                 ..OpenPackRoots::default()
             })
         }

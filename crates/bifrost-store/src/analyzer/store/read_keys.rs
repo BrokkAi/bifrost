@@ -1768,7 +1768,6 @@ fn lookup_question_matches_kind(kind: LookupKind, question: &LookupQuestion) -> 
             | LookupKind::RustModuleImportCandidateInventory
             | LookupKind::RustIdentifierOccurrenceInventory
             | LookupKind::RustAliasBlobInventory
-            | LookupKind::RustMacroExpansionInventory
     ) {
         return matches!(
             question,
@@ -1960,7 +1959,7 @@ const ALL_INDEX_FAMILIES: [IndexFamily; 9] = [
 ];
 
 /// Every derived-value lookup kind.
-const ALL_LOOKUP_KINDS: [LookupKind; 40] = [
+const ALL_LOOKUP_KINDS: [LookupKind; 39] = [
     LookupKind::CertifiedDefinitionAnswer,
     LookupKind::StoredSemanticIrPublication,
     LookupKind::SelectedReceiverProof,
@@ -1975,7 +1974,6 @@ const ALL_LOOKUP_KINDS: [LookupKind; 40] = [
     LookupKind::RustDeclarationPlacements,
     LookupKind::RustIdentifierOccurrenceInventory,
     LookupKind::RustAliasBlobInventory,
-    LookupKind::RustMacroExpansionInventory,
     LookupKind::DeclarationFacts,
     LookupKind::DeclarationCandidates,
     LookupKind::SignatureMetadata,
@@ -2311,7 +2309,6 @@ mod tests {
                     | LookupKind::RustModuleImportCandidateInventory
                     | LookupKind::RustIdentifierOccurrenceInventory
                     | LookupKind::RustAliasBlobInventory
-                    | LookupKind::RustMacroExpansionInventory
             )
         }) {
             let question = match kind {
@@ -3012,7 +3009,6 @@ mod tests {
             LookupKind::RustModuleImportCandidateInventory,
             LookupKind::RustIdentifierOccurrenceInventory,
             LookupKind::RustAliasBlobInventory,
-            LookupKind::RustMacroExpansionInventory,
         ] {
             let key = ReadKey::lookup(
                 kind,

@@ -2,6 +2,13 @@ use crate::analyzer::kotlin::semantic::syntax::*;
 
 use crate::analyzer::kotlin::semantic::*;
 
+pub(in crate::analyzer::kotlin::semantic) fn is_escaped_kotlin_identifier(
+    node: Node<'_>,
+    source: &str,
+) -> bool {
+    node_text(source, node).is_some_and(|text| text.starts_with('`'))
+}
+
 // tree-sitter-kotlin 0.4.9 grammar.js:1189-1193,1614-1626 uses
 // anonymous `super@` or `@` children for labelled super expressions.
 fn labelled_super(node: Node<'_>) -> bool {
@@ -141,7 +148,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Result<(), KotlinLoweringError> {
         let mut pending = Vec::new();
         let mut local_callables = Vec::new();
-        try_walk_named_tree_preorder_with_parent(body, true, |node, parent| {
+        try_walk_named_tree_preorder_with_parent(body, true, |node, _parent| {
             if self.session.cancellation().is_cancelled() {
                 return Err(KotlinLoweringError::Cancelled(Box::new(
                     builder.prospective_work(),
@@ -159,10 +166,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             match node.kind() {
                 "variable_declaration" => {
-                    let visible_from = parent
-                        .get()
-                        .filter(|parent| parent.kind() == "property_declaration")
-                        .map_or(node.end_byte(), |parent| parent.end_byte());
+                    let visible_from = variable_declaration_visible_from(node);
                     for name in binding_names(node) {
                         pending.push((name, visible_from));
                     }
@@ -191,9 +195,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         })?;
 
         for (name, visible_from) in pending {
-            let Some(text) = node_text(self.prepared.source(), name) else {
-                continue;
-            };
+            let text = brokk_bifrost_jvm::kotlin::declarations::kotlin_identifier_text(
+                name,
+                self.prepared.source(),
+            );
             let Some((scope_start, scope_end)) = kotlin_local_scope(name) else {
                 continue;
             };
@@ -224,7 +229,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     self.delegated_locals.insert(value);
                 }
                 let inferred = property.and_then(property_initializer);
-                if !delegated {
+                if !delegated && !is_escaped_kotlin_identifier(name, self.prepared.source()) {
                     let scalar = match written {
                         Some(written) => {
                             kotlin_declared_scalar_type(written, self.prepared.source())
@@ -237,11 +242,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         self.scalar_types.insert(value, scalar);
                     }
                 }
-                if property
-                    .and_then(|property| child_of_kind(property, "binding_pattern_kind"))
-                    .and_then(|kind| node_text(self.prepared.source(), kind))
-                    == Some("var")
-                {
+                if variable_declaration_is_mutable(binding, self.prepared.source()) {
                     self.mutable_locals.insert(value);
                 }
             }
@@ -275,7 +276,8 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         byte: usize,
     ) -> Option<ValueId> {
         brokk_bifrost_analysis::analyzer::common::visible_local_binding(
-            self.locals.get(name)?,
+            self.locals
+                .get(brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(name))?,
             byte,
             |binding| (binding.visible_from, binding.scope_start, binding.scope_end),
             |_, (_, scope_start, scope_end)| scope_end - scope_start,
@@ -290,7 +292,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     ) -> Option<ValueId> {
         brokk_bifrost_analysis::analyzer::common::local_value_for_declaration(
             self.locals
-                .get(name)?
+                .get(brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(name))?
                 .iter()
                 .map(|binding| (binding.declaration_start, binding.value)),
             declaration_start,
@@ -401,6 +403,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             let class_property = binding.kind() == "class_parameter"
                 && child_of_kind(binding, "binding_pattern_kind").is_some();
             if !class_property
+                && !slot.names.iter().any(|name| name.starts_with('`'))
                 && let Some(written) = kotlin_binding_type_node(binding)
                 && let Some(scalar) = kotlin_declared_scalar_type(written, self.prepared.source())
             {
@@ -410,7 +413,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 self.formal_values.insert(node.start_byte(), value);
             }
             for name in slot.names {
-                self.parameters.insert(name.into_boxed_str(), value);
+                self.parameters.insert(
+                    brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(&name).into(),
+                    value,
+                );
             }
         }
 
@@ -475,7 +481,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let metadata = self.value_mapping(builder, node)?;
         let kind = match kind {
             SemanticValueKind::Temporary | SemanticValueKind::Constant => {
-                typed_expression_value_kind(self.prepared.source(), node)
+                if node.kind() == "null_literal" {
+                    SemanticValueKind::Null
+                } else {
+                    typed_expression_value_kind(self.prepared.source(), node)
+                }
             }
             kind => kind,
         };
@@ -513,9 +523,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 (self.receiver, ValueFlowKind::Receiver)
             }
         } else if is_identifier_read(node.kind()) {
-            let Some(name) = node_text(self.prepared.source(), node) else {
-                return Ok(());
-            };
+            let name = brokk_bifrost_jvm::kotlin::declarations::kotlin_identifier_text(
+                node,
+                self.prepared.source(),
+            );
             // A body local in effect here hides a capture of the same name: the
             // inventory captures a name read before, or outside the block of,
             // a later local that reuses it.
@@ -607,9 +618,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         };
         // A captured binding (for example an enclosing loop variable holding
         // a function) shadows the class name inside a lambda.
-        if self.local_at(name, callee.start_byte()).is_some()
-            || self.parameters.contains_key(name)
-            || self.captured_bindings.contains_key(name)
+        let key = brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(name);
+        if self.local_at(key, callee.start_byte()).is_some()
+            || self.parameters.contains_key(key)
+            || self.captured_bindings.contains_key(key)
             || self.local_callables.contains_key(name)
         {
             return false;
@@ -891,10 +903,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         if self.local_callables.contains_key(name) {
             return KotlinCalleeBinding::Invokable;
         }
+        let key = brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes(name);
         let Some(value) = self
-            .local_at(name, callee.start_byte())
-            .or_else(|| self.parameters.get(name).copied())
-            .or_else(|| self.captured_bindings.get(name).copied())
+            .local_at(key, callee.start_byte())
+            .or_else(|| self.parameters.get(key).copied())
+            .or_else(|| self.captured_bindings.get(key).copied())
         else {
             return KotlinCalleeBinding::Free;
         };
@@ -969,7 +982,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         &self,
         node: Node<'tree>,
     ) -> Option<ValueId> {
-        let name = node_text(self.prepared.source(), node)?;
+        if node.kind() != "simple_identifier" {
+            return None;
+        }
+        let name = brokk_bifrost_jvm::kotlin::declarations::kotlin_identifier_text(
+            node,
+            self.prepared.source(),
+        );
         self.local_at(name, node.start_byte())
             .or_else(|| self.parameters.get(name).copied())
             .or_else(|| self.captured_bindings.get(name).copied())
@@ -982,10 +1001,11 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         &self,
         node: Node<'tree>,
     ) -> Option<KotlinScalarType> {
-        (node.kind() == "simple_identifier")
-            .then(|| self.bound_value(node))
-            .flatten()
-            .and_then(|value| self.scalar_types.get(&value).copied())
+        (node.kind() == "simple_identifier"
+            && !is_escaped_kotlin_identifier(node, self.prepared.source()))
+        .then(|| self.bound_value(node))
+        .flatten()
+        .and_then(|value| self.scalar_types.get(&value).copied())
     }
 
     /// Record what a binding's written type says it carries, and what its type
@@ -1102,11 +1122,19 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         member: Node<'tree>,
         source: Node<'tree>,
     ) -> KotlinAdaptationOutcome {
+        self.written_member_adaptation(self.member_written_type(base, member), source)
+    }
+
+    pub(in crate::analyzer::kotlin::semantic) fn written_member_adaptation(
+        &self,
+        written: Option<Node<'tree>>,
+        source: Node<'tree>,
+    ) -> KotlinAdaptationOutcome {
         let carried = self.expression_carrier(source);
         if carried.value_class().is_none() {
             return KotlinAdaptationOutcome::Unrelated;
         }
-        let Some(written) = self.member_written_type(base, member) else {
+        let Some(written) = written else {
             return KotlinAdaptationOutcome::Incomplete(
                 KotlinAdaptationIncomplete::ForeignDestination,
             );
@@ -1117,7 +1145,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
 
     /// The type the declaration behind `base`'s written type writes for
     /// `member`.
-    fn member_written_type(
+    pub(in crate::analyzer::kotlin::semantic) fn member_written_type(
         &self,
         base: Option<ValueId>,
         member: Node<'tree>,

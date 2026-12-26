@@ -1613,8 +1613,10 @@ fn project_selector_value(
         },
         PipelineValue::ExpressionSite(site) => {
             let (input_kind, parameter_index, parameter_name) = expression_input_parts(&site.input);
+            let call_range = site.call_site.0.range;
             SelectorResultValue::ExpressionSite {
                 value: Box::new(SelectorExpressionSiteFacts {
+                    call_byte_range: call_range.start_byte..call_range.end_byte,
                     input_kind,
                     parameter_index,
                     parameter_name,
@@ -1622,12 +1624,14 @@ fn project_selector_value(
             }
         }
         PipelineValue::CallArgument(value) => {
+            let call_range = value.shape.report.outcome.range;
             let argument = &value.shape.report.arguments[value.argument_index];
             SelectorResultValue::CallArgument {
                 value: Box::new(SelectorCallArgumentFacts {
                     id: argument.id.clone(),
                     group_id: argument.group_id.clone(),
                     site_id: value.shape.report.outcome.site_id.clone(),
+                    call_byte_range: call_range.start_byte..call_range.end_byte,
                     argument_index: argument.argument_index,
                 }),
             }
@@ -1673,6 +1677,7 @@ fn project_selector_binding(
         path: rel_path_string(&report.file),
         language: crate::analyzer::common::language_for_file(&report.file).config_label(),
         range: render_source_range(analyzer, &report.file, &row.range, cache),
+        call_byte_range: report.range.start_byte..report.range.end_byte,
         group_id: row.group_id.clone(),
         argument_id: row.argument_id.clone(),
         binding_id,

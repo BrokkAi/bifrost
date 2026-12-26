@@ -396,6 +396,31 @@ impl SelectedResolutionMountInventory<'_> {
         AnalyzerStore::rust_configuration_inputs_on_connection(&self.counted_connection(), snapshot)
     }
 
+    pub fn rust_unavailable_configuration_inputs(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+    ) -> Result<Vec<crate::analyzer::store::UnavailableConfigurationInput>> {
+        if !super::super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang) {
+            return Ok(Vec::new());
+        }
+        let cancellation = self.selected_read_cancellation();
+        let conn = self.counted_connection();
+        super::super::resolution::read_resolution_statement(&conn, &cancellation, |conn| {
+            super::super::workspace_inputs::read_selected_unavailable_configuration(conn, snapshot)
+                .map(Some)
+        })
+        .inspect_err(|error| {
+            if !error.is_cancelled() {
+                conn.failures.bump();
+            }
+        })?
+        .ok_or_else(|| {
+            crate::analyzer::store::StoreError::cancelled(
+                "selected unavailable Rust configuration read",
+            )
+        })
+    }
+
     pub fn require_publication_nonce(
         &self,
     ) -> std::result::Result<[u8; 16], PublicationLineageError> {

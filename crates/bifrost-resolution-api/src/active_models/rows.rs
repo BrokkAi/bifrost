@@ -39,6 +39,69 @@ impl<T: serde::de::DeserializeOwned + ActivatedFact> ActivatedSemanticModelRecor
     }
 }
 
+/// Indices into `records` of the summaries that calls writing `actual_counts`
+/// arguments select, in selection order. An index repeats when several counts
+/// select it. This is the only place the written count selects rows, so the
+/// selection and the spread probe cannot disagree.
+pub(super) fn selected_summary_rows(
+    records: &[ActivatedSemanticModelRecord<CompiledProcedureSummary>],
+    owners: &[String],
+    actual_counts: &[u32],
+) -> Vec<usize> {
+    let mut counts = actual_counts.to_vec();
+    counts.sort_unstable();
+    counts.dedup();
+    let mut candidates = Vec::new();
+    for (count_index, count) in counts.into_iter().enumerate() {
+        for (index, record) in records.iter().enumerate() {
+            let target = &record.record.target;
+            let (owner, _) = authored_procedure_target_identity_for_pack(
+                &record.shard.manifest.language,
+                record.shard.manifest.schema_version,
+                &target.path,
+                &target.symbol,
+            )
+            .expect("a member summary has an authored owner");
+            let owner = owners
+                .iter()
+                .position(|name| name == &owner)
+                .expect("member question restricts owner spellings");
+            if !target.variadic && target.parameter_count == count {
+                candidates.push(((count_index, 0, 0, 0, owner, index), index));
+            }
+            let minimum = procedure_summary_minimum_actual_count(target);
+            if target.variadic && minimum <= count {
+                candidates.push(((count_index, 1, minimum, 0, owner, index), index));
+            }
+            if target.formals.iter().any(|formal| formal.optional) {
+                let minimum = u32::try_from(
+                    target
+                        .formals
+                        .iter()
+                        .filter(|formal| !formal.optional)
+                        .count(),
+                )
+                .expect("validated formal count fits u32");
+                if minimum <= count && target.parameter_count >= count {
+                    candidates.push((
+                        (
+                            count_index,
+                            2,
+                            minimum,
+                            target.parameter_count,
+                            owner,
+                            index,
+                        ),
+                        index,
+                    ));
+                }
+            }
+        }
+    }
+    candidates.sort_by_key(|(order, _)| *order);
+    candidates.into_iter().map(|(_, index)| index).collect()
+}
+
 impl ResolvedActiveSemanticModels {
     pub fn has_row_backed_shards(&self) -> bool {
         self.shards.iter().any(|shard| shard.decoded.is_none())
@@ -487,59 +550,11 @@ impl ResolvedActiveSemanticModels {
             rows: records,
             jvm_open,
         } = self.summary_member_records(key, owners);
-        let mut counts = actual_counts.to_vec();
-        counts.sort_unstable();
-        counts.dedup();
-        let mut candidates = Vec::new();
-        for (count_index, count) in counts.into_iter().enumerate() {
-            for (index, record) in records.iter().enumerate() {
-                let target = &record.record.target;
-                let (owner, _) = authored_procedure_target_identity_for_pack(
-                    &record.shard.manifest.language,
-                    record.shard.manifest.schema_version,
-                    &target.path,
-                    &target.symbol,
-                )
-                .expect("a member summary has an authored owner");
-                let owner = owners
-                    .iter()
-                    .position(|name| name == &owner)
-                    .expect("member question restricts owner spellings");
-                if !target.variadic && target.parameter_count == count {
-                    candidates.push(((count_index, 0, 0, 0, owner, index), record.clone()));
-                }
-                let minimum = procedure_summary_minimum_actual_count(target);
-                if target.variadic && minimum <= count {
-                    candidates.push(((count_index, 1, minimum, 0, owner, index), record.clone()));
-                }
-                if target.formals.iter().any(|formal| formal.optional) {
-                    let minimum = u32::try_from(
-                        target
-                            .formals
-                            .iter()
-                            .filter(|formal| !formal.optional)
-                            .count(),
-                    )
-                    .expect("validated formal count fits u32");
-                    if minimum <= count && target.parameter_count >= count {
-                        candidates.push((
-                            (
-                                count_index,
-                                2,
-                                minimum,
-                                target.parameter_count,
-                                owner,
-                                index,
-                            ),
-                            record.clone(),
-                        ));
-                    }
-                }
-            }
-        }
-        candidates.sort_by_key(|(order, _)| *order);
         FamilyRows {
-            rows: candidates.into_iter().map(|(_, record)| record).collect(),
+            rows: selected_summary_rows(&records, owners, actual_counts)
+                .into_iter()
+                .map(|index| records[index].clone())
+                .collect(),
             jvm_open,
         }
     }

@@ -15,6 +15,7 @@ use super::seam_profile::{ResolutionWork, record_resolution_work};
 #[cfg(any(test, feature = "test-support"))]
 use super::selected_context::SelectedContextFixtureBridges;
 use super::{ClassifiedSupertypeKind, SupertypeClassification, classify_supertype_kind};
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
 #[path = "fact_resolution/base_receiver.rs"]
 mod base_receiver;
@@ -67,9 +68,10 @@ mod hierarchy_provenance;
 pub use completed_roots::SelectedDemandState;
 pub use hierarchy_order::{
     HierarchyCursorScope, HierarchyLinearizationPolicy, HierarchyOrderBudget,
-    HierarchyOrderDecision, HierarchyOrderFrontier, HierarchyOrderHead, HierarchyOrderOutcome,
-    HierarchyOrderOutcomeId, HierarchyOrderPolicyId, HierarchyOrderRequest, HierarchyOrderStatus,
-    HierarchyOrderedOwner, HierarchySequenceId, HierarchySequenceRole, HierarchyTailMembership,
+    HierarchyOrderCoverage, HierarchyOrderDecision, HierarchyOrderFrontier, HierarchyOrderHead,
+    HierarchyOrderOutcome, HierarchyOrderOutcomeId, HierarchyOrderPolicyId, HierarchyOrderRequest,
+    HierarchyOrderStatus, HierarchyOrderedOwner, HierarchySequenceId, HierarchySequenceRole,
+    HierarchyTailMembership,
 };
 use hierarchy_order::{
     HierarchyOrderArena, HierarchyOrderExprId, HierarchyOrderState, HierarchyOrderedBase,
@@ -4557,6 +4559,12 @@ impl FactEvaluation<'_, '_> {
                 .join(provenance, stored_node.provenance);
             let mut evidence = local.evidence;
             let mut transfer = local.transfer;
+            // A base with no edge of its own (a call, a subscript) leaves a gap
+            // in the class's own evidence instead, which does not say where the
+            // base was written.
+            let mut lists_candidates = false;
+            let mut first_open_base =
+                (!matches!(edge_node.evidence, HierarchyEvidence::Complete)).then_some(0);
             let shifted_edge_evidence = self.hierarchy_shift(edge_node.evidence, 1);
             evidence = self.hierarchy_union(evidence, shifted_edge_evidence);
             let mut bases = Vec::new();
@@ -4604,6 +4612,12 @@ impl FactEvaluation<'_, '_> {
                     },
                     edge_ordinal,
                 );
+                if !edge.is_definite() {
+                    lists_candidates |= edge.target_count != 0;
+                    first_open_base = Some(
+                        first_open_base.map_or(edge.ordinal, |old: u32| old.min(edge.ordinal)),
+                    );
+                }
                 let child_shape = shape.for_edge(&edge);
                 let stored_edge = &self.hierarchy.edge_nodes[&HierarchyOwnerKey {
                     owner: key.owner,
@@ -4749,6 +4763,12 @@ impl FactEvaluation<'_, '_> {
                 }]
                     .hierarchy_inventory_complete,
             );
+            if let Some(ordinal) = first_open_base {
+                self.hierarchy.order.open_base(order, ordinal);
+            }
+            if lists_candidates {
+                self.hierarchy.order.lists_candidates(order);
+            }
             staged.insert(
                 key,
                 HierarchyStructuralSummary {
@@ -8279,17 +8299,16 @@ struct IterationSourceHead {
     /// value's completion.
     discharged: BTreeSet<ResolutionIncompleteReason>,
     /// Written type-argument ordinals of the source application.
-    arguments: BTreeMap<u32, (SemanticId, i8, i8)>,
+    arguments: BTreeMap<u32, (SemanticId, TypeLayers)>,
     /// A written `Item = Ty` trait-bound binding, with its written layers.
-    item_binding: Option<(SemanticId, i8, i8)>,
+    item_binding: Option<(SemanticId, TypeLayers)>,
     /// The constructed sequence type's element slot and intrinsic kind (array
     /// vs slice), when a production published one for the source identity.
     sequence_element: Option<(SemanticId, IntrinsicTypeKind)>,
     /// The indirection and reference layers the walked declarations put around
     /// the head: the written `&` of a parameter or field type, or the borrow
     /// an iteration source expression wrote.
-    value_indirection: i64,
-    value_reference_indirection: i64,
+    value_change: LayerChange,
 }
 
 impl IterationSourceHead {
@@ -8361,17 +8380,16 @@ enum IterationGateRead {
 
 /// What a sequence-literal homogeneity and completeness check can decide this
 /// round.
-enum SequenceLiteralDeltasRead {
+enum SequenceLiteralLayersRead {
     Pending,
-    Ready(Option<(i8, i8)>),
+    Ready(Option<TypeLayers>),
 }
 
 /// The element slot one certified iteration row projects, with the layers the
 /// adapter adds around it.
 struct IterationElementSelection {
     argument: SemanticId,
-    indirection_delta: i64,
-    reference_indirection_delta: i64,
+    layers: TypeLayers,
 }
 
 /// Whether every value of a sequence literal's element state carries one type
@@ -8381,33 +8399,23 @@ fn uniform_sequence_element(state: &TypedFrontierState) -> bool {
     let Some(first) = values.next() else {
         return false;
     };
-    let shape = (
-        first.ty().identity(),
-        first.ty().indirection(),
-        first.ty().reference_indirection(),
-    );
-    values.all(|value| {
-        (
-            value.ty().identity(),
-            value.ty().indirection(),
-            value.ty().reference_indirection(),
-        ) == shape
-    })
+    let shape = |value: &ResolutionSlotValue| (value.ty().identity(), value.ty().layers());
+    values.all(|value| shape(value) == shape(first))
 }
 
 /// The one pointer/reference shape every value of a source state carries.
-fn uniform_indirection(state: &TypedFrontierState) -> Option<(u32, u32)> {
+fn uniform_indirection(state: &TypedFrontierState) -> Option<TypeLayers> {
     let mut values = state.possible_values().iter();
     let first = values.next()?;
-    let shape = (first.ty().indirection(), first.ty().reference_indirection());
+    let shape = first.ty().layers();
     values
-        .all(|value| (value.ty().indirection(), value.ty().reference_indirection()) == shape)
+        .all(|value| value.ty().layers() == shape)
         .then_some(shape)
 }
 
 struct ConditionalPayloadInputs {
     selection: WrapperHeadSelection,
-    arguments: Vec<(u32, (SemanticId, i8, i8))>,
+    arguments: Vec<(u32, (SemanticId, TypeLayers))>,
 }
 
 impl ConditionalPayloadInputs {
@@ -8419,13 +8427,13 @@ impl ConditionalPayloadInputs {
                 self.arguments
                     .iter()
                     .find(|(ordinal, _)| *ordinal == projection.ordinal)
-                    .map(|(_, (slot, _, _))| *slot)
+                    .map(|(_, (slot, _))| *slot)
             }))
     }
 }
 
 struct GenericAliasOwnerArguments {
-    arguments: Vec<(u32, (SemanticId, i8, i8))>,
+    arguments: Vec<(u32, (SemanticId, TypeLayers))>,
     terminal_reference: Option<SemanticId>,
     completion: ResolutionCompletion,
 }
@@ -8797,8 +8805,7 @@ fn transfer_session_rows_equal(
         || left.row().kind() != right.row().kind()
         || left_rule.semantic() != right_rule.semantic()
         || left_rule.target_slot() != right_rule.target_slot()
-        || left_rule.indirection_delta() != right_rule.indirection_delta()
-        || left_rule.reference_indirection_delta() != right_rule.reference_indirection_delta()
+        || left_rule.change() != right_rule.change()
         || left_rule.value_transform() != right_rule.value_transform()
     {
         return Some(false);
@@ -11879,6 +11886,13 @@ struct HierarchyEdgeSnapshot {
     hierarchy_evidence: HierarchyEvidence,
     transfer: HierarchyEvidence,
 }
+impl HierarchyEdgeSnapshot {
+    /// The written base names exactly this one class. Transfer evidence says
+    /// what the edge passes on, not which class it names.
+    fn is_definite(&self) -> bool {
+        self.target_count == 1 && matches!(self.residual_evidence, HierarchyEvidence::Complete)
+    }
+}
 
 #[derive(Debug)]
 enum ExactMemberOwnerMetadata {
@@ -13681,8 +13695,7 @@ impl<'a> FactResolutionOperation<'a> {
 
     pub fn member_order_complete(&self, order: HierarchyOrderOutcomeId) -> bool {
         let view = HierarchyProvenanceView::new(&self.hierarchy);
-        let status = view.order_status(order);
-        status.complete && *status.completion == ResolutionCompletion::Complete
+        view.order_status(order).is_closed()
     }
 
     /// A selected declaration's binding does not depend on the applicability
@@ -13701,11 +13714,7 @@ impl<'a> FactResolutionOperation<'a> {
             return Ok(completion.clone());
         };
         let view = HierarchyProvenanceView::new(&self.hierarchy);
-        let status = view.order_status(order);
-        if !status.complete
-            || status.required_base.is_some()
-            || *status.completion != ResolutionCompletion::Complete
-        {
+        if !view.order_status(order).is_closed() {
             return Ok(completion.clone());
         }
         let mut found = false;
@@ -17300,6 +17309,7 @@ pub fn incomplete_fact_resolution_answer(
         absent_member: None,
         type_bound_receiver: false,
         external_unindexed_receiver: false,
+        untyped_receiver: false,
         observed_type_identity: None,
         binding: ResolutionAnswer::new(Vec::new(), Vec::new(), binding_completion),
         root_projections: Box::new([]),
@@ -17977,14 +17987,7 @@ fn clone_type_transfer_with_poll(
     Some(LoweredTypeTransfer::new(
         row.source_slot(),
         row.kind(),
-        TypeTransferRule::new_with_reference_indirection(
-            rule.semantic(),
-            rule.target_slot(),
-            rule.indirection_delta(),
-            rule.reference_indirection_delta(),
-            rule.value_transform(),
-            completion,
-        ),
+        rule.with_completion(completion),
     ))
 }
 
@@ -21929,7 +21932,7 @@ struct TypedReverseNarrowing<'resources, 'source, 'metrics> {
     instantiation_edges: HashMap<SemanticId, Vec<TypeTransferRule>>,
     /// Query-local substitutions from each generic alias formal to concrete
     /// application argument slots.
-    generic_type_actuals_by_parameter: HashMap<SemanticId, Vec<(SemanticId, i64, i64)>>,
+    generic_type_actuals_by_parameter: HashMap<SemanticId, Vec<(SemanticId, TypeLayers)>>,
     expanded_generic_alias_applications: HashSet<(SemanticId, SemanticId, SemanticId)>,
     generic_alias_target_slots: HashSet<SemanticId>,
     expanded_generic_alias_target_slots: HashSet<SemanticId>,
@@ -23651,11 +23654,7 @@ impl<'resources, 'source, 'metrics> TypedReverseNarrowing<'resources, 'source, '
             else {
                 continue;
             };
-            let substitution = (
-                argument.argument(),
-                i64::from(argument.indirection_delta()),
-                i64::from(argument.reference_indirection_delta()),
-            );
+            let substitution = (argument.argument(), argument.layers());
             let substitutions = self
                 .generic_type_actuals_by_parameter
                 .entry(parameter.parameter())
@@ -23698,14 +23697,13 @@ impl<'resources, 'source, 'metrics> TypedReverseNarrowing<'resources, 'source, '
 
     fn link_generic_type_actual_to_slot(
         &mut self,
-        (argument, indirection_delta, reference_indirection_delta): (SemanticId, i64, i64),
+        (argument, layers): (SemanticId, TypeLayers),
         target: SemanticId,
     ) {
-        let rule = TypeTransferRule::new_with_reference_indirection(
+        let rule = TypeTransferRule::new(
             target,
             target,
-            indirection_delta,
-            reference_indirection_delta,
+            LayerChange::push(layers),
             TypeTransferValueTransform::Preserve,
             ResolutionCompletion::Complete,
         );
@@ -24055,7 +24053,7 @@ impl<'resources, 'source, 'metrics> TypedReverseNarrowing<'resources, 'source, '
             let owner_type_arguments = obligation
                 .owner_type_argument_slots()
                 .iter()
-                .map(|&slot| (slot, 0, 0))
+                .map(|&slot| (slot, TypeLayers::NONE))
                 .collect::<Vec<_>>();
             deciders.deciding_slots(obligation, &owner_type_arguments)
         }) else {
@@ -24066,11 +24064,7 @@ impl<'resources, 'source, 'metrics> TypedReverseNarrowing<'resources, 'source, '
             if self.poll_cancelled() {
                 return Ok(());
             }
-            let rule = call_result_instantiation_rule(
-                output,
-                binding.indirection_delta(),
-                binding.reference_indirection_delta(),
-            );
+            let rule = call_result_instantiation_rule(output, binding.change());
             let edges = self.instantiation_edges.entry(argument).or_default();
             if edges.contains(&rule) {
                 continue;
@@ -24201,6 +24195,22 @@ impl<'resources, 'source, 'metrics> TypedReverseNarrowing<'resources, 'source, '
                 !transfer.kind().is_operand_gate(),
                 "a completion gate cannot propagate reverse values"
             );
+            // Reverse nomination has no scrutinee proof. Keep both possible
+            // borrows alongside the owned value for forward validation.
+            if transfer.kind() == ResolutionTypeTransferKind::BindingMode {
+                let component = transfer.rule().clone();
+                for layer in [
+                    TypeLayers::NONE,
+                    TypeLayers::SHARED_REFERENCE,
+                    TypeLayers::MUTABLE_REFERENCE,
+                ] {
+                    let rule = component.clone().with_change(LayerChange::push(layer));
+                    if let TypeTransferApplication::Value(borrowed) = rule.apply(value.value) {
+                        self.add_slot_value(rule.target_slot(), borrowed);
+                    }
+                }
+                continue;
+            }
             if let TypeTransferApplication::Value(transferred) = transfer.rule().apply(value.value)
             {
                 let target_slot = transfer.rule().target_slot();
@@ -29212,6 +29222,12 @@ struct SlotPrep {
         SelectedTransferGroups<InternedFactRow<SelectedTypedRow<LoweredTypeTransfer>>>,
     frontier_completions:
         SelectedFrontierCompletions<InternedFactRow<SelectedTypeFrontierCompletion>>,
+    transfer_edges: Vec<TransferEdge>,
+    classified_rows: usize,
+    transfer_sources: HashSet<SemanticId>,
+    transfer_targets: HashSet<SemanticId>,
+    provider_link_exclusions: HashMap<(SemanticId, bool), bool>,
+    projection_edges: BTreeSet<(SemanticId, SemanticId)>,
     transfer_cycles: TransferCycleClassification,
 }
 
@@ -31541,6 +31557,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             absent_member: None,
             type_bound_receiver: false,
             external_unindexed_receiver: false,
+            untyped_receiver: false,
             observed_type_identity: None,
             binding: ResolutionAnswer::new(Vec::new(), Vec::new(), binding_completion),
             root_projections: Box::new([]),
@@ -32220,8 +32237,16 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         // its import is unconfirmed, or no active declaration provider
         // supplies the member (#10106). #10106 keys both gaps on the owner
         // slot; they do not by themselves make the frontier unsupported, but
-        // any other gap still does (#10526).
-        if owner_state.possible_values().is_empty() {
+        // any other gap still does (#10526). An undeclared type may still carry
+        // its written name (#8046); that name is not an indexed identity.
+        let owner_undeclared = owner_state.possible_values().iter().all(|value| {
+            self.session
+                .context_identities
+                .as_ref()
+                .and_then(|identities| identities.external_owner_identity(value.ty().identity()))
+                .is_some_and(|owner| !owner.is_provider_declared())
+        });
+        if owner_undeclared {
             let provider_gaps = match owner_state.completion() {
                 ResolutionCompletion::Complete => Vec::new(),
                 ResolutionCompletion::Incomplete(reasons) => reasons
@@ -34354,14 +34379,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         else {
             return Ok(None);
         };
-        Ok(Some(TypeTransferRule::new_with_reference_indirection(
-            rule.semantic(),
-            rule.target_slot(),
-            rule.indirection_delta(),
-            rule.reference_indirection_delta(),
-            rule.value_transform(),
-            completion,
-        )))
+        Ok(Some(rule.with_completion(completion)))
     }
 
     /// The immutable frontier completion of a resolved type projection, minus
@@ -41586,9 +41604,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     compatible = Some((bound, ConversionKind::Exact));
                     break;
                 }
-                if bound.indirection() == target.indirection()
-                    && bound.reference_indirection() == target.reference_indirection()
-                {
+                if bound.layers() == target.layers() {
                     match adapter.receiver_is_subtype(
                         self,
                         bound.identity(),
@@ -41645,9 +41661,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             ConversionKind::Unknown
         } else if source == target {
             ConversionKind::Exact
-        } else if source.indirection() == target.indirection()
-            && source.reference_indirection() == target.reference_indirection()
-        {
+        } else if source.layers() == target.layers() {
             match adapter.receiver_is_subtype(
                 self,
                 source.identity(),
@@ -41689,9 +41703,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         let kind = if let Some((source, target)) = source.zip(target) {
             if source == target {
                 ConversionKind::Exact
-            } else if source.indirection() == target.indirection()
-                && source.reference_indirection() == target.reference_indirection()
-            {
+            } else if source.layers() == target.layers() {
                 match adapter.receiver_is_subtype(
                     self,
                     source.identity(),
@@ -50555,6 +50567,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                             return Ok(DeferredMemberLookup::AwaitingHierarchy(roots));
                         }
                     };
+                    self.record_undeclared_go_owner(reference, value, qualifier);
                     if let Some(search) = search {
                         searched_member_surface = true;
                         self.include_semantic_completion(&mut completion, &search.completion);
@@ -55825,11 +55838,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if !transfer_row.row().kind().is_structural_projection()
                 && !transfer_row.row().kind().is_operand_gate()
             {
-                transfer_edges.push(TransferEdge {
-                    source,
-                    target,
-                    indirection_delta: transfer_row.row().rule().indirection_delta(),
-                });
+                transfer_edges.push(TransferEdge::new(transfer_row.row()));
             }
         }
 
@@ -55860,14 +55869,6 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             self.cancellation_observed = true;
             return Ok(None);
         };
-        let mut poll = frame_cancellation_poll!(self);
-        let transfer_cycles =
-            classify_transfer_cycles(self.session, &*self.hierarchy, &transfer_edges, &mut poll)?;
-        let Some(transfer_cycles) = transfer_cycles else {
-            self.cancellation_observed = true;
-            return Ok(None);
-        };
-
         Ok(Some(SlotPrep {
             conditional_prerequisites: Vec::new(),
             next_conditional_prerequisite: 0,
@@ -55886,7 +55887,13 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             incoming_targets,
             transfers_by_source,
             frontier_completions,
-            transfer_cycles,
+            transfer_edges,
+            classified_rows: 0,
+            transfer_sources: HashSet::default(),
+            transfer_targets: HashSet::default(),
+            provider_link_exclusions: HashMap::default(),
+            projection_edges: BTreeSet::new(),
+            transfer_cycles: TransferCycleClassification::default(),
         }))
     }
 
@@ -55988,27 +55995,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 );
             }
         }
-        let edges =
-            prep.incoming_rows
-                .iter()
-                .filter_map(|row| {
-                    let row = row.get(self.session).row();
-                    (!row.kind().is_structural_projection() && !row.kind().is_operand_gate())
-                        .then_some(TransferEdge {
-                            source: row.source_slot(),
-                            target: row.rule().target_slot(),
-                            indirection_delta: row.rule().indirection_delta(),
-                        })
-                })
-                .collect::<Vec<_>>();
-        let mut poll = frame_cancellation_poll!(self);
-        let Some(cycles) =
-            classify_transfer_cycles(self.session, &*self.hierarchy, &edges, &mut poll)?
-        else {
-            self.cancellation_observed = true;
-            return Ok(None);
-        };
-        prep.transfer_cycles = cycles;
+        prep.transfer_edges.extend(new.transfer_edges);
         prep.slots = slots;
         Ok(Some(prep))
     }
@@ -56205,14 +56192,17 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 let route = route.get(self.session);
                 if let Some(qualifier) = previous.get(&route.row().qualifier_slot()) {
                     for provider in qualifier.unindexed_external() {
+                        // This qualifier is itself an unknown member of the
+                        // package, so its members belong to its unknown type.
+                        if provider.member.is_some() {
+                            continue;
+                        }
                         let frontier = super::UnindexedExternalFrontier {
                             provider_path: provider.provider_path.clone(),
                             provider_package_id: provider.provider_package_id,
                             member: Some((route.fragment(), route.row().lookup())),
                         };
-                        if frontier.member.is_some() {
-                            origins.seed(slot, frontier.clone());
-                        }
+                        origins.seed(slot, frontier.clone());
                         output.insert(frontier);
                     }
                 }
@@ -56764,7 +56754,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .iter()
                 .map(|operand| {
                     let ty = operand.as_ref()?;
-                    if ty.indirection() != 0 || ty.reference_indirection() != 0 {
+                    if !ty.layers().is_empty() {
                         return None;
                     }
                     type_names.get(&ty.identity()).cloned()
@@ -57113,6 +57103,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         answers: &AnswerMap,
         constructed: &HashMap<(SemanticId, SemanticId), TypedConstructionResult>,
     ) -> StoreResult<Option<StateMap>> {
+        #[cfg(test)]
+        productive_projection_cycle_tests::ROUNDS
+            .set(productive_projection_cycle_tests::ROUNDS.get() + 1);
         let Some(receiver_uses) = self.reacquire_current_receiver_uses(answers, previous_states)?
         else {
             return Ok(None);
@@ -57238,40 +57231,9 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 prep
             }
             Some(prep) if slot_prep_enabled() => {
-                let old_finite = prep.transfer_cycles.finite_slots.clone();
-                let old_productive = prep.transfer_cycles.productive_slots.clone();
-                let old_edges = prep.transfer_cycles.productive_edges.clone();
                 let Some(prep) = self.extend_slot_structure(prep, slots)? else {
                     return Ok(None);
                 };
-                let mut changed_cycles = old_finite
-                    .symmetric_difference(&prep.transfer_cycles.finite_slots)
-                    .copied()
-                    .collect::<HashSet<_>>();
-                changed_cycles.extend(
-                    old_productive
-                        .keys()
-                        .chain(prep.transfer_cycles.productive_slots.keys())
-                        .copied()
-                        .filter(|slot| {
-                            old_productive.get(slot)
-                                != prep.transfer_cycles.productive_slots.get(slot)
-                        }),
-                );
-                changed_cycles.extend(
-                    old_edges
-                        .keys()
-                        .chain(prep.transfer_cycles.productive_edges.keys())
-                        .filter(|edge| {
-                            old_edges.get(edge) != prep.transfer_cycles.productive_edges.get(edge)
-                        })
-                        .map(|edge| edge.1),
-                );
-                for slot in changed_cycles {
-                    if dirty_slots.insert(slot) {
-                        self.query_obligations.recompute(QueryNode::Slot(slot));
-                    }
-                }
                 prep
             }
             _ => {
@@ -57281,6 +57243,15 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 Box::new(prep)
             }
         };
+        for edge in &prep.transfer_edges[prep.classified_rows..] {
+            if self.poll_cancelled() {
+                return Ok(None);
+            }
+            prep.transfer_sources.insert(edge.source);
+            prep.transfer_targets.insert(edge.target);
+        }
+        let mut provider_link_exclusions = std::mem::take(&mut prep.provider_link_exclusions);
+        let mut transfer_cycles = std::mem::take(&mut prep.transfer_cycles);
         let SlotPrep {
             conditional_prerequisites: _,
             next_conditional_prerequisite: _,
@@ -57299,7 +57270,13 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             incoming_targets,
             transfers_by_source,
             frontier_completions,
-            transfer_cycles,
+            transfer_edges,
+            classified_rows,
+            transfer_sources,
+            transfer_targets,
+            provider_link_exclusions: _,
+            projection_edges,
+            transfer_cycles: _,
         } = &*prep;
         let mut conditional_seeds = Vec::new();
         let mut open_conditional_seeds = Vec::new();
@@ -57398,17 +57375,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         &mut || self.poll_cancelled(),
                     )
                 {
-                    receiver_transfer_rules.insert(
-                        rule.semantic(),
-                        TypeTransferRule::new_with_reference_indirection(
-                            rule.semantic(),
-                            receiver,
-                            rule.indirection_delta(),
-                            rule.reference_indirection_delta(),
-                            rule.value_transform(),
-                            completion,
-                        ),
-                    );
+                    receiver_transfer_rules
+                        .insert(rule.semantic(), rule.with_completion(completion));
                 }
             }
         }
@@ -57605,6 +57573,140 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         else {
             return Ok(None);
         };
+        let Some(unit_values) =
+            self.unit_value_types(projections, answers, member_scopes, declaration_types)?
+        else {
+            return Ok(None);
+        };
+
+        // Lexical answers can change without expanding the demanded slot set.
+        // Only plain reads copy the declaration frontier unchanged.
+        let mut links = BTreeSet::new();
+        if !transfer_edges.is_empty() {
+            let namespace_languages = self.session.lexical_source.namespace_definition_languages();
+            for (&output, &projection) in projections {
+                if self.poll_cancelled() {
+                    return Ok(None);
+                }
+                let reference = projection.reference();
+                // Skipping a link only forgoes early blocking and retains ordinary evaluation.
+                if !transfer_sources.contains(&output)
+                    || !matches!(
+                        projection.kind(),
+                        BindingProjectionKind::TargetDeclaredValueType
+                            | BindingProjectionKind::TargetTypeOrDeclaredValueType
+                    )
+                    || !self.lexical_answers.contains_key(&reference)
+                    || member_generic_projections.contains_key(&output)
+                    || call_result_projections
+                        .generic_type_projections
+                        .contains_key(&output)
+                    || call_result_projections.instantiations.contains_key(&output)
+                    || call_result_projections
+                        .unproven_result_outputs
+                        .contains_key(&output)
+                    || call_result_projections
+                        .constructor_result_targets
+                        .contains_key(&output)
+                {
+                    continue;
+                }
+                let Some(answer) = answers.get(&reference) else {
+                    continue;
+                };
+                for &target in answer.targets() {
+                    if self.poll_cancelled() {
+                        return Ok(None);
+                    }
+                    let Some(properties) = declaration_types.get(&target) else {
+                        continue;
+                    };
+                    if member_owners.contains_key(&target)
+                        || member_scopes.contains(&target)
+                        || unit_values.contains(&target)
+                        || constructed.contains_key(&(output, target))
+                    {
+                        continue;
+                    }
+                    let needs_namespace_check =
+                        projection.kind() == BindingProjectionKind::TargetTypeOrDeclaredValueType;
+                    for &(role, source) in properties {
+                        if self.poll_cancelled() {
+                            return Ok(None);
+                        }
+                        if role != DeclarationTypeRole::Value
+                            || !transfer_targets.contains(&source)
+                            || !projection_accepts_declaration_role(projection, role, false, false)
+                        {
+                            continue;
+                        }
+                        // Provider identities are stable within a prep. Only type-or-value reads skip namespaces.
+                        use std::collections::hash_map::Entry;
+                        let excluded = match provider_link_exclusions
+                            .entry((target, needs_namespace_check))
+                        {
+                            Entry::Occupied(entry) => *entry.get(),
+                            Entry::Vacant(entry) => {
+                                let mut excluded =
+                                    self.session.context_identities.as_ref().is_some_and(|ids| {
+                                        ids.external_owner_identity(target).is_some()
+                                            || ids.external_member_identity(target).is_some()
+                                            || ids.model_member_identity(target).is_some()
+                                    }) || self
+                                        .session
+                                        .typed_source
+                                        .selected_model_language(target, self.cancellation)?
+                                        .is_some();
+                                if !excluded
+                                    && needs_namespace_check
+                                    && !namespace_languages.is_empty()
+                                    && let Some(language) = self
+                                        .session
+                                        .lexical_source
+                                        .semantic_language_of(target, self.cancellation)?
+                                    && namespace_languages.contains(&language)
+                                {
+                                    excluded = !self
+                                        .session
+                                        .typed_source
+                                        .namespace_definitions(&[target], self.cancellation)?
+                                        .is_empty();
+                                }
+                                *entry.insert(excluded)
+                            }
+                        };
+                        if excluded {
+                            break;
+                        }
+                        links.insert((source, output));
+                    }
+                }
+            }
+        }
+        let expanded = *classified_rows != transfer_edges.len();
+        if expanded || &links != projection_edges {
+            let mut poll = frame_cancellation_poll!(self);
+            let Some(changed) = transfer_cycles.refresh(
+                self.session,
+                &*self.hierarchy,
+                transfer_edges,
+                expanded,
+                &links,
+                &mut poll,
+            )?
+            else {
+                self.cancellation_observed = true;
+                return Ok(None);
+            };
+            for slot in changed {
+                if self.poll_cancelled() {
+                    return Ok(None);
+                }
+                if dirty_slots.insert(slot) {
+                    self.query_obligations.recompute(QueryNode::Slot(slot));
+                }
+            }
+        }
         reset_existing_generic_projections(
             &mut self.generic_type_projections,
             call_result_projections.generic_type_projections.clone(),
@@ -57630,11 +57732,6 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             &self.generic_type_projections.clone(),
             previous_states,
         )?
-        else {
-            return Ok(None);
-        };
-        let Some(unit_values) =
-            self.unit_value_types(projections, answers, member_scopes, declaration_types)?
         else {
             return Ok(None);
         };
@@ -57814,7 +57911,6 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     operation.output,
                     *left,
                     *right,
-                    operation.right_reference,
                     self.cancellation,
                 )?;
                 let mut ready = true;
@@ -57837,7 +57933,6 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         operation.output,
                         *left,
                         *right,
-                        operation.right_reference,
                         self.cancellation,
                     )?;
                     completion = completion.combine(&proof.completion);
@@ -59010,7 +59105,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         || self.forced_slot_gaps.contains_key(&target)
                         || lexical_value_sources.contains_key(&target)
                         || transfer_cycles
-                            .productive_edge_reason(source, target)
+                            .productive_edge_reason(source, rule, kind)
                             .is_some()
                     {
                         continue;
@@ -59227,14 +59322,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     return Ok(None);
                 };
                 expected_targets.push(rule.target_slot());
-                let rule = TypeTransferRule::new_with_reference_indirection(
-                    rule.semantic(),
-                    rule.target_slot(),
-                    rule.indirection_delta(),
-                    rule.reference_indirection_delta(),
-                    rule.value_transform(),
-                    completion,
-                );
+                let rule = rule.with_completion(completion);
                 let Some(rule) = self.transfer_rule_after_selected_type_name(
                     source,
                     rule,
@@ -59245,9 +59333,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 else {
                     return Ok(None);
                 };
-                if let Some(reason) =
-                    transfer_cycles.productive_edge_reason(source, rule.target_slot())
-                {
+                if let Some(reason) = transfer_cycles.productive_edge_reason(source, &rule, kind) {
                     blocked_rules.push((rule, reason));
                 } else {
                     rules.push(EvaluatedTypeTransfer::from_kind(rule, kind));
@@ -59601,6 +59687,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             )
             .filter(|&(reference, _)| prerequisite_seen.insert(reference))
             .collect();
+        prep.transfer_cycles = transfer_cycles;
+        prep.provider_link_exclusions = provider_link_exclusions;
+        prep.projection_edges = links;
+        prep.classified_rows = prep.transfer_edges.len();
         prep.next_conditional_prerequisite = 0;
         self.slot_prep = Some(prep);
         Ok(Some(states))
@@ -59724,7 +59814,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     if direct_projections.len() == 1 {
                         let projection = direct_projections[0].get(self.session).row();
                         if projection.kind() == BindingProjectionKind::TargetTypeIdentity {
-                            formal_projections.push((projection.reference(), 0_i64));
+                            formal_projections.push((projection.reference(), LayerChange::NONE));
                         }
                     } else if direct_projections.is_empty() {
                         let transfer_read = self.session.transfers_to_targets(&[slot])?;
@@ -59741,7 +59831,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                             .collect::<Vec<_>>();
                         if let [selected] = declared_transfers.as_slice() {
                             let transfer = selected.get(self.session).row().clone();
-                            if transfer.rule().reference_indirection_delta() == 0
+                            if transfer.rule().change().reference_delta() == 0
                                 && transfer.rule().value_transform()
                                     != TypeTransferValueTransform::ToNoValue
                                 && states.get(&slot).and_then(|state| {
@@ -59749,7 +59839,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                                 }) == Some(&ResolutionCompletion::Complete)
                             {
                                 let source = transfer.source_slot();
-                                let delta = transfer.rule().indirection_delta();
+                                let change = transfer.rule().change();
                                 let source_projection_read =
                                     self.session.projections_for_outputs(&[source])?;
                                 let Some(source_projections) =
@@ -59766,14 +59856,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                                     .collect::<Vec<_>>();
                                 if let [projection] = type_identity_projections.as_slice() {
                                     let projection = projection.get(self.session).row();
-                                    formal_projections.push((projection.reference(), delta));
+                                    formal_projections.push((projection.reference(), change));
                                 }
                             }
                         }
                     }
 
                     let mut formal_alias = None;
-                    for (reference, delta) in formal_projections {
+                    for (reference, change) in formal_projections {
                         self.query_obligations.node(QueryNode::Lexical(reference));
                         let Some(answer) = self.lexical_answers.get(&reference) else {
                             self.demand_reference(reference);
@@ -59788,15 +59878,15 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         if !environment.substitutions.contains_key(formal) {
                             continue;
                         }
-                        let Ok(indirection) = u32::try_from(delta) else {
+                        let Some(layers) = change.pushed_only() else {
                             continue;
                         };
-                        if formal_alias.replace((*formal, indirection)).is_some() {
+                        if formal_alias.replace((*formal, layers)).is_some() {
                             formal_alias = None;
                             break;
                         }
                     }
-                    if let Some((formal, indirection)) = formal_alias
+                    if let Some((formal, layers)) = formal_alias
                         && let Some(&actual_slot) = environment.substitutions.get(&formal)
                     {
                         completion = completion.combine(&state_completion);
@@ -59805,7 +59895,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                             FactProjectedTypeNode {
                                 slot,
                                 identity: formal,
-                                indirection,
+                                layers,
                                 form: FactProjectedTypeNodeForm::Alias(actual_slot),
                             },
                         );
@@ -59817,7 +59907,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     continue;
                 };
                 let identity = value.ty().identity();
-                let indirection = value.ty().indirection();
+                let layers = value.ty().layers();
                 let Some(state_completion) = completion_without_unsupported_semantics_with_poll(
                     state.completion(),
                     &discharged_reasons,
@@ -59832,7 +59922,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         FactProjectedTypeNode {
                             slot,
                             identity,
-                            indirection,
+                            layers,
                             form: FactProjectedTypeNodeForm::Alias(actual_slot),
                         },
                     );
@@ -60053,8 +60143,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                                 incomplete = true;
                             }
                             if !eligible
-                                || transfer.rule().indirection_delta() != 0
-                                || transfer.rule().reference_indirection_delta() != 0
+                                || !transfer.rule().change().is_empty()
                                 || transfer.rule().value_transform()
                                     == TypeTransferValueTransform::ToNoValue
                             {
@@ -60299,7 +60388,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     FactProjectedTypeNode {
                         slot,
                         identity,
-                        indirection,
+                        layers,
                         form,
                     },
                 );
@@ -60456,14 +60545,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             .iter()
             .map(|row| {
                 let row = row.get(self.session).row();
-                (
-                    row.ordinal(),
-                    (
-                        row.argument(),
-                        row.indirection_delta(),
-                        row.reference_indirection_delta(),
-                    ),
-                )
+                (row.ordinal(), (row.argument(), row.layers()))
             })
             .collect::<Vec<_>>();
         if arguments.is_empty() {
@@ -60473,7 +60555,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             };
             arguments.extend(rows.iter().map(|row| {
                 let row = row.get(self.session).row();
-                (row.position(), (row.argument(), 0, 0))
+                (row.position(), (row.argument(), TypeLayers::NONE))
             }));
         }
         if selection.projections.is_empty() {
@@ -60568,7 +60650,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 }
             }
             for projection in selection.projections {
-                let Some(&(_, (argument, delta, reference_delta))) = arguments
+                let Some(&(_, (argument, layers))) = arguments
                     .iter()
                     .find(|(ordinal, _)| *ordinal == projection.ordinal)
                 else {
@@ -60596,26 +60678,12 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     continue;
                 };
                 let rule = transfer.rule();
-                let projected_rule = TypeTransferRule::new_with_reference_indirection(
-                    rule.semantic(),
-                    rule.target_slot(),
-                    rule.indirection_delta()
-                        + i64::from(delta)
-                        + i64::from(projection.indirection_delta),
-                    rule.reference_indirection_delta() + i64::from(reference_delta),
-                    rule.value_transform(),
-                    rule.completion().clone(),
+                let projected = EvaluatedTypeTransfer::wrapper_payload(
+                    rule,
+                    layers,
+                    projection.indirection_delta,
                 );
-                if !self.apply_component_transfer(
-                    state,
-                    EvaluatedTypeTransfer::wrapper_payload(
-                        projected_rule,
-                        i64::from(delta),
-                        i64::from(projection.indirection_delta),
-                    ),
-                    states,
-                    Some(&completion),
-                )? {
+                if !self.apply_component_transfer(state, projected, states, Some(&completion))? {
                     return Ok(false);
                 }
             }
@@ -60726,13 +60794,21 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 continue;
             };
             let matched_completion = matched_state.completion().clone();
-            let is_reference = |value: &ResolutionSlotValue| matches!(value, ResolutionSlotValue::Runtime { ty, .. } if ty.reference_indirection() >= 1);
-            let any_reference = matched_state.possible_values().iter().any(is_reference);
-            let any_owned = matched_state
-                .possible_values()
-                .iter()
-                .any(|value| !is_reference(value));
-            if !any_reference && !any_owned {
+            let mut modes = BTreeSet::new();
+            for value in matched_state.possible_values() {
+                let layers = value.ty().layers();
+                let mode = if !matches!(value, ResolutionSlotValue::Runtime { .. })
+                    || layers.references() == 0
+                {
+                    TypeLayers::NONE
+                } else if layers.reference_mutability().all(|mutable| mutable) {
+                    TypeLayers::MUTABLE_REFERENCE
+                } else {
+                    TypeLayers::SHARED_REFERENCE
+                };
+                modes.insert(mode);
+            }
+            if modes.is_empty() {
                 let completion = component_state
                     .completion()
                     .combine(&matched_completion)
@@ -60753,29 +60829,11 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 }
                 continue;
             }
-            if any_reference
-                && !self.apply_component_projection(
-                    component_state,
-                    rule,
-                    ResolutionTypeTransferKind::BindingMode,
-                    states,
-                    Some(&matched_completion),
-                )?
-            {
-                return Ok(false);
-            }
-            if any_owned {
-                let owned = TypeTransferRule::new_with_reference_indirection(
-                    rule.semantic(),
-                    rule.target_slot(),
-                    0,
-                    0,
-                    rule.value_transform(),
-                    rule.completion().clone(),
-                );
+            for mode in modes {
+                let projected = rule.clone().with_change(LayerChange::push(mode));
                 if !self.apply_component_projection(
                     component_state,
-                    &owned,
+                    &projected,
                     ResolutionTypeTransferKind::BindingMode,
                     states,
                     Some(&matched_completion),
@@ -60995,11 +61053,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         unsupported_type = true;
                         continue;
                     };
-                    let projected_rule = TypeTransferRule::new_with_reference_indirection(
+                    let projected_rule = TypeTransferRule::new(
                         rule.semantic(),
                         rule.target_slot(),
-                        rule.indirection_delta(),
-                        rule.reference_indirection_delta(),
+                        rule.change(),
                         match (rule.value_transform(), projection.addressable) {
                             (TypeTransferValueTransform::ToRuntime { .. }, Some(addressable)) => {
                                 TypeTransferValueTransform::ToRuntime { addressable }
@@ -61235,8 +61292,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 ResolutionTypeTransferKind::SequenceLiteralElement
                     | ResolutionTypeTransferKind::SequenceLiteralIntoIter
             ) {
-                let deltas = if gate_ready {
-                    match self.sequence_literal_deltas(
+                let layers = if gate_ready {
+                    match self.sequence_literal_layers(
                         *source_slot,
                         transfer,
                         source_state,
@@ -61245,19 +61302,19 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         previous_states,
                     )? {
                         None => return Ok(false),
-                        Some(SequenceLiteralDeltasRead::Pending) => continue,
-                        Some(SequenceLiteralDeltasRead::Ready(deltas)) => deltas,
+                        Some(SequenceLiteralLayersRead::Pending) => continue,
+                        Some(SequenceLiteralLayersRead::Ready(layers)) => layers,
                     }
                 } else {
                     None
                 };
-                match deltas {
-                    Some(deltas) => {
+                match layers {
+                    Some(layers) => {
                         if !self.publish_sequence_literal_element(
                             transfer,
                             source_state,
                             output,
-                            deltas,
+                            layers,
                             states,
                         )? {
                             return Ok(false);
@@ -61303,20 +61360,16 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 else {
                     return Ok(false);
                 };
-                let rule = TypeTransferRule::new_with_reference_indirection(
-                    transfer.rule().semantic(),
+                let rule = EvaluatedTypeTransfer::iteration(
+                    transfer.rule(),
                     output,
-                    transfer.rule().indirection_delta() + selection.indirection_delta,
-                    transfer.rule().reference_indirection_delta()
-                        + selection.reference_indirection_delta,
-                    TypeTransferValueTransform::ToRuntime { addressable: false },
+                    selection.layers,
                     rule_completion,
                 );
                 let path_completion = completion.combine(argument_state.completion());
-                if !self.apply_component_projection(
+                if !self.apply_component_transfer(
                     argument_state,
-                    &rule,
-                    transfer.kind(),
+                    rule,
                     states,
                     Some(&path_completion),
                 )? {
@@ -61340,7 +61393,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
     /// The layers `.into_iter()` adds to a sequence literal's element: none
     /// from Rust 2021, one reference layer in 2015 and 2018, and nothing when
     /// the edition is uncertified or any element lacks proved type evidence.
-    fn sequence_literal_deltas(
+    fn sequence_literal_layers(
         &mut self,
         source_slot: SemanticId,
         transfer: &LoweredTypeTransfer,
@@ -61348,10 +61401,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         output: SemanticId,
         answers: &AnswerMap,
         previous_states: &StateMap,
-    ) -> StoreResult<Option<SequenceLiteralDeltasRead>> {
+    ) -> StoreResult<Option<SequenceLiteralLayersRead>> {
         const MAX_SEQUENCE_LITERAL_JOIN_SLOTS: usize = 64;
         if !uniform_sequence_element(source_state) {
-            return Ok(Some(SequenceLiteralDeltasRead::Ready(None)));
+            return Ok(Some(SequenceLiteralLayersRead::Ready(None)));
         }
         // An unsupported expression element lowers directly to an
         // `UnsupportedSemantic` gap on the join slot without emitting a
@@ -61362,7 +61415,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 .iter()
                 .any(|reason| matches!(reason, ResolutionIncompleteReason::UnsupportedSemantic(_)))
         {
-            return Ok(Some(SequenceLiteralDeltasRead::Ready(None)));
+            return Ok(Some(SequenceLiteralLayersRead::Ready(None)));
         }
         // Every element feeding the sequence literal join (and any nested
         // `ValueJoin` arm inside an element) must supply uniform type evidence
@@ -61375,7 +61428,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 continue;
             }
             if visited.len() > MAX_SEQUENCE_LITERAL_JOIN_SLOTS {
-                return Ok(Some(SequenceLiteralDeltasRead::Ready(None)));
+                return Ok(Some(SequenceLiteralLayersRead::Ready(None)));
             }
             let read = self.session.transfers_to_targets(&[slot])?;
             let Some(transfers) = self.accept_session_read(read) else {
@@ -61391,10 +61444,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 saw_edge = true;
                 let Some(answer) = answers.get(&projection.reference()) else {
                     self.demand_reference(projection.reference());
-                    return Ok(Some(SequenceLiteralDeltasRead::Pending));
+                    return Ok(Some(SequenceLiteralLayersRead::Pending));
                 };
                 if answer.targets().is_empty() {
-                    return Ok(Some(SequenceLiteralDeltasRead::Ready(None)));
+                    return Ok(Some(SequenceLiteralLayersRead::Ready(None)));
                 }
             }
             for row in transfers {
@@ -61403,32 +61456,42 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 let input = incoming.source_slot();
                 self.demand_slot(input);
                 let Some(elem_state) = previous_states.get(&input) else {
-                    return Ok(Some(SequenceLiteralDeltasRead::Pending));
+                    return Ok(Some(SequenceLiteralLayersRead::Pending));
                 };
                 if !uniform_sequence_element(elem_state) {
-                    return Ok(Some(SequenceLiteralDeltasRead::Ready(None)));
+                    return Ok(Some(SequenceLiteralLayersRead::Ready(None)));
                 }
                 if incoming.kind() == ResolutionTypeTransferKind::ValueJoin {
                     worklist.push(input);
                 }
             }
             if slot == source_slot && !saw_edge {
-                return Ok(Some(SequenceLiteralDeltasRead::Ready(None)));
+                return Ok(Some(SequenceLiteralLayersRead::Ready(None)));
             }
         }
         if transfer.kind() == ResolutionTypeTransferKind::SequenceLiteralElement {
-            return Ok(Some(SequenceLiteralDeltasRead::Ready(Some((0, 0)))));
+            return Ok(Some(SequenceLiteralLayersRead::Ready(Some(
+                TypeLayers::NONE,
+            ))));
         }
-        let deltas = self
-            .standard_iteration_element_selection(transfer, &[], &[], false, false, output)?
+        use crate::resolution::selected_type_reads::{
+            StandardIterationElement, StandardIterationElementRequest,
+        };
+        let layers = self
+            .standard_iteration_element_selection(StandardIterationElementRequest {
+                kind: transfer.kind(),
+                boundaries: &[],
+                argument_ordinals: &[],
+                has_item_binding: false,
+                has_sequence_element: false,
+                source_layers: None,
+                slot: output,
+            })?
             .and_then(|selection| match selection {
-                crate::resolution::selected_type_reads::StandardIterationElement::SequenceLiteralIntoIter {
-                    indirection_delta,
-                    reference_indirection_delta,
-                } => Some((indirection_delta, reference_indirection_delta)),
+                StandardIterationElement::SequenceLiteralIntoIter { layers } => Some(layers),
                 _ => None,
             });
-        Ok(Some(SequenceLiteralDeltasRead::Ready(deltas)))
+        Ok(Some(SequenceLiteralLayersRead::Ready(layers)))
     }
 
     /// Publish a sequence literal's elements behind the layers its row decided.
@@ -61437,10 +61500,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         transfer: &LoweredTypeTransfer,
         source_state: &TypedFrontierState,
         output: SemanticId,
-        (indirection_delta, reference_indirection_delta): (i8, i8),
+        layers: TypeLayers,
         states: &mut BTreeMap<SemanticId, TypedStateAccumulator>,
     ) -> StoreResult<bool> {
-        if (indirection_delta, reference_indirection_delta) == (0, 0) {
+        if layers.is_empty() {
             return Ok(merge_state_values(
                 states,
                 [],
@@ -61458,21 +61521,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         else {
             return Ok(false);
         };
-        let rule = TypeTransferRule::new_with_reference_indirection(
-            transfer.rule().semantic(),
-            output,
-            transfer.rule().indirection_delta() + i64::from(indirection_delta),
-            transfer.rule().reference_indirection_delta() + i64::from(reference_indirection_delta),
-            TypeTransferValueTransform::ToRuntime { addressable: false },
-            rule_completion,
-        );
+        let rule =
+            EvaluatedTypeTransfer::iteration(transfer.rule(), output, layers, rule_completion);
         let completion = source_state.completion().clone();
-        self.apply_component_transfer(
-            source_state,
-            EvaluatedTypeTransfer::from_kind(rule, transfer.kind()),
-            states,
-            Some(&completion),
-        )
+        self.apply_component_transfer(source_state, rule, states, Some(&completion))
     }
 
     /// Whether `slot` is produced by an array-literal `.into_iter()` transfer.
@@ -61637,18 +61689,12 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
     /// Ask the language's identity certification about one iteration row.
     fn standard_iteration_element_selection(
         &mut self,
-        transfer: &LoweredTypeTransfer,
-        boundaries: &[SemanticId],
-        argument_ordinals: &[u32],
-        has_item_binding: bool,
-        has_sequence_element: bool,
-        slot: SemanticId,
+        request: crate::resolution::selected_type_reads::StandardIterationElementRequest<'_>,
     ) -> StoreResult<Option<crate::resolution::selected_type_reads::StandardIterationElement>> {
-        use crate::resolution::selected_type_reads::StandardIterationElementRequest;
         let language = self
             .session
             .lexical_source
-            .semantic_language_of(slot, self.cancellation)?;
+            .semantic_language_of(request.slot, self.cancellation)?;
         let Some(support) = language.and_then(|language| {
             crate::resolution::language_hooks::language_hooks_for_hook(
                 language,
@@ -61656,14 +61702,6 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             )
         }) else {
             return Ok(None);
-        };
-        let request = StandardIterationElementRequest {
-            kind: transfer.kind(),
-            boundaries,
-            argument_ordinals,
-            has_item_binding,
-            has_sequence_element,
-            slot,
         };
         support.standard_iteration_element(request, self.session)
     }
@@ -61769,31 +61807,37 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         output: SemanticId,
         has_adapter_gates: bool,
     ) -> StoreResult<Option<IterationElementSelection>> {
-        use crate::resolution::selected_type_reads::StandardIterationElement;
+        use crate::resolution::selected_type_reads::{
+            StandardIterationElement, StandardIterationElementRequest,
+        };
         let ordinals = head.arguments.keys().copied().collect::<Vec<_>>();
-        // A container's own `IntoIterator` item keeps the reference layers the
-        // source carries. A source with no runtime value (a parameter or a
+        // The source's layers select the container's `IntoIterator`
+        // implementation. A source with no runtime value (a parameter or a
         // field read) still proves them through its declarations.
-        let source_reference_indirection =
-            if transfer.kind() == ResolutionTypeTransferKind::IterationElement {
-                match uniform_indirection(source_state) {
-                    Some((_, reference_indirection)) => Some(reference_indirection),
-                    None if head.item_binding.is_none() && head.sequence_element.is_none() => {
-                        u32::try_from(head.value_reference_indirection).ok()
-                    }
-                    None => None,
+        let source_layers = if transfer.kind() == ResolutionTypeTransferKind::IterationElement {
+            match uniform_indirection(source_state) {
+                Some(layers) => Some(layers),
+                None if source_state.possible_values().is_empty()
+                    && head.item_binding.is_none()
+                    && head.sequence_element.is_none() =>
+                {
+                    head.value_change.pushed_only()
                 }
-            } else {
-                None
-            };
-        let selection = self.standard_iteration_element_selection(
-            transfer,
-            &head.boundaries,
-            &ordinals,
-            head.item_binding.is_some(),
-            head.sequence_element.is_some(),
-            output,
-        )?;
+                None => None,
+            }
+        } else {
+            None
+        };
+        let selection =
+            self.standard_iteration_element_selection(StandardIterationElementRequest {
+                kind: transfer.kind(),
+                boundaries: &head.boundaries,
+                argument_ordinals: &ordinals,
+                has_item_binding: head.item_binding.is_some(),
+                has_sequence_element: head.sequence_element.is_some(),
+                source_layers,
+                slot: output,
+            })?;
         let Some(selection) = selection else {
             return Ok(None);
         };
@@ -61801,89 +61845,57 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             return Ok(None);
         }
         match selection {
-            StandardIterationElement::Argument {
-                ordinal,
-                indirection_delta,
-                reference_indirection_delta,
-            } => {
-                let Some(&(argument, argument_delta, argument_reference_delta)) =
-                    head.arguments.get(&ordinal)
-                else {
+            StandardIterationElement::Argument { ordinal, layers } => {
+                let Some(&(argument, argument_layers)) = head.arguments.get(&ordinal) else {
                     return Ok(None);
                 };
-                let mut indirection_delta =
-                    i64::from(indirection_delta) + i64::from(argument_delta);
-                let mut reference_indirection_delta =
-                    i64::from(reference_indirection_delta) + i64::from(argument_reference_delta);
+                let Some(layers) = layers.around(argument_layers) else {
+                    return Ok(None);
+                };
                 // Raw pointers to a container (`*const Vec<T>`, `*const Option<T>`)
                 // carry non-reference indirection on the container head itself;
                 // they do not implement `IntoIterator` and do not auto-deref
                 // for method lookup. Check the head path's own layers rather
                 // than `source_state`, because wrapper types such as `Option<T>`
                 // carry a synthetic non-reference wrapper layer on their value.
-                if head.value_indirection < 0
-                    || head.value_indirection != head.value_reference_indirection
+                if head
+                    .value_change
+                    .pushed_only()
+                    .is_none_or(|layers| !layers.is_empty() && !layers.is_only_references())
                 {
                     return Ok(None);
                 }
-                // `IterationElement` is the container's own `IntoIterator`
-                // item, so the element keeps the reference layers the source
-                // value itself carries (`for x in &v` binds `&T`).
-                if transfer.kind() == ResolutionTypeTransferKind::IterationElement {
-                    let Some(reference_indirection) = source_reference_indirection else {
-                        return Ok(None);
-                    };
-                    // Only a single reference layer implements `IntoIterator`
-                    // for a container; `&&T` does not.
-                    if reference_indirection > 1 {
-                        return Ok(None);
-                    }
-                    let added = i64::from(reference_indirection);
-                    indirection_delta += added;
-                    reference_indirection_delta += added;
-                }
-                Ok(Some(IterationElementSelection {
-                    argument,
-                    indirection_delta,
-                    reference_indirection_delta,
-                }))
+                Ok(Some(IterationElementSelection { argument, layers }))
             }
             StandardIterationElement::ItemBinding => {
                 // `impl IntoIterator<Item = T>` certifies `IntoIterator` for
                 // the value itself, not for a shared reference `&xs` or raw
                 // pointer `*const xs` to it.
-                if head.value_indirection != 0
-                    || head.value_reference_indirection != 0
+                if !head.value_change.is_empty()
                     || (!source_state.possible_values().is_empty()
-                        && uniform_indirection(source_state) != Some((0, 0)))
+                        && uniform_indirection(source_state) != Some(TypeLayers::NONE))
                 {
                     return Ok(None);
                 }
-                let Some((argument, indirection_delta, reference_indirection_delta)) =
-                    head.item_binding
-                else {
+                let Some((argument, layers)) = head.item_binding else {
                     return Ok(None);
                 };
-                Ok(Some(IterationElementSelection {
-                    argument,
-                    indirection_delta: i64::from(indirection_delta),
-                    reference_indirection_delta: i64::from(reference_indirection_delta),
-                }))
+                Ok(Some(IterationElementSelection { argument, layers }))
             }
             StandardIterationElement::SequenceLiteralIntoIter { .. } => Ok(None),
             StandardIterationElement::SequenceElement => {
                 let Some((argument, kind)) = head.sequence_element else {
                     return Ok(None);
                 };
-                let Some((indirection, reference_indirection)) = uniform_indirection(source_state)
-                else {
+                let Some(layers) = uniform_indirection(source_state) else {
                     return Ok(None);
                 };
                 // Only a single reference layer implements `IntoIterator` for a
                 // sequence (`&[T]` / `&[T; N]`); `&&[T; N].into_iter()`
                 // autoderefs to `&[T; N]` and yields `&T`, never `&&T`, and raw
                 // pointers (`*const [T; N]`) do not implement `IntoIterator`.
-                if indirection != reference_indirection || reference_indirection > 1 {
+                if !layers.is_empty() && (!layers.is_only_references() || layers.references() != 1)
+                {
                     return Ok(None);
                 }
                 // Fixed-array method calls (`items.into_iter()`, gated by an
@@ -61894,10 +61906,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 // lang-item `IntoIterator::into_iter(items)` by value in every
                 // edition (Rust 1.53+) and is unaffected by method-lookup
                 // prelude or glob restrictions.
-                if kind == IntrinsicTypeKind::Array
-                    && reference_indirection == 0
-                    && has_adapter_gates
-                {
+                if kind == IntrinsicTypeKind::Array && layers.is_empty() && has_adapter_gates {
                     let by_value = self
                         .session
                         .typed_source
@@ -61910,11 +61919,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         return Ok(None);
                     }
                 }
-                Ok(Some(IterationElementSelection {
-                    argument,
-                    indirection_delta: i64::from(indirection),
-                    reference_indirection_delta: i64::from(reference_indirection),
-                }))
+                Ok(Some(IterationElementSelection { argument, layers }))
             }
         }
     }
@@ -61936,29 +61941,29 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         previous_states: &StateMap,
     ) -> StoreResult<Option<IterationHeadRead>> {
         const MAX_ITERATION_SOURCE_SLOTS: usize = 64;
-        let mut pending = vec![(source, 0i64, 0i64)];
-        let mut visited = HashMap::<SemanticId, (i64, i64)>::default();
+        let mut pending = vec![(source, LayerChange::NONE)];
+        let mut visited = HashMap::<SemanticId, LayerChange>::default();
         let mut heads = Vec::<(Vec<SemanticId>, BTreeSet<ResolutionIncompleteReason>)>::new();
-        let mut arguments = BTreeMap::<u32, (SemanticId, i8, i8)>::new();
-        let mut item_binding: Option<(SemanticId, i8, i8)> = None;
+        let mut arguments = BTreeMap::<u32, (SemanticId, TypeLayers)>::new();
+        let mut item_binding: Option<(SemanticId, TypeLayers)> = None;
         let mut sequence_element: Option<(SemanticId, IntrinsicTypeKind)> = None;
         // Layers accumulated along each path from the source value to a
         // terminal head: e.g. `if flag { &left } else { &right }` reaches both
         // `Vec<T>` heads with `(1, 1)` rather than summing both branches. Every
         // reached terminal head must agree on the layers.
-        let mut path_layers: Option<(i64, i64)> = None;
+        let mut path_layers: Option<LayerChange> = None;
         let mut conflicting = false;
-        while let Some((slot, indirection, reference_indirection)) = pending.pop() {
+        while let Some((slot, change)) = pending.pop() {
             if self.poll_cancelled() {
                 return Ok(None);
             }
             if let Some(&prior) = visited.get(&slot) {
-                if prior != (indirection, reference_indirection) {
+                if prior != change {
                     conflicting = true;
                 }
                 continue;
             }
-            visited.insert(slot, (indirection, reference_indirection));
+            visited.insert(slot, change);
             if visited.len() > MAX_ITERATION_SOURCE_SLOTS {
                 return Ok(Some(IterationHeadRead::Ready(None)));
             }
@@ -61984,8 +61989,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     Some(_) => conflicting = true,
                 }
                 match path_layers {
-                    None => path_layers = Some((indirection, reference_indirection)),
-                    Some(existing) if existing == (indirection, reference_indirection) => {}
+                    None => path_layers = Some(change),
+                    Some(existing) if existing == change => {}
                     Some(_) => conflicting = true,
                 }
             }
@@ -62044,8 +62049,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     }
                 }
                 match path_layers {
-                    None => path_layers = Some((indirection, reference_indirection)),
-                    Some(existing) if existing == (indirection, reference_indirection) => {}
+                    None => path_layers = Some(change),
+                    Some(existing) if existing == change => {}
                     Some(_) => conflicting = true,
                 }
             }
@@ -62055,18 +62060,14 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             };
             for row in rows {
                 let row = *row.get(self.session).row();
-                let candidate = (
-                    row.argument(),
-                    row.indirection_delta(),
-                    row.reference_indirection_delta(),
-                );
+                let candidate = (row.argument(), row.layers());
                 match arguments.entry(row.ordinal()) {
                     std::collections::btree_map::Entry::Vacant(entry) => {
                         entry.insert(candidate);
                     }
                     std::collections::btree_map::Entry::Occupied(entry) => {
-                        let (argument, arg_ind, arg_ref_ind) = *entry.get();
-                        if (arg_ind, arg_ref_ind) != (candidate.1, candidate.2) {
+                        let (argument, layers) = *entry.get();
+                        if layers != candidate.1 {
                             conflicting = true;
                         } else {
                             match self.iteration_slot_type_agrees(
@@ -62112,7 +62113,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         declaration.role(),
                         DeclarationTypeRole::Value | DeclarationTypeRole::Parameter
                     ) {
-                        pending.push((declaration.slot(), indirection, reference_indirection));
+                        pending.push((declaration.slot(), change));
                     }
                 }
             }
@@ -62126,13 +62127,15 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     ResolutionTypeTransferKind::TraitBoundItem => {
                         let candidate = (
                             transfer.source_slot(),
-                            transfer.rule().indirection_delta() as i8,
-                            transfer.rule().reference_indirection_delta() as i8,
+                            match transfer.rule().change().pushed_only() {
+                                Some(layers) => layers,
+                                None => return Ok(Some(IterationHeadRead::Ready(None)))
+                            },
                         );
                         match item_binding {
                             None => item_binding = Some(candidate),
-                            Some((argument, bind_ind, bind_ref_ind))
-                                if (bind_ind, bind_ref_ind) == (candidate.1, candidate.2) =>
+                            Some((argument, layers))
+                                if layers == candidate.1 =>
                             {
                                 match self.iteration_slot_type_agrees(
                                     argument,
@@ -62164,12 +62167,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     // head and its arguments is the conditional payload's
                     // source.
                     | ResolutionTypeTransferKind::ConditionalPayload => {
-                        pending.push((
-                            transfer.source_slot(),
-                            indirection.saturating_add(transfer.rule().indirection_delta()),
-                            reference_indirection
-                                .saturating_add(transfer.rule().reference_indirection_delta()),
-                        ));
+                        let Some(next) = transfer.rule().change().then(change) else {
+                            return Ok(Some(IterationHeadRead::Ready(None)));
+                        };
+                        pending.push((transfer.source_slot(), next));
                     }
                     _ => {}
                 }
@@ -62178,7 +62179,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         if conflicting {
             return Ok(Some(IterationHeadRead::Ready(None)));
         }
-        let (value_indirection, value_reference_indirection) = path_layers.unwrap_or((0, 0));
+        let value_change = path_layers.unwrap_or_default();
         // A constructed sequence type is engine-produced evidence: no external
         // boundary certifies it, so it needs none.
         if let Some(sequence_element) = sequence_element {
@@ -62189,8 +62190,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 arguments,
                 item_binding,
                 sequence_element: Some(sequence_element),
-                value_indirection,
-                value_reference_indirection,
+                value_change,
             }))));
         }
         let Some((boundaries, discharged)) = heads.pop() else {
@@ -62205,8 +62205,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             arguments,
             item_binding,
             sequence_element: None,
-            value_indirection,
-            value_reference_indirection,
+            value_change,
         }))))
     }
 
@@ -62237,16 +62236,12 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         if pending {
             return None;
         }
-        let shape = |state: &TypedFrontierState| -> Option<(SemanticId, u32, u32)> {
+        let shape = |state: &TypedFrontierState| -> Option<(SemanticId, TypeLayers)> {
             if state.completion() != &ResolutionCompletion::Complete {
                 return None;
             }
             match state.possible_values() {
-                [value] => Some((
-                    value.ty().identity(),
-                    value.ty().indirection(),
-                    value.ty().reference_indirection(),
-                )),
+                [value] => Some((value.ty().identity(), value.ty().layers())),
                 _ => None,
             }
         };
@@ -63969,7 +63964,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                             obligation
                                 .owner_type_argument_slots()
                                 .iter()
-                                .map(|&slot| (slot, 0, 0))
+                                .map(|&slot| (slot, TypeLayers::NONE))
                                 .collect()
                         } else {
                             let Some(arguments) =
@@ -63998,7 +63993,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         else {
                             return Ok(None);
                         };
-                        arguments.into_iter().map(|slot| (slot, 0, 0)).collect()
+                        arguments
+                            .into_iter()
+                            .map(|slot| (slot, TypeLayers::NONE))
+                            .collect()
                     }
                     None => Vec::new(),
                 };
@@ -64286,23 +64284,15 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             (transfer.kind() == ResolutionTypeTransferKind::DeclaredType
                 && transfer.rule().target_slot() == declared_value
                 && transfer.rule().value_transform() != TypeTransferValueTransform::ToNoValue)
-                .then_some((
-                    transfer.source_slot(),
-                    transfer.rule().indirection_delta(),
-                    transfer.rule().reference_indirection_delta(),
-                ))
+                .then_some((transfer.source_slot(), transfer.rule().change()))
         });
-        let Some((declared_type, indirection, reference_indirection)) = declared_types.next()
-        else {
+        let Some((declared_type, change)) = declared_types.next() else {
             return Ok(DeclaredTypeFormal::NotAFormal);
         };
         if declared_types.next().is_some() {
             return Ok(DeclaredTypeFormal::NotAFormal);
         }
-        let (Ok(indirection), Ok(reference_indirection)) = (
-            u32::try_from(indirection),
-            u32::try_from(reference_indirection),
-        ) else {
+        let Some(layers) = change.pushed_only() else {
             return Ok(DeclaredTypeFormal::NotAFormal);
         };
         let projection_read = self.session.projections_for_outputs(&[declared_type])?;
@@ -64337,8 +64327,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         }
         Ok(DeclaredTypeFormal::Formal(DeclaredFormal {
             formal: *target,
-            indirection,
-            reference_indirection,
+            layers,
         }))
     }
 
@@ -64439,7 +64428,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
 
         // Resolve each demanded member's single owner first, then read every
         // owner's generic formals once. Owner membership is already in memory;
-        // the receiver-argument walk below only runs for an owner with dense
+        // the receiver-argument walk below only runs for an owner with type
         // formals, so a non-generic owner costs no walk.
         let mut candidates = Vec::new();
         let mut owners = BTreeSet::new();
@@ -64492,8 +64481,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if self.poll_cancelled() {
                 return Ok(None);
             }
-            // Every formal is one positional parameter, so a dense application
-            // is the only shape the substitution can answer.
+            // Each formal reads the actual at its own position, so an
+            // application must supply one for every type formal.
             let Some(formals) = formals_by_owner.get(&owner).cloned() else {
                 continue;
             };
@@ -64508,7 +64497,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             else {
                 continue;
             };
-            let Some(actuals) = self.owner_type_arguments_from_receiver(
+            let Some(actuals) = self.sparse_receiver_owner_type_arguments_from_receiver(
                 Some(qualifier),
                 target,
                 answers,
@@ -64517,8 +64506,27 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             else {
                 return Ok(None);
             };
-            let Some(substitutions) = dense_formal_slot_substitutions(owner, formals, &actuals)
+            let SparseReceiverOwnerTypeArguments::Known {
+                arguments: actuals, ..
+            } = actuals
             else {
+                continue;
+            };
+            // Every Go parameter is a type, so a different arity is not an
+            // application of this owner. Rust also counts const parameters,
+            // which publish no formal row.
+            if go_operation && actuals.len() != formals.len() {
+                continue;
+            }
+            let actuals = actuals
+                .into_iter()
+                .map(|actual| {
+                    actual
+                        .filter(|actual| actual.layers.is_empty())
+                        .map(|actual| actual.slot)
+                })
+                .collect::<Vec<_>>();
+            let Some(substitutions) = formal_slot_substitutions(owner, &formals, &actuals) else {
                 continue;
             };
             let source_slots = declaration_types
@@ -64537,8 +64545,8 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 continue;
             };
             self.demand_slot(*source_slot);
-            for &actual in &actuals {
-                self.demand_slot(actual);
+            for formal in &formal_parameters {
+                self.demand_slot(substitutions[formal]);
             }
             if previous_states.get(source_slot).is_none() {
                 // The declared value slot has not been evaluated yet; the next
@@ -64769,11 +64777,16 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 continue;
             }
             let (left, right) = if variable {
-                let residual = TypeTransferRule::new_with_reference_indirection(
+                // An impl subject matches exactly, without an argument reborrow.
+                if actual_type.layers().under(pattern_type.layers()).is_none() {
+                    return Ok(Some(ImplSubjectSelection::unbound(
+                        ImplSubjectApplicability::DoesNotApply,
+                    )));
+                }
+                let residual = TypeTransferRule::new(
                     actual.slot,
                     actual.slot,
-                    -i64::from(pattern_type.indirection()),
-                    -i64::from(pattern_type.reference_indirection()),
+                    LayerChange::strip(pattern_type.layers()),
                     TypeTransferValueTransform::Preserve,
                     ResolutionCompletion::Complete,
                 )
@@ -64857,8 +64870,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 row.ordinal(),
                 WrittenTypeArgument {
                     slot: row.argument(),
-                    indirection_delta: row.indirection_delta(),
-                    reference_indirection_delta: row.reference_indirection_delta(),
+                    layers: row.layers(),
                 },
             ));
         }
@@ -64875,8 +64887,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 row.position(),
                 WrittenTypeArgument {
                     slot: row.argument(),
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    layers: TypeLayers::NONE,
                 },
             ));
         }
@@ -65026,11 +65037,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             };
             (ty, variable)
         };
-        let rule = TypeTransferRule::new_with_reference_indirection(
+        let rule = TypeTransferRule::new(
             argument.slot,
             argument.slot,
-            i64::from(argument.indirection_delta),
-            i64::from(argument.reference_indirection_delta),
+            LayerChange::push(argument.layers),
             TypeTransferValueTransform::Preserve,
             ResolutionCompletion::Complete,
         );
@@ -65064,10 +65074,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     .into_iter()
                     .map(|argument| {
                         argument
-                            .filter(|argument| {
-                                argument.indirection_delta == 0
-                                    && argument.reference_indirection_delta == 0
-                            })
+                            .filter(|argument| argument.layers.is_empty())
                             .map(|argument| argument.slot)
                     })
                     .collect::<Option<Vec<_>>>()
@@ -65641,8 +65648,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     row.ordinal(),
                     WrittenTypeArgument {
                         slot: row.default(),
-                        indirection_delta: 0,
-                        reference_indirection_delta: 0,
+                        layers: TypeLayers::NONE,
                     },
                 )
             })
@@ -65873,7 +65879,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             .iter()
             .map(|row| *row.get(self.session).row())
             .collect::<Vec<_>>();
-        let mut substitutions = HashMap::<SemanticId, (SemanticId, i8, i8)>::default();
+        let mut substitutions = HashMap::<SemanticId, (SemanticId, TypeLayers)>::default();
         // Bound acyclic alias chains as well as cycles: each hop can demand
         // another selected definition and its generic arguments.
         const MAX_GENERIC_ALIAS_HOPS: usize = 64;
@@ -66003,41 +66009,32 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
     fn substitute_generic_alias_type_argument(
         &mut self,
         argument: LoweredTypeArgument,
-        substitutions: &HashMap<SemanticId, (SemanticId, i8, i8)>,
+        substitutions: &HashMap<SemanticId, (SemanticId, TypeLayers)>,
         answers: &AnswerMap,
-    ) -> StoreResult<Option<(SemanticId, i8, i8)>> {
+    ) -> StoreResult<Option<(SemanticId, TypeLayers)>> {
         let slot = argument.argument();
         self.demand_slot(slot);
         let Some(reference) = self.selected_type_head_reference(slot)? else {
             return Ok(None);
         };
         let Some(reference) = reference else {
-            return Ok(Some((
-                slot,
-                argument.indirection_delta(),
-                argument.reference_indirection_delta(),
-            )));
+            return Ok(Some((slot, argument.layers())));
         };
         self.demand_reference(reference);
         if let Some([definition]) = answers.get(&reference).map(|answer| answer.targets())
-            && let Some(&(actual, indirection_delta, reference_indirection_delta)) =
-                substitutions.get(definition)
+            && let Some(&(actual, inner)) = substitutions.get(definition)
         {
-            return Ok(Some((
-                actual,
-                argument
-                    .indirection_delta()
-                    .saturating_add(indirection_delta),
-                argument
-                    .reference_indirection_delta()
-                    .saturating_add(reference_indirection_delta),
-            )));
+            let Some(layers) = argument.layers().around(inner) else {
+                return Ok(None);
+            };
+            // Preserve the signed-byte bound on generic alias argument depth.
+            let depth = layers.indirection().min(i8::MAX as u32);
+            let layers =
+                TypeLayers::from_counts(depth, layers.references(), layers.mutable_references())
+                    .expect("the argument depth bound fits every reference");
+            return Ok(Some((actual, layers)));
         }
-        Ok(Some((
-            slot,
-            argument.indirection_delta(),
-            argument.reference_indirection_delta(),
-        )))
+        Ok(Some((slot, argument.layers())))
     }
 
     /// The call result an argument decides: the first deciding slot (a
@@ -66058,11 +66055,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             if state.possible_values().is_empty() {
                 continue;
             }
-            let rule = call_result_instantiation_rule(
-                result,
-                binding.indirection_delta(),
-                binding.reference_indirection_delta(),
-            );
+            let rule = call_result_instantiation_rule(result, binding.change());
             let mut values = Vec::with_capacity(state.possible_values().len());
             for &value in state.possible_values() {
                 match rule.apply(value) {
@@ -66583,7 +66576,10 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                                 self.cancellation,
                             )? == Some(Language::Kotlin))
                     {
-                        let rule = call_result_instantiation_rule(projection.output_slot(), 0, 0);
+                        let rule = call_result_instantiation_rule(
+                            projection.output_slot(),
+                            LayerChange::NONE,
+                        );
                         for value in &mut values[value_start..] {
                             let TypeTransferApplication::Value(runtime) = rule.apply(*value) else {
                                 unreachable!(
@@ -66620,6 +66616,16 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                         values.push(ResolutionSlotValue::type_object(ResolutionTypeRef::new(
                             target, 0,
                         )));
+                        // A class decorator runs before the name is bound, so
+                        // the name denotes this class only when the language
+                        // proves that every decorator keeps it.
+                        if let Some(class) = self
+                            .session
+                            .typed_source
+                            .implicit_base_inputs(target, self.cancellation)?
+                        {
+                            completion = completion.combine(&class.decorators);
+                        }
                     } else {
                         let roles = if evaluates_bare_method {
                             &[
@@ -66730,12 +66736,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             // keying from `source_state`.
             let declared_formal_value = generic_projection.declared_formal.map(|formal| {
                 ResolutionSlotValue::runtime(
-                    ResolutionTypeRef::new_with_indirections(
-                        formal.formal,
-                        formal.indirection,
-                        formal.reference_indirection,
-                        0,
-                    ),
+                    ResolutionTypeRef::with_layers(formal.formal, formal.layers),
                     false,
                 )
             });
@@ -66757,20 +66758,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     .possible_values()
                     .iter()
                     .filter_map(|value| {
-                        let indirection = value
-                            .ty()
-                            .indirection()
-                            .checked_add(formal_value.ty().indirection())?;
-                        let reference_indirection = value
-                            .ty()
-                            .reference_indirection()
-                            .checked_add(formal_value.ty().reference_indirection())?;
-                        let ty = ResolutionTypeRef::new_with_indirections(
-                            value.ty().identity(),
-                            indirection,
-                            reference_indirection,
-                            substituted_unwrap_indirection(formal_value.ty(), value.ty())?,
-                        );
+                        let ty = substituted_type(formal_value.ty(), value.ty())?;
                         Some(
                             (match formal_value {
                                 ResolutionSlotValue::TypeObject(_, _) => {
@@ -67036,8 +67024,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                 transfer.rule().completion().clone(),
                 transfer.kind() == ResolutionTypeTransferKind::Receiver
                     && transfer.rule().target_slot() == receiver_slot
-                    && transfer.rule().indirection_delta() == 0
-                    && transfer.rule().reference_indirection_delta() == 0
+                    && transfer.rule().change().is_empty()
                     && transfer.rule().value_transform() == TypeTransferValueTransform::Preserve,
             )
         };
@@ -67824,6 +67811,17 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
         else {
             return Ok(None);
         };
+        // Route lowering gives every route of one reference the same qualifier
+        // slot, so `all` and `any` agree here.
+        let untyped_receiver = binding.targets().is_empty() && {
+            let routes = self.session.cached_routes_for_reference(self.root);
+            !routes.is_empty()
+                && routes.iter().all(|route| {
+                    states
+                        .get(&route.row().qualifier_slot())
+                        .is_some_and(|state| state.possible_values().is_empty())
+                })
+        };
         let mut projected_frontiers = Vec::new();
         while let Some(slot) = projected_slots.pop_first() {
             if self.poll_cancelled() {
@@ -67876,11 +67874,16 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
                     let output = model_member_selection.get_or_insert_with(|| {
                         Box::new(super::FactModelMemberSelection {
                             native_target_count: 0,
+                            undeclared_owner: selection.undeclared_owner.clone(),
                             candidates: Vec::new(),
                             completion: ResolutionCompletion::Complete,
                         })
                     });
                     output.completion = output.completion.combine(&selection.completion);
+                    // Only one receiver type can name the owner.
+                    if output.undeclared_owner != selection.undeclared_owner {
+                        output.undeclared_owner = None;
+                    }
                     for candidate in &selection.candidates {
                         if !output.candidates.contains(candidate) {
                             output.candidates.push(candidate.clone());
@@ -67925,6 +67928,7 @@ impl<'resources, 'source> FactEvaluation<'resources, 'source> {
             }),
             type_bound_receiver,
             external_unindexed_receiver,
+            untyped_receiver,
             observed_type_identity,
             binding,
             root_projections: root_projections.into_boxed_slice(),
@@ -68248,6 +68252,12 @@ fn qualified_seed_path_key(
         "reference-indirection",
         &value.ty().reference_indirection().to_le_bytes(),
     );
+    if value.ty().layers().mutable_references() != 0 {
+        hasher.field(
+            "mutable-references",
+            &value.ty().layers().mutable_references().to_le_bytes(),
+        );
+    }
     if value.ty().unwrap_indirection() != 0 {
         hasher.field(
             "unwrap-indirection",
@@ -68315,6 +68325,12 @@ fn qualified_origin_identity(
         "receiver-reference-indirection",
         &value.ty().reference_indirection().to_le_bytes(),
     );
+    if value.ty().layers().mutable_references() != 0 {
+        hasher.field(
+            "mutable-references",
+            &value.ty().layers().mutable_references().to_le_bytes(),
+        );
+    }
     if value.ty().unwrap_indirection() != 0 {
         hasher.field(
             "receiver-unwrap-indirection",
@@ -68985,16 +69001,11 @@ struct CallResultInstantiation {
 // A value argument slot and the formal pattern whose layers it includes.
 type InferredGenericActual = (SemanticId, ResolutionTypeRef);
 
-fn call_result_instantiation_rule(
-    output: SemanticId,
-    indirection_delta: i64,
-    reference_indirection_delta: i64,
-) -> TypeTransferRule {
-    TypeTransferRule::new_with_reference_indirection(
+fn call_result_instantiation_rule(output: SemanticId, change: LayerChange) -> TypeTransferRule {
+    TypeTransferRule::new(
         output,
         output,
-        indirection_delta,
-        reference_indirection_delta,
+        change,
         TypeTransferValueTransform::ToRuntime { addressable: false },
         ResolutionCompletion::Complete,
     )
@@ -69074,27 +69085,24 @@ fn reset_existing_generic_projections(
     }
 }
 
-/// Validated positional binding is shared; language-specific candidate
-/// discovery and argument recovery remain with their existing callers.
-fn dense_formal_slot_substitutions(
+/// Bind every type formal of one owner to the actual at the formal's own
+/// position. Positions count every written application argument, so a Rust
+/// const parameter leaves a hole in the formals and may have no actual slot.
+/// A type formal without an actual leaves the whole application unanswered.
+fn formal_slot_substitutions(
     owner: SemanticId,
-    mut formals: Vec<super::typed_fact_lowering::LoweredGenericFormal>,
-    actuals: &[SemanticId],
+    formals: &[super::typed_fact_lowering::LoweredGenericFormal],
+    actuals: &[Option<SemanticId>],
 ) -> Option<HashMap<SemanticId, SemanticId>> {
-    formals.sort_unstable_by_key(|formal| formal.ordinal());
-    assert!(
-        formals.iter().enumerate().all(|(ordinal, formal)| {
-            usize::try_from(formal.ordinal()).ok() == Some(ordinal) && formal.owner() == owner
-        }),
-        "generic type formals are positionally dense"
-    );
-    (actuals.len() == formals.len()).then(|| {
-        formals
-            .iter()
-            .zip(actuals)
-            .map(|(formal, &actual)| (formal.parameter(), actual))
-            .collect()
-    })
+    formals
+        .iter()
+        .map(|formal| {
+            assert_eq!(formal.owner(), owner, "one owner's formals are bound");
+            let position = usize::try_from(formal.ordinal()).expect("u32 position fits usize");
+            let actual = actuals.get(position).copied().flatten()?;
+            Some((formal.parameter(), actual))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -69123,8 +69131,7 @@ enum DeclaredTypeFormal {
 #[derive(Debug, Clone, Copy)]
 struct DeclaredFormal {
     formal: SemanticId,
-    indirection: u32,
-    reference_indirection: u32,
+    layers: TypeLayers,
 }
 
 #[derive(Debug)]
@@ -69139,8 +69146,7 @@ enum ReceiverOwnerTypeArguments {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct WrittenTypeArgument {
     slot: SemanticId,
-    indirection_delta: i8,
-    reference_indirection_delta: i8,
+    layers: TypeLayers,
 }
 
 /// Legacy semantic completion and independent source inventory are separate
@@ -69284,7 +69290,7 @@ impl CallResultDeciders {
     fn deciding_slots(
         &self,
         obligation: &LoweredCallApplicabilityObligation,
-        owner_type_arguments: &[(SemanticId, i8, i8)],
+        owner_type_arguments: &[(SemanticId, TypeLayers)],
     ) -> Vec<(
         SemanticId,
         super::typed_fact_lowering::LoweredCallableResultBinding,
@@ -69315,20 +69321,15 @@ impl CallResultDeciders {
             slots.push((slot, parameter));
         }
         if let Some(parameter) = self.owner_type_parameter
-            && let Some(&(slot, indirection_delta, reference_indirection_delta)) =
-                owner_type_arguments
-                    .get(usize::try_from(parameter.ordinal()).expect("u32 position fits usize"))
+            && let Some(&(slot, layers)) = owner_type_arguments
+                .get(usize::try_from(parameter.ordinal()).expect("u32 position fits usize"))
+            && let Some(change) = LayerChange::push(layers).then(parameter.change())
         {
             slots.push((
                 slot,
                 super::typed_fact_lowering::LoweredCallableResultBinding::new(
                     parameter.ordinal(),
-                    parameter
-                        .indirection_delta()
-                        .saturating_add(i64::from(indirection_delta)),
-                    parameter
-                        .reference_indirection_delta()
-                        .saturating_add(i64::from(reference_indirection_delta)),
+                    change,
                 ),
             ));
         }
@@ -69337,7 +69338,7 @@ impl CallResultDeciders {
         {
             slots.push((
                 expected,
-                super::typed_fact_lowering::LoweredCallableResultBinding::new(0, 0, 0),
+                super::typed_fact_lowering::LoweredCallableResultBinding::new(0, LayerChange::NONE),
             ));
         }
         slots
@@ -69470,6 +69471,12 @@ fn rust_argument_cannot_coerce(
     if !pure_references {
         return false;
     }
+    // A shared outer borrow cannot supply a mutable one.
+    if argument.layers().reference_mutability().next_back() == Some(false)
+        && parameter.layers().reference_mutability().next_back() == Some(true)
+    {
+        return true;
+    }
     // Deref coercion removes reference layers and never adds one.
     if argument.indirection() < parameter.indirection() {
         return true;
@@ -69576,13 +69583,16 @@ fn substitute_type_parameter(
     let Some(actual) = substitutions.get(&formal.identity()) else {
         return Some(formal);
     };
-    Some(ResolutionTypeRef::new_with_indirections(
+    substituted_type(formal, *actual)
+}
+fn substituted_type(
+    formal: ResolutionTypeRef,
+    actual: ResolutionTypeRef,
+) -> Option<ResolutionTypeRef> {
+    Some(ResolutionTypeRef::with_layers_and_unwrap(
         actual.identity(),
-        actual.indirection().checked_add(formal.indirection())?,
-        actual
-            .reference_indirection()
-            .checked_add(formal.reference_indirection())?,
-        substituted_unwrap_indirection(formal, *actual)?,
+        formal.layers().around(actual.layers())?,
+        substituted_unwrap_indirection(formal, actual)?,
     ))
 }
 
@@ -69590,7 +69600,18 @@ fn substitute_type_parameter(
 struct TransferEdge {
     source: SemanticId,
     target: SemanticId,
-    indirection_delta: i64,
+    growing: bool,
+}
+
+impl TransferEdge {
+    fn new(transfer: &LoweredTypeTransfer) -> Self {
+        Self {
+            source: transfer.source_slot(),
+            target: transfer.rule().target_slot(),
+            growing: transfer.rule().change().indirection_delta() != 0
+                || transfer.kind() == ResolutionTypeTransferKind::BindingMode,
+        }
+    }
 }
 
 trait TransferCycleInput {
@@ -69606,22 +69627,14 @@ impl TransferCycleInput for TransferEdge {
 #[cfg(test)]
 impl TransferCycleInput for Rc<SelectedTypedRow<LoweredTypeTransfer>> {
     fn transfer_edge(&self) -> TransferEdge {
-        TransferEdge {
-            source: self.row().source_slot(),
-            target: self.row().rule().target_slot(),
-            indirection_delta: self.row().rule().indirection_delta(),
-        }
+        TransferEdge::new(self.row())
     }
 }
 
 #[cfg(test)]
 impl TransferCycleInput for SelectedTypedRow<LoweredTypeTransfer> {
     fn transfer_edge(&self) -> TransferEdge {
-        TransferEdge {
-            source: self.row().source_slot(),
-            target: self.row().rule().target_slot(),
-            indirection_delta: self.row().rule().indirection_delta(),
-        }
+        TransferEdge::new(self.row())
     }
 }
 
@@ -69630,6 +69643,39 @@ struct TransferCycleClassification {
     finite_slots: HashSet<SemanticId>,
     productive_slots: HashMap<SemanticId, SemanticId>,
     productive_edges: HashMap<(SemanticId, SemanticId), SemanticId>,
+    overlay: ProjectionCycles,
+}
+#[derive(Debug, Default)]
+struct ProjectionCycles {
+    slots: HashMap<SemanticId, SemanticId>,
+    edges: HashMap<(SemanticId, SemanticId), SemanticId>,
+}
+
+fn collect_productive_changes(
+    old_slots: &HashMap<SemanticId, SemanticId>,
+    slots: &HashMap<SemanticId, SemanticId>,
+    old_edges: &HashMap<(SemanticId, SemanticId), SemanticId>,
+    edges: &HashMap<(SemanticId, SemanticId), SemanticId>,
+    changed: &mut HashSet<SemanticId>,
+    cancelled: &mut dyn FnMut() -> bool,
+) -> bool {
+    for slot in old_slots.keys().chain(slots.keys()) {
+        if cancelled() {
+            return false;
+        }
+        if old_slots.get(slot) != slots.get(slot) {
+            changed.insert(*slot);
+        }
+    }
+    for edge in old_edges.keys().chain(edges.keys()) {
+        if cancelled() {
+            return false;
+        }
+        if old_edges.get(edge) != edges.get(edge) {
+            changed.insert(edge.1);
+        }
+    }
+    true
 }
 
 impl TransferCycleClassification {
@@ -69638,18 +69684,123 @@ impl TransferCycleClassification {
     }
 
     fn productive_slot_reason(&self, slot: SemanticId) -> Option<SemanticId> {
-        self.productive_slots.get(&slot).copied()
+        self.overlay
+            .slots
+            .get(&slot)
+            .or_else(|| self.productive_slots.get(&slot))
+            .copied()
     }
 
-    fn productive_edge_reason(&self, source: SemanticId, target: SemanticId) -> Option<SemanticId> {
-        self.productive_edges.get(&(source, target)).copied()
+    fn productive_edge_reason(
+        &self,
+        source: SemanticId,
+        rule: &TypeTransferRule,
+        kind: ResolutionTypeTransferKind,
+    ) -> Option<SemanticId> {
+        // Match TransferEdge::new on the selected rule, including receiver adjustments.
+        let key = (source, rule.target_slot());
+        if let Some(&reason) = self.productive_edges.get(&key) {
+            return Some(reason);
+        }
+        // Parallel preserving rules must still forward the finite seed.
+        if rule.change().indirection_delta() == 0 && kind != ResolutionTypeTransferKind::BindingMode
+        {
+            return None;
+        }
+        let reason = *self.overlay.edges.get(&key)?;
+        #[cfg(test)]
+        productive_projection_cycle_tests::REASON.set(Some(reason));
+        Some(reason)
+    }
+
+    fn refresh(
+        &mut self,
+        session: &FactReadSession<'_>,
+        arena: &HierarchyOperationArena,
+        transfers: &[TransferEdge],
+        expanded: bool,
+        links: &BTreeSet<(SemanticId, SemanticId)>,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> StoreResult<Option<HashSet<SemanticId>>> {
+        let mut changed = HashSet::default();
+        let old_overlay = std::mem::take(&mut self.overlay);
+        if expanded {
+            let Some(next) = classify_transfer_cycles(session, arena, transfers, cancelled)? else {
+                return Ok(None);
+            };
+            for slot in self.finite_slots.symmetric_difference(&next.finite_slots) {
+                if cancelled() {
+                    return Ok(None);
+                }
+                changed.insert(*slot);
+            }
+            if !collect_productive_changes(
+                &self.productive_slots,
+                &next.productive_slots,
+                &self.productive_edges,
+                &next.productive_edges,
+                &mut changed,
+                cancelled,
+            ) {
+                return Ok(None);
+            }
+            *self = next;
+        }
+
+        // Projection links participate only in the productivity proof. A
+        // finite combined SCC must not seed a pending projection as complete.
+        if !links.is_empty() {
+            let mut edges = Vec::with_capacity(transfers.len() + links.len());
+            edges.extend_from_slice(transfers);
+            for &(source, target) in links {
+                if cancelled() {
+                    return Ok(None);
+                }
+                edges.push(TransferEdge {
+                    source,
+                    target,
+                    growing: false,
+                });
+            }
+            let Some(combined) = classify_transfer_cycles(session, arena, &edges, cancelled)?
+            else {
+                return Ok(None);
+            };
+            for (slot, reason) in combined.productive_slots {
+                if cancelled() {
+                    return Ok(None);
+                }
+                if self.productive_slots.get(&slot) != Some(&reason) {
+                    self.overlay.slots.insert(slot, reason);
+                }
+            }
+            for (edge, reason) in combined.productive_edges {
+                if cancelled() {
+                    return Ok(None);
+                }
+                if self.productive_edges.get(&edge) != Some(&reason) {
+                    self.overlay.edges.insert(edge, reason);
+                }
+            }
+        }
+        if !collect_productive_changes(
+            &old_overlay.slots,
+            &self.overlay.slots,
+            &old_overlay.edges,
+            &self.overlay.edges,
+            &mut changed,
+            cancelled,
+        ) {
+            return Ok(None);
+        }
+        Ok(Some(changed))
     }
 }
 
 /// Classify one exhausted demand-local incoming-transfer closure.
 ///
-/// A zero-delta SCC has a finite value/category domain and may reach its least
-/// fixed point normally. Any SCC containing a nonzero indirection transform
+/// An SCC with no growing edges has a finite value/category domain and may reach its least
+/// fixed point normally. Any SCC containing a possible depth change
 /// can generate an unbounded sequence, even when the net delta around one
 /// particular cycle is zero. Every internal edge of such an SCC is therefore
 /// blocked and receives the same stable, component-local incomplete evidence.
@@ -69779,7 +69930,7 @@ fn classify_transfer_cycles<T: TransferCycleInput>(
             continue;
         }
         cyclic[source_component] |= edge.source == edge.target;
-        productive[source_component] |= edge.indirection_delta != 0;
+        productive[source_component] |= edge.growing;
     }
 
     let mut classification = TransferCycleClassification::default();
@@ -75330,7 +75481,9 @@ pub mod tests {
             identity if identity == array => Some(IntrinsicTypeKind::Array),
             _ => None,
         };
-        let ty = ResolutionTypeRef::new_with_reference_indirection;
+        let ty = |id, i, r| {
+            ResolutionTypeRef::with_layers(id, TypeLayers::from_counts(i, r, 0).unwrap())
+        };
         for (argument, parameter, cannot_coerce, why) in [
             (ty(f32, 0, 0), ty(f32, 0, 0), false, "identical types"),
             (
@@ -75656,11 +75809,7 @@ pub mod tests {
         rows.iter()
             .map(|row| {
                 let row = row.get(session);
-                TransferEdge {
-                    source: row.row().source_slot(),
-                    target: row.row().rule().target_slot(),
-                    indirection_delta: row.row().rule().indirection_delta(),
-                }
+                TransferEdge::new(row.row())
             })
             .collect()
     }
@@ -75922,7 +76071,7 @@ pub mod tests {
                     TypeTransferRule::new(
                         semantic,
                         transfer.rule().target_slot(),
-                        indirection_delta,
+                        LayerChange::pointers(indirection_delta).unwrap(),
                         value_transform,
                         completion.clone(),
                     ),
@@ -76149,7 +76298,10 @@ pub mod tests {
         let mut paths = BTreeSet::new();
         for references in [0, 1] {
             let value = ResolutionSlotValue::runtime(
-                ResolutionTypeRef::new_with_reference_indirection(owner, 1, references),
+                ResolutionTypeRef::with_layers(
+                    owner,
+                    TypeLayers::from_counts(1, references, 0).unwrap(),
+                ),
                 false,
             );
             let origin = qualified_origin_identity(
@@ -79041,7 +79193,7 @@ pub mod tests {
             TypeTransferRule::new(
                 SemanticId::for_test(b"finite-qualifier-cycle-reverse"),
                 source,
-                0,
+                LayerChange::NONE,
                 TypeTransferValueTransform::Preserve,
                 ResolutionCompletion::Complete,
             ),
@@ -79135,7 +79287,7 @@ pub mod tests {
                 TypeTransferRule::new(
                     decoy_rule,
                     decoy_target,
-                    0,
+                    LayerChange::NONE,
                     TypeTransferValueTransform::ToNoValue,
                     incomplete(decoy_gap),
                 ),
@@ -79220,7 +79372,7 @@ pub mod tests {
                     TypeTransferRule::new(
                         SemanticId::for_test(b"productive-qualifier-cycle-reverse"),
                         source,
-                        reverse_delta,
+                        LayerChange::pointers(reverse_delta).unwrap(),
                         TypeTransferValueTransform::Preserve,
                         ResolutionCompletion::Complete,
                     ),
@@ -79257,7 +79409,7 @@ pub mod tests {
                     TypeTransferRule::new(
                         SemanticId::for_test(b"productive-cycle-external-rule"),
                         external_target,
-                        0,
+                        LayerChange::NONE,
                         TypeTransferValueTransform::Preserve,
                         incomplete(external_rule_gap),
                     ),
@@ -79536,7 +79688,7 @@ pub mod tests {
                             [b"wide-expanded-rule".as_slice(), &ordinal.to_le_bytes()].concat(),
                         ),
                         target,
-                        0,
+                        LayerChange::NONE,
                         TypeTransferValueTransform::Preserve,
                         ResolutionCompletion::Complete,
                     ),
@@ -89251,7 +89403,7 @@ pub mod tests {
                     .map(|node| FactProjectedTypeNode {
                         slot: node.slot.splice(&OperationBlind),
                         identity: node.identity.splice(&OperationBlind),
-                        indirection: node.indirection,
+                        layers: node.layers,
                         form: match &node.form {
                             FactProjectedTypeNodeForm::Alias(child) => {
                                 FactProjectedTypeNodeForm::Alias(child.splice(&OperationBlind))
@@ -89343,6 +89495,7 @@ pub mod tests {
             }),
             type_bound_receiver: answer.type_bound_receiver,
             external_unindexed_receiver: answer.external_unindexed_receiver,
+            untyped_receiver: answer.untyped_receiver,
             observed_type_identity: answer
                 .observed_type_identity
                 .map(|identity| identity.splice(&OperationBlind)),
@@ -90386,14 +90539,7 @@ pub mod tests {
                 *transfer = LoweredTypeTransfer::new(
                     transfer.source_slot(),
                     transfer.kind(),
-                    TypeTransferRule::new_with_reference_indirection(
-                        rule.semantic(),
-                        rule.target_slot(),
-                        rule.indirection_delta(),
-                        rule.reference_indirection_delta(),
-                        rule.value_transform(),
-                        cancelled_completion.clone(),
-                    ),
+                    rule.with_completion(cancelled_completion.clone()),
                 );
             }
         }
@@ -90403,14 +90549,7 @@ pub mod tests {
                 *transfer = LoweredTypeTransfer::new(
                     transfer.source_slot(),
                     transfer.kind(),
-                    TypeTransferRule::new_with_reference_indirection(
-                        rule.semantic(),
-                        rule.target_slot(),
-                        rule.indirection_delta(),
-                        rule.reference_indirection_delta(),
-                        rule.value_transform(),
-                        cancelled_completion.clone(),
-                    ),
+                    rule.with_completion(cancelled_completion.clone()),
                 );
             }
         }
@@ -99599,6 +99738,7 @@ pub mod tests {
             absent_member: None,
             type_bound_receiver: false,
             external_unindexed_receiver: false,
+            untyped_receiver: false,
             observed_type_identity: None,
             binding: ResolutionAnswer::new(
                 [fixture.definitions[&2]],
@@ -101268,6 +101408,149 @@ impl<S: FactResolutionSource> super::snapshot_api::SelectedFactResolutionSnapsho
         stager: &mut dyn FnMut(&FactReferenceBatchAnswer) -> StoreResult<()>,
     ) -> StoreResult<FactResolutionBatchSummary> {
         self.stage_all_reference_batches(maximum_batch_size, cancellation, stager)
+    }
+}
+#[cfg(test)]
+mod productive_projection_cycle_tests {
+    use super::*;
+    use brokk_bifrost_core::analyzer::resolution_facts::ResolutionIdentifierRole;
+    use brokk_bifrost_test_macros::hardwon;
+    use fixture_support::{
+        definition_after, lowered_semantics_named, parsed_java_service_fixture, parsed_rust_fixture,
+    };
+
+    thread_local! {
+        pub(super) static ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static REASON: std::cell::Cell<Option<SemanticId>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    #[hardwon(
+        "#22747: growing borrow cycles through unannotated locals explored to the reference depth cap"
+    )]
+    fn growing_local_borrows() {
+        check_cases(
+            &[
+                "let mut x = Item; loop { x = &x; }",
+                "let mut x = Item; loop { x = &x; x = &mut x; }",
+                "let mut x = Item; loop { x = &x; x = *x; }",
+                "let mut x = &Item; loop { x = &x; x = *x; }",
+            ],
+            true,
+        );
+    }
+
+    #[test]
+    fn preserving_and_independent_reads() {
+        check_cases(
+            &[
+                "let mut x = Item; let mut y = Item; loop { x = y; y = x; }",
+                "let mut x = Item; loop { let y = &x; x = *y; }",
+                "let mut x = Item; loop { x = f(&x); }",
+                "let x = Item; let x = &x;",
+                "java",
+            ],
+            false,
+        );
+    }
+
+    fn check_cases(cases: &[&str], growing: bool) {
+        let _rules = crate::resolution::language_hooks::neutral_fixture::neutral_rules_fixture(&[
+            Language::Rust,
+            Language::Java,
+        ]);
+        for &body in cases {
+            let (service, target, changes) = if body == "java" {
+                let fx = parsed_java_service_fixture(
+                    "class Item { void hit() {} void run() { Item x = new Item(); while(true){ x=x; x.hit(); } } }",
+                    b"probe",
+                );
+                let target = lowered_semantics_named(
+                    &fx.facts,
+                    &fx.lexical,
+                    "hit",
+                    ResolutionIdentifierRole::Declaration,
+                )[0];
+                (fx.service, target, Vec::new())
+            } else {
+                let src = format!(
+                    "struct Item; impl Item {{ fn hit(&self) {{}} }} fn f(_: &Item) -> Item {{ Item }} fn run() {{ {body} x.hit(); }}"
+                );
+                let fx = parsed_rust_fixture(&src, b"probe");
+                let target = definition_after(&fx, "fn hit", "hit");
+                let changes = fx
+                    .typed
+                    .transfers()
+                    .iter()
+                    .filter(|t| t.kind() == ResolutionTypeTransferKind::AddressOf)
+                    .map(|t| t.rule().semantic())
+                    .collect();
+                (fx.service, target, changes)
+            };
+            ROUNDS.set(0);
+            REASON.set(None);
+            let answer = service
+                .references_to(target, &CancellationToken::new())
+                .unwrap();
+            let rounds = ROUNDS.get();
+            let completion = answer.completion();
+            assert_eq!(answer.references().len(), 1, "{body}");
+            let ResolutionCompletion::Incomplete(reasons) = completion else {
+                panic!("expected isolated fixture gaps for {body}");
+            };
+            assert!((1..=32).contains(&rounds), "{body}: {rounds} rounds");
+            if growing {
+                let reason = REASON
+                    .get()
+                    .expect("a growing projection cycle blocked a rule");
+                assert!(
+                    completion
+                        .contains_reason(ResolutionIncompleteReason::UnsupportedSemantic(reason)),
+                    "{body}: {completion:?}"
+                );
+                // Reference-depth exhaustion is attributed to the borrow rule.
+                assert!(!changes.is_empty());
+                for borrow in changes {
+                    assert!(
+                        !completion.contains_reason(
+                            ResolutionIncompleteReason::UnsupportedSemantic(borrow)
+                        ),
+                        "{body}: {completion:?}"
+                    );
+                }
+            } else {
+                assert_eq!(REASON.get(), None, "{body}");
+                assert!(reasons.iter().all(|reason|matches!(reason,ResolutionIncompleteReason::UnsupportedSemantic(id) if !id.is_operation_local())),"{body}: {completion:?}");
+            }
+        }
+    }
+
+    // The parsed Rust fixtures do not emit a negative delta for "*x".
+    // Exercise both directions alongside a preserving rule on the same pair.
+    #[test]
+    fn projection_cycle_blocks_only_depth_changes_on_parallel_rules() {
+        let source = SemanticId::for_test(b"read");
+        let target = SemanticId::for_test(b"assigned");
+        let reason = SemanticId::for_test(b"productive");
+        let mut cycles = TransferCycleClassification::default();
+        cycles.overlay.edges.insert((source, target), reason);
+        for (delta, expected) in [(1, Some(reason)), (-1, Some(reason)), (0, None)] {
+            let rule = TypeTransferRule::new(
+                SemanticId::for_test(b"parallel"),
+                target,
+                LayerChange::pointers(delta).unwrap(),
+                TypeTransferValueTransform::Preserve,
+                ResolutionCompletion::Complete,
+            );
+            assert_eq!(
+                cycles.productive_edge_reason(
+                    source,
+                    &rule,
+                    ResolutionTypeTransferKind::Assignment
+                ),
+                expected
+            );
+        }
     }
 }
 

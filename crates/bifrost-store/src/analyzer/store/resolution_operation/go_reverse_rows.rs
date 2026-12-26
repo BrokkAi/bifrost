@@ -7,6 +7,7 @@ use super::reverse_candidates::{
     reverse_mount_inventory_completions,
 };
 use super::*;
+use crate::analyzer::resolution::GoMethodSatisfaction;
 use crate::analyzer::resolution::seam_profile::GoReverseFallbackCause;
 use crate::analyzer::resolution::{
     LoweredSemanticRole, MAX_REFERENCE_SEEDS_PER_BATCH, ResolutionLookupSemanticRecipe,
@@ -14,6 +15,7 @@ use crate::analyzer::resolution::{
 };
 use crate::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction;
 use crate::analyzer::store::resolution_operation::native_units;
+use crate::analyzer::store::selected_read::queries::go_world_reverse::go_file_mentions_name;
 use brokk_bifrost_core::analyzer::resolution_facts::{
     ALL_RESOLUTION_NAMESPACES, ResolutionNamespace, ResolutionSiteKind,
 };
@@ -21,7 +23,17 @@ use brokk_bifrost_go::declarations::go_identifier_is_exported;
 use rusqlite::{OptionalExtension, params};
 
 #[cfg(any(test, feature = "test-support"))]
+pub use crate::analyzer::store::selected_read::queries::go_world_reverse::{
+    go_reverse_context_coverage_reads_for_test, go_reverse_sibling_membership_reads_for_test,
+    reset_go_reverse_context_coverage_reads_for_test,
+    reset_go_reverse_sibling_membership_reads_for_test, set_go_reverse_sibling_row_limit_for_test,
+};
+
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
+    static DISPATCH_WORLD_VISITS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    static CONTRACT_CLASSIFICATION_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BOUND_WORLD_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static LAST_GO_REVERSE_CONFIRMATION_WORK: std::cell::Cell<(usize, usize, usize)> = const {
         std::cell::Cell::new((0, 0, 0))
     };
@@ -45,6 +57,147 @@ thread_local! {
     };
 }
 
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn reset_go_bound_world_visits_for_test() {
+    BOUND_WORLD_VISITS.with(|v| v.set(0));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn go_bound_world_visits_for_test() -> usize {
+    BOUND_WORLD_VISITS.with(|v| v.get())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn last_go_reverse_contract_classification_reads_for_test() -> usize {
+    CONTRACT_CLASSIFICATION_READS.with(|reads| reads.get())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn go_reverse_dispatch_world_visits() -> (usize, usize) {
+    DISPATCH_WORLD_VISITS.with(|v| v.get())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DispatchKey {
+    Implementation(SemanticId),
+    Contract(SemanticId, SemanticId),
+}
+
+#[derive(Clone)]
+struct SharedWorldBundleKey(std::sync::Arc<[brokk_bifrost_resolution::operation::go::GoWorldKey]>);
+impl PartialEq for SharedWorldBundleKey {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+impl Eq for SharedWorldBundleKey {}
+impl std::hash::Hash for SharedWorldBundleKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(
+            &(std::sync::Arc::as_ptr(&self.0)
+                as *const brokk_bifrost_resolution::operation::go::GoWorldKey
+                as usize),
+            state,
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "dispatch checks share the request budget and memo"
+)]
+fn go_reverse_matches_dispatch(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    budget: &mut super::go_method_family::GoReverseProofBudget,
+    memo: &mut HashMap<(DispatchKey, SharedWorldBundleKey), bool>,
+    key: DispatchKey,
+    worlds: Option<
+        &std::collections::BTreeSet<brokk_bifrost_resolution::operation::go::GoWorldKey>,
+    >,
+    primary: brokk_bifrost_resolution::operation::go::GoWorldKey,
+    additional: &std::sync::Arc<[brokk_bifrost_resolution::operation::go::GoWorldKey]>,
+    cancellation: &CancellationToken,
+) -> std::result::Result<Option<bool>, super::go_world::GoReadError> {
+    let check = || {
+        if cancellation.is_cancelled() || operation.ready.inventory.selected_read_cancelled() {
+            Err(super::go_world::GoReadError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    super::go_method_family::go_reverse_proof_cancel_boundary(
+        operation,
+        super::go_method_family::GoReverseProofCancelTarget::Enumeration,
+    );
+    check()?;
+    if budget.is_exhausted() || !budget.try_charge_enumeration(1) {
+        return Ok(None);
+    }
+    let Some(worlds) = worlds else {
+        return Ok(Some(false));
+    };
+    if worlds.contains(&primary) {
+        return Ok(Some(true));
+    }
+    if additional.is_empty() {
+        return Ok(Some(false));
+    }
+    let memo_key = (key, SharedWorldBundleKey(additional.clone()));
+    if let Some(&value) = memo.get(&memo_key) {
+        return Ok(Some(value));
+    }
+    if budget.is_exhausted() {
+        return Ok(None);
+    }
+    let from_witnesses = worlds.len() < additional.len();
+    let iter: Box<dyn Iterator<Item = &_>> = if from_witnesses {
+        Box::new(worlds.iter())
+    } else {
+        Box::new(additional.iter())
+    };
+    let mut matched = false;
+    for world in iter {
+        #[cfg(any(test, feature = "test-support"))]
+        super::go_method_family::go_reverse_proof_cancel_boundary(
+            operation,
+            super::go_method_family::GoReverseProofCancelTarget::Enumeration,
+        );
+        check()?;
+        if !budget.try_charge_enumeration(1) {
+            return Ok(None);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        DISPATCH_WORLD_VISITS.with(|v| {
+            let (d, i) = v.get();
+            v.set((d, i + 1));
+        });
+        if if from_witnesses {
+            additional.binary_search(world).is_ok()
+        } else {
+            worlds.contains(world)
+        } {
+            matched = true;
+            break;
+        }
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    super::go_method_family::go_reverse_proof_cancel_boundary(
+        operation,
+        super::go_method_family::GoReverseProofCancelTarget::RetainedWeight,
+    );
+    check()?;
+    if !budget.try_charge_retained_weight(1) {
+        return Ok(None);
+    }
+    memo.insert(memo_key, matched);
+    Ok(Some(matched))
+}
+
 fn record_go_reverse_fallback(cause: GoReverseFallbackCause) {
     crate::analyzer::resolution::seam_profile::record_go_reverse_fallback(cause);
     #[cfg(any(test, feature = "test-support"))]
@@ -57,18 +210,22 @@ fn record_go_reverse_fallback(cause: GoReverseFallbackCause) {
     }
 }
 
-// Admit source members before confirming candidates or their completeness.
-// A go member stays in scope even when mounted in an augmented test variant.
-pub(crate) static GO_REVERSE_CANDIDATE_SITES_SQL: std::sync::LazyLock<String> =
-    std::sync::LazyLock::new(|| {
-        format!(
-            r#"
-WITH RECURSIVE target_package(package_id, tool_import_path, package_name) AS (
+/// A caller file is read once, in a module that its context owns.
+const GO_REVERSE_OWNED_PACKAGE: &str = "
+    AND (package.provider_module_path IS NULL OR EXISTS(
+      SELECT 1 FROM main.go_context_domain_modules AS owner
+      WHERE owner.context_id=?1 AND owner.module_path=package.provider_module_path))";
+
+/// The target's package, the listed packages and the packages that import them.
+fn go_reverse_importing_packages() -> String {
+    format!(
+        r#"WITH RECURSIVE target_package(package_id, tool_import_path, package_name) AS (
   SELECT package.package_id, package.tool_import_path, package.package_name
   FROM ({}) AS members
   JOIN main.go_package_instances AS package
     ON package.package_id=members.package_id
   WHERE members.context_id=?1 AND package.context_id=?1 AND members.file_version_id=?2 AND members.source_role<>'ignored'
+    AND (?5=1 OR package.for_test='')
   UNION
   SELECT package.package_id,package.tool_import_path,package.package_name
   FROM main.go_package_instances AS package JOIN json_each(?6) AS family ON family.value=package.package_id
@@ -77,23 +234,38 @@ WITH RECURSIVE target_package(package_id, tool_import_path, package_name) AS (
   SELECT package_id FROM target_package
   UNION
   SELECT test_package.package_id
-  FROM main.go_package_instances AS test_package
-  JOIN target_package AS target ON test_package.for_test=target.tool_import_path
-  WHERE test_package.context_id=?1 AND test_package.for_test<>''
+  FROM target_package AS target
+  CROSS JOIN main.go_package_instances AS test_package INDEXED BY go_package_instances_for_test
+    ON test_package.context_id=?1 AND test_package.for_test=target.tool_import_path
+  WHERE test_package.context_id=?1 AND test_package.for_test<>'' AND ?5=1
     AND (?4=1 OR test_package.package_name=target.package_name)
   UNION
   SELECT imports.importer_package_id
   FROM main.go_package_imports AS imports INDEXED BY idx_go_package_imports_target
   JOIN visible_packages AS visible ON visible.package_id=imports.target_package_id
   WHERE imports.context_id=?1 AND ?4=1
-), candidate_mounts(mount_ordinal, source_role, package_id, transient, summary_role) AS (
+)"#,
+        super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
+    )
+}
+
+// Admit source members before confirming candidates or their completeness.
+// A go member stays in scope even when mounted in an augmented test variant.
+fn go_reverse_candidate_sql(visible: &str, union: &str, owned: &str) -> String {
+    let mentions_name = go_file_mentions_name!("=?3");
+    format!(
+        r#"{visible}, candidate_mounts(mount_ordinal, source_role, package_id, transient, summary_role) AS (
   SELECT mounted.mount_ordinal, members.source_role, package.package_id, 0,
          CASE WHEN package.for_test<>'' AND members.source_role='go'
-              THEN CASE WHEN package.package_name=(
-                   SELECT base.package_name FROM main.go_package_instances AS base
-                   WHERE base.context_id=package.context_id
-                     AND base.tool_import_path=package.for_test AND base.for_test=''
-                   LIMIT 1) THEN 'test' ELSE 'xtest' END
+              THEN CASE WHEN EXISTS (SELECT 1 FROM main.go_package_files AS role
+                         WHERE role.package_id=package.package_id AND role.source_role='test')
+                         AND NOT EXISTS (SELECT 1 FROM main.go_package_files AS role
+                         WHERE role.package_id=package.package_id AND role.source_role='xtest') THEN 'test'
+                        WHEN EXISTS (SELECT 1 FROM main.go_package_files AS role
+                         WHERE role.package_id=package.package_id AND role.source_role='xtest')
+                         AND NOT EXISTS (SELECT 1 FROM main.go_package_files AS role
+                         WHERE role.package_id=package.package_id AND role.source_role='test') THEN 'xtest'
+                        ELSE 'recompiled_go_only' END
               ELSE members.source_role END
   FROM visible_packages AS visible
   CROSS JOIN main.go_package_instances AS package
@@ -102,19 +274,20 @@ WITH RECURSIVE target_package(package_id, tool_import_path, package_name) AS (
     ON members.package_id=package.package_id
   JOIN temp.selected_resolution_mounts AS mounted
     ON mounted.file_version_id=members.file_version_id
-  WHERE mounted.storage_language='go' AND members.source_role<>'ignored'
-    AND (package.provider_module_path IS NULL OR EXISTS(
-      SELECT 1 FROM main.go_context_domain_modules AS owner
-      WHERE owner.context_id=?1 AND owner.module_path=package.provider_module_path))
-    AND (?5=1 OR members.source_role NOT IN ('test','xtest'))
-  UNION
+  WHERE mounted.storage_language='go' AND members.source_role<>'ignored'{owned}
+    AND (?5=1 OR (package.for_test='' AND members.source_role NOT IN ('test','xtest')))
+  {union}
   SELECT placed.mount_ordinal, members.source_role, package.package_id, 1,
          CASE WHEN package.for_test<>'' AND members.source_role='go'
-              THEN CASE WHEN package.package_name=(
-                   SELECT base.package_name FROM main.go_package_instances AS base
-                   WHERE base.context_id=package.context_id
-                     AND base.tool_import_path=package.for_test AND base.for_test=''
-                   LIMIT 1) THEN 'test' ELSE 'xtest' END
+              THEN CASE WHEN EXISTS (SELECT 1 FROM main.go_package_files AS role
+                         WHERE role.package_id=package.package_id AND role.source_role='test')
+                         AND NOT EXISTS (SELECT 1 FROM main.go_package_files AS role
+                         WHERE role.package_id=package.package_id AND role.source_role='xtest') THEN 'test'
+                        WHEN EXISTS (SELECT 1 FROM main.go_package_files AS role
+                         WHERE role.package_id=package.package_id AND role.source_role='xtest')
+                         AND NOT EXISTS (SELECT 1 FROM main.go_package_files AS role
+                         WHERE role.package_id=package.package_id AND role.source_role='test') THEN 'xtest'
+                        ELSE 'recompiled_go_only' END
               ELSE members.source_role END
   FROM visible_packages AS visible
   CROSS JOIN main.go_package_instances AS package
@@ -125,11 +298,8 @@ WITH RECURSIVE target_package(package_id, tool_import_path, package_name) AS (
     ON placed.file_version_id=members.file_version_id
   JOIN temp.selected_resolution_mounts AS mounted
     ON mounted.mount_ordinal=placed.mount_ordinal
-  WHERE mounted.storage_language='go' AND members.source_role<>'ignored'
-    AND (package.provider_module_path IS NULL OR EXISTS(
-      SELECT 1 FROM main.go_context_domain_modules AS owner
-      WHERE owner.context_id=?1 AND owner.module_path=package.provider_module_path))
-    AND (?5=1 OR members.source_role NOT IN ('test','xtest'))
+  WHERE mounted.storage_language='go' AND members.source_role<>'ignored'{owned}
+    AND (?5=1 OR (package.for_test='' AND members.source_role NOT IN ('test','xtest')))
 )
 SELECT mounted.mount_ordinal, mounted.persisted_relative_path,
        candidate.source_role, mounted.blob_id, candidate.package_id,
@@ -152,33 +322,166 @@ SELECT mounted.mount_ordinal, mounted.persisted_relative_path,
            AND root.end_node=-1
        ) AS has_root_demand
 FROM candidate_mounts AS candidate
-JOIN temp.selected_resolution_mounts AS mounted
+CROSS JOIN temp.selected_resolution_mounts AS mounted
   ON mounted.mount_ordinal=candidate.mount_ordinal
 JOIN main.go_package_instances AS package
   ON package.context_id=?1 AND package.package_id=candidate.package_id
 WHERE mounted.storage_language='go'
-  AND (
-    EXISTS(
-      SELECT 1 FROM main.resolution_reference_lookup_identities AS names
-        INDEXED BY resolution_reference_lookup_identities_identity
-      WHERE names.blob_id=mounted.blob_id AND names.identity_id=?3
+  AND {mentions_name}"#
     )
-    OR EXISTS(
-      SELECT 1 FROM main.resolution_qualified_routes AS qualified
-        INDEXED BY resolution_qualified_routes_source_lookup
-      WHERE qualified.blob_id=mounted.blob_id AND qualified.source_lookup=?3
-    )
-    OR EXISTS(
-      SELECT 1 FROM main.resolution_paths AS root
-        INDEXED BY resolution_paths_root_terminal
-      WHERE root.blob_id=mounted.blob_id AND root.root_terminal=?3
-        AND root.end_node=-1
-    )
-  )
-"#,
-            super::go_context::GO_SELECTED_SOURCE_FILE_BY_VERSION.as_str()
+}
+
+pub(crate) static GO_REVERSE_CANDIDATE_SITES_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        go_reverse_candidate_sql(
+            &go_reverse_importing_packages(),
+            "UNION",
+            GO_REVERSE_OWNED_PACKAGE,
         )
     });
+pub(crate) static GO_REVERSE_ADMITTED_CANDIDATE_SITES_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        go_reverse_candidate_sql(
+            "WITH visible_packages(package_id) AS (SELECT value FROM json_each(?6))",
+            "UNION ALL",
+            GO_REVERSE_OWNED_PACKAGE,
+        )
+    });
+/// Reads every package, including indexed files of a replaced or vendored
+/// module that the context does not own.
+pub(crate) static GO_REVERSE_EVERY_PACKAGE_CANDIDATE_SITES_SQL: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        go_reverse_candidate_sql(
+            "WITH visible_packages(package_id) AS (
+  SELECT package_id FROM main.go_package_instances
+  WHERE context_id=?1 AND (?5=1 OR for_test=''))",
+            "UNION ALL",
+            "",
+        )
+    });
+
+impl SelectedResolutionOperation<'_, '_> {
+    /// Whether a live context of another module lists every path. The answer
+    /// then depends on those contexts, so this binds their publications.
+    fn go_other_contexts_list(
+        &self,
+        context_id: i64,
+        paths: Vec<String>,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<bool, super::go_world::GoReadError> {
+        use crate::analyzer::store::selected_read::queries::go_world_reverse::{
+            GoReverseSiblingMemberships, go_reverse_sibling_row_limit,
+        };
+        let (siblings, all_matched) = self.ready.go_selection::<GoReverseSiblingMemberships>(
+            &(context_id, go_reverse_sibling_row_limit(), paths),
+            cancellation,
+        )?;
+        let revision = self
+            .ready
+            .snapshot("go")
+            .expect("selected Go snapshot")
+            .revision;
+        for (selection_id, sibling_context_id, publication_digest) in siblings {
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                return Err(super::go_world::GoReadError::Cancelled);
+            }
+            self.bind_go_context_publication(super::super::GoContextIdentity {
+                revision,
+                selection_id,
+                context_id: sibling_context_id,
+                publication_digest,
+            });
+        }
+        Ok(all_matched)
+    }
+
+    /// Whether the candidate search over every production package can see each
+    /// indexed file that might mention the name. Only a file that mentions it,
+    /// or that was not fully read, matters. Such a file must have one
+    /// production package, be excluded from the build, or belong to another
+    /// module's context. A production package that lacks some of its source
+    /// may compile a file that is not indexed, so the search cannot see it.
+    fn go_production_search_sees_name(
+        &self,
+        context_id: i64,
+        name: &str,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<bool, super::go_world::GoReadError> {
+        use super::go_world::GoReadError;
+        use crate::analyzer::resolution::go_external_authority::GoDeclaringPackage;
+        use crate::analyzer::store::selected_read::queries::go::GoWorldProductionMount;
+        use crate::analyzer::store::selected_read::queries::go_world_reverse::{
+            GoReverseFilesToCheck, GoReverseIncompleteWorkspacePackage,
+        };
+        if self
+            .ready
+            .go_selection::<GoReverseIncompleteWorkspacePackage>(
+                &(context_id, false),
+                cancellation,
+            )?
+        {
+            return Ok(false);
+        }
+        let identities = ALL_RESOLUTION_NAMESPACES
+            .iter()
+            .filter(|namespace| **namespace != ResolutionNamespace::TypeOrValue)
+            .filter_map(|namespace| {
+                ResolutionLookupSemanticRecipe::new(Language::Go, *namespace, name)
+                    .semantic(&self.ready.shared_names())
+                    .shared_name_id()
+                    .map(|identity| identity.get())
+            })
+            .collect::<Vec<_>>();
+        let identities = serde_json::to_string(&identities).expect("Go name ids serialize");
+        let files = self
+            .ready
+            .go_selection::<GoReverseFilesToCheck>(&identities, cancellation)?;
+        let lexical = self.ready.lexical_source();
+        let mut unlisted = Vec::new();
+        for (ordinal, path, mentions_name, certain) in files {
+            let (package, placement) =
+                self.ready
+                    .go_production_mount(context_id, ordinal, cancellation)?;
+            if package == GoDeclaringPackage::Excluded {
+                continue;
+            }
+            // Few files record a gap, so only those need their own read.
+            let readable = certain || {
+                let fragment = self
+                    .ready
+                    .inventory
+                    .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?
+                    .fragment_id();
+                reverse_mount_inventory_completions(&lexical, &[fragment], cancellation)?
+                    .ok_or(GoReadError::Cancelled)?
+                    == [ResolutionCompletion::Complete]
+            };
+            if readable && !mentions_name {
+                continue;
+            }
+            match placement {
+                // The candidate search reads this file.
+                Some(_) if readable => {}
+                Some(_) => return Ok(false),
+                None => {
+                    let ambiguous = !self
+                        .ready
+                        .go_selection::<GoWorldProductionMount>(
+                            &(ordinal, context_id),
+                            cancellation,
+                        )?
+                        .is_empty();
+                    if ambiguous {
+                        return Ok(false);
+                    }
+                    unlisted.push(path);
+                }
+            }
+        }
+        Ok(unlisted.is_empty()
+            || self.go_other_contexts_list(context_id, unlisted, cancellation)?)
+    }
+}
 
 const GO_REVERSE_DEFINITION_LEXICAL_LOCATION_SQL: &str = r#"
 SELECT mounted.persisted_relative_path,
@@ -739,6 +1042,7 @@ WITH target_packages(package_id,tool_import_path,package_name,for_test,source_ro
   CROSS JOIN main.go_package_instances AS package ON package.package_id=family.value
   CROSS JOIN json_each('["go","test","xtest"]') AS role
   WHERE package.context_id=?1 AND (?4=1 OR role.value='go')
+    AND ((role.value='go' AND package.for_test='') OR (role.value IN ('test','xtest') AND package.for_test<>''))
     AND EXISTS(SELECT 1 FROM temp.selected_go_context_source_files AS members
                WHERE members.package_id=package.package_id AND members.source_role=role.value)
 ), target_units(unit_key,tool_import_path,package_name) AS (
@@ -765,7 +1069,7 @@ WITH target_packages(package_id,tool_import_path,package_name,for_test,source_ro
     ON dependency.dependency_unit_key=target.unit_key
   CROSS JOIN main.resolution_unit_summary_versions AS versions
     ON versions.summary_id=dependency.summary_id
-  WHERE versions.workspace_id=?6 AND versions.lang='go' AND versions.generation=?7
+  WHERE ?3=1 AND versions.workspace_id=?6 AND versions.lang='go' AND versions.generation=?7
     AND versions.profile_digest=?10
     AND EXISTS(
       SELECT 1 FROM main.resolution_unit_summary_members AS member
@@ -795,8 +1099,8 @@ WITH target_packages(package_id,tool_import_path,package_name,for_test,source_ro
   SELECT unit_key,summary_id FROM dependent_units
 ), live_summaries(unit_key,summary_id) AS (
   SELECT visible.unit_key,summary.summary_id
-  FROM visible_units AS visible
-  JOIN main.resolution_unit_summary_versions AS versions
+  FROM visible_units AS visible NOT INDEXED
+  CROSS JOIN main.resolution_unit_summary_versions AS versions
     ON versions.workspace_id=?6 AND versions.lang='go' AND versions.generation=?7
     AND versions.profile_digest=?10
    AND versions.unit_key=visible.unit_key AND versions.valid_from<=?8
@@ -808,8 +1112,15 @@ WITH target_packages(package_id,tool_import_path,package_name,for_test,source_ro
 SELECT NOT EXISTS(
          SELECT 1 FROM visible_units AS visible
          WHERE visible.summary_id IS NULL
-            OR NOT EXISTS(SELECT 1 FROM live_summaries AS live
-                          WHERE live.unit_key=visible.unit_key))
+            OR NOT EXISTS(
+              SELECT 1 FROM main.resolution_unit_summary_versions AS checked_versions
+              CROSS JOIN main.resolution_unit_summaries AS checked_summary
+                ON checked_summary.summary_id=checked_versions.summary_id
+              WHERE checked_versions.workspace_id=?6 AND checked_versions.lang='go'
+                AND checked_versions.generation=?7 AND checked_versions.profile_digest=?10
+                AND checked_versions.unit_key=visible.unit_key AND checked_versions.valid_from<=?8
+                AND (checked_versions.valid_until IS NULL OR ?8<checked_versions.valid_until)
+                AND {}))
    AND EXISTS(
          SELECT 1 FROM main.go_context_publications AS publication
          WHERE publication.context_id=?1
@@ -858,7 +1169,7 @@ SELECT NOT EXISTS(
          CROSS JOIN main.source_imports AS source_import
            ON source_import.blob_id=selected.blob_id
           AND source_import.import_id=import_surface.dense_id AND source_import.alias='.'
-         JOIN target_units AS target ON target.tool_import_path=gap.subject
+         CROSS JOIN target_units AS target NOT INDEXED ON (target.tool_import_path||'')=gap.subject
           AND gap.subject=(
             SELECT group_concat(segment,'/') FROM (
               SELECT segment FROM main.source_import_segments
@@ -871,8 +1182,256 @@ SELECT NOT EXISTS(
             "summary",
             "versions",
             ["?6", "?7", "?8", "?9", "?11", "?10"]
+        ),
+        go_live_child_sql(
+            "checked_summary",
+            "checked_versions",
+            ["?6", "?7", "?8", "?9", "?11", "?10"]
         )
     )
+}
+
+#[derive(Default)]
+struct GoVisibleNonmethodInventory {
+    admitted: std::collections::BTreeSet<i64>,
+    ordinary: std::collections::BTreeSet<i64>,
+    tests: std::collections::BTreeMap<String, std::collections::BTreeSet<i64>>,
+    queue: std::collections::VecDeque<i64>,
+    complete: bool,
+    unattested: bool,
+}
+
+impl GoVisibleNonmethodInventory {
+    fn admit(&mut self, pid: i64, anchor: String) {
+        if anchor.is_empty() {
+            self.ordinary.insert(pid);
+        } else {
+            self.tests.entry(anchor).or_default().insert(pid);
+        }
+        if self.admitted.insert(pid) {
+            self.queue.push_back(pid);
+        }
+    }
+    fn json(&self) -> String {
+        format!(
+            "[{}]",
+            self.admitted
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        )
+    }
+}
+
+struct FrontierBudget {
+    remaining: usize,
+    exhausted: bool,
+}
+impl FrontierBudget {
+    fn reserve_seek(&mut self, seeks: usize) -> bool {
+        if self.exhausted || seeks > self.remaining {
+            self.exhausted = true;
+            false
+        } else {
+            self.remaining -= seeks;
+            super::go_method_family::go_reverse_record_frontier(seeks);
+            true
+        }
+    }
+    fn limit(&self) -> i64 {
+        self.remaining.saturating_add(1) as i64
+    }
+    fn charge_rows(&mut self, rows: usize) -> bool {
+        super::go_method_family::go_reverse_record_frontier(rows);
+        if rows > self.remaining {
+            self.exhausted = true;
+            false
+        } else {
+            self.remaining -= rows;
+            true
+        }
+    }
+}
+
+fn go_reverse_visible_nonmethod_inventory(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    context: i64,
+    version: i64,
+    exported: bool,
+    cancellation: &CancellationToken,
+) -> std::result::Result<GoVisibleNonmethodInventory, super::go_world::GoReadError> {
+    use super::go_method_family::go_reverse_budget_limits;
+    use super::go_world::GoReadError;
+    use crate::analyzer::store::selected_read::queries::go_world_reverse::{
+        GoReverseOwnTestPackages, GoReversePackageImporters, GoReversePackagesHaveUnattestedTests,
+        GoReverseTargetPackages,
+    };
+    let mut result = GoVisibleNonmethodInventory {
+        complete: true,
+        ..Default::default()
+    };
+    let mut budget = FrontierBudget {
+        remaining: go_reverse_budget_limits().2,
+        exhausted: false,
+    };
+    let check = || {
+        if cancellation.is_cancelled() || operation.ready.inventory.selected_read_cancelled() {
+            Err(GoReadError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
+    if !budget.reserve_seek(1) {
+        result.complete = false;
+        return Ok(result);
+    }
+    let rows = operation.ready.go_selection::<GoReverseTargetPackages>(
+        &(context, version, budget.limit()),
+        cancellation,
+    )?;
+    #[cfg(any(test, feature = "test-support"))]
+    super::go_method_family::go_reverse_frontier_cancel_boundary(operation);
+    check()?;
+    if !budget.charge_rows(rows.len()) {
+        result.complete = false;
+        return Ok(result);
+    }
+    let mut seeds = std::collections::BTreeSet::new();
+    for (pid, path, name, anchor, _provider) in rows {
+        if let (Some(pid), Some(path), Some(name), Some(anchor)) = (pid, path, name, anchor) {
+            seeds.insert((path, name));
+            result.admit(pid, anchor);
+        }
+    }
+    if result.admitted.is_empty() {
+        result.complete = false;
+    }
+    for (path, name) in seeds {
+        check()?;
+        if !budget.reserve_seek(1) {
+            break;
+        }
+        let rows = operation.ready.go_selection::<GoReverseOwnTestPackages>(
+            &(context, path, budget.limit()),
+            cancellation,
+        )?;
+        #[cfg(any(test, feature = "test-support"))]
+        super::go_method_family::go_reverse_frontier_cancel_boundary(operation);
+        check()?;
+        if !budget.charge_rows(rows.len()) {
+            break;
+        }
+        for (pid, anchor, package_name, has_test_role) in rows {
+            if exported || (package_name == name && has_test_role) {
+                result.admit(pid, anchor);
+            }
+        }
+    }
+    if exported && !budget.exhausted {
+        while let Some(pid) = result.queue.pop_front() {
+            check()?;
+            if !budget.reserve_seek(1) {
+                break;
+            }
+            let rows = operation.ready.go_selection::<GoReversePackageImporters>(
+                &(context, pid, budget.limit()),
+                cancellation,
+            )?;
+            #[cfg(any(test, feature = "test-support"))]
+            super::go_method_family::go_reverse_frontier_cancel_boundary(operation);
+            check()?;
+            if !budget.charge_rows(rows.len()) {
+                break;
+            }
+            for (pid, anchor) in rows {
+                result.admit(pid, anchor);
+            }
+        }
+    }
+    if !budget.exhausted && result.complete && !result.ordinary.is_empty() {
+        let role_count = if exported { 2 } else { 1 };
+        let seeks = result.ordinary.len().saturating_mul(role_count);
+        check()?;
+        if !budget.reserve_seek(seeks) {
+            result.complete = false;
+        } else {
+            let ids = format!(
+                "[{}]",
+                result
+                    .ordinary
+                    .iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            let roles = if exported {
+                "[\"test\",\"xtest\"]"
+            } else {
+                "[\"test\"]"
+            };
+            result.unattested = operation
+                .ready
+                .go_selection::<GoReversePackagesHaveUnattestedTests>(
+                    &(context, ids, roles.to_owned()),
+                    cancellation,
+                )?;
+            #[cfg(any(test, feature = "test-support"))]
+            super::go_method_family::go_reverse_frontier_cancel_boundary(operation);
+            check()?;
+        }
+    }
+    result.complete &= !budget.exhausted;
+    check()?;
+    Ok(result)
+}
+
+fn go_reverse_select_world_cached(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    worlds: &mut super::go_method_family::GoBoundedReverseWorlds,
+    key: brokk_bifrost_resolution::operation::go::GoWorldKey,
+    cancellation: &CancellationToken,
+) -> std::result::Result<
+    Option<std::sync::Arc<super::go_world::GoBuildWorldSelection>>,
+    super::go_world::GoReadError,
+> {
+    use super::go_method_family::GoBoundedWorldOutcome;
+    Ok(match worlds.select_world(operation, key, cancellation)? {
+        GoBoundedWorldOutcome::Selected(world) => Some(world),
+        GoBoundedWorldOutcome::Unavailable | GoBoundedWorldOutcome::BudgetExhausted => None,
+    })
+}
+
+fn source_inventory_package(
+    operation: &SelectedResolutionOperation<'_, '_>,
+    cache: &mut HashMap<i64, bool>,
+    context_id: i64,
+    package_id: i64,
+    cancellation: &CancellationToken,
+) -> std::result::Result<bool, super::go_world::GoReadError> {
+    if cancellation.is_cancelled() || operation.ready.inventory.selected_read_cancelled() {
+        return Err(super::go_world::GoReadError::Cancelled);
+    }
+    if let Some(&valid) = cache.get(&package_id) {
+        return Ok(valid);
+    }
+    use crate::analyzer::store::selected_read::queries::go::GoWorldPackageDetails;
+    let rows = operation
+        .ready
+        .go_selection::<GoWorldPackageDetails>(&(context_id, package_id), cancellation)?;
+    if cancellation.is_cancelled() || operation.ready.inventory.selected_read_cancelled() {
+        return Err(super::go_world::GoReadError::Cancelled);
+    }
+    let valid = matches!(rows.as_slice(), [row] if row.0 == package_id && row.2.is_empty() && row.4 == "workspace" && row.5 == "source_inventory");
+    cache.insert(package_id, valid);
+    Ok(valid)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum GoForwardGroupWorld {
+    Attested(brokk_bifrost_resolution::operation::go::GoWorldKey),
+    SourceInventory(i64),
 }
 
 pub use brokk_bifrost_resolution::operation::go::GoReverseCandidate;
@@ -1087,11 +1646,15 @@ pub(crate) static GO_RENAME_TARGET_UNITS_SQL: std::sync::LazyLock<String> =
             r#"
 SELECT DISTINCT package.tool_import_path,package.for_test,members.source_role,
        CASE WHEN package.for_test<>'' AND members.source_role='go'
-            THEN CASE WHEN package.package_name=(
-                 SELECT base.package_name FROM main.go_package_instances AS base
-                 WHERE base.context_id=package.context_id
-                   AND base.tool_import_path=package.for_test AND base.for_test=''
-                 LIMIT 1) THEN 'test' ELSE 'xtest' END
+            THEN CASE WHEN EXISTS (SELECT 1 FROM main.go_package_files AS role
+                       WHERE role.package_id=package.package_id AND role.source_role='test')
+                       AND NOT EXISTS (SELECT 1 FROM main.go_package_files AS role
+                       WHERE role.package_id=package.package_id AND role.source_role='xtest') THEN 'test'
+                      WHEN EXISTS (SELECT 1 FROM main.go_package_files AS role
+                       WHERE role.package_id=package.package_id AND role.source_role='xtest')
+                       AND NOT EXISTS (SELECT 1 FROM main.go_package_files AS role
+                       WHERE role.package_id=package.package_id AND role.source_role='test') THEN 'xtest'
+                      ELSE 'recompiled_go_only' END
             ELSE members.source_role END
 FROM temp.selected_resolution_mounts AS mounted
 JOIN ({}) AS members
@@ -1961,6 +2524,12 @@ pub(crate) enum GoReverseConfirmationOutcome {
 }
 
 impl SelectedResolutionOperation<'_, '_> {
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn clear_go_context_publication_for_test(&self, context_id: i64) {
+        self.ready.go_publications.borrow_mut().remove(&context_id);
+    }
+
     fn require_go_summary_readiness(&self) -> Result<()> {
         let ready = self.captured_input.go_summaries_ready();
         #[cfg(any(test, feature = "test-support"))]
@@ -1988,15 +2557,42 @@ impl SelectedResolutionOperation<'_, '_> {
         new_name: &str,
         cancellation: &CancellationToken,
     ) -> Result<Option<String>> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
+        if cancellation.is_cancelled() {
+            return Err(StoreError::cancelled(
+                "Go rename conflict read was cancelled",
+            ));
+        }
+        let check_cancelled = || {
+            if cancellation.is_cancelled() {
+                Err(StoreError::cancelled(
+                    "Go rename conflict read was cancelled",
+                ))
+            } else {
+                Ok(())
+            }
+        };
         self.require_go_summary_readiness()?;
+        check_cancelled()?;
         assert!(
             !rename_context.target_declarations.is_empty(),
             "a selected Go rename target has declaration sites"
         );
+        // A renamed method can be captured by another member on a receiver,
+        // including a receiver recompiled in a test world. Lexical scope and
+        // package summary checks below do not establish that selector proof.
+        if target.is_function() && target.owner_is_type_scope() {
+            return Ok(Some(
+                "Go method rename cannot certify selector rebinding in every world".to_owned(),
+            ));
+        }
         let summary_context = &rename_context.summary_context;
         let context_id = summary_context.context_id;
         if cancellation.is_cancelled() {
-            return Err(StoreError::new("Go rename conflict read was cancelled"));
+            return Err(StoreError::cancelled(
+                "Go rename conflict read was cancelled",
+            ));
         }
 
         let mut identity_ids = ALL_RESOLUTION_NAMESPACES
@@ -2040,6 +2636,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        check_cancelled()?;
         if target_units.is_empty() {
             return Err(StoreError::new(format!(
                 "Go rename target has no selected package unit: {target:?}"
@@ -2047,14 +2644,19 @@ impl SelectedResolutionOperation<'_, '_> {
         }
         let mut summary_ids = Vec::with_capacity(target_units.len());
         for (import_path, for_test, _source_role, summary_role) in target_units {
+            if summary_role == "recompiled_go_only" {
+                return Err(StoreError::new(format!(
+                    "Go rename cannot certify a recompiled go-only unit: {import_path} {for_test}"
+                )));
+            }
             let unit_key = super::super::go_unit_summaries::go_unit_key(
                 &import_path,
                 &for_test,
                 &summary_role,
             );
-            let Some(summary_id) =
-                read_go_live_reverse_summary(connection, summary_context, &unit_key)?
-            else {
+            let summary = read_go_live_reverse_summary(connection, summary_context, &unit_key)?;
+            check_cancelled()?;
+            let Some(summary_id) = summary else {
                 return Err(StoreError::new(format!(
                     "Go rename target unit has no live profile-matching summary: {import_path} {for_test} {summary_role}"
                 )));
@@ -2078,6 +2680,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        check_cancelled()?;
         if let Some((path, namespace, site)) = package_conflicts.first() {
             return Ok(Some(format!(
                 "Go rename to {new_name:?} conflicts with the existing {namespace} declaration at {path} (site {site})"
@@ -2087,7 +2690,9 @@ impl SelectedResolutionOperation<'_, '_> {
         let mut reference_rows = Vec::<(i64, i64)>::new();
         for &(mount_ordinal, source_site) in edited_sites {
             if cancellation.is_cancelled() {
-                return Err(StoreError::new("Go rename conflict read was cancelled"));
+                return Err(StoreError::cancelled(
+                    "Go rename conflict read was cancelled",
+                ));
             }
             let mount = SelectedResolutionMountOrdinal::new(mount_ordinal);
             let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
@@ -2109,6 +2714,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        check_cancelled()?;
         let scope_rows_json =
             serde_json::to_string(&scope_rows).expect("Go rename scope endpoints serialize");
 
@@ -2125,6 +2731,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            check_cancelled()?;
             if let Some((path, start, end, spelling, _site)) = conflicts.first() {
                 return Ok(Some(format!(
                     "Go rename to {new_name:?} is captured at byte range {start}..{end} in {path} by {spelling:?}"
@@ -2144,6 +2751,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            check_cancelled()?;
             if let Some((path, import_id, start, end)) = imports.first() {
                 return Ok(Some(format!(
                     "Go rename to {new_name:?} conflicts with import binder {import_id} at {path}:{start}..{end}"
@@ -2185,12 +2793,59 @@ impl SelectedResolutionOperation<'_, '_> {
                 },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        check_cancelled()?;
         if let Some((path, start, end, _site)) = rebound.first() {
             return Ok(Some(format!(
                 "Go rename to {new_name:?} rebinds an existing root reference at {path}:{start}..{end}"
             )));
         }
         Ok(None)
+    }
+
+    /// The build-selected mounts that hold every possible call of an
+    /// unexported method, when the target's directory alone holds them.
+    ///
+    /// Go qualifies an unexported method name with its package. Only that
+    /// package can select the method or declare an interface that requires
+    /// it, and all of a package's files are in one directory. A type in
+    /// another package that embeds the receiver can still carry the method
+    /// into this package through such an interface (#21422), so the answer is
+    /// `None` when any interface in the directory can require the name.
+    ///
+    /// The target's own mount must be among the answers. A retired context
+    /// reads as an empty directory, which proves nothing.
+    fn go_reverse_own_directory(
+        &self,
+        context_id: i64,
+        target_mount: u32,
+        relative_path: &str,
+        method: &str,
+        cancellation: &CancellationToken,
+    ) -> std::result::Result<Option<Vec<u32>>, super::go_world::GoReadError> {
+        use crate::analyzer::store::selected_read::queries::go_world_reverse::GoReverseTargetDirectory;
+        let directory = relative_path
+            .rfind('/')
+            .map_or("", |separator| &relative_path[..=separator]);
+        let rows = self.ready.go_selection::<GoReverseTargetDirectory>(
+            &(context_id, directory.to_owned(), method.to_owned()),
+            cancellation,
+        )?;
+        if rows.is_empty() || rows.len() > 65_536 {
+            return Ok(None);
+        }
+        let mut mounts = Vec::with_capacity(rows.len());
+        for (mount, built, facts_published, may_require_method) in rows {
+            let (Some(built), true, false) = (built, facts_published, may_require_method) else {
+                return Ok(None);
+            };
+            if built {
+                mounts.push(mount);
+            }
+        }
+        if !mounts.contains(&target_mount) {
+            return Ok(None);
+        }
+        Ok(Some(mounts))
     }
 
     /// Select all structured same-package and importing-package sites whose
@@ -2206,6 +2861,8 @@ impl SelectedResolutionOperation<'_, '_> {
         profile: &[u8; 32],
         cancellation: &CancellationToken,
     ) -> Result<GoReverseCandidateOutcome> {
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
         self.require_go_summary_readiness()?;
         let _key_scope = brokk_bifrost_core::cache_db::sql_profile::key_scope(1);
         if cancellation.is_cancelled() {
@@ -2222,8 +2879,18 @@ impl SelectedResolutionOperation<'_, '_> {
             .inventory
             .mount_record_by_ordinal(mount.ordinal())?;
         let connection = self.ready.inventory.connection();
-        let Some(file_version) = super::go_context::go_placement_file_version(connection, &record)?
-        else {
+        let file_version = if let Some(version) = record.file_version_id() {
+            Some(version)
+        } else {
+            match self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(
+                &record.ordinal().get(), cancellation,
+            ) {
+                Ok(version) => version,
+                Err(super::go_world::GoReadError::Cancelled) => return Ok(GoReverseCandidateOutcome::Cancelled),
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            }
+        };
+        let Some(file_version) = file_version else {
             // Placement can be absent for the whole publication, not just this target.
             // Read its published evidence before treating the target as uncovered.
             let placement_inventory = connection.prepare_cached("SELECT json(c.gaps),
@@ -2301,23 +2968,367 @@ impl SelectedResolutionOperation<'_, '_> {
                 "Go target has no selected definition identity: {target:?}"
             )));
         };
-        let family = match self.go_method_family(
-            context_id,
-            target,
-            target_semantic,
-            include_tests,
-            cancellation,
-        ) {
-            Err(_) if cancellation.is_cancelled() => {
-                return Ok(GoReverseCandidateOutcome::Cancelled);
-            }
-            other => other?,
+        use super::go_method_family::{
+            GoBoundedReverseWorlds, GoBoundedWorldOutcome, GoMethodFamily, GoPlannedMethodFamily,
+            GoReverseWorldPlan, GoTargetCallableKind, GoWorldInterfaceCensusCache,
         };
-        if cancellation.is_cancelled() {
-            return Ok(GoReverseCandidateOutcome::Cancelled);
+        use brokk_bifrost_resolution::operation::go::{
+            GoCandidateMode, GoWorldCandidate, GoWorldCandidateKey, GoWorldKey,
+        };
+        use brokk_bifrost_resolution::resolution::go_external_authority::{
+            GoBuildWorld, GoDeclaringPackage,
+        };
+        let target_exported = go_identifier_is_exported(target.terminal_name());
+        let kind = match self.go_target_callable_kind(target, target_semantic, cancellation) {
+            Ok(kind) => kind,
+            Err(error) if error.is_cancelled() => return Ok(GoReverseCandidateOutcome::Cancelled),
+            Err(error) => return Err(error),
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        self.go_method_family_cancel_boundary_for_test(1);
+        let target_is_package_function =
+            target.is_function() && kind == GoTargetCallableKind::NonMethod;
+        let mut visible_test_packages = std::collections::BTreeMap::new();
+        let mut visible_unattested = false;
+        let mut admitted_packages = String::from("[]");
+        let own_directory = if kind == GoTargetCallableKind::Method && !target_exported {
+            match self.go_reverse_own_directory(
+                context_id,
+                mount.ordinal().get(),
+                &relative_path,
+                target.terminal_name(),
+                cancellation,
+            ) {
+                Ok(mounts) => mounts,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let plan = if kind == GoTargetCallableKind::NonMethod || own_directory.is_some() {
+            let production =
+                match self.select_go_world(context_id, GoBuildWorld::Production, cancellation) {
+                    Ok(Some(world)) => world,
+                    Ok(None) => {
+                        return Ok(GoReverseCandidateOutcome::Unavailable(
+                            "Go production world unavailable".into(),
+                        ));
+                    }
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Ok(GoReverseCandidateOutcome::Cancelled);
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                };
+            let mut worlds = GoBoundedReverseWorlds::new(std::sync::Arc::clone(&production));
+            let mut anchors_complete = true;
+            if include_tests {
+                let inventory = match go_reverse_visible_nonmethod_inventory(
+                    self,
+                    context_id,
+                    file_version,
+                    target_exported,
+                    cancellation,
+                ) {
+                    Ok(inventory) => inventory,
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Ok(GoReverseCandidateOutcome::Cancelled);
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                };
+                admitted_packages = inventory.json();
+                anchors_complete &= inventory.complete;
+                visible_unattested = inventory.unattested;
+                visible_test_packages = inventory.tests;
+                for (anchor, pids) in &visible_test_packages {
+                    let world =
+                        match worlds.admit_test_anchor(self, context_id, anchor, cancellation) {
+                            Ok(GoBoundedWorldOutcome::Selected(world)) => Some(world),
+                            Ok(GoBoundedWorldOutcome::Unavailable) => None,
+                            Ok(GoBoundedWorldOutcome::BudgetExhausted) => {
+                                anchors_complete = false;
+                                break;
+                            }
+                            Err(super::go_world::GoReadError::Cancelled) => {
+                                return Ok(GoReverseCandidateOutcome::Cancelled);
+                            }
+                            Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                        };
+                    if let Some(world) = &world {
+                        anchors_complete &= pids.iter().all(|pid| {
+                            world.package_complete(*pid)
+                                && world.complete_package_members(*pid).is_some()
+                        });
+                    } else {
+                        anchors_complete = false;
+                    }
+                }
+            }
+            GoReverseWorldPlan {
+                worlds,
+                anchors_complete,
+                include_tests,
+            }
+        } else {
+            match self.go_reverse_world_plan(context_id, include_tests, cancellation) {
+                Ok(plan) => plan,
+                Err(error) if error.is_cancelled() => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let mut family_proof_budget = super::go_method_family::GoReverseProofBudget::new();
+        let planned = match kind {
+            GoTargetCallableKind::NonMethod => GoMethodFamily::default().into(),
+            // No interface can require the method, so it has no family.
+            GoTargetCallableKind::Method if own_directory.is_some() => GoMethodFamily {
+                family_incomplete: !plan.anchors_complete || visible_unattested,
+                include_tests,
+                interfaces: Vec::new(),
+            }
+            .into(),
+            GoTargetCallableKind::Unknown => GoMethodFamily {
+                family_incomplete: true,
+                include_tests,
+                interfaces: Vec::new(),
+            }
+            .into(),
+            GoTargetCallableKind::Method => match self.go_method_family_with_plan(
+                context_id,
+                target,
+                target_semantic,
+                &plan,
+                &mut GoWorldInterfaceCensusCache::default(),
+                &mut family_proof_budget,
+                cancellation,
+            ) {
+                Ok(planned) => planned,
+                Err(error) if error.is_cancelled() => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        let GoPlannedMethodFamily {
+            mut family,
+            used_embedding_closure,
+        } = planned;
+        let mut world_inventory_complete =
+            plan.anchors_complete && !visible_unattested && !family_proof_budget.is_exhausted();
+        let production = &plan.worlds.production;
+        let test_worlds = &plan.worlds;
+        use crate::analyzer::store::selected_read::queries::go_world_reverse::GoReverseUnplacedOverlays;
+        let unplaced_overlay = if own_directory.is_some() {
+            // The directory read placed every overlay it returned.
+            false
+        } else if kind == GoTargetCallableKind::NonMethod && !target_exported {
+            use crate::analyzer::store::selected_read::queries::go::GoWorldUnplaced;
+            let rows = match self
+                .ready
+                .go_selection::<GoWorldUnplaced>(&(), cancellation)
+            {
+                Ok(rows) => rows,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            };
+            let snapshot = self.ready.snapshot("go").expect("selected Go snapshot");
+            rows.len() > 65_536
+                || rows.iter().any(|(workspace, generation, path, _)| {
+                    workspace == snapshot.workspace_id.as_str()
+                        && *generation == snapshot.generation.get()
+                        && std::path::Path::new(path).parent()
+                            == std::path::Path::new(&relative_path).parent()
+                })
+        } else {
+            match self
+                .ready
+                .go_selection::<GoReverseUnplacedOverlays>(&(), cancellation)
+            {
+                Ok(value) => value,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            }
+        };
+        world_inventory_complete &= !unplaced_overlay;
+        family.family_incomplete |= unplaced_overlay && kind != GoTargetCallableKind::NonMethod;
+        let interface_target = family.interfaces.iter().any(|interface| {
+            interface.outcome == GoMethodSatisfaction::Satisfies
+                && interface.methods.contains(&target_semantic)
+        });
+        if include_tests && kind != GoTargetCallableKind::NonMethod && own_directory.is_none() {
+            use crate::analyzer::store::selected_read::queries::go_world_reverse::GoReverseUnattestedTestMembers;
+            let unattested = match self
+                .ready
+                .go_selection::<GoReverseUnattestedTestMembers>(&(context_id, 65537), cancellation)
+            {
+                Ok(value) => value,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            };
+            world_inventory_complete &= !unattested;
+            family.family_incomplete |= unattested;
         }
+        let target_is_method = kind != GoTargetCallableKind::NonMethod;
+        // An embedding closure is complete only over the files it could read,
+        // even when it found no promoting type.
+        let covered_mounts = if let Some(mounts) = &own_directory {
+            Some(mounts.clone())
+        } else if target_is_method && (interface_target || include_tests || used_embedding_closure)
+        {
+            use crate::analyzer::store::selected_read::queries::go_world_reverse::{
+                GoReverseContextCoverage, GoReverseIncompleteWorkspacePackage,
+            };
+            let (scoped, pending_missing_paths, mut coverage_mounts_complete) =
+                match self.ready.go_selection::<GoReverseContextCoverage>(
+                    &(context_id, include_tests),
+                    cancellation,
+                ) {
+                    Ok(value) => value,
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Ok(GoReverseCandidateOutcome::Cancelled);
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                };
+            // The mounts cover only indexed files. A package that lacks some of
+            // its source may compile a file that none of them shows.
+            if coverage_mounts_complete {
+                coverage_mounts_complete = match self
+                    .ready
+                    .go_selection::<GoReverseIncompleteWorkspacePackage>(
+                        &(context_id, include_tests),
+                        cancellation,
+                    ) {
+                    Ok(incomplete) => !incomplete,
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Ok(GoReverseCandidateOutcome::Cancelled);
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                };
+            }
+            if coverage_mounts_complete && !pending_missing_paths.is_empty() {
+                coverage_mounts_complete &= match self.go_other_contexts_list(
+                    context_id,
+                    pending_missing_paths,
+                    cancellation,
+                ) {
+                    Ok(value) => value,
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Ok(GoReverseCandidateOutcome::Cancelled);
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                };
+            }
+            world_inventory_complete &= coverage_mounts_complete;
+            family.family_incomplete |= !world_inventory_complete;
+            Some(scoped)
+        } else {
+            None
+        };
+        let every_file_covered = covered_mounts.is_some();
+        if let Some(scoped) = covered_mounts {
+            let mut fragments = Vec::with_capacity(scoped.len());
+            for ordinal in scoped {
+                if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                let record = self
+                    .ready
+                    .inventory
+                    .mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(ordinal))?;
+                fragments.push(record.fragment_id());
+            }
+            let Some(coverage) = reverse_mount_inventory_completions(
+                &self.ready.lexical_source(),
+                &fragments,
+                cancellation,
+            )?
+            else {
+                return Ok(GoReverseCandidateOutcome::Cancelled);
+            };
+            let coverage_complete = coverage
+                .iter()
+                .all(|completion| *completion == ResolutionCompletion::Complete);
+            world_inventory_complete &= coverage_complete;
+            family.family_incomplete |= !coverage_complete;
+        }
+        let mut family_packages = family.packages();
+        // Any package can call an exported method through an interface, even an
+        // interface that is not indexed. The family lists only proven
+        // interfaces, so an otherwise complete answer must read every package.
+        // These packages stay out of the family: only a call site found in one
+        // matters, not whether its summary is complete.
+        let every_package = target_is_method
+            && target_exported
+            && !interface_target
+            && !family.family_incomplete
+            && world_inventory_complete;
+        if every_package && !every_file_covered {
+            world_inventory_complete = match self.go_production_search_sees_name(
+                context_id,
+                target.identifier(),
+                cancellation,
+            ) {
+                Ok(value) => value,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            };
+        }
+        // The same source can compile as a dependency of a different test
+        // anchor even if that package has no test-role files of its own.
+        for (_, world) in test_worlds
+            .test_worlds()
+            .filter_map(|(anchor, world)| world.map(|world| (anchor, world)))
+        {
+            match self
+                .ready
+                .go_world_mount(world, mount.ordinal().get(), cancellation)
+            {
+                Ok((GoDeclaringPackage::Selected(package), Some(_))) => {
+                    family_packages.push(package)
+                }
+                Ok((GoDeclaringPackage::Excluded, _)) => {}
+                Ok(_) => world_inventory_complete = false,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            }
+        }
+        let mut method_census_complete = true;
+        if interface_target {
+            use crate::analyzer::store::selected_read::queries::go_world_reverse::GoReverseMethodPackages;
+            let packages = match self.ready.go_selection::<GoReverseMethodPackages>(
+                &(context_id, target.identifier().to_owned(), include_tests),
+                cancellation,
+            ) {
+                Ok(rows) => rows,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            };
+            method_census_complete = packages.len() <= 65_536;
+            if method_census_complete {
+                family_packages.extend(packages);
+            }
+            family_packages.sort_unstable();
+            family_packages.dedup();
+        }
+        family_packages.sort_unstable();
+        family_packages.dedup();
         let family_packages =
-            serde_json::to_string(&family.packages()).expect("Go family package ids serialize");
+            serde_json::to_string(&family_packages).expect("Go family package ids serialize");
         if target_surfaces.is_empty() {
             return Ok(GoReverseCandidateOutcome::TargetUncovered(format!(
                 "Go target has no shared summary identity: {target:?}"
@@ -2331,7 +3342,6 @@ impl SelectedResolutionOperation<'_, '_> {
         let target_in_standard_package: bool = connection
             .prepare_cached(GO_INTERVAL_GO_REVERSE_CANDIDATE_SITES_0_SQL)?
             .query_row(params![context_id, file_version], |row| row.get(0))?;
-        let target_exported = go_identifier_is_exported(target.terminal_name());
         super::super::go_unit_summaries::register_go_summary_sql_functions(connection)?;
         let Some(language) = self
             .ready
@@ -2356,6 +3366,151 @@ impl SelectedResolutionOperation<'_, '_> {
             producer_epoch,
             profile: *profile,
         };
+        // Establish all test-world summary obligations before looking for
+        // candidate references. Go-only recompilations have no staged summary;
+        // their complete mounted source inventory is checked separately and
+        // their occurrences are always forward-confirmed in the exact world.
+        if include_tests && test_worlds.has_test_anchors() {
+            use crate::analyzer::store::selected_read::queries::go::GoWorldPackageDetails;
+            use crate::analyzer::store::selected_read::queries::go_world_reverse::{
+                GoReverseWorldSummaryCoverage, GoReverseWorldSummaryKey,
+            };
+            let mut units = std::collections::BTreeSet::new();
+            for (anchor, world) in test_worlds
+                .test_worlds()
+                .filter_map(|(anchor, world)| world.map(|world| (anchor, world)))
+            {
+                let demanded: Vec<_> =
+                    if kind == GoTargetCallableKind::NonMethod || own_directory.is_some() {
+                        visible_test_packages
+                            .get(anchor)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|pid| {
+                                world
+                                    .package_members
+                                    .get(pid)
+                                    .map(|members| (*pid, members))
+                            })
+                            .collect()
+                    } else {
+                        world
+                            .package_members
+                            .iter()
+                            .map(|(&pid, members)| (pid, members))
+                            .collect()
+                    };
+                for (package_id, members) in demanded {
+                    let rows = match self.ready.go_selection::<GoWorldPackageDetails>(
+                        &(context_id, package_id),
+                        cancellation,
+                    ) {
+                        Ok(rows) => rows,
+                        Err(super::go_world::GoReadError::Cancelled) => {
+                            return Ok(GoReverseCandidateOutcome::Cancelled);
+                        }
+                        Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                    };
+                    let [package] = rows.as_slice() else {
+                        world_inventory_complete = false;
+                        continue;
+                    };
+                    if package.4 != "workspace" {
+                        continue;
+                    }
+                    let Some(members) = members else {
+                        world_inventory_complete = false;
+                        continue;
+                    };
+                    let mut go = false;
+                    let mut test = false;
+                    let mut xtest = false;
+                    for member in members {
+                        let Some(placement) = world.placement(*member) else {
+                            world_inventory_complete = false;
+                            continue;
+                        };
+                        match placement.source_role.as_str() {
+                            "go" => go = true,
+                            "test" => test = true,
+                            "xtest" => xtest = true,
+                            _ => world_inventory_complete = false,
+                        }
+                    }
+                    let role = if package.2.is_empty() {
+                        if go {
+                            Some("go")
+                        } else {
+                            world_inventory_complete = false;
+                            None
+                        }
+                    } else if test && !xtest {
+                        Some("test")
+                    } else if xtest && !test {
+                        Some("xtest")
+                    } else if go && !test && !xtest {
+                        None
+                    } else {
+                        world_inventory_complete = false;
+                        None
+                    };
+                    if let Some(role) = role {
+                        units.insert((package.1.clone(), package.2.clone(), role));
+                    }
+                }
+            }
+            let unit_keys = units
+                .iter()
+                .map(|(path, for_test, role)| {
+                    super::super::go_unit_summaries::go_unit_key(path, for_test, role)
+                })
+                .collect::<Vec<_>>();
+            let unit_witnesses = unit_keys
+                .iter()
+                .map(|unit| {
+                    (
+                        crate::analyzer::canonical_hash::lower_hex_string(unit),
+                        crate::analyzer::canonical_hash::lower_hex_string(
+                            &super::super::go_unit_summaries::go_profile_read_key(unit),
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let structural =
+                brokk_bifrost_store_api::structural_vocabulary::structural_format_identity(
+                    Language::Go,
+                );
+            let key = GoReverseWorldSummaryKey {
+                surface_list: super::super::surface_relations::list_digest(
+                    super::super::surface_relations::GO_RELATIONS,
+                ),
+                facts_version: structural.facts_version,
+                format_tag: structural.witness,
+                surface_epoch: super::super::resolution::resolution_bundle_epoch(Language::Go)
+                    .to_owned(),
+                go_source_version: brokk_bifrost_core::analyzer::go_facts::GO_SOURCE_FACTS_VERSION,
+                units_json: serde_json::to_string(&unit_witnesses)
+                    .expect("Go world units serialize"),
+                unit_keys,
+                workspace: summary_context.workspace_id.clone(),
+                generation: summary_context.generation,
+                revision: summary_context.revision,
+                producer_epoch: summary_context.producer_epoch.clone(),
+                derivation: super::super::go_unit_summaries::go_unit_summary_derivation_identity(),
+                profile: summary_context.profile,
+            };
+            let summaries_complete = match self
+                .ready
+                .go_selection::<GoReverseWorldSummaryCoverage>(&key, cancellation)
+            {
+                Ok(complete) => complete,
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            };
+            world_inventory_complete &= summaries_complete;
+        }
         let target_surfaces_json = serde_json::to_string(
             &target_surfaces
                 .iter()
@@ -2384,50 +3539,107 @@ impl SelectedResolutionOperation<'_, '_> {
             )
             .optional()?
             .unwrap_or(false);
-        let mut candidate_inventory_complete = inventory_complete;
+        if interface_target {
+            family.family_incomplete |=
+                !inventory_complete || !method_census_complete || !world_inventory_complete;
+        }
+        let mut candidate_inventory_complete =
+            inventory_complete && method_census_complete && world_inventory_complete;
         // Go owns the package-visible mount set and the namespace surfaces;
         // the shared reader owns the three route arms over those keys.
         let mut candidate_rows = Vec::new();
         let mut candidate_keys = Vec::new();
         let mut candidate_mounts = HashSet::<u32>::default();
+        let mut inventory_packages = HashMap::default();
+        type AdditionalWorldKey = (u32, i64, Option<i64>, String);
+        let mut additional_world_cache: HashMap<
+            AdditionalWorldKey,
+            (std::sync::Arc<[GoWorldKey]>, bool),
+        > = HashMap::default();
+        let mut placements_by_mount =
+            HashMap::<(u32, i64), Vec<(GoWorldKey, Option<i64>, String, bool)>>::default();
+        if kind != GoTargetCallableKind::NonMethod {
+            for test_world in test_worlds.test_worlds().filter_map(|(_, world)| world) {
+                for (mount, placement) in test_world.placements() {
+                    if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled()
+                    {
+                        return Ok(GoReverseCandidateOutcome::Cancelled);
+                    }
+                    placements_by_mount
+                        .entry((mount, placement.package_id))
+                        .or_default()
+                        .push((
+                            GoWorldKey {
+                                context_id,
+                                world: test_world.world,
+                            },
+                            placement.file_version_id,
+                            placement.source_role.clone(),
+                            test_world.package_complete(placement.package_id),
+                        ));
+                }
+            }
+        }
         let lexical = self.ready.lexical_source();
         for namespace in ALL_RESOLUTION_NAMESPACES
             .iter()
             .filter(|namespace| **namespace != ResolutionNamespace::TypeOrValue)
         {
-            if cancellation.is_cancelled() {
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
                 return Ok(GoReverseCandidateOutcome::Cancelled);
             }
             let lookup =
                 ResolutionLookupSemanticRecipe::new(Language::Go, *namespace, target.identifier())
                     .semantic(&self.ready.shared_names());
-            let identity = lookup
+            let Some(identity) = lookup
                 .shared_name_id()
-                .map(|identity| i64::from(identity.get()));
+                .map(|identity| i64::from(identity.get()))
+            else {
+                continue;
+            };
+            let admitted = kind == GoTargetCallableKind::NonMethod && include_tests;
+            let sql = if admitted {
+                &*GO_REVERSE_ADMITTED_CANDIDATE_SITES_SQL
+            } else if every_package {
+                &*GO_REVERSE_EVERY_PACKAGE_CANDIDATE_SITES_SQL
+            } else {
+                &*GO_REVERSE_CANDIDATE_SITES_SQL
+            };
+            let package_ids = if admitted {
+                &admitted_packages
+            } else {
+                &family_packages
+            };
             #[cfg(any(test, feature = "test-support"))]
-            if let Some(identity) = identity {
+            {
                 LAST_GO_REVERSE_CANDIDATE_PLAN.with(|last| {
                     *last.borrow_mut() = explain_go_reverse_candidate_plan(
                         connection,
-                        context_id,
-                        file_version,
-                        identity,
-                        target_exported,
-                        include_tests,
+                        (
+                            context_id,
+                            file_version,
+                            identity,
+                            target_exported,
+                            include_tests,
+                        ),
+                        sql,
+                        package_ids,
                     )
                     .expect("explain populated Go reverse candidate query");
                 });
             }
-            let mut statement = connection.prepare_cached(&GO_REVERSE_CANDIDATE_SITES_SQL)?;
+            let mut statement = connection.prepare_cached(sql)?;
+            // The search over every package takes no package list.
+            let bound = statement.parameter_count();
             for row in statement.query_map(
-                params![
+                &params![
                     context_id,
                     file_version,
                     identity,
                     target_exported,
                     include_tests,
-                    family_packages
-                ],
+                    package_ids
+                ][..bound],
                 |row| {
                     Ok((
                         row.get::<_, u32>(0)?,
@@ -2445,6 +3657,9 @@ impl SelectedResolutionOperation<'_, '_> {
                     ))
                 },
             )? {
+                if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                    return Ok(GoReverseCandidateOutcome::Cancelled);
+                }
                 let (
                     mount_ordinal,
                     path,
@@ -2459,12 +3674,125 @@ impl SelectedResolutionOperation<'_, '_> {
                     has_qualified,
                     has_root,
                 ) = row?;
+                let selected_world = if for_test.is_empty() {
+                    Some(production)
+                } else {
+                    test_worlds.world_for_anchor(&for_test)
+                };
+                let placement = if overlay_masked && !transient {
+                    None
+                } else if let Some(world) = selected_world {
+                    match self
+                        .ready
+                        .go_world_mount(world, mount_ordinal, cancellation)
+                    {
+                        Ok((GoDeclaringPackage::Selected(selected), Some(placement)))
+                            if selected == package_id && placement.source_role == source_role =>
+                        {
+                            Some(placement)
+                        }
+                        Ok(_) => None,
+                        Err(super::go_world::GoReadError::Cancelled) => {
+                            return Ok(GoReverseCandidateOutcome::Cancelled);
+                        }
+                        Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                    }
+                } else {
+                    None
+                };
+                let mut additional_worlds: std::sync::Arc<[GoWorldKey]> = std::sync::Arc::from([]);
+                if kind != GoTargetCallableKind::NonMethod
+                    && for_test.is_empty()
+                    && let Some(prod_placement) = placement.as_ref()
+                {
+                    let (worlds, complete) = additional_world_cache
+                        .entry((
+                            mount_ordinal,
+                            package_id,
+                            prod_placement.file_version_id,
+                            prod_placement.source_role.clone(),
+                        ))
+                        .or_insert_with(|| {
+                            let mut worlds = Vec::new();
+                            let mut complete = true;
+                            if let Some(placements) =
+                                placements_by_mount.get(&(mount_ordinal, package_id))
+                            {
+                                for (world, version, role, package_complete) in placements {
+                                    if *package_complete
+                                        && *version == prod_placement.file_version_id
+                                        && *role == prod_placement.source_role
+                                    {
+                                        worlds.push(*world);
+                                    } else {
+                                        complete = false;
+                                    }
+                                }
+                            }
+                            worlds.sort_unstable();
+                            worlds.dedup();
+                            (worlds.into(), complete)
+                        });
+                    additional_worlds.clone_from(worlds);
+                    candidate_inventory_complete &= *complete;
+                }
+                let world = if let Some(placement) = placement {
+                    GoWorldCandidate::Attested(GoWorldCandidateKey {
+                        world: GoWorldKey {
+                            context_id,
+                            world: placement.world,
+                        },
+                        package_id,
+                        mount_ordinal,
+                        file_version_id: placement.file_version_id,
+                        source_role: source_role.clone(),
+                        mode: if summary_role == "recompiled_go_only" {
+                            GoCandidateMode::RecompiledGoOnly
+                        } else if transient {
+                            GoCandidateMode::Transient
+                        } else {
+                            GoCandidateMode::Saved
+                        },
+                        overlay_masked,
+                    })
+                } else {
+                    candidate_inventory_complete = false;
+                    if (overlay_masked && !transient)
+                        || !for_test.is_empty()
+                        || !matches!(source_role.as_str(), "test" | "xtest")
+                        || summary_role == "recompiled_go_only"
+                    {
+                        continue;
+                    }
+                    match source_inventory_package(
+                        self,
+                        &mut inventory_packages,
+                        context_id,
+                        package_id,
+                        cancellation,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(super::go_world::GoReadError::Cancelled) => {
+                            return Ok(GoReverseCandidateOutcome::Cancelled);
+                        }
+                        Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                    }
+                    GoWorldCandidate::SourceInventory {
+                        context_id,
+                        package_id,
+                        mount_ordinal,
+                        source_role: source_role.clone(),
+                    }
+                };
                 candidate_mounts.insert(mount_ordinal);
-                let unit_key = super::super::go_unit_summaries::go_unit_key(
-                    &tool_import_path,
-                    &for_test,
-                    &summary_role,
-                );
+                let unit_key = (summary_role != "recompiled_go_only").then(|| {
+                    super::super::go_unit_summaries::go_unit_key(
+                        &tool_import_path,
+                        &for_test,
+                        &summary_role,
+                    )
+                });
                 candidate_keys.push(ReverseCandidateKey {
                     input_ordinal: candidate_rows.len(),
                     context: ReverseContextWitness::new(self, mount_ordinal, blob_id),
@@ -2483,21 +3811,54 @@ impl SelectedResolutionOperation<'_, '_> {
                     blob_id,
                     transient,
                     overlay_masked,
+                    world,
+                    additional_worlds,
                 ));
+            }
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                return Ok(GoReverseCandidateOutcome::Cancelled);
             }
         }
         let mut candidates = HashMap::<
-            (String, String, [u8; 32], i64, String, u32, i64, bool, bool),
-            HashSet<ResolutionSiteId>,
+            (
+                String,
+                String,
+                Option<[u8; 32]>,
+                i64,
+                String,
+                u32,
+                i64,
+                bool,
+                bool,
+                GoWorldCandidate,
+            ),
+            (std::sync::Arc<[GoWorldKey]>, HashSet<ResolutionSiteId>),
         >::default();
         if !candidate_keys.is_empty() {
             let Some(groups) = read_reverse_candidates(self, &candidate_keys, cancellation)? else {
                 return Ok(GoReverseCandidateOutcome::Cancelled);
             };
             for (row, group) in candidate_rows.into_iter().zip(groups) {
-                candidates
-                    .entry(row)
-                    .or_default()
+                let (
+                    path,
+                    role,
+                    unit,
+                    package,
+                    summary,
+                    mount,
+                    blob,
+                    transient,
+                    masked,
+                    world,
+                    additional_worlds,
+                ) = row;
+                let entry = candidates
+                    .entry((
+                        path, role, unit, package, summary, mount, blob, transient, masked, world,
+                    ))
+                    .or_insert_with(|| (additional_worlds, HashSet::default()));
+                entry
+                    .1
                     .extend(group.into_iter().map(|candidate| candidate.site));
             }
         }
@@ -2537,10 +3898,13 @@ impl SelectedResolutionOperation<'_, '_> {
                         blob_id,
                         transient,
                         overlay_masked,
+                        world,
                     ),
-                    sites,
+                    (additional_worlds, sites),
                 )| {
                     sites.into_iter().map(move |site| GoReverseCandidate {
+                        world: world.clone(),
+                        additional_worlds: additional_worlds.clone(),
                         locator: SelectedSemanticLocator::new(
                             "go",
                             path.clone(),
@@ -2571,6 +3935,20 @@ impl SelectedResolutionOperation<'_, '_> {
                     (left.summary_role != left.source_role)
                         .cmp(&(right.summary_role != right.source_role))
                 })
+                .then_with(|| left.world.cmp(&right.world))
+                .then_with(|| {
+                    if std::sync::Arc::ptr_eq(&left.additional_worlds, &right.additional_worlds) {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        left.additional_worlds.cmp(&right.additional_worlds)
+                    }
+                })
+                .then_with(|| left.package_id.cmp(&right.package_id))
+                .then_with(|| left.summary_role.cmp(&right.summary_role))
+                .then_with(|| left.unit_key.cmp(&right.unit_key))
+                .then_with(|| left.blob_id.cmp(&right.blob_id))
+                .then_with(|| left.transient.cmp(&right.transient))
+                .then_with(|| left.overlay_masked.cmp(&right.overlay_masked))
         });
         #[cfg(any(test, feature = "test-support"))]
         LAST_GO_REVERSE_CANDIDATE_PATHS.with(|last| {
@@ -2580,7 +3958,9 @@ impl SelectedResolutionOperation<'_, '_> {
                 .collect();
         });
         Ok(GoReverseCandidateOutcome::Ready(GoReverseCandidateSet {
+            proof_budget: Some(family_proof_budget.snapshot()),
             target: target_semantic,
+            target_is_package_function,
             family,
             target_declarations,
             target_surfaces,
@@ -2588,7 +3968,40 @@ impl SelectedResolutionOperation<'_, '_> {
             summary_context,
             candidates,
             candidate_inventory_complete,
+            callable_only_in_package: own_directory.is_some(),
         }))
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_transient_placement_for_test(
+        &self,
+        mount: u32,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<i64>> {
+        match self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(&mount, cancellation) {
+            Ok(value) => Ok(value),
+            Err(super::go_world::GoReadError::Cancelled) => Err(StoreError::cancelled("Go transient placement cancelled")),
+            Err(super::go_world::GoReadError::Store(error)) => Err(error),
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn go_target_name_cancel_probe() -> &'static std::thread::LocalKey<std::cell::Cell<bool>> {
+        thread_local! { static ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+        &ARMED
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn arm_go_target_name_cancel_for_test(&self) {
+        Self::go_target_name_cancel_probe().with(|probe| probe.set(true));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn go_reverse_memo_scopes_for_test(&self, memo: &GoReverseConfirmationMemo) -> usize {
+        memo.scopes.len()
     }
 
     /// Share only target-independent physical work with other independent queries.
@@ -2611,8 +4024,19 @@ impl SelectedResolutionOperation<'_, '_> {
         ) -> Result<BoundedResolution<GoReverseMemberConfirmation>>,
     {
         self.require_go_summary_readiness()?;
+        let effective = self.go_effective_cancellation(cancellation);
+        let cancellation = &effective;
+        if cancellation.is_cancelled() {
+            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                cancelled_completion(),
+            ));
+        }
         #[cfg(any(test, feature = "test-support"))]
         LAST_GO_REVERSE_CONFIRMATION_WORK.with(|work| work.set((0, 0, 0)));
+        #[cfg(any(test, feature = "test-support"))]
+        CONTRACT_CLASSIFICATION_READS.with(|reads| reads.set(0));
+        #[cfg(any(test, feature = "test-support"))]
+        DISPATCH_WORLD_VISITS.with(|visits| visits.set((0, 0)));
         let candidate_inventory_complete = candidates.candidate_inventory_complete;
         let target_semantic = candidates.target;
         let summary_context = candidates.summary_context.clone();
@@ -2638,16 +4062,33 @@ impl SelectedResolutionOperation<'_, '_> {
         let declarations_json =
             go_reverse_target_declarations_json(&candidates.target_declarations);
         let caller_summaries = &mut memo.caller_summaries;
-        let mut forward_groups = HashMap::<(String, String), Vec<GoReverseCandidate>>::default();
+        use brokk_bifrost_resolution::operation::go::{GoWorldCandidate, GoWorldKey};
+        use brokk_bifrost_resolution::resolution::go_external_authority::GoBuildWorld;
+        let mut forward_groups = std::collections::BTreeMap::<
+            (String, String, GoForwardGroupWorld),
+            Vec<GoReverseCandidate>,
+        >::default();
+        let production =
+            match self.select_go_world(context_id, GoBuildWorld::Production, cancellation) {
+                Ok(Some(world)) => world,
+                Ok(None) => return Err(StoreError::new("Go production world unavailable")),
+                Err(super::go_world::GoReadError::Cancelled) => {
+                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                        cancelled_completion(),
+                    ));
+                }
+                Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+            };
+        let mut selected_worlds = super::go_method_family::GoBoundedReverseWorlds::new(production);
         let summary_exports = &mut memo.summary_exports;
         let mut typed_forward_groups = HashSet::default();
-        // Go rejects duplicate package-level declarations, so a package's test
-        // variant cannot change what a non-test file's expressions refer to.
-        // Confirm each physical member site once and fan its answer out below.
+        // A physical selector can bind differently in different package
+        // variants. Preserve the full candidate identity for this operation.
         let mut member_confirmations = HashMap::<
-            SelectedSemanticLocator,
+            GoReverseCandidate,
             std::rc::Rc<BoundedResolution<GoReverseMemberConfirmation>>,
         >::default();
+        let mut inventory_packages = HashMap::default();
         let mut confirmed_answers = Vec::with_capacity(candidates.candidates.len());
         let mut name_candidate_count = 0;
         let mut forward_candidate_count = 0;
@@ -2658,6 +4099,110 @@ impl SelectedResolutionOperation<'_, '_> {
                     cancelled_completion(),
                 ));
             }
+            let key = match &candidate.world {
+                GoWorldCandidate::Attested(key) if key.world.context_id == context_id => key.world,
+                GoWorldCandidate::Attested(_) => {
+                    completion = completion.combine(&ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::UnsupportedSemantic(target_semantic),
+                    ]));
+                    continue;
+                }
+                GoWorldCandidate::SourceInventory {
+                    context_id: cand_ctx,
+                    package_id,
+                    mount_ordinal,
+                    source_role,
+                } => {
+                    let valid = *cand_ctx == context_id
+                        && *package_id == candidate.package_id
+                        && *mount_ordinal == candidate.mount_ordinal
+                        && *source_role == candidate.source_role
+                        && matches!(source_role.as_str(), "test" | "xtest")
+                        && (!candidate.overlay_masked || candidate.transient)
+                        && candidate.additional_worlds.is_empty();
+                    completion = completion.combine(&ResolutionCompletion::incomplete([
+                        ResolutionIncompleteReason::UnsupportedSemantic(target_semantic),
+                    ]));
+                    if !valid {
+                        continue;
+                    }
+                    match source_inventory_package(
+                        self,
+                        &mut inventory_packages,
+                        context_id,
+                        *package_id,
+                        cancellation,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => continue,
+                        Err(super::go_world::GoReadError::Cancelled) => {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                cancelled_completion(),
+                            ));
+                        }
+                        Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                    }
+                    let mount = SelectedResolutionMountOrdinal::new(*mount_ordinal);
+                    let record = self.ready.inventory.mount_record_by_ordinal(mount)?;
+                    let version = match record.file_version_id() {
+                        Some(v) => Some(v),
+                        None => match self.ready.go_selection::<crate::analyzer::store::selected_read::queries::go::GoTransientPlacement>(mount_ordinal, cancellation) {
+                            Ok(v) => v,
+                            Err(super::go_world::GoReadError::Cancelled) => return Ok(SelectedResolutionOperationOutcome::Cancelled(cancelled_completion())),
+                            Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                        },
+                    };
+                    let Some(version) = version else {
+                        continue;
+                    };
+                    match self.go_caller_admission(
+                        context_id,
+                        mount,
+                        version,
+                        source_role,
+                        cancellation,
+                    )? {
+                        super::go_named::GoCallerAdmission::PartialInventoryTest {
+                            package_id: actual,
+                        } if actual == *package_id => {}
+                        super::go_named::GoCallerAdmission::Cancelled => {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                cancelled_completion(),
+                            ));
+                        }
+                        _ => continue,
+                    }
+                    name_candidate_count += 1;
+                    forward_candidate_count += 1;
+                    let group = (
+                        candidate.locator.relative_path().to_owned(),
+                        candidate.source_role.clone(),
+                        GoForwardGroupWorld::SourceInventory(*package_id),
+                    );
+                    typed_forward_groups.insert(group.clone());
+                    forward_groups.entry(group).or_default().push(candidate);
+                    continue;
+                }
+            };
+            let world_key = GoForwardGroupWorld::Attested(key);
+            let selection =
+                match go_reverse_select_world_cached(self, &mut selected_worlds, key, cancellation)
+                {
+                    Ok(Some(world)) => world,
+                    Ok(None) => {
+                        completion = completion.combine(&ResolutionCompletion::incomplete([
+                            ResolutionIncompleteReason::UnsupportedSemantic(target_semantic),
+                        ]));
+                        continue;
+                    }
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                };
+            let _world_guard = self.enter_go_world(selection);
             let reference = SemanticId::local(
                 candidate.mount_ordinal,
                 candidate
@@ -2687,33 +4232,47 @@ impl SelectedResolutionOperation<'_, '_> {
                 ));
             };
             let metadata = evidence.metadata();
-            if metadata.site_kind() == ResolutionSiteKind::CompositeLiteralKeyReference {
-                // Only the literal's resolved owner distinguishes a struct field
-                // label from a map-key expression. Use the point path's typed
-                // binding instead of treating the bare name as a lexical lookup.
-                name_candidate_count += 1;
+            let in_test_world = matches!(key.world, GoBuildWorld::Test { .. });
+            let fallback_mode = if in_test_world {
+                GoReverseForwardMode::FollowDemandedMounts
+            } else {
+                GoReverseForwardMode::CallerContextOnly
+            };
+            let mut push_forward = |candidate: GoReverseCandidate, mode: GoReverseForwardMode| {
                 forward_candidate_count += 1;
                 let group = (
                     candidate.locator.relative_path().to_owned(),
                     candidate.source_role.clone(),
+                    world_key,
                 );
-                typed_forward_groups.insert(group.clone());
+                if mode == GoReverseForwardMode::FollowDemandedMounts {
+                    typed_forward_groups.insert(group.clone());
+                }
                 forward_groups.entry(group).or_default().push(candidate);
+            };
+            name_candidate_count += 1;
+            // A test-world unit key names the tested package's own test unit, so
+            // its saved summary answers in that world. A go-only recompilation
+            // has no summary, and an overlay's bytes are not the summarized ones:
+            // resolve those in their actual world.
+            let test_summary_unavailable = in_test_world
+                && (candidate.unit_key.is_none()
+                    || candidate.transient
+                    || candidate.overlay_masked);
+            // Only the literal's resolved owner distinguishes a struct field
+            // label from a map-key expression. Use the point path's typed
+            // binding instead of treating the bare name as a lexical lookup.
+            if test_summary_unavailable
+                || metadata.site_kind() == ResolutionSiteKind::CompositeLiteralKeyReference
+            {
+                push_forward(candidate, GoReverseForwardMode::FollowDemandedMounts);
                 continue;
             }
-            name_candidate_count += 1;
             if !evidence.local_bindings_certified() {
                 // Namespace blockers require full path precedence; missing
                 // authority also cannot certify a complete shortcut answer.
                 record_go_reverse_fallback(GoReverseFallbackCause::ConflictingNames);
-                forward_candidate_count += 1;
-                forward_groups
-                    .entry((
-                        candidate.locator.relative_path().to_owned(),
-                        candidate.source_role.clone(),
-                    ))
-                    .or_default()
-                    .push(candidate);
+                push_forward(candidate, fallback_mode);
                 continue;
             }
             let syntactic_member_access = metadata.site_kind()
@@ -2739,14 +4298,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     };
                 if has_import_binding {
                     record_go_reverse_fallback(GoReverseFallbackCause::QualifiedImportMissing);
-                    forward_candidate_count += 1;
-                    forward_groups
-                        .entry((
-                            candidate.locator.relative_path().to_owned(),
-                            candidate.source_role.clone(),
-                        ))
-                        .or_default()
-                        .push(candidate);
+                    push_forward(candidate, fallback_mode);
                     continue;
                 }
             }
@@ -2760,7 +4312,10 @@ impl SelectedResolutionOperation<'_, '_> {
                     caller_summaries,
                     connection,
                     &summary_context,
-                    &candidate.unit_key,
+                    candidate
+                        .unit_key
+                        .as_ref()
+                        .expect("summary-routed Go candidate has a unit key"),
                 )?;
                 if !metadata.unqualified()
                     && evidence.prefix_local_definitions().is_empty()
@@ -2795,7 +4350,13 @@ impl SelectedResolutionOperation<'_, '_> {
             // former; only the latter needs receiver confirmation.
             let member_access = syntactic_member_access && qualified_import.is_none();
             if member_access && targets.is_empty() {
-                let confirmation = match member_confirmations.entry(candidate.locator.clone()) {
+                // The receiver's member set can differ in a test world. Syntax
+                // cannot, and it alone can rule out a package-level function.
+                if in_test_world && !candidates.target_is_package_function {
+                    push_forward(candidate, fallback_mode);
+                    continue;
+                }
+                let confirmation = match member_confirmations.entry(candidate.clone()) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let key = (candidate.clone(), metadata, go_reverse_publications(self));
@@ -2824,23 +4385,29 @@ impl SelectedResolutionOperation<'_, '_> {
                 };
                 match confirmation.as_ref() {
                     BoundedResolution::Complete {
-                        value: GoReverseMemberConfirmation::ReceiverAnchor(member),
+                        value: GoReverseMemberConfirmation::ValueSelector(_),
+                        ..
+                    } if candidates.target_is_package_function => {
+                        confirmed_answers.push((
+                            candidate,
+                            FactResolutionAnswer::from_selected_summary_binding(
+                                metadata,
+                                Vec::new(),
+                                ResolutionCompletion::Complete,
+                            ),
+                        ));
+                    }
+                    BoundedResolution::Complete {
+                        value:
+                            GoReverseMemberConfirmation::ReceiverAnchor(member)
+                            | GoReverseMemberConfirmation::ValueSelector(Some(member)),
                         ..
                     } => {
-                        if *member != target_semantic
-                            && (candidates.family.contains(*member)
-                                || candidates.family.contains(target_semantic))
-                        {
+                        if *member != target_semantic {
                             // The anchor proves a declaration. Following its
                             // implementations also needs the native call-family
                             // boundary, which a name-only summary cannot prove.
-                            forward_candidate_count += 1;
-                            let group = (
-                                candidate.locator.relative_path().to_owned(),
-                                candidate.source_role.clone(),
-                            );
-                            typed_forward_groups.insert(group.clone());
-                            forward_groups.entry(group).or_default().push(candidate);
+                            push_forward(candidate, GoReverseForwardMode::FollowDemandedMounts);
                         } else if *member == target_semantic {
                             confirmed_answers.push((
                                 candidate,
@@ -2853,16 +4420,12 @@ impl SelectedResolutionOperation<'_, '_> {
                         }
                     }
                     BoundedResolution::Complete {
-                        value: GoReverseMemberConfirmation::Unknown,
+                        value:
+                            GoReverseMemberConfirmation::Unknown
+                            | GoReverseMemberConfirmation::ValueSelector(None),
                         ..
                     } => {
-                        forward_candidate_count += 1;
-                        let group = (
-                            candidate.locator.relative_path().to_owned(),
-                            candidate.source_role.clone(),
-                        );
-                        typed_forward_groups.insert(group.clone());
-                        forward_groups.entry(group).or_default().push(candidate);
+                        push_forward(candidate, GoReverseForwardMode::FollowDemandedMounts);
                     }
                     BoundedResolution::Exceeded { .. } => {
                         completion = completion.combine(&ResolutionCompletion::incomplete([
@@ -2884,14 +4447,7 @@ impl SelectedResolutionOperation<'_, '_> {
             }
             if candidate.overlay_masked && !candidate.transient {
                 record_go_reverse_fallback(GoReverseFallbackCause::Overlay);
-                forward_candidate_count += 1;
-                forward_groups
-                    .entry((
-                        candidate.locator.relative_path().to_owned(),
-                        candidate.source_role.clone(),
-                    ))
-                    .or_default()
-                    .push(candidate);
+                push_forward(candidate, fallback_mode);
                 continue;
             }
             if targets.is_empty() && reaches_summary {
@@ -2914,14 +4470,7 @@ impl SelectedResolutionOperation<'_, '_> {
                     GoReverseSummaryResult::Miss => {}
                     GoReverseSummaryResult::Fallback(cause) => {
                         record_go_reverse_fallback(cause);
-                        forward_candidate_count += 1;
-                        forward_groups
-                            .entry((
-                                candidate.locator.relative_path().to_owned(),
-                                candidate.source_role.clone(),
-                            ))
-                            .or_default()
-                            .push(candidate);
+                        push_forward(candidate, fallback_mode);
                         continue;
                     }
                 }
@@ -2960,7 +4509,7 @@ impl SelectedResolutionOperation<'_, '_> {
         // rows; the per-file context builds below take them from this operation.
         let caller_files = groups
             .keys()
-            .map(|(path, role)| (path.as_str(), role.as_str()))
+            .map(|(path, role, _)| (path.as_str(), role.as_str()))
             .collect::<Vec<_>>();
         if !self.prefetch_go_import_inputs(context_id, &caller_files, cancellation)? {
             return Ok(SelectedResolutionOperationOutcome::Cancelled(
@@ -2970,18 +4519,40 @@ impl SelectedResolutionOperation<'_, '_> {
         drop(caller_files);
         // Keep source inventory uncertainty separate from the forward proof of
         // each candidate; the public reverse result reports both independently.
-        for ((path, source_role), mut candidates) in groups {
+        for ((path, source_role, world_key), mut candidates) in groups {
             if cancellation.is_cancelled() {
                 return Ok(SelectedResolutionOperationOutcome::Cancelled(
                     cancelled_completion(),
                 ));
             }
-            candidates.sort_by(|left, right| left.locator.cmp(&right.locator));
-            let mode = if typed_forward_groups.contains(&(path.clone(), source_role.clone())) {
-                GoReverseForwardMode::FollowDemandedMounts
+            let selection = if let GoForwardGroupWorld::Attested(key) = world_key {
+                match go_reverse_select_world_cached(self, &mut selected_worlds, key, cancellation)
+                {
+                    Ok(Some(world)) => Some(world),
+                    Ok(None) => {
+                        completion = completion.combine(&ResolutionCompletion::incomplete([
+                            ResolutionIncompleteReason::UnsupportedSemantic(target_semantic),
+                        ]));
+                        continue;
+                    }
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                }
             } else {
-                GoReverseForwardMode::CallerContextOnly
+                None
             };
+            let _world_guard = selection.map(|world| self.enter_go_world(world));
+            candidates.sort_by(|left, right| left.locator.cmp(&right.locator));
+            let mode =
+                if typed_forward_groups.contains(&(path.clone(), source_role.clone(), world_key)) {
+                    GoReverseForwardMode::FollowDemandedMounts
+                } else {
+                    GoReverseForwardMode::CallerContextOnly
+                };
             // Exact ordered seeds preserve singleton chunking, per-root work,
             // role and completion. Different groups still prepare independently.
             let forward_key = (candidates.clone(), mode, go_reverse_publications(self));
@@ -3077,8 +4648,6 @@ impl SelectedResolutionOperation<'_, '_> {
             let confirm = |operation: &mut crate::analyzer::resolution::FactResolutionOperation<
                 '_,
             >| {
-                // Go rejects duplicate package declarations: test files can add names,
-                // but cannot change a non-test site's answer in its package test variant.
                 let mut references = Vec::with_capacity(located.len());
                 let mut candidates_by_reference = HashMap::default();
                 for (candidate, reference) in &located {
@@ -3170,12 +4739,24 @@ impl SelectedResolutionOperation<'_, '_> {
             };
             // Receivers and literal owners need the point path's admission of foreign
             // declaration contexts inside the same shared demand batch.
-            let (answers, forward_completion) =
-                if mode == GoReverseForwardMode::FollowDemandedMounts {
-                    self.with_go_forward_operation(operation_context, None, confirm)?
-                } else {
-                    self.with_go_reverse_confirmation_operation(operation_context, confirm)?
-                };
+            let forward = if mode == GoReverseForwardMode::FollowDemandedMounts {
+                self.with_go_forward_operation_effective(operation_context, confirm)?
+            } else {
+                self.with_go_reverse_confirmation_operation_effective(operation_context, confirm)?
+            };
+            let (answers, forward_completion) = match forward {
+                std::ops::ControlFlow::Continue(value) => value,
+                std::ops::ControlFlow::Break(super::go_demand::GoForwardStop::Cancelled(
+                    completion,
+                )) => return Ok(SelectedResolutionOperationOutcome::Cancelled(completion)),
+                std::ops::ControlFlow::Break(super::go_demand::GoForwardStop::Unavailable) => {
+                    return Ok(SelectedResolutionOperationOutcome::Unavailable(
+                        SelectedResolutionUnavailable::GoContextUnavailable {
+                            persisted_relative_path: path.to_owned(),
+                        },
+                    ));
+                }
+            };
             if !cancellation.is_cancelled()
                 && !forward_completion.contains_reason(ResolutionIncompleteReason::Cancelled)
             {
@@ -3301,74 +4882,475 @@ impl SelectedResolutionOperation<'_, '_> {
         // For an interface query, confirm only concrete methods reached by
         // the candidate sites. Reuse the same method-set/signature checker as
         // concrete-to-interface queries; a matching spelling is not evidence.
+        confirmed_answers.sort_by(|left, right| {
+            left.0
+                .locator
+                .cmp(&right.0.locator)
+                .then_with(|| left.0.world.cmp(&right.0.world))
+                .then_with(|| {
+                    if std::sync::Arc::ptr_eq(&left.0.additional_worlds, &right.0.additional_worlds)
+                    {
+                        std::cmp::Ordering::Equal
+                    } else {
+                        left.0.additional_worlds.cmp(&right.0.additional_worlds)
+                    }
+                })
+                .then_with(|| left.0.source_role.cmp(&right.0.source_role))
+                .then_with(|| left.0.summary_role.cmp(&right.0.summary_role))
+                .then_with(|| left.0.unit_key.cmp(&right.0.unit_key))
+                .then_with(|| left.0.blob_id.cmp(&right.0.blob_id))
+                .then_with(|| left.0.transient.cmp(&right.0.transient))
+                .then_with(|| left.0.overlay_masked.cmp(&right.0.overlay_masked))
+        });
         let mut implementations = Vec::new();
-        if candidates.family.contains(target_semantic) {
-            let target_name = match self.go_method_declaration_name(target_semantic) {
-                Err(_) if cancellation.is_cancelled() => {
+        let interface_target = candidates.family.interfaces.iter().any(|interface| {
+            interface.outcome == GoMethodSatisfaction::Satisfies
+                && interface.methods.contains(&target_semantic)
+        });
+        let mut proof_budget = candidates.proof_budget.map_or_else(
+            super::go_method_family::GoReverseProofBudget::new,
+            super::go_method_family::GoReverseProofBudget::from_snapshot,
+        );
+        if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                cancelled_completion(),
+            ));
+        }
+        if proof_budget.is_exhausted() {
+            candidates.family.family_incomplete = true;
+        }
+        if interface_target && !proof_budget.is_exhausted() {
+            #[cfg(any(test, feature = "test-support"))]
+            Self::go_target_name_cancel_probe().with(|probe| {
+                if probe.replace(false) {
+                    self.ready.inventory.selected_read_cancellation().cancel();
+                }
+            });
+            let target_name = match self.go_method_declaration_name(target_semantic, cancellation) {
+                Err(error) if error.is_cancelled() || cancellation.is_cancelled() => {
                     return Ok(SelectedResolutionOperationOutcome::Cancelled(
                         cancelled_completion(),
                     ));
                 }
                 other => other?,
             };
+            if cancellation.is_cancelled() {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    cancelled_completion(),
+                ));
+            }
             if target_name.is_none() {
                 candidates.family.family_incomplete = true;
             }
-            let queried_interfaces = candidates
+            let mut queried_by_world = std::collections::BTreeMap::<
+                GoWorldKey,
+                std::collections::BTreeMap<SemanticId, Vec<usize>>,
+            >::new();
+            for (index, interface) in candidates.family.interfaces.iter().enumerate() {
+                if interface.outcome == GoMethodSatisfaction::Satisfies
+                    && interface.methods.contains(&target_semantic)
+                {
+                    queried_by_world
+                        .entry(interface.world)
+                        .or_default()
+                        .entry(interface.owner)
+                        .or_default()
+                        .push(index);
+                }
+            }
+            let mut bound_by_world = std::collections::BTreeMap::<
+                GoWorldKey,
+                std::collections::BTreeSet<SemanticId>,
+            >::new();
+            let satisfied_family_methods: HashSet<_> = candidates
                 .family
                 .interfaces
                 .iter()
-                .filter(|interface| interface.methods.contains(&target_semantic))
-                .map(|interface| interface.owner)
-                .collect::<Vec<_>>();
-            for &semantic in &definition_semantics {
-                if semantic == target_semantic || candidates.family.contains(semantic) {
-                    continue;
+                .filter(|i| i.outcome == GoMethodSatisfaction::Satisfies)
+                .flat_map(|i| i.methods.iter().copied())
+                .collect();
+            let mut intersections = HashMap::<SharedWorldBundleKey, Vec<GoWorldKey>>::default();
+            let mut expanded_world_bundles = HashSet::default();
+            let impl_pair_limit = super::go_method_family::go_reverse_impl_proof_pair_limit();
+            let mut impl_pairs_admitted = 0usize;
+            let mut impl_pairs_exhausted = false;
+            'answers: for (candidate, answer) in &confirmed_answers {
+                if queried_by_world.is_empty() {
+                    break;
                 }
-                let Some(Some(unit)) = owner_units.get(&semantic) else {
-                    continue;
-                };
-                if !unit.is_function() || Some(unit.identifier()) != target_name.as_deref() {
-                    continue;
-                }
-                let family = match self.go_method_family(
-                    context_id,
-                    unit,
-                    semantic,
-                    candidates.family.include_tests,
-                    cancellation,
-                ) {
-                    Err(_) if cancellation.is_cancelled() => {
-                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
-                            cancelled_completion(),
-                        ));
-                    }
-                    other => other?,
-                };
-                if cancellation.is_cancelled() {
+                if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
                     return Ok(SelectedResolutionOperationOutcome::Cancelled(
                         cancelled_completion(),
                     ));
                 }
-                candidates.family.family_incomplete |= family.family_incomplete;
-                if family.contains(target_semantic) {
-                    implementations.push(semantic);
+                let primary = match &candidate.world {
+                    GoWorldCandidate::Attested(key) => Some(key.world),
+                    GoWorldCandidate::SourceInventory { .. } => continue,
+                };
+                for &semantic in answer.binding().targets() {
+                    if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled()
+                    {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    if semantic == target_semantic
+                        || satisfied_family_methods.contains(&semantic)
+                        || !owner_units
+                            .get(&semantic)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|unit| {
+                                unit.is_function()
+                                    && Some(unit.identifier()) == target_name.as_deref()
+                            })
+                    {
+                        continue;
+                    }
+                    let bundle_key = SharedWorldBundleKey(candidate.additional_worlds.clone());
+                    if !candidate.additional_worlds.is_empty()
+                        && !intersections.contains_key(&bundle_key)
+                    {
+                        let mut relevant = Vec::new();
+                        let slice = &candidate.additional_worlds;
+                        if queried_by_world.len() < slice.len() {
+                            for &world in queried_by_world.keys() {
+                                #[cfg(any(test, feature = "test-support"))]
+                                super::go_method_family::go_reverse_proof_cancel_boundary(self, super::go_method_family::GoReverseProofCancelTarget::Enumeration);
+                                if cancellation.is_cancelled()
+                                    || self.ready.inventory.selected_read_cancelled()
+                                {
+                                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                        cancelled_completion(),
+                                    ));
+                                }
+                                if !proof_budget.try_charge_enumeration(1) {
+                                    impl_pairs_exhausted = true;
+                                    break 'answers;
+                                }
+                                #[cfg(any(test, feature = "test-support"))]
+                                BOUND_WORLD_VISITS.with(|v| v.set(v.get() + 1));
+                                if slice.binary_search(&world).is_ok() {
+                                    relevant.push(world);
+                                }
+                            }
+                        } else {
+                            for &world in slice.iter() {
+                                #[cfg(any(test, feature = "test-support"))]
+                                super::go_method_family::go_reverse_proof_cancel_boundary(self, super::go_method_family::GoReverseProofCancelTarget::Enumeration);
+                                if cancellation.is_cancelled()
+                                    || self.ready.inventory.selected_read_cancelled()
+                                {
+                                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                        cancelled_completion(),
+                                    ));
+                                }
+                                if !proof_budget.try_charge_enumeration(1) {
+                                    impl_pairs_exhausted = true;
+                                    break 'answers;
+                                }
+                                #[cfg(any(test, feature = "test-support"))]
+                                BOUND_WORLD_VISITS.with(|v| v.set(v.get() + 1));
+                                if queried_by_world.contains_key(&world) {
+                                    relevant.push(world);
+                                }
+                            }
+                        }
+                        if cancellation.is_cancelled()
+                            || self.ready.inventory.selected_read_cancelled()
+                        {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                cancelled_completion(),
+                            ));
+                        }
+                        intersections.insert(bundle_key.clone(), relevant);
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    super::go_method_family::go_reverse_proof_cancel_boundary(
+                        self,
+                        super::go_method_family::GoReverseProofCancelTarget::Enumeration,
+                    );
+                    if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled()
+                    {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    if !proof_budget.try_charge_enumeration(1) {
+                        impl_pairs_exhausted = true;
+                        break 'answers;
+                    }
+                    let primary_relevant = primary.filter(|w| queried_by_world.contains_key(w));
+                    let relevant: &[GoWorldKey] = if candidate.additional_worlds.is_empty() {
+                        &[]
+                    } else {
+                        intersections.get(&bundle_key).expect("intersection")
+                    };
+                    if primary_relevant.is_none() && relevant.is_empty() {
+                        continue;
+                    }
+                    if !expanded_world_bundles.insert((semantic, primary_relevant, bundle_key)) {
+                        continue;
+                    }
+                    for world in primary_relevant.into_iter().chain(relevant.iter().copied()) {
+                        #[cfg(any(test, feature = "test-support"))]
+                        super::go_method_family::go_reverse_proof_cancel_boundary(
+                            self,
+                            super::go_method_family::GoReverseProofCancelTarget::Enumeration,
+                        );
+                        if cancellation.is_cancelled()
+                            || self.ready.inventory.selected_read_cancelled()
+                        {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                cancelled_completion(),
+                            ));
+                        }
+                        if !proof_budget.try_charge_enumeration(1) {
+                            impl_pairs_exhausted = true;
+                            break 'answers;
+                        }
+                        if bound_by_world
+                            .get(&world)
+                            .is_some_and(|set| set.contains(&semantic))
+                        {
+                            continue;
+                        }
+                        if impl_pairs_admitted >= impl_pair_limit {
+                            impl_pairs_exhausted = true;
+                            break 'answers;
+                        }
+                        impl_pairs_admitted += 1;
+                        super::go_method_family::go_reverse_record_impl_proof_pair();
+                        bound_by_world.entry(world).or_default().insert(semantic);
+                    }
                 }
-                // Unknown satisfaction cannot nominate an implementation, but
-                // must invalidate absence claims for this exact interface.
-                candidates
-                    .family
-                    .interfaces
-                    .extend(family.interfaces.into_iter().filter(|interface| {
-                        queried_interfaces.contains(&interface.owner)
-                            && matches!(
-                                interface.outcome,
-                                crate::analyzer::resolution::GoMethodSatisfaction::Inconclusive(_)
-                            )
-                    }));
+            }
+            candidates.family.family_incomplete |=
+                impl_pairs_exhausted || proof_budget.is_exhausted();
+            let mut callable_kinds = HashMap::default();
+            for (world_key, bound_methods) in bound_by_world {
+                if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                        cancelled_completion(),
+                    ));
+                }
+                if proof_budget.owner_attempts_exhausted() || proof_budget.weight_exhausted() {
+                    candidates.family.family_incomplete = true;
+                    break;
+                }
+                let world = match go_reverse_select_world_cached(
+                    self,
+                    &mut selected_worlds,
+                    world_key,
+                    cancellation,
+                ) {
+                    Ok(Some(world)) => world,
+                    Ok(None) => {
+                        candidates.family.family_incomplete = true;
+                        continue;
+                    }
+                    Err(super::go_world::GoReadError::Cancelled) => {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                };
+                let queried = &queried_by_world[&world_key];
+                let owner_ids: Vec<_> = queried.keys().copied().collect();
+                for semantic in bound_methods {
+                    #[cfg(any(test, feature = "test-support"))]
+                    self.go_method_family_cancel_boundary_for_test(2);
+                    if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled()
+                    {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    if proof_budget.owner_attempts_exhausted() || proof_budget.weight_exhausted() {
+                        candidates.family.family_incomplete = true;
+                        break;
+                    }
+                    let unit = owner_units
+                        .get(&semantic)
+                        .and_then(Option::as_ref)
+                        .expect("bound unit selected");
+                    let kind = if let Some(kind) = callable_kinds.get(&semantic) {
+                        *kind
+                    } else {
+                        let kind = match self.go_target_callable_kind(unit, semantic, cancellation)
+                        {
+                            Ok(kind) => kind,
+                            Err(error) if error.is_cancelled() => {
+                                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                    cancelled_completion(),
+                                ));
+                            }
+                            Err(error) => return Err(error),
+                        };
+                        if cancellation.is_cancelled()
+                            || self.ready.inventory.selected_read_cancelled()
+                        {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                cancelled_completion(),
+                            ));
+                        }
+                        callable_kinds.insert(semantic, kind);
+                        kind
+                    };
+                    match kind {
+                        super::go_method_family::GoTargetCallableKind::NonMethod => continue,
+                        super::go_method_family::GoTargetCallableKind::Unknown => {
+                            candidates.family.family_incomplete = true;
+                            continue;
+                        }
+                        super::go_method_family::GoTargetCallableKind::Method => {}
+                    }
+                    let proof = match self.go_prove_method_against_owners_in_world(
+                        context_id,
+                        unit,
+                        semantic,
+                        &world,
+                        &owner_ids,
+                        &mut proof_budget,
+                        cancellation,
+                        |row, budget| {
+                            let owner = row.owner;
+                            let satisfied = row.outcome == GoMethodSatisfaction::Satisfies
+                                && row.selection_witnesses.iter().any(|w| {
+                                    w.contract == owner
+                                        && w.required_method == target_semantic
+                                        && w.selected_method == semantic
+                                });
+                            let inconclusive =
+                                matches!(row.outcome, GoMethodSatisfaction::Inconclusive(_));
+                            if !satisfied && !inconclusive {
+                                return Ok(true);
+                            }
+                            let Some(indices) = queried.get(&owner) else {
+                                return Ok(true);
+                            };
+                            let mut methods = Some(row.methods);
+                            let mut witnesses = Some(row.selection_witnesses);
+                            for (index, &source_index) in indices.iter().enumerate() {
+                                let interface = &candidates.family.interfaces[source_index];
+                                let metadata =
+                                    super::go_method_family::GoFamilyInterfaceAdmission {
+                                        world: world_key,
+                                        owner,
+                                        name: interface.name.clone(),
+                                        package_id: interface.package_id,
+                                        declares_target: interface.declares_target,
+                                        outcome: row.outcome.clone(),
+                                    };
+                                let Some(projected) =
+                                    super::go_method_family::go_admit_family_interface(
+                                        self,
+                                        budget,
+                                        metadata,
+                                        &mut methods,
+                                        &mut witnesses,
+                                        index + 1 == indices.len(),
+                                        cancellation,
+                                    )?
+                                else {
+                                    return Ok(false);
+                                };
+                                if satisfied {
+                                    implementations.push(projected);
+                                } else {
+                                    candidates.family.family_incomplete = true;
+                                    candidates.family.interfaces.push(projected);
+                                }
+                            }
+                            Ok(true)
+                        },
+                    ) {
+                        Ok(proof) => proof,
+                        Err(error) if error.is_cancelled() => {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                cancelled_completion(),
+                            ));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    candidates.family.family_incomplete |= proof.family_incomplete;
+                }
             }
         }
+        use brokk_bifrost_resolution::operation::go::GoReverseDispatchDecision;
+        let mut family_methods = HashSet::<SemanticId>::default();
+        let mut implementation_index =
+            HashMap::<SemanticId, std::collections::BTreeSet<GoWorldKey>>::default();
+        let mut family_index =
+            HashMap::<(SemanticId, SemanticId), std::collections::BTreeSet<GoWorldKey>>::default();
+        for interface in &candidates.family.interfaces {
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    cancelled_completion(),
+                ));
+            }
+            family_methods.extend(interface.methods.iter().copied());
+            if !interface_target && interface.outcome == GoMethodSatisfaction::Satisfies {
+                for witness in &interface.selection_witnesses {
+                    if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled()
+                    {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    if witness.contract == interface.owner
+                        && witness.selected_method == target_semantic
+                    {
+                        family_index
+                            .entry((witness.contract, witness.required_method))
+                            .or_default()
+                            .insert(interface.world);
+                    }
+                }
+            }
+        }
+        if interface_target {
+            for interface in &implementations {
+                if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                        cancelled_completion(),
+                    ));
+                }
+                if interface.outcome != GoMethodSatisfaction::Satisfies {
+                    continue;
+                }
+                for witness in &interface.selection_witnesses {
+                    if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled()
+                    {
+                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                            cancelled_completion(),
+                        ));
+                    }
+                    if witness.contract == interface.owner
+                        && witness.required_method == target_semantic
+                    {
+                        implementation_index
+                            .entry(witness.selected_method)
+                            .or_default()
+                            .insert(interface.world);
+                    }
+                }
+            }
+        }
+        let mut dispatch_memo = HashMap::default();
+        let mut owner_kind_cache: HashMap<(GoWorldKey, SemanticId), Option<bool>> =
+            HashMap::default();
         for (candidate, answer) in confirmed_answers {
+            if cancellation.is_cancelled() || self.ready.inventory.selected_read_cancelled() {
+                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                    cancelled_completion(),
+                ));
+            }
+            let targets = answer.binding().targets();
+            let direct = targets.contains(&target_semantic);
+            if matches!(candidate.world, GoWorldCandidate::SourceInventory { .. }) && !direct {
+                continue;
+            }
             let owner = answer
                 .reference_owner()
                 .flatten()
@@ -3390,7 +5372,260 @@ impl SelectedResolutionOperation<'_, '_> {
                         )
                     })
                     .collect();
+            let dispatch = if direct {
+                GoReverseDispatchDecision::Direct
+            } else if targets.is_empty() {
+                GoReverseDispatchDecision::NoInterfaceDispatch
+            } else {
+                let GoWorldCandidate::Attested(key) = &candidate.world else {
+                    unreachable!("non-direct source-inventory candidates were pruned above");
+                };
+                let world_key = key.world;
+                let mut owner_evidence_missing = false;
+                let mut interface_dispatch = false;
+                if interface_target {
+                    for &method in targets {
+                        match go_reverse_matches_dispatch(
+                            self,
+                            &mut proof_budget,
+                            &mut dispatch_memo,
+                            DispatchKey::Implementation(method),
+                            implementation_index.get(&method),
+                            world_key,
+                            &candidate.additional_worlds,
+                            cancellation,
+                        ) {
+                            Ok(Some(true)) => {
+                                interface_dispatch = true;
+                                break;
+                            }
+                            Ok(Some(false)) => {}
+                            Ok(None) => {
+                                candidates.family.family_incomplete = true;
+                                owner_evidence_missing = true;
+                                break;
+                            }
+                            Err(super::go_world::GoReadError::Cancelled) => {
+                                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                    cancelled_completion(),
+                                ));
+                            }
+                            Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                        }
+                    }
+                } else if !family_methods.is_empty() {
+                    let mut has_relevant = false;
+                    for method in targets {
+                        #[cfg(any(test, feature = "test-support"))]
+                        super::go_method_family::go_reverse_proof_cancel_boundary(
+                            self,
+                            super::go_method_family::GoReverseProofCancelTarget::Enumeration,
+                        );
+                        if cancellation.is_cancelled()
+                            || self.ready.inventory.selected_read_cancelled()
+                        {
+                            return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                cancelled_completion(),
+                            ));
+                        }
+                        if proof_budget.is_exhausted() || !proof_budget.try_charge_enumeration(1) {
+                            candidates.family.family_incomplete = true;
+                            owner_evidence_missing = true;
+                            break;
+                        }
+                        has_relevant |= family_methods.contains(method);
+                    }
+                    if has_relevant && !owner_evidence_missing {
+                        let world = match go_reverse_select_world_cached(
+                            self,
+                            &mut selected_worlds,
+                            world_key,
+                            cancellation,
+                        ) {
+                            Ok(Some(world)) => Some(world),
+                            Ok(None) => {
+                                completion =
+                                    completion.combine(&ResolutionCompletion::incomplete([
+                                        ResolutionIncompleteReason::UnsupportedSemantic(
+                                            target_semantic,
+                                        ),
+                                    ]));
+                                owner_evidence_missing = true;
+                                None
+                            }
+                            Err(super::go_world::GoReadError::Cancelled) => {
+                                return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                    cancelled_completion(),
+                                ));
+                            }
+                            Err(super::go_world::GoReadError::Store(error)) => return Err(error),
+                        };
+                        if let Some(world) = world {
+                            let bound: HashSet<_> = targets.iter().copied().collect();
+                            let mut seen_contract_methods = HashSet::default();
+                            let mut world_guard = None;
+                            let typed = self.ready.typed_source();
+                            'members: for member in answer.member_owners() {
+                                #[cfg(any(test, feature = "test-support"))]
+                            super::go_method_family::go_reverse_proof_cancel_boundary(self, super::go_method_family::GoReverseProofCancelTarget::Enumeration);
+                                if cancellation.is_cancelled()
+                                    || self.ready.inventory.selected_read_cancelled()
+                                {
+                                    return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                        cancelled_completion(),
+                                    ));
+                                }
+                                if proof_budget.is_exhausted()
+                                    || !proof_budget.try_charge_enumeration(1)
+                                {
+                                    candidates.family.family_incomplete = true;
+                                    owner_evidence_missing = true;
+                                    break 'members;
+                                }
+                                if !bound.contains(&member.target())
+                                    || !family_methods.contains(&member.target())
+                                {
+                                    continue;
+                                }
+                                let mut contract = None;
+                                for &identity in member.owner_path() {
+                                    #[cfg(any(test, feature = "test-support"))]
+                                super::go_method_family::go_reverse_proof_cancel_boundary(self, super::go_method_family::GoReverseProofCancelTarget::Enumeration);
+                                    if cancellation.is_cancelled()
+                                        || self.ready.inventory.selected_read_cancelled()
+                                    {
+                                        return Ok(SelectedResolutionOperationOutcome::Cancelled(
+                                            cancelled_completion(),
+                                        ));
+                                    }
+                                    if proof_budget.is_exhausted()
+                                        || !proof_budget.try_charge_enumeration(1)
+                                    {
+                                        candidates.family.family_incomplete = true;
+                                        owner_evidence_missing = true;
+                                        break 'members;
+                                    }
+                                    let cache_key = (world_key, identity);
+                                    let kind = if let Some(&kind) = owner_kind_cache.get(&cache_key)
+                                    {
+                                        kind
+                                    } else {
+                                        #[cfg(any(test, feature = "test-support"))]
+                                    super::go_method_family::go_reverse_proof_cancel_boundary(self, super::go_method_family::GoReverseProofCancelTarget::RetainedWeight);
+                                        if cancellation.is_cancelled()
+                                            || self.ready.inventory.selected_read_cancelled()
+                                        {
+                                            return Ok(
+                                                SelectedResolutionOperationOutcome::Cancelled(
+                                                    cancelled_completion(),
+                                                ),
+                                            );
+                                        }
+                                        if !proof_budget.try_charge_retained_weight(1) {
+                                            candidates.family.family_incomplete = true;
+                                            owner_evidence_missing = true;
+                                            break 'members;
+                                        }
+                                        if world_guard.is_none() {
+                                            world_guard = Some(self.enter_go_world(world.clone()));
+                                        }
+                                        #[cfg(any(test, feature = "test-support"))]
+                                        CONTRACT_CLASSIFICATION_READS
+                                            .with(|reads| reads.set(reads.get() + 1));
+                                        let Some(declarations) = typed
+                                            .go_member_declarations(&[identity], cancellation)?
+                                        else {
+                                            return Ok(
+                                                SelectedResolutionOperationOutcome::Cancelled(
+                                                    cancelled_completion(),
+                                                ),
+                                            );
+                                        };
+                                        if cancellation.is_cancelled()
+                                            || self.ready.inventory.selected_read_cancelled()
+                                        {
+                                            return Ok(
+                                                SelectedResolutionOperationOutcome::Cancelled(
+                                                    cancelled_completion(),
+                                                ),
+                                            );
+                                        }
+                                        let kind = declarations.iter().find(|row| row.definition == identity).map(|row| matches!(row.kind, crate::analyzer::resolution::fact_source::GoMemberDeclarationKind::Interface { .. }));
+                                        owner_kind_cache.insert(cache_key, kind);
+                                        kind
+                                    };
+                                    match kind {
+                                        Some(true) => {
+                                            contract = Some(identity);
+                                            break;
+                                        }
+                                        Some(false) => {}
+                                        None => {
+                                            owner_evidence_missing = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(contract) = contract {
+                                    seen_contract_methods.insert(member.target());
+                                    match go_reverse_matches_dispatch(
+                                        self,
+                                        &mut proof_budget,
+                                        &mut dispatch_memo,
+                                        DispatchKey::Contract(contract, member.target()),
+                                        family_index.get(&(contract, member.target())),
+                                        world_key,
+                                        &candidate.additional_worlds,
+                                        cancellation,
+                                    ) {
+                                        Ok(Some(true)) => {
+                                            interface_dispatch = true;
+                                            break;
+                                        }
+                                        Ok(Some(false)) => {}
+                                        Ok(None) => {
+                                            candidates.family.family_incomplete = true;
+                                            owner_evidence_missing = true;
+                                            break;
+                                        }
+                                        Err(super::go_world::GoReadError::Cancelled) => {
+                                            return Ok(
+                                                SelectedResolutionOperationOutcome::Cancelled(
+                                                    cancelled_completion(),
+                                                ),
+                                            );
+                                        }
+                                        Err(super::go_world::GoReadError::Store(error)) => {
+                                            return Err(error);
+                                        }
+                                    }
+                                }
+                            }
+                            if !interface_dispatch
+                                && !owner_evidence_missing
+                                && targets.iter().any(|method| {
+                                    family_methods.contains(method)
+                                        && !seen_contract_methods.contains(method)
+                                })
+                            {
+                                owner_evidence_missing = true;
+                            }
+                        }
+                    }
+                }
+                if interface_dispatch {
+                    GoReverseDispatchDecision::WitnessedInterfaceDispatch {
+                        evidence_complete: !owner_evidence_missing,
+                    }
+                } else if owner_evidence_missing {
+                    GoReverseDispatchDecision::Unresolved
+                } else {
+                    GoReverseDispatchDecision::NoInterfaceDispatch
+                }
+            };
             references.push(GoReverseConfirmedReference {
+                world: candidate.world,
+                dispatch,
                 locator: candidate.locator,
                 answer,
                 owner,
@@ -3405,6 +5640,7 @@ impl SelectedResolutionOperation<'_, '_> {
                 references,
                 completion: completion.clone(),
                 candidate_inventory_complete,
+                callable_only_in_package: candidates.callable_only_in_package,
             },
             &completion,
             cancellation,
@@ -3415,26 +5651,15 @@ impl SelectedResolutionOperation<'_, '_> {
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) fn explain_go_reverse_candidate_plan(
     connection: &rusqlite::Connection,
-    context_id: i64,
-    file_version: i64,
-    identity: i64,
-    target_exported: bool,
-    include_tests: bool,
+    key: (i64, i64, i64, bool, bool),
+    sql: &str,
+    packages: &str,
 ) -> rusqlite::Result<Vec<String>> {
-    let mut statement = connection.prepare(&format!(
-        "EXPLAIN QUERY PLAN {}",
-        GO_REVERSE_CANDIDATE_SITES_SQL.as_str()
-    ))?;
+    let mut statement = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+    let bound = statement.parameter_count();
     statement
         .query_map(
-            params![
-                context_id,
-                file_version,
-                identity,
-                target_exported,
-                include_tests,
-                "[]"
-            ],
+            &params![key.0, key.1, key.2, key.3, key.4, packages][..bound],
             |row| row.get(3),
         )?
         .collect()
@@ -3616,11 +5841,13 @@ pub fn last_go_reverse_confirmation_work_for_test() -> (usize, usize, usize) {
     LAST_GO_REVERSE_CONFIRMATION_WORK.with(std::cell::Cell::get)
 }
 
-pub(crate) const GO_INTERVAL_GO_REVERSE_CANDIDATE_SITES_0_SQL: &str = "SELECT EXISTS(
-               SELECT 1 FROM temp.selected_go_context_source_files AS members
-               JOIN main.go_package_instances AS package USING(package_id)
-               WHERE members.context_id=?1 AND package.context_id=?1 AND members.file_version_id=?2 AND members.source_role<>'ignored'
-                 AND package.provider_kind='standard')";
+pub(crate) const GO_INTERVAL_GO_REVERSE_CANDIDATE_SITES_0_SQL: &str = r#"SELECT EXISTS(
+ SELECT 1 FROM temp.selected_workspace_revisions probe
+ CROSS JOIN main.workspace_file_versions versions ON versions.file_version_id=?2 AND versions.input_kind='source' AND versions.workspace_id=probe.workspace_id AND versions.lang=probe.lang AND versions.generation=probe.generation AND versions.valid_from<=probe.revision AND (versions.valid_until IS NULL OR probe.revision<versions.valid_until)
+ CROSS JOIN main.go_context_publications publication ON publication.context_id=?1 AND publication.workspace_id=versions.workspace_id AND publication.lang=versions.lang AND publication.generation=versions.generation AND publication.valid_from<=probe.revision AND (publication.valid_until IS NULL OR probe.revision<publication.valid_until)
+ CROSS JOIN main.go_package_files source INDEXED BY idx_go_package_files_file_role ON source.rel_path=versions.rel_path AND source.source_role<>'ignored' AND source.package_id >= (SELECT package_id FROM main.go_package_instances WHERE context_id=?1 ORDER BY package_id ASC LIMIT 1) AND source.package_id <= (SELECT package_id FROM main.go_package_instances WHERE context_id=?1 ORDER BY package_id DESC LIMIT 1)
+ CROSS JOIN main.go_package_instances package ON package.package_id=source.package_id AND package.context_id=publication.context_id AND package.provider_kind='standard'
+ WHERE probe.lang='go')"#;
 
 #[cfg(test)]
 pub(super) fn prepare_callback_bridge_test(
@@ -3664,9 +5891,13 @@ pub(super) fn prepare_callback_bridge_test(
             false,
         ),
     );
-    physical.caller_summaries.insert(candidate.unit_key, None);
+    physical
+        .caller_summaries
+        .insert(candidate.unit_key.expect("fixture summary key"), None);
     GoReverseCandidateSet {
+        proof_budget: None,
         target: SemanticId::local(0, 8),
+        target_is_package_function: false,
         family: Default::default(),
         target_declarations: vec![],
         target_surfaces: vec![],
@@ -3674,5 +5905,6 @@ pub(super) fn prepare_callback_bridge_test(
         summary_context,
         candidates: vec![candidate],
         candidate_inventory_complete: true,
+        callable_only_in_package: false,
     }
 }

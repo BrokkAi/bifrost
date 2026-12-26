@@ -404,6 +404,9 @@ pub struct CppNamespaceAliasFact {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CppSourceFacts {
+    /// Sorted unique names passed to the indexing walk's object-macro table,
+    /// or None when unknown (#22279).
+    pub object_macro_probes: Option<Vec<String>>,
     pub includes: Vec<CppIncludeFact>,
     pub declarations: Vec<CppDeclarationSourceFact>,
     pub using_namespaces: Vec<(SourceOccurrenceId, String)>,
@@ -415,7 +418,10 @@ pub struct CppSourceFacts {
 impl CppSourceFacts {
     pub fn valid_links(&self, source: &super::source_facts::SourceFactRows) -> bool {
         let mut seen = crate::hash::HashSet::default();
-        self.statement_facts.valid()
+        self.object_macro_probes
+            .as_ref()
+            .is_none_or(|names| names.windows(2).all(|pair| pair[0] < pair[1]))
+            && self.statement_facts.valid()
             && self.includes.iter().all(|include| {
                 include.declaration.index() < source.occurrence_count()
                     && include.target.index() < source.occurrence_count()
@@ -482,7 +488,11 @@ impl CppSourceFacts {
                     .fold(0usize, usize::saturating_add),
             )
         };
-        let mut bytes = allocated_vec_slot_bytes(&self.includes)
+        let mut bytes = self
+            .object_macro_probes
+            .as_ref()
+            .map_or(0, str_vec)
+            .saturating_add(allocated_vec_slot_bytes(&self.includes))
             .saturating_add(allocated_vec_slot_bytes(&self.declarations))
             .saturating_add(allocated_vec_slot_bytes(&self.using_namespaces))
             .saturating_add(allocated_vec_slot_bytes(&self.expressions))

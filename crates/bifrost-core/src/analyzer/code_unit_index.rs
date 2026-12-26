@@ -146,6 +146,11 @@ pub trait CodeUnitIndex: Send + Sync {
 
     fn languages(&self) -> BTreeSet<Language>;
 
+    /// An explicit workspace language restriction, if one was requested.
+    fn requested_languages(&self) -> Option<&BTreeSet<Language>> {
+        None
+    }
+
     fn analyzed_files(&self) -> Vec<ProjectFile> {
         Vec::new()
     }

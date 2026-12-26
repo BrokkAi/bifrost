@@ -349,47 +349,12 @@ pub fn go_domain_local_path_directives(
     work: &str,
     inputs: &[(PathBuf, String)],
 ) -> Result<Vec<GoLocalPathDirective>, String> {
-    use crate::build_files::{BuildFileLimits, GoDirective, parse_go_mod, parse_go_work};
-    use brokk_bifrost_core::path_normalization::NormalizePath;
     let parse = |file: &std::path::Path| -> Result<Vec<GoLocalPathDirective>, String> {
         let (_, source) = inputs
             .iter()
             .find(|(path, _)| path == file)
             .ok_or_else(|| format!("{file:?} is not a selected configuration file"))?;
-        let limits = BuildFileLimits::default();
-        let document = if file.file_name().is_some_and(|name| name == "go.work") {
-            parse_go_work(source, &limits, || false)
-        } else {
-            parse_go_mod(source, &limits, || false)
-        };
-        if !document.issues.is_empty() {
-            return Err(format!(
-                "invalid Go build file {file:?}: {:?}",
-                document.issues
-            ));
-        }
-        let base = root.join(file.parent().expect("a configuration file has a parent"));
-        Ok(document
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let (directive, written) = match &entry.directive {
-                    GoDirective::Replace {
-                        source,
-                        local: true,
-                        ..
-                    } => ("replace", &source.value),
-                    GoDirective::Use(member) => ("use", &member.value),
-                    _ => return None,
-                };
-                Some(GoLocalPathDirective {
-                    directive,
-                    file: file.to_path_buf(),
-                    written: written.clone(),
-                    target: base.join(written).normalize(),
-                })
-            })
-            .collect())
+        go_file_local_path_directives(root, file, source)
     };
     if work.is_empty() {
         return parse(&std::path::Path::new(directory).join("go.mod"));
@@ -423,6 +388,40 @@ pub fn go_domain_local_path_directives(
         directives.extend(parse(&manifest)?);
     }
     Ok(directives)
+}
+
+/// Every local directory that one `go.mod` or `go.work` names. `file` is
+/// relative to `root`. `Err` says why a name may be missing.
+pub fn go_file_local_path_directives(
+    root: &std::path::Path,
+    file: &std::path::Path,
+    source: &str,
+) -> Result<Vec<GoLocalPathDirective>, String> {
+    use crate::build_files::{BuildFileLimits, GoDirective, parse_go_local_paths};
+    use brokk_bifrost_core::path_normalization::NormalizePath;
+    let entries = parse_go_local_paths(source, &BuildFileLimits::default(), || false)
+        .map_err(|issues| format!("invalid Go build file {file:?}: {issues:?}"))?;
+    let base = root.join(file.parent().expect("a configuration file has a parent"));
+    Ok(entries
+        .iter()
+        .filter_map(|entry| {
+            let (directive, written) = match &entry.directive {
+                GoDirective::Replace {
+                    source,
+                    local: true,
+                    ..
+                } => ("replace", &source.value),
+                GoDirective::Use(member) => ("use", &member.value),
+                _ => return None,
+            };
+            Some(GoLocalPathDirective {
+                directive,
+                file: file.to_path_buf(),
+                written: written.clone(),
+                target: base.join(written).normalize(),
+            })
+        })
+        .collect())
 }
 
 #[cfg(test)]

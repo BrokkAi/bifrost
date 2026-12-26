@@ -388,10 +388,9 @@ fn source_oid_reader_records_snapshot_and_git_io_and_recovers() {
         let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
         assert!(analyzer.inner.source_for_oid(&owner, oid).is_none());
         let reasons = scope.captured_read_incompleteness();
-        assert!(
-            reasons.len() >= 2,
-            "snapshot and missing Git object: {reasons:?}"
-        );
+        // #22364: a missing Git object is ordinary absence; only the
+        // working-tree I/O failure contributes a provider reason.
+        assert!(!reasons.is_empty(), "snapshot I/O failure: {reasons:?}");
         assert!(
             reasons.iter().all(|reason| {
                 reason.execution_cause() == Some(DerivationExecutionCause::Provider)
@@ -510,9 +509,27 @@ fn runtime_budget_stop_is_not_retained_by_cpp_file_cache() {
 fn unavailable_macro_source_io_is_retried_after_recovery() {
     use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete;
 
-    let (fixture, owner, analyzer) = macro_composed_fields_fixture();
+    let (fixture, owner, mut analyzer) = macro_composed_fields_fixture();
     let donor = fixture.file("fields.h");
     let original = std::fs::read(donor.abs_path()).expect("read donor");
+    let indexed = analyzer.inner.live_snapshot().oid_for_path(&donor).unwrap();
+    assert_eq!(
+        git2::Oid::hash_object(git2::ObjectType::Blob, &original).unwrap(),
+        indexed
+    );
+    assert_eq!(
+        analyzer.inner.file_source(&donor).unwrap().as_bytes(),
+        original
+    );
+    let baseline = CppAnalyzer::from_project(fixture.project().clone());
+    let before = baseline
+        .macro_composed_fields(&owner)
+        .iter()
+        .map(|field| field.unit.fq_name().to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    // #22364: use a cold source state so the removal exercises the I/O failure
+    // instead of correctly serving the retained generation bytes.
+    analyzer.inner.clear_retained_file_states_for_test();
     std::fs::remove_file(donor.abs_path()).expect("temporarily remove donor");
     analyzer.reset_macro_composed_fields_build_count_for_test();
     {
@@ -539,6 +556,11 @@ fn unavailable_macro_source_io_is_retried_after_recovery() {
             .iter()
             .any(|field| field.unit.fq_name() == "Owner.value")
     );
+    let after = fields
+        .iter()
+        .map(|field| field.unit.fq_name().to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(after, before);
     assert_eq!(analyzer.macro_composed_fields_build_count_for_test(), 2);
 }
 
@@ -564,9 +586,27 @@ fn absent_file_membership_memo_preserves_complete_read() {
 fn operational_source_failure_is_not_a_reusable_negative_memo() {
     use brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete;
 
-    let (fixture, owner, analyzer) = macro_composed_fields_fixture();
+    let (fixture, owner, mut analyzer) = macro_composed_fields_fixture();
     let donor = fixture.file("fields.h");
     let original = std::fs::read(donor.abs_path()).expect("read donor");
+    let indexed = analyzer.inner.live_snapshot().oid_for_path(&donor).unwrap();
+    assert_eq!(
+        git2::Oid::hash_object(git2::ObjectType::Blob, &original).unwrap(),
+        indexed
+    );
+    assert_eq!(
+        analyzer.inner.file_source(&donor).unwrap().as_bytes(),
+        original
+    );
+    let baseline = CppAnalyzer::from_project(fixture.project().clone());
+    let before = baseline
+        .macro_composed_fields(&owner)
+        .iter()
+        .map(|field| field.unit.fq_name().to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    // #22364: use a cold source state so the removal exercises the I/O failure
+    // instead of correctly serving the retained generation bytes.
+    analyzer.inner.clear_retained_file_states_for_test();
     analyzer.reset_macro_composed_fields_build_count_for_test();
     {
         let outer = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
@@ -619,6 +659,11 @@ fn operational_source_failure_is_not_a_reusable_negative_memo() {
             .iter()
             .any(|field| field.unit.fq_name() == "Owner.value")
     );
+    let after = fields
+        .iter()
+        .map(|field| field.unit.fq_name().to_string())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(after, before);
     assert_eq!(analyzer.macro_composed_fields_build_count_for_test(), 1);
 }
 
@@ -2954,4 +2999,231 @@ fn elif_callable_visibility_rejects_inactive_branch() {
             "{prefix}"
         );
     }
+}
+
+#[test]
+fn object_macro_probe_certificate_skips_only_disjoint_walks() {
+    use std::sync::atomic::Ordering;
+    for (owner_source, skips) in [
+        (
+            "#include \"fields.h\"\nstruct Owner { int local; };\n",
+            true,
+        ),
+        (
+            "#include \"fields.h\"\nstruct Owner { OWNER_FIELDS };\n",
+            false,
+        ),
+        (
+            "#include \"fields.h\"\n#define LOCAL OWNER_FIELDS\nstruct Owner { LOCAL };\n",
+            false,
+        ),
+        (
+            "#include \"fields.h\"\n#define OWN int own;\nstruct Owner { OWN };\n",
+            false,
+        ),
+        (
+            "#include \"fields.h\"\n#undef OWNER_FIELDS\nstruct Owner { int local; };\n",
+            false,
+        ),
+        (
+            "#include \"fields.h\"\n#define OWNER_FIELDS int replacement;\nstruct Owner { OWNER_FIELDS };\n",
+            false,
+        ),
+        (
+            "#include \"fields.h\"\nstruct Owner { OWNER_FIELDS OWNER_FIELDS };\n",
+            false,
+        ),
+    ] {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+            .file("fields.h", "#define OWNER_FIELDS int value;\n")
+            .file("owner.c", owner_source)
+            .build();
+        let analyzer = CppAnalyzer::from_project(fixture.project().clone());
+        let owner = fixture.file("owner.c");
+        let _fields = analyzer.macro_composed_fields(&owner);
+        assert_eq!(
+            analyzer
+                .macro_composed_fields_skip_count
+                .load(Ordering::Relaxed),
+            usize::from(skips),
+            "{owner_source}"
+        );
+        assert_eq!(
+            analyzer
+                .macro_composed_fields_reparse_count
+                .load(Ordering::Relaxed),
+            usize::from(!skips),
+            "{owner_source}"
+        );
+    }
+}
+
+#[test]
+fn object_macro_probe_certificate_survives_store_reopen() {
+    use std::sync::atomic::Ordering;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+        .file("fields.h", "#define DONOR int donated;\n")
+        .file(
+            "owner.cpp",
+            "#include \"fields.h\"\n#define OWN int own;\nstruct Owner { OWN };\n",
+        )
+        .file(
+            "empty.cpp",
+            "#include \"fields.h\"\nstruct Empty { int regular; };\n",
+        )
+        .build();
+    let project = fixture.project_dyn();
+    for phase in ["publish", "reopen"] {
+        let store = Arc::new(
+            brokk_bifrost_store::analyzer::store::AnalyzerStore::open_persistent(
+                &fixture.root().join("probe.db"),
+            )
+            .unwrap(),
+        );
+        let analyzer = CppAnalyzer::new_with_config_store_context(
+            Arc::clone(&project),
+            AnalyzerConfig::default(),
+            brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::revision_image_store_context(
+                project.as_ref(),
+                store,
+            ),
+            None,
+        )
+        .unwrap();
+        let empty = fixture.file("empty.cpp");
+        let scope = AnalyzerQueryScope::new(&analyzer);
+        let facts = CppSource::declaration_source_facts(&analyzer, scope.token(), &empty).unwrap();
+        assert!(
+            !facts.facts.object_macro_probes.as_ref().unwrap().is_empty(),
+            "{phase}"
+        );
+        assert!(analyzer.macro_composed_fields(&empty).is_empty(), "{phase}");
+        assert_eq!(
+            analyzer
+                .macro_composed_fields_skip_count
+                .load(Ordering::Relaxed),
+            1,
+            "{phase}"
+        );
+        let owner = fixture.file("owner.cpp");
+        let fields = analyzer.macro_composed_fields(&owner);
+        assert!(
+            fields
+                .iter()
+                .any(|field| field.unit.fq_name() == "Owner.own"),
+            "{phase}: {:?}",
+            fields
+                .iter()
+                .map(|field| field.unit.fq_name())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            analyzer
+                .macro_composed_fields_reparse_count
+                .load(Ordering::Relaxed),
+            1,
+            "{phase}"
+        );
+    }
+}
+
+#[test]
+fn object_macro_probe_certificate_tracks_owner_updates() {
+    use std::sync::atomic::Ordering;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+        .file("fields.h", "#define DONOR int donated;\n")
+        .file(
+            "owner.cpp",
+            "#include \"fields.h\"\nstruct Owner { int regular; };\n",
+        )
+        .build();
+    let owner = fixture.file("owner.cpp");
+    let analyzer = CppAnalyzer::from_project(fixture.project().clone());
+    assert!(analyzer.macro_composed_fields(&owner).is_empty());
+    assert_eq!(
+        analyzer
+            .macro_composed_fields_skip_count
+            .load(Ordering::Relaxed),
+        1
+    );
+    owner
+        .write("#include \"fields.h\"\nstruct Owner { DONOR };\n")
+        .unwrap();
+    let updated = analyzer.update(&BTreeSet::from([owner.clone()]));
+    assert!(
+        updated
+            .macro_composed_fields(&owner)
+            .iter()
+            .any(|field| field.unit.fq_name() == "Owner.donated")
+    );
+    owner
+        .write("#include \"fields.h\"\nstruct Owner { int regular; };\n")
+        .unwrap();
+    let reverted = updated.update(&BTreeSet::from([owner.clone()]));
+    assert!(reverted.macro_composed_fields(&owner).is_empty());
+    assert!(
+        reverted
+            .macro_composed_fields_skip_count
+            .load(Ordering::Relaxed)
+            > 0
+    );
+}
+
+#[test]
+fn object_macro_probe_skip_preserves_partial_inventory_on_replay() {
+    use std::sync::atomic::Ordering;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+        .file("fields.h", "#define DONOR int donated;\n")
+        .file(
+            "owner.cpp",
+            format!(
+                "{}\n#include \"fields.h\"\nstruct Owner {{ int regular; }};\n",
+                "{".repeat(32)
+            ),
+        )
+        .build();
+    let owner = fixture.file("owner.cpp");
+    let analyzer = CppAnalyzer::from_project(fixture.project().clone());
+    for _ in 0..2 {
+        let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
+        assert!(analyzer.macro_composed_fields(&owner).is_empty());
+        assert!(
+            scope.read_completion().is_err(),
+            "partial inventory must be observed"
+        );
+    }
+    assert_eq!(
+        analyzer
+            .macro_composed_fields_skip_count
+            .load(Ordering::Relaxed),
+        1
+    );
+}
+
+#[test]
+fn object_macro_probe_declines_local_nested_donor_counterexample() {
+    use std::sync::atomic::Ordering;
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Cpp)
+        .file("fields.h", "#define OUTER int z; INNER\n")
+        .file(
+            "owner.cpp",
+            "#include \"fields.h\"\n#define INNER int x;\nstruct Owner { OUTER };\n#undef INNER\n",
+        )
+        .build();
+    let owner = fixture.file("owner.cpp");
+    let analyzer = CppAnalyzer::from_project(fixture.project().clone());
+    let fields = analyzer.macro_composed_fields(&owner);
+    assert!(fields.iter().any(|field| field.unit.fq_name() == "Owner.x"));
+    assert_eq!(
+        analyzer
+            .macro_composed_fields_reparse_count
+            .load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        analyzer
+            .macro_composed_fields_skip_count
+            .load(Ordering::Relaxed),
+        0
+    );
 }

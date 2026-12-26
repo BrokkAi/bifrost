@@ -1,7 +1,7 @@
 use super::extractor::ScanCtx;
 use crate::graph_hits::HitRecorder;
 use brokk_bifrost_core::analyzer::model::{CodeUnit, Range};
-use brokk_bifrost_core::analyzer::usages::model::UsageHit;
+use brokk_bifrost_core::analyzer::usages::model::{ReferenceSpelling, UsageHit};
 use brokk_bifrost_core::text_utils::find_line_index_for_offset;
 use tree_sitter::Node;
 
@@ -22,6 +22,21 @@ pub fn push_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
         enclosing,
         &crate::JavaKnowledge,
     );
+}
+
+pub fn push_implied_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+    ctx.usages.note_raw_match();
+    let Some(enclosing) = enclosing_context(node, ctx).enclosing else {
+        return;
+    };
+    HitRecorder::new(ctx.file, ctx.source, ctx.line_starts, &ctx.spec.target)
+        .record_proven_with_spelling(
+            ctx.usages,
+            node,
+            enclosing,
+            &crate::JavaKnowledge,
+            ReferenceSpelling::Implied,
+        );
 }
 
 pub fn push_import_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
@@ -64,6 +79,18 @@ pub fn push_unproven_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
     let enclosing = enclosing_context(node, ctx).enclosing;
     HitRecorder::new(ctx.file, ctx.source, ctx.line_starts, &ctx.spec.target)
         .record_unproven(ctx.usages, start, end, enclosing);
+}
+
+pub fn push_unproven_implied_hit(node: Node<'_>, ctx: &mut ScanCtx<'_>) {
+    let enclosing = enclosing_context(node, ctx).enclosing;
+    HitRecorder::new(ctx.file, ctx.source, ctx.line_starts, &ctx.spec.target)
+        .record_unproven_with_spelling(
+            ctx.usages,
+            node.start_byte(),
+            node.end_byte(),
+            enclosing,
+            ReferenceSpelling::Implied,
+        );
 }
 
 pub fn enclosing_context(node: Node<'_>, ctx: &mut ScanCtx<'_>) -> EnclosingContext {

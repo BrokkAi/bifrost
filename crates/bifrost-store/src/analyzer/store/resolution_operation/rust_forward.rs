@@ -164,13 +164,11 @@ impl SelectedRustForwardQueries for RustForwardQueries<'_, '_, '_, '_> {
             RustDeclarationProjectionContext::Reference(resolution.binding()),
         )? {
             SelectedRustSourceDefinitionProjection::Complete(rows) => {
-                let missing_reason =
-                    super::unprojected_rows_reason(self.selected.mount_table(), &rows)?;
-                match split_projected_rust_definitions(rows) {
-                    Some(vocabularies) => vocabularies,
-                    None => {
+                match split_projected_rust_definitions(self.selected.mount_table(), rows)? {
+                    Ok(vocabularies) => vocabularies,
+                    Err(reason) => {
                         let reason = SelectedResolutionUnavailable::MissingDefinitionUnit {
-                            reason: missing_reason,
+                            reason,
                             storage_language: locator.storage_language().to_owned(),
                             persisted_relative_path: locator.relative_path().to_owned(),
                         };
@@ -178,15 +176,6 @@ impl SelectedRustForwardQueries for RustForwardQueries<'_, '_, '_, '_> {
                         return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
                     }
                 }
-            }
-            SelectedRustSourceDefinitionProjection::Unavailable(missing_reason) => {
-                let reason = SelectedResolutionUnavailable::MissingDefinitionUnit {
-                    reason: missing_reason,
-                    storage_language: locator.storage_language().to_owned(),
-                    persisted_relative_path: locator.relative_path().to_owned(),
-                };
-                self.state.unavailable(reason.clone());
-                return Ok(SelectedResolutionOperationOutcome::Unavailable(reason));
             }
             SelectedRustSourceDefinitionProjection::Cancelled => {
                 return Ok(self.cancelled());
@@ -362,7 +351,8 @@ impl SelectedResolutionOperation<'_, '_> {
             let persisted_typed = self.ready.typed_source();
             let observed_lexical = SeamProfiled::observing(&persisted_lexical);
             let observed_typed = SeamProfiled::observing(&persisted_typed);
-            self.ready.with_workspace_forward_fact_operation(
+            self.ready.with_workspace_fact_operation(
+                RustDemandPreparation::new(Box::new([])),
                 &blueprint,
                 &observed_lexical,
                 &observed_typed,

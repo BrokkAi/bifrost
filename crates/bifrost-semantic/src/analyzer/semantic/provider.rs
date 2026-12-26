@@ -12,6 +12,10 @@ use brokk_bifrost_core::analyzer::reuse_verdict::{
 
 use crate::analyzer::semantic::read_ledger::StoredSemanticIrPublicationAnswer;
 use brokk_bifrost_core::cancellation::CancellationToken;
+use brokk_bifrost_core::execution_memory_budget::{
+    ArtifactConstructionReceipt, ArtifactConstructionReceiptBuilder, ArtifactReceiptEntry,
+    ExecutionMemoryPeak,
+};
 use brokk_bifrost_core::gitblob::{BlobKey, ParseVariant};
 use git2::Oid;
 
@@ -125,6 +129,111 @@ pub struct SemanticBudgetRefusalMark {
     base: usize,
 }
 
+#[derive(Debug, Default, Clone)]
+struct PersistentConstructionReceipt {
+    // Oldest first; each layer is at least twice as large as the next.
+    layers: Vec<Arc<ArtifactConstructionReceiptBuilder>>,
+    unproven: bool,
+}
+
+#[cfg(test)]
+thread_local! { static RECEIPT_COPIED_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
+impl PersistentConstructionReceipt {
+    fn is_empty(&self) -> bool {
+        self.layers.is_empty() && !self.unproven
+    }
+    fn contains_artifact(&self, key: &[u8; 32]) -> bool {
+        self.layers.iter().any(|layer| layer.contains_artifact(key))
+    }
+    fn contains_self(&self, id: u64) -> bool {
+        self.layers.iter().any(|layer| layer.contains_self(id))
+    }
+    fn push_layer(&mut self, mut carry: ArtifactConstructionReceiptBuilder) {
+        self.unproven |= carry.unproven;
+        if carry.entry_count() == 0 {
+            return;
+        }
+        if self.layers.len() == 1 && Arc::strong_count(&self.layers[0]) == 1 {
+            Arc::make_mut(&mut self.layers[0]).merge_builder(&carry);
+            return;
+        }
+        carry.unproven = false;
+        while self
+            .layers
+            .last()
+            .is_some_and(|prev| prev.entry_count() < carry.entry_count().saturating_mul(2))
+        {
+            let prev = self.layers.pop().expect("checked");
+            let mut merged = Arc::try_unwrap(prev).unwrap_or_else(|shared| {
+                #[cfg(test)]
+                RECEIPT_COPIED_ENTRIES.with(|count| count.set(count.get() + shared.entry_count()));
+                (*shared).clone()
+            });
+            #[cfg(test)]
+            RECEIPT_COPIED_ENTRIES.with(|count| count.set(count.get() + carry.entry_count()));
+            merged.merge_builder(&carry);
+            carry = merged;
+        }
+        self.layers.push(Arc::new(carry));
+    }
+    fn record(&mut self, entry: ArtifactReceiptEntry) {
+        if self.contains_artifact(&entry.key_fingerprint) {
+            return;
+        }
+        if self.layers.len() == 1 && Arc::strong_count(&self.layers[0]) == 1 {
+            Arc::make_mut(&mut self.layers[0]).record(entry);
+            return;
+        }
+        let mut carry = ArtifactConstructionReceiptBuilder::default();
+        carry.record(entry);
+        self.push_layer(carry);
+    }
+    fn merge_receipt(&mut self, receipt: &ArtifactConstructionReceipt) {
+        if receipt.is_empty() {
+            return;
+        }
+        self.unproven |= receipt.unproven;
+        let mut carry = ArtifactConstructionReceiptBuilder::default();
+        for &entry in &*receipt.self_entries {
+            if !self.contains_self(entry.origin_id) {
+                carry.record_self(entry);
+            }
+        }
+        for &entry in &*receipt.entries {
+            if !self.contains_artifact(&entry.key_fingerprint) {
+                carry.record(entry);
+            }
+        }
+        if carry.entry_count() > 0 {
+            self.push_layer(carry);
+        }
+    }
+    fn merge_persistent(&mut self, other: &Self) {
+        self.unproven |= other.unproven;
+        for layer in &other.layers {
+            self.merge_receipt(&layer.finish());
+        }
+    }
+    fn mark_unproven(&mut self) {
+        self.unproven = true;
+    }
+    fn finish(&self) -> Arc<ArtifactConstructionReceipt> {
+        if self.is_empty() {
+            return ArtifactConstructionReceiptBuilder::default().finish();
+        }
+        if self.layers.len() == 1 && self.layers[0].unproven == self.unproven {
+            return self.layers[0].finish();
+        }
+        let mut merged = ArtifactConstructionReceiptBuilder::default();
+        for layer in &self.layers {
+            merged.merge_builder(layer);
+        }
+        merged.unproven |= self.unproven;
+        merged.finish()
+    }
+}
+
 /// Finite semantic bounds with cumulative work counters.
 ///
 /// Admissions increase resident balances and cumulative counters; window release
@@ -184,12 +293,15 @@ pub struct SemanticBudget {
     /// emits no refusal observation, so a miss leaves nothing behind. See
     /// [`Self::speculative`].
     speculative: bool,
+    construction_receipt: PersistentConstructionReceipt,
+    deferred_receipt: PersistentConstructionReceipt,
     // Timing-only query history. Lightweight scope identities never retain it.
     lowered: Arc<Mutex<HashSet<StableDigest>>>,
     /// The request's execution byte budget, when this semantic budget runs
     /// inside one. CFG builders reserve their construction memory from it;
     /// `None` records computed construction bytes without admitting them.
     execution_memory: Option<Arc<ExecutionMemoryBudget>>,
+    shared_artifact_construction: bool,
     /// Accumulates one file lowering's finished parts reservations and its
     /// construction peak. Shared by every clone, so a lowerer's staging clones
     /// charge the same lowering, including without an execution budget.
@@ -202,6 +314,7 @@ pub struct SemanticBudget {
 /// running maximum of every overlapping construction phase.
 #[derive(Debug, Default)]
 pub struct LoweringMemory {
+    pub(crate) shared_artifact_construction: bool,
     parts: super::construction_memory::ConstructionReservation,
     live: usize,
     peak: usize,
@@ -348,9 +461,16 @@ impl brokk_bifrost_core::analyzer::structural::admission::StructuralAdmission
 }
 
 impl LoweringMemory {
-    fn for_execution(budget: Option<&Arc<ExecutionMemoryBudget>>) -> Self {
+    fn for_execution(
+        budget: Option<&Arc<ExecutionMemoryBudget>>,
+        shared_artifact_construction: bool,
+    ) -> Self {
         Self {
-            parts: super::construction_memory::ConstructionReservation::new(budget),
+            shared_artifact_construction,
+            parts: super::construction_memory::ConstructionReservation::new(
+                budget,
+                shared_artifact_construction,
+            ),
             live: 0,
             peak: 0,
             peak_scopes: None,
@@ -648,6 +768,7 @@ pub struct SemanticBudgetScopeSnapshot {
     /// The request's execution byte budget, carried so child ledgers of this
     /// scope reserve construction memory from the same request.
     execution_memory: Option<Arc<ExecutionMemoryBudget>>,
+    shared_artifact_construction: bool,
 }
 
 #[derive(Debug)]
@@ -671,6 +792,7 @@ pub struct SemanticBudgetCharge {
     resident_coexists: bool,
     root_work_peak: SemanticWork,
     charged_artifacts: Arc<HashSet<StableDigest>>,
+    construction_receipt: Arc<ArtifactConstructionReceipt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -735,8 +857,11 @@ impl SemanticBudget {
             refusal_origins: Arc::default(),
             unit_resident_lane: false,
             speculative: false,
+            construction_receipt: PersistentConstructionReceipt::default(),
+            deferred_receipt: PersistentConstructionReceipt::default(),
             lowered: Arc::default(),
             execution_memory: None,
+            shared_artifact_construction: false,
             lowering_memory: Some(Arc::new(Mutex::new(LoweringMemory::default()))),
         })
     }
@@ -746,11 +871,27 @@ impl SemanticBudget {
     /// and one lowering's finished parts reservations and construction peak
     /// accumulate in a shared handle that publication releases after the
     /// retention charge. Returns the budget for chaining.
-    pub fn with_execution_memory(mut self, budget: Arc<ExecutionMemoryBudget>) -> Self {
+    pub fn with_execution_memory(self, budget: Arc<ExecutionMemoryBudget>) -> Self {
+        self.attach_execution_memory(budget, false)
+    }
+
+    pub fn with_shared_artifact_execution_memory(self, budget: Arc<ExecutionMemoryBudget>) -> Self {
+        self.attach_execution_memory(budget, true)
+    }
+
+    fn attach_execution_memory(
+        mut self,
+        budget: Arc<ExecutionMemoryBudget>,
+        shared_artifact_construction: bool,
+    ) -> Self {
         if let Some(existing) = &self.execution_memory {
             assert!(
                 Arc::ptr_eq(existing, &budget),
                 "re-attaching a different execution memory budget strands held reservations"
+            );
+            assert_eq!(
+                self.shared_artifact_construction, shared_artifact_construction,
+                "cannot change a live construction accounting domain"
             );
             return self;
         }
@@ -764,16 +905,135 @@ impl SemanticBudget {
         }
         // Clones without an execution budget may still be used by a separate
         // producer. Attaching this clone must not change their admission.
-        self.lowering_memory = Some(Arc::new(Mutex::new(LoweringMemory::for_execution(Some(
-            &budget,
-        )))));
+        self.lowering_memory = Some(Arc::new(Mutex::new(LoweringMemory::for_execution(
+            Some(&budget),
+            shared_artifact_construction,
+        ))));
         self.execution_memory = Some(budget);
+        self.shared_artifact_construction = shared_artifact_construction;
         self
     }
 
     /// The request's execution byte budget, when attached.
     pub fn execution_memory(&self) -> Option<&Arc<ExecutionMemoryBudget>> {
         self.execution_memory.as_ref()
+    }
+
+    pub fn is_construction_receipt_unproven_since(
+        &self,
+        snapshot: &SemanticBudgetReplaySnapshot,
+    ) -> bool {
+        snapshot
+            .construction_peak
+            .as_ref()
+            .is_some_and(|peak| peak.is_receipt_unproven())
+            || snapshot
+                .owner
+                .lock()
+                .expect("memo dependency receipt poisoned")
+                .construction_receipt
+                .unproven
+    }
+
+    pub fn construction_receipt_since(
+        &self,
+        snapshot: &SemanticBudgetReplaySnapshot,
+    ) -> Arc<ArtifactConstructionReceipt> {
+        let touches = snapshot
+            .owner
+            .lock()
+            .expect("memo dependency receipt poisoned");
+        let mut builder = ArtifactConstructionReceiptBuilder::default();
+        if let Some(peak) = &snapshot.construction_peak {
+            builder.merge(&peak.finalize_construction_receipt(), 0);
+        }
+        builder.merge(&touches.construction_receipt.finish(), 0);
+        builder.finish()
+    }
+
+    pub fn construction_receipt(&self) -> Arc<ArtifactConstructionReceipt> {
+        self.construction_receipt.finish()
+    }
+
+    pub fn observe_consumed_artifact(&mut self, artifact: &Arc<SemanticArtifact>) {
+        self.record_artifact_peak(
+            *artifact.construction_peak_key().as_bytes(),
+            artifact.construction_peak(),
+        );
+        if crate::analyzer::semantic::leases::artifact_resident_refused(artifact) {
+            self.mark_unproven_logical_artifact_peak();
+        }
+    }
+
+    fn record_artifact_peak(&mut self, key: [u8; 32], peak: u64) {
+        if peak == 0 {
+            return;
+        }
+        let entry = ArtifactReceiptEntry {
+            key_fingerprint: key,
+            construction_peak: peak,
+            live_offset_bytes: 0,
+        };
+        if self.speculative {
+            self.deferred_receipt.record(entry);
+            return;
+        }
+        self.construction_receipt.record(entry);
+        for observer in &self.replay_observers {
+            if let Some(owner) = observer.owner.upgrade() {
+                owner
+                    .lock()
+                    .expect("memo dependency receipt poisoned")
+                    .construction_receipt
+                    .record(entry);
+            }
+        }
+        if let Some(memory) = self.execution_memory() {
+            memory.record_scoped_artifact_peak(key, peak);
+        }
+    }
+
+    pub fn record_construction_receipt(&mut self, receipt: &Arc<ArtifactConstructionReceipt>) {
+        if receipt.is_empty() {
+            return;
+        }
+        if self.speculative {
+            self.deferred_receipt.merge_receipt(receipt);
+            return;
+        }
+        self.construction_receipt.merge_receipt(receipt);
+        for observer in &self.replay_observers {
+            if let Some(owner) = observer.owner.upgrade() {
+                owner
+                    .lock()
+                    .expect("memo dependency receipt poisoned")
+                    .construction_receipt
+                    .merge(receipt, 0);
+            }
+        }
+        if let Some(memory) = self.execution_memory() {
+            memory.record_scoped_construction_receipt(receipt);
+        }
+    }
+
+    pub fn mark_unproven_logical_artifact_peak(&mut self) {
+        if self.speculative {
+            self.deferred_receipt.mark_unproven();
+            return;
+        }
+        self.construction_receipt.mark_unproven();
+        for observer in &self.replay_observers {
+            if let Some(owner) = observer.owner.upgrade() {
+                owner
+                    .lock()
+                    .expect("memo dependency receipt poisoned")
+                    .construction_receipt
+                    .unproven = true;
+            }
+        }
+        if let Some(memory) = self.execution_memory() {
+            memory.mark_scoped_replay_peak_unproven();
+        }
     }
 
     /// Reserve a pre-builder or overlapping construction phase against the
@@ -880,6 +1140,7 @@ impl SemanticBudget {
             );
         }
         self.execution_memory = source.execution_memory.clone();
+        self.shared_artifact_construction = source.shared_artifact_construction;
         self.lowering_memory = source.lowering_memory.clone();
     }
 
@@ -909,7 +1170,35 @@ impl SemanticBudget {
                 ReuseVerdict::ExecutionDependent(ExecutionCause::BudgetRefusal)
             );
         })?;
-        lowering.parts.absorb_admitted(reservation);
+        lowering.parts =
+            super::construction_memory::ConstructionReservation::from_admitted(reservation);
+        Ok(())
+    }
+
+    /// Replace only the completed item's census. A producer may have attached
+    /// additional rows after finishing its builder. Admit any shortfall without
+    /// holding the tracker lock, then transfer it like other builder charges.
+    pub(crate) fn settle_procedure_parts(
+        &self,
+        baseline: usize,
+        weight: usize,
+    ) -> Result<(), MemoryBudgetExceeded> {
+        let mut lowering = self
+            .lowering_memory()
+            .expect("every semantic budget has lowering memory")
+            .lock()
+            .expect("lowering memory poisoned");
+        let census = lowering
+            .held_parts_bytes()
+            .checked_sub(baseline)
+            .expect("a procedure preserves earlier parts");
+        if weight <= census {
+            return lowering.resize_parts_since(baseline, weight);
+        }
+        drop(lowering);
+        let mut extra = self.construction_reservation();
+        extra.reserve(weight - census)?;
+        extra.hand_over(self);
         Ok(())
     }
 
@@ -939,12 +1228,17 @@ impl SemanticBudget {
     /// Release decode admission when publication returned without an artifact.
     #[doc(hidden)]
     pub fn release_decode_reservation(&self) {
-        self.lowering_memory
+        let mut lowering = self
+            .lowering_memory
             .as_ref()
             .expect("every semantic budget has lowering memory")
             .lock()
-            .expect("lowering memory poisoned")
-            .release_parts();
+            .expect("lowering memory poisoned");
+        lowering.release_parts();
+        lowering.parts = super::construction_memory::ConstructionReservation::new(
+            self.execution_memory(),
+            self.shared_artifact_construction,
+        );
     }
 
     /// The shared lowering-memory accumulator, on every budget. Clones share it.
@@ -1958,6 +2252,13 @@ impl SemanticBudget {
             resident,
         });
         SemanticBudgetReplaySnapshot {
+            construction_peak: if self.speculative {
+                None
+            } else {
+                self.execution_memory
+                    .as_ref()
+                    .map(|memory| memory.begin_scope_peak())
+            },
             owner,
             cumulative: self.used(),
             performed: self.performed,
@@ -2065,6 +2366,14 @@ impl SemanticBudget {
             artifacts,
             inherited_components,
             transient_peak,
+            construction_receipt: {
+                let mut builder = ArtifactConstructionReceiptBuilder::default();
+                if let Some(peak) = &before.construction_peak {
+                    builder.merge(&peak.finalize_construction_receipt(), 0);
+                }
+                builder.merge(&touched.construction_receipt.finish(), 0);
+                builder.finish()
+            },
         }
     }
 
@@ -2097,22 +2406,61 @@ impl SemanticBudget {
     /// [`Self::commit_probe`] only when the probe is accepted.
     pub fn speculative(&self) -> Self {
         Self {
+            ledger: self.ledger.clone(),
+            window_open: self.window_open,
+            window_default_limits: self.window_default_limits,
+            cumulative: self.cumulative,
+            performed: self.performed,
+            root_work: self.root_work,
+            root_work_peak: self.root_work_peak,
+            replay_observers: self.replay_observers.clone(),
+            lowering_work: self.lowering_work.clone(),
+            admission_peak: self.admission_peak.clone(),
+            resident_peak: self.resident_peak,
+            own: self.own.clone(),
+            resident_artifacts: Arc::clone(&self.resident_artifacts),
+            resident_owners: Arc::clone(&self.resident_owners),
+            raw_memo_fills: Arc::clone(&self.raw_memo_fills),
+            reanchored_owners: Arc::clone(&self.reanchored_owners),
+            reacquired: Arc::clone(&self.reacquired),
+            inherited_artifacts: Arc::clone(&self.inherited_artifacts),
+            scope: Arc::clone(&self.scope),
+            charged_artifacts: Arc::clone(&self.charged_artifacts),
+            shared_summary_expansion_limit: self.shared_summary_expansion_limit,
             refusals: Arc::default(),
             refusal_origins: Arc::default(),
+            unit_resident_lane: self.unit_resident_lane,
             speculative: true,
-            ..self.clone()
+            construction_receipt: self.construction_receipt.clone(),
+            deferred_receipt: PersistentConstructionReceipt::default(),
+            lowered: Arc::clone(&self.lowered),
+            execution_memory: self.execution_memory.clone(),
+            shared_artifact_construction: self.shared_artifact_construction,
+            lowering_memory: self.lowering_memory.clone(),
         }
     }
 
     /// Accept a probe made by [`Self::speculative`]: take its budget and keep
     /// this budget's own shared refusal state.
     pub fn commit_probe(&mut self, probe: Self) {
+        let deferred = (!self.speculative && !probe.deferred_receipt.is_empty())
+            .then(|| probe.deferred_receipt.finish());
+        let receipt = std::mem::take(&mut self.construction_receipt);
+        let mut deferred_receipt = std::mem::take(&mut self.deferred_receipt);
+        if self.speculative {
+            deferred_receipt.merge_persistent(&probe.deferred_receipt);
+        }
         *self = Self {
             refusals: Arc::clone(&self.refusals),
             refusal_origins: Arc::clone(&self.refusal_origins),
             speculative: self.speculative,
+            construction_receipt: receipt,
+            deferred_receipt,
             ..probe
         };
+        if let Some(deferred) = deferred {
+            self.record_construction_receipt(&deferred);
+        }
     }
 
     /// Restore a fill transactionally. A rejected probe is a cache miss, not a
@@ -2430,6 +2778,7 @@ impl SemanticBudget {
         admission: &SemanticMemoAdmission,
         touched_owners: &[usize],
     ) {
+        self.record_construction_receipt(&admission.construction_receipt);
         for key in touched_owners {
             self.touch_owner(*key);
         }
@@ -2442,7 +2791,14 @@ impl SemanticBudget {
                 self.record_components(&components);
                 self.own.record_components(&components);
             }
-            self.touch_artifact(*key);
+            if !self.touch_artifact(*key)
+                && let Some((artifact, _)) = admission.artifacts.get(key)
+            {
+                self.record_artifact_peak(
+                    artifact.construction_peak_key,
+                    artifact.construction_peak,
+                );
+            }
         }
         self.record_components(admission.inherited_components.values());
         self.own
@@ -2540,6 +2896,11 @@ impl SemanticBudget {
             if let Some(owner) = original.upgrade() {
                 let local = local.lock().expect("memo dependency receipt poisoned");
                 let mut owner = owner.lock().expect("memo dependency receipt poisoned");
+                if !local.construction_receipt.is_empty() {
+                    owner
+                        .construction_receipt
+                        .merge(&local.construction_receipt.finish(), 0);
+                }
                 owner.owners.extend(&local.owners);
                 owner.artifacts.extend(&local.artifacts);
                 owner
@@ -2566,7 +2927,7 @@ impl SemanticBudget {
         }
     }
 
-    fn touch_artifact(&self, key: (StableDigest, usize)) {
+    fn touch_artifact(&mut self, key: (StableDigest, usize)) -> bool {
         for observer in &self.replay_observers {
             if let Some(owner) = observer.owner.upgrade() {
                 owner
@@ -2575,6 +2936,24 @@ impl SemanticBudget {
                     .artifacts
                     .insert(key);
             }
+        }
+        let artifact = self
+            .resident_artifacts
+            .get(&key)
+            .or_else(|| self.inherited_artifacts.get(&key))
+            .map(|(artifact, _)| artifact.clone());
+        if let Some(artifact) = artifact {
+            self.record_artifact_peak(artifact.construction_peak_key, artifact.construction_peak);
+            if artifact.resident_refused
+                || artifact.upgrade().is_some_and(|live| {
+                    crate::analyzer::semantic::leases::artifact_resident_refused(&live)
+                })
+            {
+                self.mark_unproven_logical_artifact_peak();
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -2771,6 +3150,30 @@ impl SemanticBudget {
     /// A finished root contributes counters and peaks, never another root's allowance.
     pub fn absorb_root_work(&mut self, child: Self) {
         child.retire_expired_reacquisitions();
+        let same_budget = matches!((self.execution_memory(), child.execution_memory()), (Some(a), Some(b)) if Arc::ptr_eq(a, b));
+        let child_receipt = child.construction_receipt();
+        if !child_receipt.is_empty() {
+            if same_budget && !child.speculative && !self.speculative {
+                self.construction_receipt
+                    .merge_persistent(&child.construction_receipt);
+                for observer in &self.replay_observers {
+                    if let Some(owner) = observer.owner.upgrade() {
+                        owner
+                            .lock()
+                            .expect("memo dependency receipt poisoned")
+                            .construction_receipt
+                            .merge(&child_receipt, 0);
+                    }
+                }
+                if child_receipt.unproven
+                    && let Some(memory) = self.execution_memory()
+                {
+                    memory.mark_scoped_replay_peak_unproven();
+                }
+            } else {
+                self.record_construction_receipt(&child_receipt);
+            }
+        }
         assert!(
             Arc::ptr_eq(&self.scope, &child.scope),
             "root belongs to this semantic scope"
@@ -2875,6 +3278,7 @@ impl SemanticBudget {
                 .map(|limit| limit.saturating_sub(summary_expansion_count(self.resident()))),
             lowered: Arc::clone(&self.lowered),
             execution_memory: self.execution_memory.clone(),
+            shared_artifact_construction: self.shared_artifact_construction,
         }
     }
 
@@ -2931,10 +3335,14 @@ impl SemanticBudget {
             refusal_origins: Arc::clone(&parent.refusal_origins),
             unit_resident_lane: false,
             speculative: false,
+            construction_receipt: PersistentConstructionReceipt::default(),
+            deferred_receipt: PersistentConstructionReceipt::default(),
             lowered: Arc::clone(&parent.lowered),
             execution_memory: parent.execution_memory.clone(),
+            shared_artifact_construction: parent.shared_artifact_construction,
             lowering_memory: Some(Arc::new(Mutex::new(LoweringMemory::for_execution(
                 parent.execution_memory.as_ref(),
+                parent.shared_artifact_construction,
             )))),
         }
     }
@@ -3012,6 +3420,7 @@ impl SemanticBudget {
             resident_coexists: self.own.coexists,
             root_work_peak: self.root_work_peak,
             charged_artifacts: self.charged_artifacts,
+            construction_receipt: self.construction_receipt.finish(),
         }
     }
 
@@ -3181,6 +3590,7 @@ impl SemanticBudget {
             let charged = Arc::make_mut(&mut staged.charged_artifacts);
             charged.extend(charge.charged_artifacts.iter().copied());
         }
+        staged.record_construction_receipt(&charge.construction_receipt);
         *self = staged;
         drop((artifact_holders, cache_holders));
         Ok(())
@@ -3266,7 +3676,9 @@ impl SemanticBudget {
         let identity = artifact.key().fingerprint();
         if self.has_charged_allocation(artifact) {
             assert_eq!(pre_admitted, SemanticWork::default());
-            return self.charge_complete_artifact_hit(identity, artifact.work());
+            self.charge_complete_artifact_hit(identity, artifact.work())?;
+            self.observe_consumed_artifact(artifact);
+            return Ok(());
         }
         let resident = ResidentArtifact::new(artifact);
         let key = (identity, Arc::as_ptr(artifact) as usize);
@@ -3281,6 +3693,7 @@ impl SemanticBudget {
                 pre_admitted,
                 TrackedArtifactAdmission::Resident,
             )?;
+            self.observe_consumed_artifact(artifact);
             return self.charge_complete_artifact_hit(identity, artifact.work());
         }
         self.admit_tracked_holder(
@@ -3290,6 +3703,7 @@ impl SemanticBudget {
             pre_admitted,
             TrackedArtifactAdmission::Performed,
         )?;
+        self.observe_consumed_artifact(artifact);
         self.record_charged_artifact(identity);
         Ok(())
     }
@@ -3305,6 +3719,7 @@ impl SemanticBudget {
         artifact: &Arc<SemanticArtifact>,
     ) -> Result<(), SemanticBudgetExceeded> {
         if self.has_charged_allocation(artifact) {
+            self.observe_consumed_artifact(artifact);
             return Ok(());
         }
         if self.has_charged_artifact(artifact.key().fingerprint()) {
@@ -3317,6 +3732,7 @@ impl SemanticBudget {
                 SemanticWork::default(),
                 TrackedArtifactAdmission::Resident,
             )?;
+            self.observe_consumed_artifact(artifact);
             return Ok(());
         }
         self.charge_complete_artifact(artifact)
@@ -4620,6 +5036,8 @@ pub enum SemanticProviderError {
     },
     InvalidIdentity(Box<str>),
     InvalidArtifact(SemanticIrError),
+    /// The lowerer cannot represent the file's source.
+    Lowering(Box<str>),
     Internal(Box<str>),
 }
 
@@ -4636,6 +5054,21 @@ impl SemanticProviderError {
             brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
         }
         Self::SourceAdmissionRefused { file, reason }
+    }
+
+    /// Whether the failure is a property of the one file being lowered. A
+    /// consumer may then go on without that file, if it reports the gap.
+    /// `Internal` does not qualify: it also carries store failures, including
+    /// a panic that a store worker caught.
+    pub fn is_file_scoped(&self) -> bool {
+        matches!(self, Self::InvalidArtifact(_) | Self::Lowering(_))
+            || self.is_intrinsic_source_rejection()
+    }
+
+    pub fn lowering(detail: impl Into<String>) -> Self {
+        // dual-write: Self::Lowering
+        brokk_bifrost_core::analyzer::carried_context::mark_execution_dependent();
+        Self::Lowering(detail.into().into_boxed_str())
     }
 
     pub fn is_intrinsic_source_rejection(&self) -> bool {
@@ -4698,6 +5131,7 @@ impl CarriesReuseVerdict for SemanticProviderError {
             | Self::Operational { .. }
             | Self::InvalidIdentity(_)
             | Self::InvalidArtifact(_)
+            | Self::Lowering(_)
             | Self::Internal(_) => ReuseVerdict::ExecutionDependent(ExecutionCause::Other),
         }
     }
@@ -4738,7 +5172,9 @@ impl fmt::Display for SemanticProviderError {
                 write!(formatter, "semantic artifact identity is invalid: {detail}")
             }
             Self::InvalidArtifact(error) => write!(formatter, "{error}"),
-            Self::Internal(detail) => write!(formatter, "semantic provider failed: {detail}"),
+            Self::Lowering(detail) | Self::Internal(detail) => {
+                write!(formatter, "semantic provider failed: {detail}")
+            }
         }
     }
 }
@@ -4754,6 +5190,7 @@ impl std::error::Error for SemanticProviderError {
             | Self::SourceAccess(_)
             | Self::Operational { .. }
             | Self::InvalidIdentity(_)
+            | Self::Lowering(_)
             | Self::Internal(_) => None,
         }
     }
@@ -5798,6 +6235,410 @@ impl ProgramSemanticsProvider for UnsupportedProgramSemantics {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: zero-byte decode lost its transient budget on adoption"
+    )]
+    fn construction_peak_empty_decode_keeps_physical_budget() {
+        use brokk_bifrost_core::execution_memory_budget::{
+            ExecutionMemoryBudget, MemoryReservation,
+        };
+        let memory = ExecutionMemoryBudget::new(100, None);
+        let budget = super::SemanticBudget::default().with_execution_memory(memory.clone());
+        let peak = memory.begin_scope_peak();
+        budget
+            .adopt_decode_reservation(MemoryReservation::new_shared_artifact_transient(
+                memory.clone(),
+            ))
+            .unwrap();
+        assert!(budget.ensure_decode_reservation(101).is_err());
+        assert_eq!(memory.local_live_bytes(), 0);
+        budget.ensure_decode_reservation(100).unwrap();
+        assert_eq!(memory.local_live_bytes(), 100);
+        assert_eq!(memory.local_peak_bytes(), 100);
+        assert_eq!(peak.additional_bytes(), 0);
+        budget.release_decode_reservation();
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: memo admission and speculative commits lost artifact peaks"
+    )]
+    fn memo_hit_logical_peak_is_transactional() {
+        use std::sync::Arc;
+        let mut cold = super::SemanticBudget::default();
+        let before = cold.replay_snapshot();
+        cold.record_artifact_peak([1; 32], 75);
+        cold.mark_unproven_logical_artifact_peak();
+        let admission = cold.memo_admission_since(&before, &Arc::new(()));
+        let memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let mut warm = super::SemanticBudget::default().with_execution_memory(memory.clone());
+        let outer = warm.replay_snapshot();
+        let peak = memory.begin_scope_peak();
+        let mut rejected = warm.speculative();
+        let _touches = rejected.isolate_memo_touches();
+        rejected.admit_memo_hit(&admission).unwrap();
+        drop(rejected);
+        assert_eq!(peak.additional_bytes(), 0);
+        assert!(!peak.replay_unproven());
+        assert_eq!(
+            warm.capture_memo_fill(&outer)
+                .admission
+                .construction_receipt
+                .entries
+                .iter()
+                .map(|entry| entry.construction_peak)
+                .max()
+                .unwrap_or(0),
+            0
+        );
+        assert!(
+            !warm
+                .capture_memo_fill(&outer)
+                .admission
+                .construction_receipt
+                .unproven
+        );
+        let mut accepted = warm.speculative();
+        let touches = accepted.isolate_memo_touches();
+        accepted.admit_memo_hit(&admission).unwrap();
+        accepted.commit_memo_touches(touches);
+        warm.commit_probe(accepted);
+        assert_eq!(peak.additional_bytes(), 75);
+        assert!(peak.replay_unproven());
+        assert_eq!(
+            warm.capture_memo_fill(&outer)
+                .admission
+                .construction_receipt
+                .entries
+                .iter()
+                .map(|entry| entry.construction_peak)
+                .max()
+                .unwrap_or(0),
+            75
+        );
+        assert!(
+            warm.capture_memo_fill(&outer)
+                .admission
+                .construction_receipt
+                .unproven
+        );
+        let second_memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let mut direct =
+            super::SemanticBudget::default().with_execution_memory(second_memory.clone());
+        let direct_peak = second_memory.begin_scope_peak();
+        direct.admit_memo_hit(&admission).unwrap();
+        assert_eq!(direct_peak.additional_bytes(), 75);
+        assert!(direct_peak.replay_unproven());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: empty speculative commits must not copy accumulated receipts"
+    )]
+    fn empty_probe_commits_keep_receipt_shared() {
+        let memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let peak = memory.begin_scope_peak();
+        let mut budget = super::SemanticBudget::default().with_execution_memory(memory);
+        budget.record_artifact_peak([7; 32], 75);
+        let receipt = std::sync::Arc::clone(&budget.construction_receipt.layers[0]);
+        for _ in 0..100 {
+            let probe = budget.speculative();
+            budget.commit_probe(probe);
+            assert!(std::sync::Arc::ptr_eq(
+                &receipt,
+                &budget.construction_receipt.layers[0]
+            ));
+            assert_eq!(budget.construction_receipt.layers.len(), 1);
+        }
+        assert_eq!(peak.additional_bytes(), 75);
+        assert_eq!(peak.finalize_construction_receipt().entries.len(), 1);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: nested speculative probes must not copy accumulated deferred receipts"
+    )]
+    fn nested_speculative_receipts_share_and_commit_deltas() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let memory = ExecutionMemoryBudget::unlimited();
+        let scope = memory.begin_scope_peak();
+        let mut budget = super::SemanticBudget::default().with_execution_memory(memory);
+        let mut outer_probe = budget.speculative();
+        super::RECEIPT_COPIED_ENTRIES.with(|count| count.set(0));
+        for i in 0_u32..512 {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            let mut inner = outer_probe.speculative();
+            if i > 0 {
+                assert_eq!(
+                    Arc::strong_count(&outer_probe.deferred_receipt.layers[0]),
+                    1
+                );
+            }
+            inner.record_artifact_peak(key, 10 + u64::from(i));
+            outer_probe.commit_probe(inner);
+            assert_eq!(outer_probe.deferred_receipt.layers.len(), 1);
+            assert_eq!(super::RECEIPT_COPIED_ENTRIES.with(|count| count.get()), 0);
+        }
+        let mut rejected = outer_probe.speculative();
+        rejected.record_artifact_peak([255; 32], 9000);
+        drop(rejected);
+        assert_eq!(outer_probe.deferred_receipt.finish().entries.len(), 512);
+        assert_eq!(scope.additional_bytes(), 0);
+        for i in 0_u32..128 {
+            let mut staged = outer_probe.clone();
+            let mut key = [1; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            staged.record_artifact_peak(key, 600 + u64::from(i));
+            outer_probe = staged;
+            let mut inner = outer_probe.speculative();
+            let mut nested_key = [2; 32];
+            nested_key[..4].copy_from_slice(&i.to_le_bytes());
+            inner.record_artifact_peak(nested_key, 800 + u64::from(i));
+            outer_probe.commit_probe(inner);
+        }
+        let copied = super::RECEIPT_COPIED_ENTRIES.with(|count| count.get());
+        assert!(copied <= 12000, "copied {copied} entries");
+        assert_eq!(outer_probe.deferred_receipt.finish().entries.len(), 768);
+        assert_eq!(scope.additional_bytes(), 0);
+        budget.commit_probe(outer_probe);
+        assert_eq!(budget.construction_receipt().entries.len(), 768);
+        assert_eq!(scope.additional_bytes(), 927);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: staged artifact hits must not quadratically copy receipt maps"
+    )]
+    fn staged_receipts_share_layers_and_keep_first_entries() {
+        use brokk_bifrost_core::execution_memory_budget::{
+            ArtifactConstructionReceiptBuilder, ArtifactReceiptEntry,
+        };
+        super::RECEIPT_COPIED_ENTRIES.with(|count| count.set(0));
+        let mut budget = super::SemanticBudget::default();
+        for i in 0_u32..512 {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            let mut staged = budget.clone();
+            staged.record_artifact_peak(key, u64::from(i) + 1);
+            budget = staged;
+            assert!(budget.construction_receipt.layers.len() <= 10);
+        }
+        assert_eq!(budget.construction_receipt().entries.len(), 512);
+        let copied = super::RECEIPT_COPIED_ENTRIES.with(|count| count.get());
+        assert!(copied <= 6000, "copied {copied} entries");
+        let original_layers = budget.construction_receipt.layers.clone();
+        for i in 0_u32..512 {
+            let mut key = [0; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            let mut staged = budget.clone();
+            staged.record_artifact_peak(key, 9999);
+            assert!(
+                staged
+                    .construction_receipt
+                    .layers
+                    .iter()
+                    .zip(&original_layers)
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            );
+            budget = staged;
+        }
+        assert_eq!(
+            super::RECEIPT_COPIED_ENTRIES.with(|count| count.get()),
+            copied
+        );
+        let mut rejected = budget.clone();
+        rejected.record_artifact_peak([255; 32], 100);
+        drop(rejected);
+        assert_eq!(budget.construction_receipt().entries.len(), 512);
+        let mut staged = budget.clone();
+        staged.record_artifact_peak([254; 32], 15);
+        budget = staged;
+        assert!(budget.construction_receipt.layers.len() > 1);
+        let mut older = ArtifactConstructionReceiptBuilder::default();
+        older.record(ArtifactReceiptEntry {
+            key_fingerprint: [253; 32],
+            construction_peak: 4,
+            live_offset_bytes: 0,
+        });
+        older.record(ArtifactReceiptEntry {
+            key_fingerprint: [0; 32],
+            construction_peak: 9999,
+            live_offset_bytes: -40,
+        });
+        budget.record_construction_receipt(&older.finish());
+        let result = budget.construction_receipt();
+        let first = result
+            .entries
+            .iter()
+            .find(|entry| entry.key_fingerprint == [0; 32])
+            .unwrap();
+        assert_eq!((first.construction_peak, first.live_offset_bytes), (1, 0));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: measured negative offsets must precede fallback touches"
+    )]
+    fn receipt_snapshot_preserves_negative_self_offset() {
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let cold = ExecutionMemoryBudget::unlimited();
+        let leaf = cold.begin_scope_peak();
+        drop(cold.try_reserve(100).unwrap());
+        let receipt = leaf.finalize_construction_receipt();
+        let memory = ExecutionMemoryBudget::unlimited();
+        let baseline = memory.try_reserve(40).unwrap();
+        let mut budget = super::SemanticBudget::default().with_execution_memory(memory);
+        let snapshot = budget.replay_snapshot();
+        drop(baseline);
+        budget.record_construction_receipt(&receipt);
+        let observed = budget.construction_receipt_since(&snapshot);
+        assert_eq!(observed.self_entries.len(), 1);
+        assert_eq!(observed.self_entries[0].live_offset_bytes, -40);
+        let warm = ExecutionMemoryBudget::unlimited();
+        let peak = warm.begin_scope_peak();
+        warm.record_scoped_construction_receipt(&observed);
+        assert_eq!(peak.additional_bytes(), 60);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: partially overlapping memo artifact receipts must count only the missing dependency"
+    )]
+    fn memo_receipt_partial_overlap_keeps_per_artifact_identity() {
+        let mut cold = super::SemanticBudget::default();
+        let snapshot = cold.replay_snapshot();
+        let mut builder = brokk_bifrost_core::execution_memory_budget::ArtifactConstructionReceiptBuilder::default();
+        builder.record(
+            brokk_bifrost_core::execution_memory_budget::ArtifactReceiptEntry {
+                key_fingerprint: [1; 32],
+                construction_peak: 100,
+                live_offset_bytes: 0,
+            },
+        );
+        builder.record(
+            brokk_bifrost_core::execution_memory_budget::ArtifactReceiptEntry {
+                key_fingerprint: [2; 32],
+                construction_peak: 90,
+                live_offset_bytes: 0,
+            },
+        );
+        builder.record_self(
+            brokk_bifrost_core::execution_memory_budget::SelfPeakReceiptEntry {
+                origin_id: 999,
+                construction_peak: 30,
+                live_offset_bytes: 0,
+            },
+        );
+        cold.record_construction_receipt(&builder.finish());
+        let admission = cold.memo_admission_since(&snapshot, &std::sync::Arc::new(()));
+        let memory =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let scope = memory.begin_scope_peak();
+        memory.record_scoped_artifact_peak([1; 32], 100);
+        let _live = memory.try_reserve(20).unwrap();
+        let mut warm = super::SemanticBudget::default().with_execution_memory(memory);
+        warm.admit_memo_hit(&admission).unwrap();
+        assert_eq!(scope.additional_bytes(), 110);
+        warm.admit_memo_hit(&admission).unwrap();
+        assert_eq!(scope.additional_bytes(), 110);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: child charges omitted artifact peaks from parent memo receipts"
+    )]
+    fn child_charge_propagates_logical_artifact_peak() {
+        use std::sync::Arc;
+        let mut parent = super::SemanticBudget::default();
+        let before = parent.replay_snapshot();
+        let mut child = super::SemanticBudget::new_child(parent.limits(), &parent.scope_snapshot());
+        child.record_artifact_peak([2; 32], 91);
+        child.mark_unproven_logical_artifact_peak();
+        parent
+            .apply_child_charge(super::SemanticWork::default(), child.into_child_charge())
+            .unwrap();
+        let admission = parent.memo_admission_since(&before, &Arc::new(()));
+        assert_eq!(
+            admission
+                .construction_receipt
+                .entries
+                .iter()
+                .map(|entry| entry.construction_peak)
+                .max()
+                .unwrap_or(0),
+            91
+        );
+        assert!(admission.construction_receipt.unproven);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: query-only construction disappeared after shared decode"
+    )]
+    fn construction_peak_preserves_request_owned_after_decode() {
+        use brokk_bifrost_core::execution_memory_budget::{
+            ExecutionMemoryBudget, MemoryReservation,
+        };
+        let memory = ExecutionMemoryBudget::new(1000, None);
+        let budget = super::SemanticBudget::default().with_execution_memory(memory.clone());
+        let peak = memory.begin_scope_peak();
+        let mut own = budget.construction_reservation();
+        own.reserve(50).unwrap();
+        assert_eq!(peak.additional_bytes(), 50);
+        drop(own);
+        let mut decode = MemoryReservation::new_shared_artifact_transient(memory.clone());
+        decode.reserve(100).unwrap();
+        budget.adopt_decode_reservation(decode).unwrap();
+        budget.ensure_decode_reservation(120).unwrap();
+        assert_eq!(peak.additional_bytes(), 50);
+        assert_eq!(memory.local_peak_bytes(), 120);
+        budget.release_decode_reservation();
+        let mut after = budget.construction_reservation();
+        after.reserve(75).unwrap();
+        assert_eq!(peak.additional_bytes(), 75);
+        drop(after);
+        let shared =
+            super::SemanticBudget::producer().with_shared_artifact_execution_memory(memory.clone());
+        let mut shared_guard = shared.construction_reservation();
+        shared_guard.reserve(130).unwrap();
+        assert_eq!(peak.additional_bytes(), 75);
+        assert_eq!(memory.local_peak_bytes(), 130);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#21670: memo hits lost the artifact construction peak")]
+    fn memo_logical_artifact_peak_commits_only_accepted_hits() {
+        let mut cold = super::SemanticBudget::default();
+        let snapshot = cold.replay_snapshot();
+        cold.record_artifact_peak([1; 32], 75);
+        let fill = cold.capture_memo_fill(&snapshot);
+        let execution =
+            brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget::unlimited();
+        let mut warm = super::SemanticBudget::default().with_execution_memory(execution.clone());
+        let outer = warm.replay_snapshot();
+        let peak = execution.begin_scope_peak();
+        drop(warm.stage_memo_fill_with(&fill, None).unwrap());
+        assert_eq!(peak.additional_bytes(), 0);
+        warm.stage_memo_fill_with(&fill, None).unwrap().commit();
+        assert_eq!(peak.additional_bytes(), 75);
+        assert_eq!(
+            warm.capture_memo_fill(&outer)
+                .admission
+                .construction_receipt
+                .entries
+                .iter()
+                .map(|entry| entry.construction_peak)
+                .max()
+                .unwrap_or(0),
+            75
+        );
+    }
+
     use crate::analyzer::semantic::provider::*;
     use brokk_bifrost_test_macros::hardwon;
 
@@ -5825,6 +6666,26 @@ mod tests {
             drop(preparation);
             assert_eq!(budget.lowering_memory().unwrap().lock().unwrap().live, 0);
         }
+    }
+
+    #[test]
+    fn settlement_growth_preserves_the_parent_on_refusal() {
+        let memory = ExecutionMemoryBudget::new(100, None);
+        let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+        let outer = budget.construction_scope();
+        let mut earlier = budget.construction_reservation();
+        earlier.reserve(30).unwrap();
+        earlier.hand_over(&budget);
+        {
+            let _batch = budget.construction_scope();
+            budget.settle_procedure_parts(30, 60).unwrap();
+            let failure = budget.settle_procedure_parts(30, 71).unwrap_err();
+            assert_eq!(failure.attempted_bytes, 11);
+            assert_eq!(memory.local_live_bytes(), 90);
+        }
+        assert_eq!(memory.local_live_bytes(), 30);
+        drop(outer);
+        assert_eq!(memory.local_live_bytes(), 0);
     }
 
     #[test]
@@ -6001,6 +6862,54 @@ mod tests {
             artifact_exclusive_retained_bytes(&artifact) >= before + evidence_allocation,
             "the retention weight covers the rounded evidence allocation"
         );
+    }
+
+    #[test]
+    #[hardwon("#21670: already-admitted artifact hits must populate later snapshot peaks")]
+    fn charged_artifact_hits_record_each_new_scope() {
+        use crate::analyzer::semantic::*;
+        use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+        let key = SemanticArtifactKey::new(
+            WorkspaceMountId::hash_bytes(b"peak-hit"),
+            WorkspaceRelativePath::try_from_path(std::path::Path::new("peak.rs")).unwrap(),
+            SemanticLanguage::Standard(brokk_bifrost_core::analyzer::model::Language::Rust),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"peak-hit"),
+            },
+            AdapterSemanticsVersion::new("peak-hit", StableDigest::sha256(b"peak-hit")).unwrap(),
+            SemanticIrVersion::current(),
+            ConfigurationFingerprint::hash_bytes(b"peak-hit"),
+            DependencyFingerprint::hash_bytes(b"peak-hit"),
+        );
+        let mut artifact = SemanticArtifact::try_new(key, Default::default(), vec![]).unwrap();
+        artifact.set_construction_peak(100);
+        let artifact = Arc::new(artifact);
+        let memory = ExecutionMemoryBudget::unlimited();
+        let mut budget = SemanticBudget::default().with_execution_memory(memory.clone());
+        budget.charge_complete_artifact(&artifact).unwrap();
+        assert!(budget.has_charged_allocation(&artifact));
+        for held_hit in [false, true] {
+            let snapshot = budget.replay_snapshot();
+            let peak = memory.begin_scope_peak();
+            if held_hit {
+                budget.admit_held_artifact(&artifact).unwrap();
+            } else {
+                budget.charge_complete_artifact(&artifact).unwrap();
+            }
+            assert_eq!(peak.additional_bytes(), 100);
+            let held = memory.try_reserve(40).unwrap();
+            if held_hit {
+                budget.admit_held_artifact(&artifact).unwrap();
+            } else {
+                budget.charge_complete_artifact(&artifact).unwrap();
+            }
+            assert_eq!(peak.additional_bytes(), 100);
+            let receipt = budget.construction_receipt_since(&snapshot);
+            assert!(receipt.entries.iter().any(|entry| entry.key_fingerprint
+                == *artifact.construction_peak_key().as_bytes()
+                && entry.construction_peak == 100));
+            drop(held);
+        }
     }
 
     #[test]
@@ -8930,6 +9839,7 @@ pub struct SemanticMemoAdmission {
     artifacts: ResidentArtifacts,
     inherited_components: HashMap<usize, ResidentComponent>,
     transient_peak: SemanticWork,
+    construction_receipt: Arc<ArtifactConstructionReceipt>,
 }
 
 impl SemanticMemoAdmission {
@@ -8939,6 +9849,9 @@ impl SemanticMemoAdmission {
         &self,
         census: &mut impl crate::analyzer::semantic::service::ArtifactRetentionVisitor,
     ) {
+        census.shared_allocation(Arc::as_ptr(&self.construction_receipt) as usize, || {
+            self.construction_receipt.heap_bytes()
+        });
         census.hash_set(&self.acquired_owners);
         census.hash_set(&self.acquired_artifacts);
         census.map(&self.owners);
@@ -9053,6 +9966,7 @@ impl SemanticMemoAdmission {
             )
             .fold(0usize, usize::saturating_add);
         identities
+            .saturating_add(self.construction_receipt.heap_bytes())
             .saturating_add(
                 self.acquired_owners.capacity() * (std::mem::size_of::<usize>() + 1)
                     + self.acquired_artifacts.capacity()
@@ -9133,6 +10047,7 @@ struct MemoTouchBranch {
 
 #[derive(Debug, Default)]
 struct MemoDependencyTouches {
+    construction_receipt: ArtifactConstructionReceiptBuilder,
     owners: HashSet<usize>,
     artifacts: HashSet<(StableDigest, usize)>,
     inherited_components: HashMap<usize, ResidentComponent>,
@@ -9142,6 +10057,7 @@ struct MemoDependencyTouches {
 /// when a computation returns early; staging copies preserve value semantics.
 #[derive(Debug)]
 pub struct SemanticBudgetReplaySnapshot {
+    construction_peak: Option<ExecutionMemoryPeak>,
     owner: Arc<Mutex<MemoDependencyTouches>>,
     cumulative: SemanticWork,
     performed: SemanticWork,
@@ -9477,6 +10393,9 @@ fn weak_resident_owner<T: Send + Sync + 'static>(owner: &Arc<T>) -> ResidentOwne
 #[derive(Debug, Clone)]
 struct ResidentArtifact {
     allocation: Weak<SemanticArtifact>,
+    construction_peak: u64,
+    construction_peak_key: [u8; 32],
+    resident_refused: bool,
     cache_pins: Arc<crate::analyzer::semantic::ir::ArtifactCachePins>,
     key: crate::analyzer::semantic::SemanticArtifactKey,
     capabilities: SemanticCapabilities,
@@ -9537,6 +10456,11 @@ impl ResidentArtifact {
     fn new(artifact: &Arc<SemanticArtifact>) -> Self {
         Self {
             allocation: Arc::downgrade(artifact),
+            construction_peak: artifact.construction_peak(),
+            construction_peak_key: *artifact.construction_peak_key().as_bytes(),
+            resident_refused: crate::analyzer::semantic::leases::artifact_resident_refused(
+                artifact,
+            ),
             key: artifact.key().clone(),
             capabilities: artifact.capabilities().clone(),
             cache_pins: Arc::clone(&artifact.cache_pins),

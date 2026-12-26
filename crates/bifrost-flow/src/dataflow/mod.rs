@@ -145,12 +145,13 @@ pub use result::{DataflowCoverage, DataflowResult, ReachedFact};
 
 pub use brokk_bifrost_flow_api::dataflow::summary_key::SummaryCallCycle;
 pub use reusable_summary::{
-    CompleteSummaryRepository, CuratedCallModel, CuratedCallModelFingerprint,
-    DEFAULT_SUMMARY_REPOSITORY_BYTES, DEFAULT_SUMMARY_REPOSITORY_ENTRIES, DependentVerdict,
-    ExternalSemanticSummarySet, ExternalSummaryCallShape, ExternalSummaryCompatibilityKey,
-    ExternalSummaryContentHash, ExternalSummaryModelId, ExternalSummaryOrigin,
-    ExternalSummarySetError, ExternalSummarySetFingerprint, ExternalSummaryTarget,
-    MAX_AMBIGUOUS_SUMMARY_CALLEES, MAX_EXTERNAL_SUMMARY_MODEL_ID_BYTES,
+    CallAuthorizedUnmaterializedSummaryBinding, CompleteSummaryRepository, CuratedCallModel,
+    CuratedCallModelFingerprint, DEFAULT_SUMMARY_REPOSITORY_BYTES,
+    DEFAULT_SUMMARY_REPOSITORY_ENTRIES, DependentVerdict, ExternalSemanticSummarySet,
+    ExternalSummaryCallIdentity, ExternalSummaryCallShape, ExternalSummaryCallSlot,
+    ExternalSummaryCompatibilityKey, ExternalSummaryContentHash, ExternalSummaryModelId,
+    ExternalSummaryOrigin, ExternalSummarySetError, ExternalSummarySetFingerprint,
+    ExternalSummaryTarget, MAX_AMBIGUOUS_SUMMARY_CALLEES, MAX_EXTERNAL_SUMMARY_MODEL_ID_BYTES,
     MAX_SUMMARY_BOUNDARY_BINDINGS, MAX_SUMMARY_COMPOSITION_STEPS, MAX_SUMMARY_DEPENDENCIES,
     MAX_SUMMARY_EFFECT_REFERENCES, MAX_SUMMARY_EFFECTS, MAX_SUMMARY_EVIDENCE_REASONS,
     MAX_SUMMARY_REASON_BYTES, MAX_SUMMARY_RECURSIVE_MEMBERS, MAX_SUMMARY_TRANSFERS,

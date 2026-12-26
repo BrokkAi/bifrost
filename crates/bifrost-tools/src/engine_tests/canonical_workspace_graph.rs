@@ -422,6 +422,7 @@ mod tests {
         let mut raw_proven_inbound = vec![0; catalog.catalog.nodes.len()];
         raw_proven_inbound[to] = 1;
         SelectedWorkspaceUsageGraphProjection {
+            incomplete_inventory: None,
             completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             relative_import_routes: Vec::new(),
             scope_obligations: Vec::new(),
@@ -493,6 +494,7 @@ mod tests {
             &cancellation,
         ));
         SelectedWorkspaceUsageGraphProjection {
+            incomplete_inventory: None,
             completeness: brokk_bifrost_analysis::analyzer::i_analyzer::DeclarationInventoryCompleteness::default(),
             relative_import_routes: Vec::new(),
             scope_obligations: Vec::new(),

@@ -573,6 +573,10 @@ pub fn selected_source_membership_digest(selected: bool) -> StableDigest {
     StableDigest::from_array(hash.finish())
 }
 
+/// The `SelectedDependencyEvidence` subject naming the Cargo configuration
+/// acquired from outside the tree.
+pub const CARGO_ENVIRONMENT: &str = "cargo_environment";
+
 impl WorkspaceFactFamily {
     /// These answers consume discovery or environment authority in addition
     /// to committed tree content. Direct reads reach aggregate evaluations.
@@ -663,6 +667,22 @@ impl WorkspaceFactFamily {
             // gaps. It has no JDK, environment or process input.
             (Self::JvmSelectedRootPresence, FactSubject::Named { .. }) => {
                 SelectionClass::ExportDetermined
+            }
+            // In every language the evidence identity hashes only the selected
+            // configuration files and, for Rust, the acquired Cargo
+            // configuration. What that acquisition read outside the tree is the
+            // environment read below, which every Rust evaluation records and
+            // replay checks with this one (#14930).
+            (Self::SelectedDependencyEvidence, FactSubject::Whole) => {
+                SelectionClass::ExportDetermined
+            }
+            // cargo_environment_answer: the Cargo-home and ancestor-directory
+            // configuration files, the variables that locate them and the host
+            // triple. It reads no workspace file.
+            (Self::SelectedDependencyEvidence, FactSubject::Named { name })
+                if name.as_ref() == CARGO_ENVIRONMENT =>
+            {
+                SelectionClass::EnvironmentOnly
             }
             // The gap identity is the unresolved coordinates and artifact
             // diagnostics the manifests' coordinates produce in this
@@ -1104,8 +1124,6 @@ pub enum LookupKind {
     RustTraitsImplementedByInventory,
     /// Live published alias blobs mentioning one Rust spelling.
     RustAliasBlobInventory,
-    /// Live published macro expansion candidates for one spelling.
-    RustMacroExpansionInventory,
     /// Selected bound impl endpoints keyed by the placed trait declaration.
     RustBoundTraitImplInventory,
     /// Selected live unresolved impls naming one Rust trait spelling.
@@ -1604,7 +1622,6 @@ impl LookupKind {
             Self::ShortNameCandidates => "short_name_candidates",
             Self::RustTraitsImplementedByInventory => "rust_traits_implemented_by_inventory",
             Self::RustAliasBlobInventory => "rust_alias_blob_inventory",
-            Self::RustMacroExpansionInventory => "rust_macro_expansion_inventory",
             Self::RustBoundTraitImplInventory => "rust_bound_trait_impl_inventory",
             Self::RustUnresolvedTraitImplInventory => "rust_unresolved_trait_impl_inventory",
             Self::RustDeclarationPlacements => "rust_declaration_placements",

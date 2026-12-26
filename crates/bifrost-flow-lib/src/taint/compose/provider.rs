@@ -16,7 +16,10 @@ use crate::value_flow::{
 use brokk_bifrost_analysis::analyzer::reuse_verdict::{
     CarriesReuseVerdict, ExecutionCause, ReuseVerdict,
 };
-use brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::heap_ports_overlap;
+use brokk_bifrost_analysis::analyzer::semantic::FieldMatch;
+use brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::{
+    bound_return_path_match, heap_ports_overlap,
+};
 use brokk_bifrost_analysis::analyzer::semantic::partial_flow::{
     CallProjectionMasks, CrossedCalls, HeapSelector, PartialFlowPort, ProcedurePartialFlows,
 };
@@ -321,8 +324,6 @@ impl<Fact, Function> ObjectRelation<Fact, Function> {
     }
 }
 
-pub use brokk_bifrost_analysis::analyzer::semantic::partial_flow::ports::bound_return_selector_matches;
-
 /// A member the callee publishes on one of its normal returns. Composition's
 /// whole-result crossing opens these, and its boundary-member coverage check
 /// counts them, so both sides share this one definition.
@@ -334,13 +335,13 @@ pub fn is_returned_member(port: &PartialFlowPort, returned: &PartialFlowPort) ->
 }
 
 /// Match one member demand after a return pairing proves object identity.
-pub fn bound_return_member_matches(
+pub fn bound_return_member_match(
     actual: &PartialFlowPort,
     returned: &PartialFlowPort,
     caller_root: &PartialFlowPort,
     callee_root: &PartialFlowPort,
-    mut canonical_field: impl FnMut(&SemanticLocator) -> Option<SemanticLocator>,
-) -> bool {
+    returns_owner: impl FnMut(&SemanticLocator) -> bool,
+) -> FieldMatch {
     let (
         PartialFlowPort::Heap {
             root: actual_root,
@@ -354,18 +355,15 @@ pub fn bound_return_member_matches(
         },
     ) = (actual, returned)
     else {
-        return false;
+        return FieldMatch::Different;
     };
-    actual_root.as_ref() == caller_root
-        && returned_root.as_ref() == callee_root
-        && actual_tail == returned_tail
-        && actual_selectors.len() == returned_selectors.len()
-        && actual_selectors
-            .iter()
-            .zip(returned_selectors)
-            .all(|(actual, formal)| {
-                bound_return_selector_matches(actual, formal, |field| canonical_field(field))
-            })
+    if actual_root.as_ref() != caller_root
+        || returned_root.as_ref() != callee_root
+        || actual_tail != returned_tail
+    {
+        return FieldMatch::Different;
+    }
+    bound_return_path_match(actual_selectors, returned_selectors, returns_owner)
 }
 
 /// Exact body-owned calls; lexical containment alone is not an invocation.
@@ -952,16 +950,15 @@ pub trait CompositionProvider {
         StoreChannelLinks::default()
     }
 
-    /// A declared field and a canonical field may name one slot only after
-    /// this call's returned object has been paired with its caller result.
-    fn canonical_returned_field(
+    /// Whether the callee's declared return type is the struct that declares
+    /// `field`, so a caller that reads the same key off the result reads it.
+    fn returns_field_owner(
         &self,
         _callee: &DurableProcedureKey,
-        _caller: &DurableProcedureKey,
-        _declared: &SemanticLocator,
+        _field: &SemanticLocator,
         _request: &mut SemanticRequest<'_>,
-    ) -> Option<SemanticLocator> {
-        None
+    ) -> bool {
+        false
     }
 
     /// Whether this policy declares value-type barriers. False preserves the
@@ -2376,7 +2373,7 @@ pub(crate) fn projected_model_actual<Function>(
             selectors: selectors.into(),
             tail: demanded_tail,
         };
-        if heap_ports_overlap(&demanded, modeled_output) {
+        if heap_ports_overlap(&demanded, modeled_output) != FieldMatch::Different {
             return Err(ModelOutputRefusal::SummarizedOutput);
         }
     }

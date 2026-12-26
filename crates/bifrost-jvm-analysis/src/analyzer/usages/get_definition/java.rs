@@ -74,7 +74,8 @@ use brokk_bifrost_jvm::java::graph::resolver::{
     argument_list_arity, java_field_type_text_from_metadata,
 };
 use brokk_bifrost_jvm::java::graph::return_type::{
-    is_java_local_type_scope_node, java_type_name_components,
+    is_java_local_type_scope_node, java_method_result_declaration, java_scalar_method_return_type,
+    java_type_name_components, java_type_node_is_array,
 };
 use brokk_bifrost_jvm::java::graph_support::{JavaSource, normalize_java_type_text};
 use brokk_bifrost_jvm::java::hierarchy::{
@@ -182,7 +183,10 @@ impl<'a> JavaResolutionSession<'a> {
         };
         if let Some(scoped) = scoped
             && scoped.end_byte() == node.end_byte()
-            && let Some(parts) = java_type_name_components(scoped, source)
+            && let Some(parts) =
+                brokk_bifrost_jvm::java::graph::return_type::java_type_name_components(
+                    scoped, source,
+                )
             && let Some(name) = JavaTypeName::from_components(parts)
             && brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope(
                 node,
@@ -966,6 +970,130 @@ fn resolve_java_in_session(
         "identifier" => {
             if let Some(parent) = node.parent() {
                 match parent.kind() {
+                    "element_value_pair" if parent.child_by_field_name("key") == Some(node) => {
+                        let Some(annotation) = parent
+                            .parent()
+                            .and_then(|list| list.parent())
+                            .filter(|a| a.kind() == "annotation")
+                        else {
+                            return finish_java(
+                                analyzer,
+                                session,
+                                no_definition(
+                                    "unsupported_java_reference_shape",
+                                    "annotation element owner is unavailable",
+                                ),
+                            );
+                        };
+                        let Some(name) = annotation.child_by_field_name("name") else {
+                            return finish_java(
+                                analyzer,
+                                session,
+                                no_definition(
+                                    "unsupported_java_reference_shape",
+                                    "annotation type name is unavailable",
+                                ),
+                            );
+                        };
+                        if let Some(parts) = java_type_name_components(name, source) {
+                            session.observe_peer_type(
+                                analyzer,
+                                token,
+                                java,
+                                file,
+                                &parts.join("."),
+                            );
+                        }
+                        use brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome as Frontier;
+                        use brokk_bifrost_jvm::java::graph::{
+                            AnnotationElement, AnnotationOwnerProof as Proof,
+                        };
+                        let cancellation = java.active_query_cancellation();
+                        let uncancelled = CancellationToken::new();
+                        // Navigation reads the proof itself, not the provenance
+                        // wrapper: provenance also resolves dotted names the
+                        // lexical tier did not prove, and only a `Source` owner
+                        // may select an element.
+                        let proof = brokk_bifrost_analysis::analyzer::relational_frontier::resolve_relational_frontier(
+                            analyzer,
+                            cancellation.as_ref().unwrap_or(&uncancelled),
+                            |frontier| {
+                                let graph = brokk_bifrost_jvm::java::graph::JavaGraphSource {
+                                    token,
+                                    index: analyzer,
+                                    hierarchy: analyzer.type_hierarchy_provider(),
+                                    relational_definitions: frontier,
+                                };
+                                let proof = brokk_bifrost_jvm::java::graph::annotation_owner_proof(
+                                    java, &graph, file, source, annotation, &|| session.charge_scope_step(),
+                                );
+                                let element = match &proof {
+                                    Proof::Source { owner, .. } => Some(
+                                        brokk_bifrost_jvm::java::graph::direct_annotation_element(
+                                            &graph,
+                                            owner,
+                                            java_node_text(node, source),
+                                        ),
+                                    ),
+                                    _ => None,
+                                };
+                                (proof, element)
+                            },
+                        );
+                        if !session.observe_cancellation() || session.is_stopped() {
+                            return finish_java(
+                                analyzer,
+                                session,
+                                diagnostic_outcome(
+                                    DefinitionLookupStatus::Incomplete,
+                                    "annotation_type_unresolved",
+                                    "annotation owner proof stopped before inherited member types were proven",
+                                ),
+                            );
+                        }
+                        let outcome = match proof {
+                            Frontier::Complete((Proof::Source { .. }, element)) => {
+                                match element.expect(
+                                    "source proof selects its element in the same frontier pass",
+                                ) {
+                                    AnnotationElement::Missing => no_definition(
+                                        "no_indexed_definition",
+                                        "annotation element not indexed",
+                                    ),
+                                    AnnotationElement::Unique(member) => {
+                                        candidates_outcome(vec![member])
+                                    }
+                                    AnnotationElement::Ambiguous => diagnostic_outcome(
+                                        DefinitionLookupStatus::Incomplete,
+                                        "annotation_element_ambiguous",
+                                        "multiple annotation elements share this name",
+                                    ),
+                                }
+                            }
+                            Frontier::Complete((
+                                Proof::ProvenanceOnly { .. } | Proof::Route { .. },
+                                _,
+                            ))
+                            | Frontier::Cancelled => diagnostic_outcome(
+                                DefinitionLookupStatus::Incomplete,
+                                "annotation_type_unresolved",
+                                "annotation type is not an indexed source declaration",
+                            ),
+                            Frontier::Complete((Proof::Gap { reason, .. }, _)) => {
+                                diagnostic_outcome(
+                                    DefinitionLookupStatus::Incomplete,
+                                    "annotation_type_unresolved",
+                                    reason,
+                                )
+                            }
+                            Frontier::Failed(error) => diagnostic_outcome(
+                                DefinitionLookupStatus::Incomplete,
+                                "annotation_type_unresolved",
+                                format!("annotation resolution frontier failed: {error:?}"),
+                            ),
+                        };
+                        return finish_java(analyzer, session, outcome);
+                    }
                     "method_invocation" => {
                         return match qualified_access_focus(node, parent, &["object"], &["name"]) {
                             Some(QualifiedAccessFocus::Member) => {
@@ -1236,6 +1364,7 @@ fn is_java_declaration_or_import_name(node: Node<'_>) -> bool {
                 | "enum_declaration"
                 | "record_declaration"
                 | "method_declaration"
+                | "annotation_type_element_declaration"
                 | "constructor_declaration"
                 | "compact_constructor_declaration"
                 | "field_declaration"
@@ -1320,8 +1449,18 @@ pub(crate) fn resolve_java_type_reference(
     ) {
         return outcome;
     }
-    // `java_import_boundary_for_type` fuses the unresolved-import signal with the
-    // workspace-type check; its negation is the workspace-internal gate.
+    java_import_only_type_miss(analyzer, java, token, session, file, normalized)
+}
+
+fn java_import_only_type_miss(
+    analyzer: &dyn IAnalyzer,
+    java: &JavaAnalyzer,
+    token: QueryToken<'_>,
+    session: &JavaResolutionSession<'_>,
+    file: &ProjectFile,
+    normalized: &str,
+) -> DefinitionLookupOutcome {
+    // The import probe also checks workspace types; its negation is the gate.
     gated_boundary(
         || !java_import_boundary_for_type(analyzer, java, token, session, file, normalized),
         format!(
@@ -1475,10 +1614,33 @@ fn java_explicit_scoped_type_reference(
     let scope = AnalyzerQueryScope::new(analyzer);
     let token = scope.token();
     let support: &dyn BoundedDefinitionLookup = session;
-    let scoped = java_enclosing_scoped_type_identifier(session, node)?;
-    let focused_prefix = source.get(scoped.start_byte()..node.end_byte())?;
-    let normalized = normalize_java_type_text(focused_prefix);
-    let terminal = normalize_java_type_text(java_node_text(node, source));
+    let mut nominal = node;
+    while matches!(nominal.kind(), "generic_type" | "annotated_type") {
+        if !session.charge_scope_step() {
+            return None;
+        }
+        let mut cursor = nominal.walk();
+        nominal = nominal.named_children(&mut cursor).find(|child| {
+            brokk_bifrost_jvm::java::graph::return_type::is_java_nominal_type_node(child.kind())
+        })?;
+    }
+    let scoped = java_enclosing_scoped_type_identifier(session, nominal)?;
+    if scoped.has_error() {
+        return Some(diagnostic_outcome(
+            DefinitionLookupStatus::Incomplete,
+            "incomplete_java_type_syntax",
+            "Java scoped type has malformed syntax".to_owned(),
+        ));
+    }
+    let mut cursor = scoped.walk();
+    let terminal_node = scoped.named_children(&mut cursor).last()?;
+    if nominal != scoped && nominal != terminal_node {
+        return None;
+    }
+    let normalized =
+        brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node(scoped, source)?;
+    let normalized = normalized.as_str();
+    let terminal = java_node_text(terminal_node, source);
     if normalized.is_empty() || normalized == terminal {
         return None;
     }
@@ -1522,7 +1684,14 @@ fn java_explicit_scoped_type_reference(
     }
 
     match java_file_then_qualified_nested_type_candidates(
-        analyzer, token, java, session, file, source, node, normalized,
+        analyzer,
+        token,
+        java,
+        session,
+        file,
+        source,
+        terminal_node,
+        normalized,
     ) {
         JavaQualifiedNestedCandidates::Candidates(candidates) if !candidates.is_empty() => {
             return Some(candidates_outcome(candidates));
@@ -1568,8 +1737,8 @@ fn java_explicit_scoped_type_reference(
     }
     let qualifier_is_in_workspace = java_scoped_type_qualifier_text(session, scoped, source)
         .is_some_and(|qualifier| {
-            let exists = java_workspace_package_exists(support, qualifier);
-            session.observe_peer_package(analyzer, qualifier);
+            let exists = java_workspace_package_exists(support, &qualifier);
+            session.observe_peer_package(analyzer, &qualifier);
             exists
         });
     // The `!qualifier_is_in_workspace` disjunct is the #1089 workspace-namespace
@@ -2019,6 +2188,7 @@ fn java_method_invocation_binding(
         JavaMemberLookupKind::Method,
         Some(arity),
         call_site,
+        None,
     );
     // Java's implicit-this member ladder shadows static imports. A failed
     // overload or static-context check is still an adjudicated member name,
@@ -2732,6 +2902,37 @@ fn java_method_reference_is_constructor(
     false
 }
 
+/// The created nominal type, only when the creation head is structurally sound.
+/// Argument expressions and anonymous bodies are outside this syntax check.
+fn java_creation_type_name<'tree>(
+    node: Node<'tree>,
+    source: &str,
+) -> Option<(Node<'tree>, String)> {
+    let type_node = node.child_by_field_name("type")?;
+    if type_node.has_error() || type_node.is_missing() {
+        return None;
+    }
+    if node
+        .child_by_field_name("type_arguments")
+        .is_some_and(|arguments| arguments.has_error() || arguments.is_missing())
+    {
+        return None;
+    }
+    let arguments = node.child_by_field_name("arguments");
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if Some(child) == arguments {
+            break;
+        }
+        if child.is_error() || child.is_missing() {
+            return None;
+        }
+    }
+    let name =
+        brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node(type_node, source)?;
+    Some((type_node, name))
+}
+
 fn resolve_java_constructor_call(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
@@ -2741,6 +2942,16 @@ fn resolve_java_constructor_call(
     source: &str,
     node: Node<'_>,
 ) -> (DefinitionLookupOutcome, CallEvidence) {
+    let Some((type_node, type_name)) = java_creation_type_name(node, source) else {
+        return (
+            diagnostic_outcome(
+                DefinitionLookupStatus::Incomplete,
+                "incomplete_java_type_syntax",
+                "Java constructor has incomplete type syntax".to_owned(),
+            ),
+            CallEvidence::default(),
+        );
+    };
     let pinned =
         brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelInput::capture(analyzer);
     let _model_scope =
@@ -2748,12 +2959,6 @@ fn resolve_java_constructor_call(
             analyzer,
             pinned.clone(),
         );
-    let Some(type_node) = node.child_by_field_name("type") else {
-        return (
-            no_definition("no_indexed_definition", "Java constructor call has no type"),
-            CallEvidence::default(),
-        );
-    };
     // Explicit constructor type arguments are not certified by the external
     // constructor routes. Still allow the normal workspace-owner lookup below.
     let is_unqualified = node.child_by_field_name("type_arguments").is_none()
@@ -2764,14 +2969,7 @@ fn resolve_java_constructor_call(
     let mut contextual_external = None;
     if is_unqualified {
         match java_contextual_type_at_site(
-            analyzer,
-            token,
-            java,
-            session,
-            file,
-            source,
-            normalize_java_type_text(java_node_text(type_node, source)),
-            type_node,
+            analyzer, token, java, session, file, source, &type_name, type_node,
         ) {
             JavaContextualTypeOutcome::Resolved { unit, .. } => {
                 return (
@@ -2817,8 +3015,9 @@ fn resolve_java_constructor_call(
             JavaContextualTypeOutcome::Unbound | JavaContextualTypeOutcome::OpenSupertype(_) => {}
         }
     }
-    let owner =
-        java_type_from_node_with_context(analyzer, token, java, session, file, source, type_node);
+    let owner = java_type_text_with_context(
+        analyzer, token, java, session, file, source, &type_name, type_node,
+    );
     if let Some(owner) = owner {
         return (
             java_constructor_outcome(
@@ -2833,8 +3032,7 @@ fn resolve_java_constructor_call(
     }
     if is_unqualified
         && contextual_external.is_none()
-        && let Some(components) = java_type_name_components(type_node, source)
-        && let Some(name) = JavaTypeName::from_components(components)
+        && let Some(name) = JavaTypeName::from_normalized_spelling(&type_name)
     {
         let site = UseSite {
             token,
@@ -2876,6 +3074,8 @@ fn resolve_java_constructor_call(
         file,
         source,
         node,
+        type_node,
+        &type_name,
         contextual_external.as_ref(),
     ) else {
         let outcome = contextual_external.as_ref().map_or_else(
@@ -2936,6 +3136,7 @@ fn resolve_java_constructor_call(
         authority: DefinitionResolutionAuthority::Incumbent,
         selection_callable: false,
         binding_external_call: None,
+        member_value_unproven: false,
     };
     (outcome, evidence)
 }
@@ -3111,8 +3312,9 @@ pub(crate) fn java_external_constructor(
     source: &str,
     node: Node<'_>,
 ) -> Option<(String, String, u32)> {
+    let (type_node, type_name) = java_creation_type_name(node, source)?;
     match java_external_constructor_family(
-        analyzer, token, java, session, file, source, node, None,
+        analyzer, token, java, session, file, source, node, type_node, &type_name, None,
     )? {
         JavaExternalConstructorFamily::Unique {
             owner,
@@ -3156,12 +3358,13 @@ fn java_external_constructor_family(
     file: &ProjectFile,
     source: &str,
     node: Node<'_>,
+    type_node: Node<'_>,
+    type_name: &str,
     selected_owner: Option<&JvmExternalType>,
 ) -> Option<JavaExternalConstructorFamily> {
     use brokk_bifrost_analysis::analyzer::semantic_model::{
         SemanticModelCallableKey, SemanticModelSymbolKind,
     };
-    let type_node = node.child_by_field_name("type")?;
     // Qualified-inner construction needs an enclosing-instance contract.
     if !matches!(
         type_node.kind(),
@@ -3171,8 +3374,10 @@ fn java_external_constructor_family(
             node, type_node,
         )
         .is_some()
-        || java_type_from_node_with_context(analyzer, token, java, session, file, source, type_node)
-            .is_some()
+        || java_type_text_with_context(
+            analyzer, token, java, session, file, source, type_name, type_node,
+        )
+        .is_some()
     {
         return None;
     }
@@ -3180,8 +3385,7 @@ fn java_external_constructor_family(
     let owner = if let Some(owner) = selected_owner {
         owner.clone()
     } else {
-        let components = java_type_name_components(type_node, source)?;
-        let parsed_name = JavaTypeName::from_components(components)?;
+        let parsed_name = JavaTypeName::from_normalized_spelling(type_name)?;
         let site = UseSite {
             token,
             source,
@@ -5619,7 +5823,7 @@ fn java_independent_identifier_type<'tree>(
         || ty.has_error()
         || ty.is_missing()
         || !java_identity_binding_visible_at_use(ty, object)
-        || !java_external_receiver_has_scalar_declarator(object, ty, source)
+        || !java_receiver_has_scalar_declarator(object, ty, source)
     {
         return None;
     }
@@ -5732,7 +5936,7 @@ fn java_independent_instance_receiver_type<'tree>(
                 || object.is_missing()
                 || brokk_bifrost_jvm::java::graph_support::java_has_anonymous_class_body(object)
                 || !java_creation_starts_with_new(object)
-                || !java_external_receiver_has_scalar_declarator(object, ty, source)
+                || !java_receiver_has_scalar_declarator(object, ty, source)
             {
                 return None;
             }
@@ -5744,21 +5948,9 @@ fn java_independent_instance_receiver_type<'tree>(
 
 // A Java declarator can append dimensions after the variable name, outside
 // the declared type node. That full shape must be scalar to name its owner.
-fn java_external_receiver_has_scalar_declarator(
-    object: Node<'_>,
-    ty: Node<'_>,
-    source: &str,
-) -> bool {
-    let mut pending = vec![ty];
-    while let Some(node) = pending.pop() {
-        if matches!(node.kind(), "array_type" | "dimensions") {
-            return false;
-        }
-        // Only annotations can wrap the outer declared type. Generic argument
-        // arrays do not make the receiver itself an array.
-        if node.kind() == "annotated_type" {
-            pending.extend(node.named_children(&mut node.walk()));
-        }
+fn java_receiver_has_scalar_declarator(object: Node<'_>, ty: Node<'_>, source: &str) -> bool {
+    if java_type_node_is_array(ty) {
+        return false;
     }
     if object.kind() == "resource" {
         return !object
@@ -6931,6 +7123,7 @@ fn resolve_java_bare_identifier(
             JavaMemberLookupKind::Field,
             None,
             None,
+            Some(node),
         )
         .outcome;
         if outcome.status != DefinitionLookupStatus::NoDefinition {
@@ -8055,16 +8248,24 @@ fn java_receiver_types_for_java(
                 java_bindings_before_scoped(session, file, source, root, object.start_byte());
             if let Some(binding) = first_precise(&bindings, name) {
                 let types = match binding {
-                    JavaLocalType::Declared(declared) => java_receiver_types_of_spelling(
-                        analyzer,
-                        token,
-                        java,
-                        session,
-                        file,
-                        source,
-                        root,
-                        &JavaTypeArgument::Active(declared),
-                    ),
+                    JavaLocalType::Declared(declared) => {
+                        debug_assert_eq!(&declared.file, file);
+                        // Dimensions written after the name (`Item xs[]`) sit
+                        // outside the type node; the declarator decides.
+                        session
+                            .smallest_named_node_covering(
+                                root,
+                                declared.start_byte,
+                                declared.end_byte,
+                            )
+                            .filter(|ty| java_receiver_has_scalar_declarator(object, *ty, source))
+                            .map(|ty| {
+                                java_receiver_types_in_tree(
+                                    analyzer, token, java, session, file, source, ty,
+                                )
+                            })
+                            .unwrap_or_default()
+                    }
                     JavaLocalType::Initializer(initializer) => {
                         debug_assert_eq!(&initializer.file, file);
                         session
@@ -8273,8 +8474,11 @@ fn java_field_declared_type(
     field_unit: &CodeUnit,
 ) -> Option<CodeUnit> {
     let metadata = java_signature_metadata(analyzer, Some(session), field_unit);
-    let type_text = java_field_type_text_from_metadata(&metadata)?;
-    let normalized = normalize_java_type_text(&type_text);
+    let name = brokk_bifrost_jvm::java::graph::resolver::java_field_type_name_from_metadata(
+        field_unit, &metadata,
+    )?;
+    let type_name = name.path().join(".");
+    let normalized = type_name.as_str();
     match java_contextual_type_from_seed(
         analyzer,
         token,
@@ -8389,10 +8593,15 @@ fn java_receiver_types_in_tree(
     if !session.charge_scope_step() {
         return Vec::new();
     }
-    let normalized = normalize_java_type_text(java_node_text(type_node, source));
-    if normalized.is_empty() {
+    if type_node.has_error() || java_type_node_is_array(type_node) {
         return Vec::new();
     }
+    let Some(normalized) =
+        brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node(type_node, source)
+    else {
+        return Vec::new();
+    };
+    let normalized = normalized.as_str();
     if let Some(parameter) = brokk_bifrost_jvm::java::graph_support::java_type_parameter_in_scope(
         type_node, source, normalized,
     ) {
@@ -8611,7 +8820,13 @@ fn java_receiver_types_from_source_type_facts(
                 }
                 values.push(base_types);
             }
-            CapturedTypeFrame::FinishArray | CapturedTypeFrame::FinishAnnotated => {
+            CapturedTypeFrame::FinishArray => {
+                if values.pop().is_none() {
+                    return Vec::new();
+                }
+                values.push(Vec::new());
+            }
+            CapturedTypeFrame::FinishAnnotated => {
                 let Some(inner) = values.pop() else {
                     return Vec::new();
                 };
@@ -9116,7 +9331,7 @@ fn java_return_type_of(
     let Some(declaration) = java_method_declaration_covering(session, root, method_range) else {
         return JavaReturnType::Types(Vec::new());
     };
-    let Some(type_node) = declaration.child_by_field_name("type") else {
+    let Some(type_node) = java_scalar_method_return_type(declaration) else {
         return JavaReturnType::Types(Vec::new());
     };
     let normalized = normalize_java_type_text(java_node_text(type_node, source));
@@ -9155,7 +9370,7 @@ fn java_method_declaration_covering<'tree>(
             return None;
         }
         let contains = node.start_byte() <= range.start_byte && node.end_byte() >= range.end_byte;
-        if contains && node.kind() == "method_declaration" {
+        if contains && java_method_result_declaration(node) {
             result = Some(node);
         }
         next = java_next_named_preorder(root, node, contains);
@@ -9188,7 +9403,10 @@ fn java_is_callable_declaration_name(parent: Node<'_>, name: Node<'_>) -> bool {
     parent.child_by_field_name("name") == Some(name)
         && matches!(
             parent.kind(),
-            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration"
+            "method_declaration"
+                | "annotation_type_element_declaration"
+                | "constructor_declaration"
+                | "compact_constructor_declaration"
         )
 }
 
@@ -9224,6 +9442,11 @@ fn java_qualified_nested_type(
     let Some(qualifier) = qualifier else {
         return JavaQualifiedNestedCandidates::Candidates(Vec::new());
     };
+    let Some(qualifier_name) =
+        brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node(qualifier, source)
+    else {
+        return JavaQualifiedNestedCandidates::Candidates(Vec::new());
+    };
     match java_contextual_type_at_site(
         analyzer,
         token,
@@ -9231,7 +9454,7 @@ fn java_qualified_nested_type(
         session,
         file,
         source,
-        normalize_java_type_text(java_node_text(qualifier, source)),
+        &qualifier_name,
         qualifier,
     ) {
         JavaContextualTypeOutcome::Incomplete(blame) => {
@@ -9248,9 +9471,16 @@ fn java_qualified_nested_type(
         | JavaContextualTypeOutcome::Unbound
         | JavaContextualTypeOutcome::OpenSupertype(_) => {}
     }
-    let Some(qualifier_type) =
-        java_type_from_node_with_context(analyzer, token, java, session, file, source, qualifier)
-    else {
+    let Some(qualifier_type) = java_type_text_with_context(
+        analyzer,
+        token,
+        java,
+        session,
+        file,
+        source,
+        &qualifier_name,
+        qualifier,
+    ) else {
         return JavaQualifiedNestedCandidates::Candidates(Vec::new());
     };
     let name = java_node_text(node, source);
@@ -9309,24 +9539,25 @@ fn java_scoped_type_qualifier_resolves_in_source(
 ) -> bool {
     java_scoped_type_qualifier_text(session, scoped, source)
         .and_then(|qualifier| {
-            session.resolve_type_name_in_file(analyzer, token, java, file, qualifier)
+            session.resolve_type_name_in_file(analyzer, token, java, file, &qualifier)
         })
         .is_some()
 }
 
-fn java_scoped_type_qualifier_text<'a>(
+fn java_scoped_type_qualifier_text(
     session: &JavaResolutionSession<'_>,
     scoped: Node<'_>,
-    source: &'a str,
-) -> Option<&'a str> {
+    source: &str,
+) -> Option<String> {
     let mut cursor = scoped.walk();
     for child in scoped.named_children(&mut cursor) {
         if !session.charge_scope_step() {
             return None;
         }
         if child.end_byte() < scoped.end_byte() {
-            let qualifier = java_node_text(child, source);
-            return (!qualifier.is_empty()).then_some(qualifier);
+            return brokk_bifrost_jvm::java::graph::return_type::java_type_name_from_node(
+                child, source,
+            );
         }
     }
     None
@@ -10508,6 +10739,7 @@ fn java_member_candidates_in_enclosing_chain(
     kind: JavaMemberLookupKind,
     arity: Option<usize>,
     call_site: Option<JavaCallSite<'_, '_>>,
+    field_site: Option<Node<'_>>,
 ) -> JavaEnclosingMemberResolution {
     let mut innermost_failure = None;
     let mut walk_incomplete = false;
@@ -10544,11 +10776,71 @@ fn java_member_candidates_in_enclosing_chain(
                 static_import_fallback_allowed: false,
             };
         }
-        let outcome = if static_context {
+        let mut outcome = if static_context {
             java_static_context_member_outcome(analyzer, session, outcome, kind, member)
         } else {
             outcome
         };
+        // A declaration on this class hides inherited fields. Otherwise an
+        // open hierarchy can add a field even when another branch found one.
+        if field_site.is_some_and(|site| !java_bare_identifier_can_denote_type(site))
+            && kind == JavaMemberLookupKind::Field
+            && arity.is_none()
+            && matches!(
+                outcome.status,
+                DefinitionLookupStatus::NoDefinition
+                    | DefinitionLookupStatus::Resolved
+                    | DefinitionLookupStatus::Ambiguous
+                    | DefinitionLookupStatus::Incomplete
+            )
+            && java_owned_member_candidates(
+                session.fqn(&format!("{}.{member}", owner.fq_name())),
+                kind,
+                &owner,
+            )
+            .is_empty()
+        {
+            let coverage =
+                java_hierarchy_supertype_coverage(analyzer, token, session, &owner, |unit| {
+                    !java_owned_member_candidates(
+                        session.fqn(&format!("{}.{member}", unit.fq_name())),
+                        JavaMemberLookupKind::Field,
+                        unit,
+                    )
+                    .is_empty()
+                });
+            // Resolved external fields are not consulted on this bare route
+            // (#22262); preserve its behavior and report unresolved edges here.
+            if matches!(
+                coverage.kind,
+                JavaHierarchySupertypeCoverage::Unindexed | JavaHierarchySupertypeCoverage::Unknown
+            ) {
+                outcome.status = DefinitionLookupStatus::Incomplete;
+                outcome
+                    .diagnostics
+                    .retain(|diagnostic| diagnostic.kind != "no_indexed_definition");
+                let message = match coverage.cause {
+                    Some(cause) => format!(
+                        "supertype `{}` of `{}` is not fully indexed and may declare field `{member}`",
+                        cause.spelling,
+                        cause.owner.fq_name()
+                    ),
+                    None => format!(
+                        "hierarchy metadata for `{}` is incomplete and may declare field `{member}`",
+                        owner.fq_name()
+                    ),
+                };
+                outcome.diagnostics.push(DefinitionLookupDiagnostic {
+                    kind: "unavailable_java_hierarchy_facts".into(),
+                    message,
+                    claim: None,
+                });
+                return JavaEnclosingMemberResolution {
+                    outcome,
+                    static_import_fallback_allowed: false,
+                };
+            }
+        }
         // A scope whose own hierarchy leaves the indexed workspace has not
         // answered the lookup: an anonymous body written against `Runnable`,
         // or a local class implementing an interface this workspace does not
@@ -11139,13 +11431,39 @@ enum JavaHierarchySupertypeCoverage {
     Unknown,
 }
 
+struct JavaHierarchyCoverage {
+    kind: JavaHierarchySupertypeCoverage,
+    cause: Option<JavaHierarchyCoverageCause>,
+}
+
+struct JavaHierarchyCoverageCause {
+    owner: CodeUnit,
+    spelling: String,
+}
+
+impl JavaHierarchyCoverage {
+    fn unknown(kind: JavaHierarchySupertypeCoverage) -> Self {
+        Self { kind, cause: None }
+    }
+
+    fn written(kind: JavaHierarchySupertypeCoverage, owner: &CodeUnit, spelling: String) -> Self {
+        Self {
+            kind,
+            cause: Some(JavaHierarchyCoverageCause {
+                owner: owner.clone(),
+                spelling,
+            }),
+        }
+    }
+}
+
 fn java_hierarchy_crosses_unindexed_supertype(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
     owner: &CodeUnit,
 ) -> bool {
-    java_hierarchy_supertype_coverage(analyzer, token, session, owner)
+    java_hierarchy_supertype_coverage(analyzer, token, session, owner, |_| false).kind
         == JavaHierarchySupertypeCoverage::Unindexed
 }
 
@@ -11157,7 +11475,7 @@ fn java_hierarchy_crosses_external_or_unindexed_supertype(
     session: &JavaResolutionSession<'_>,
     owner: &CodeUnit,
 ) -> bool {
-    java_hierarchy_supertype_coverage(analyzer, token, session, owner)
+    java_hierarchy_supertype_coverage(analyzer, token, session, owner, |_| false).kind
         != JavaHierarchySupertypeCoverage::Workspace
 }
 
@@ -11166,24 +11484,28 @@ fn java_hierarchy_supertype_coverage(
     token: QueryToken<'_>,
     session: &JavaResolutionSession<'_>,
     owner: &CodeUnit,
-) -> JavaHierarchySupertypeCoverage {
+    stop: impl Fn(&CodeUnit) -> bool,
+) -> JavaHierarchyCoverage {
     let Some(java) = resolve_analyzer::<JavaAnalyzer>(analyzer) else {
-        return JavaHierarchySupertypeCoverage::Unknown;
+        return JavaHierarchyCoverage::unknown(JavaHierarchySupertypeCoverage::Unknown);
     };
     let Some(provider) = analyzer.type_hierarchy_provider() else {
-        return JavaHierarchySupertypeCoverage::Unknown;
+        return JavaHierarchyCoverage::unknown(JavaHierarchySupertypeCoverage::Unknown);
     };
-    let mut coverage = JavaHierarchySupertypeCoverage::Workspace;
+    let mut coverage = JavaHierarchyCoverage::unknown(JavaHierarchySupertypeCoverage::Workspace);
     let mut seen = HashSet::default();
     seen.insert(owner.clone());
     let mut queue = VecDeque::from([owner.clone()]);
     while let Some(unit) = queue.pop_front() {
         if !session.observe_cancellation() {
-            return JavaHierarchySupertypeCoverage::Unknown;
+            return JavaHierarchyCoverage::unknown(JavaHierarchySupertypeCoverage::Unknown);
+        }
+        if stop(&unit) {
+            continue;
         }
         session.observe_peer_supertypes(analyzer, token, java, &unit);
         for raw in java.raw_supertypes_of(&unit) {
-            let normalized = normalize_java_type_text(&raw);
+            let normalized = raw.as_str();
             let parent_seed = session.parent_of(analyzer, &unit);
             if java_nested_type_in_scope(analyzer, session, Some(unit.clone()), normalized)
                 .is_some()
@@ -11201,14 +11523,22 @@ fn java_hierarchy_supertype_coverage(
             ) {
                 JavaContextualTypeOutcome::Resolved { .. } => continue,
                 JavaContextualTypeOutcome::ResolvedExternal { .. } => {
-                    coverage = JavaHierarchySupertypeCoverage::External;
+                    coverage = JavaHierarchyCoverage::written(
+                        JavaHierarchySupertypeCoverage::External,
+                        &unit,
+                        raw,
+                    );
                     continue;
                 }
                 JavaContextualTypeOutcome::Ambiguous(_)
                 | JavaContextualTypeOutcome::AmbiguousExternal(_)
                 | JavaContextualTypeOutcome::Incomplete(_)
                 | JavaContextualTypeOutcome::OpenSupertype(_) => {
-                    return JavaHierarchySupertypeCoverage::Unindexed;
+                    return JavaHierarchyCoverage::written(
+                        JavaHierarchySupertypeCoverage::Unindexed,
+                        &unit,
+                        raw,
+                    );
                 }
                 JavaContextualTypeOutcome::MissingMemberOfBoundPrefix
                 | JavaContextualTypeOutcome::ShadowedByTypeParameter
@@ -11217,13 +11547,17 @@ fn java_hierarchy_supertype_coverage(
                         .resolve_type_name_in_file(analyzer, token, java, unit.source(), normalized)
                         .is_none()
                     {
-                        return JavaHierarchySupertypeCoverage::Unindexed;
+                        return JavaHierarchyCoverage::written(
+                            JavaHierarchySupertypeCoverage::Unindexed,
+                            &unit,
+                            raw,
+                        );
                     }
                 }
             }
         }
         let Ok(ancestors) = session.direct_ancestors(analyzer, provider, &unit) else {
-            return JavaHierarchySupertypeCoverage::Unindexed;
+            return JavaHierarchyCoverage::unknown(JavaHierarchySupertypeCoverage::Unindexed);
         };
         for ancestor in ancestors {
             if seen.insert(ancestor.clone()) {
@@ -12463,7 +12797,8 @@ mod canonical_constructor_tests {
         let session = JavaResolutionSession::unbounded(&support);
         let scope = AnalyzerQueryScope::new(analyzer);
         assert!(
-            java_hierarchy_supertype_coverage(analyzer, scope.token(), &session, &child)
+            java_hierarchy_supertype_coverage(analyzer, scope.token(), &session, &child, |_| false)
+                .kind
                 == JavaHierarchySupertypeCoverage::External
         );
     }
@@ -12809,6 +13144,238 @@ mod canonical_constructor_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22169: one budget step read every direct parent's members before the next check"
+    )]
+    fn annotation_owner_wide_hierarchy_is_bounded() {
+        use super::*;
+        use brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome;
+        use brokk_bifrost_jvm::java::graph::{
+            AnnotationGapKind, AnnotationOwnerProof, JavaGraphSource,
+        };
+        use std::cell::Cell;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHierarchy<'a> {
+            inner: &'a dyn brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider,
+            visits: &'a AtomicUsize,
+        }
+        impl brokk_bifrost_core::analyzer::capabilities::TypeHierarchyProvider for CountingHierarchy<'_> {
+            fn get_direct_ancestors(
+                &self,
+                unit: &CodeUnit,
+            ) -> brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer {
+                self.visits.fetch_add(1, Ordering::Relaxed);
+                self.inner.get_direct_ancestors(unit)
+            }
+
+            fn get_direct_descendants(
+                &self,
+                unit: &CodeUnit,
+            ) -> brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer {
+                self.inner.get_direct_descendants(unit)
+            }
+        }
+
+        for count in [4, 70] {
+            let mut source = String::from("@interface Ann { int x(); } ");
+            for n in 0..count {
+                source.push_str(&format!("interface I{n} {{}} "));
+            }
+            let parents = (0..count)
+                .map(|n| format!("I{n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            source.push_str(&format!(
+                "class Use implements {parents} {{ void f() {{ @Ann(x = 1) int v = 0; }} }}"
+            ));
+            let project = InlineTestProject::with_language(Language::Java)
+                .file("Use.java", &source)
+                .build();
+            let java = JavaAnalyzer::new(project.project_dyn());
+            let file = project.file("Use.java");
+            let tree = brokk_bifrost_jvm::java::declarations::parse_tree(&source).unwrap();
+            let start = source.find("@Ann(x").unwrap();
+            let end = start + "@Ann(x = 1)".len();
+            let annotation = tree
+                .root_node()
+                .named_descendant_for_byte_range(start, end)
+                .unwrap();
+            assert_eq!(annotation.kind(), "annotation");
+            let scope = AnalyzerQueryScope::new(&java);
+            let cancellation = CancellationToken::new();
+            let steps = Cell::new(0);
+            let hierarchy_visits = AtomicUsize::new(0);
+            let hierarchy = CountingHierarchy {
+                inner: java.type_hierarchy_provider().unwrap(),
+                visits: &hierarchy_visits,
+            };
+            let result =
+                brokk_bifrost_analysis::analyzer::relational_frontier::resolve_relational_frontier(
+                    &java,
+                    &cancellation,
+                    |frontier| {
+                        steps.set(0);
+                        let graph = JavaGraphSource {
+                            token: scope.token(),
+                            index: &java,
+                            hierarchy: Some(&hierarchy),
+                            relational_definitions: frontier,
+                        };
+                        brokk_bifrost_jvm::java::graph::annotation_owner_proof(
+                            &java,
+                            &graph,
+                            &file,
+                            &source,
+                            annotation,
+                            &|| {
+                                steps.set(steps.get() + 1);
+                                true
+                            },
+                        )
+                    },
+                );
+            if count == 4 {
+                assert!(
+                    matches!(
+                        result,
+                        RelationalFrontierOutcome::Complete(AnnotationOwnerProof::Source { .. })
+                    ),
+                    "{result:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        RelationalFrontierOutcome::Complete(AnnotationOwnerProof::Gap {
+                            kind: AnnotationGapKind::Incomplete,
+                            ref reason,
+                        }) if reason.contains("visit cap")
+                    ),
+                    "{result:?}"
+                );
+                assert_eq!(hierarchy_visits.load(Ordering::Relaxed), 64);
+                assert!(steps.get() >= hierarchy_visits.load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22169: annotation local-type probing ran before the resolution budget could stop it"
+    )]
+    fn annotation_local_type_refusal_stops_without_import_fallback() {
+        use super::*;
+        use brokk_bifrost_core::analyzer::definition_lookup::RelationalFrontierOutcome;
+        use brokk_bifrost_jvm::java::graph::{
+            AnnotationGapKind, AnnotationOwnerProof, JavaGraphSource,
+        };
+        use std::cell::Cell;
+
+        let mut source = String::from("import q.Ann; class Use { void f() { ");
+        for n in 0..12 {
+            source.push_str(&format!("class Local{n} {{}} "));
+        }
+        source.push_str("class Ann {} @Ann(x = 1) int v = 0; } }");
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Use.java", &source)
+            .file("Ann.java", "package q; public @interface Ann { int x(); }")
+            .build();
+        let java = JavaAnalyzer::new(project.project_dyn());
+        let file = project.file("Use.java");
+        let tree = brokk_bifrost_jvm::java::declarations::parse_tree(&source).unwrap();
+        let start = source.find("@Ann(x").unwrap();
+        let end = start + "@Ann(x = 1)".len();
+        let annotation = tree
+            .root_node()
+            .named_descendant_for_byte_range(start, end)
+            .unwrap();
+        let scope = AnalyzerQueryScope::new(&java);
+        for refusal in [1, 4, 12] {
+            let steps = Cell::new(0);
+            let result =
+                brokk_bifrost_analysis::analyzer::relational_frontier::resolve_relational_frontier(
+                    &java,
+                    &CancellationToken::new(),
+                    |frontier| {
+                        let graph = JavaGraphSource {
+                            token: scope.token(),
+                            index: &java,
+                            hierarchy: java.type_hierarchy_provider(),
+                            relational_definitions: frontier,
+                        };
+                        brokk_bifrost_jvm::java::graph::annotation_owner_proof(
+                            &java,
+                            &graph,
+                            &file,
+                            &source,
+                            annotation,
+                            &|| {
+                                steps.set(steps.get() + 1);
+                                steps.get() < refusal
+                            },
+                        )
+                    },
+                );
+            assert_eq!(steps.get(), refusal);
+            assert!(
+                matches!(
+                    result,
+                    RelationalFrontierOutcome::Complete(AnnotationOwnerProof::Gap {
+                        kind: AnnotationGapKind::Incomplete,
+                        ref reason,
+                    }) if reason.contains("local type resolution")
+                ),
+                "refusal {refusal}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22169: go-to-definition on an annotation key walked inherited member types outside the resolution budget"
+    )]
+    fn annotation_key_hierarchy_honors_scope_budget() {
+        use super::*;
+        use brokk_bifrost_analysis::analyzer::analyzer_definition_lookup::AnalyzerDefinitionLookup;
+        let mut source = String::from("@interface Ann { int x(); } class B0 {} ");
+        for n in 1..20 {
+            source.push_str(&format!("class B{n} extends B{} {{}} ", n - 1));
+        }
+        source.push_str("class Use extends B19 { void f() { @Ann(x = 1) int v = 0; } }");
+        let project = InlineTestProject::with_language(Language::Java)
+            .file("Use.java", &source)
+            .build();
+        let java = JavaAnalyzer::new(project.project_dyn());
+        let file = project.file("Use.java");
+        let tree = brokk_bifrost_jvm::java::declarations::parse_tree(&source).unwrap();
+        let start = source.find("x = 1").unwrap();
+        let site = ResolvedReferenceSite {
+            path: file.to_string(),
+            text: "x".into(),
+            range: Range {
+                start_byte: start,
+                end_byte: start + 1,
+                start_line: 0,
+                end_line: 0,
+            },
+            focus_start_byte: start,
+            focus_end_byte: start + 1,
+        };
+        let support = AnalyzerDefinitionLookup::new(&java, Language::Java);
+        let session = JavaResolutionSession::new(
+            &support,
+            ResolutionSession::bounded_with_total_work(ReceiverAnalysisBudget::default(), 45, None),
+            true,
+        );
+        let result = resolve_java_bounded(&java, &session, &file, &source, Some(&tree), &site);
+        assert!(
+            matches!(result, BoundedResolution::Exceeded { .. }),
+            "{result:?}"
+        );
+    }
+
     #[test]
     fn wildcard_ambiguity_provider_stop_blocks_argument_fallback() {
         use super::*;

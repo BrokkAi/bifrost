@@ -3,6 +3,7 @@ use crate::syntax::{
     csharp_using_directive_is_global, csharp_using_directive_is_static,
     csharp_using_directive_target_node, map_csharp_type_arguments,
 };
+use brokk_bifrost_core::analyzer::type_layers::TypeLayers;
 
 impl Producer<'_, '_> {
     pub(super) fn using(&mut self, node: Node<'_>, ctx: Context) {
@@ -153,8 +154,7 @@ impl Producer<'_, '_> {
                     application,
                     ordinal: dense_ordinal(ordinal, "alias type argument"),
                     argument,
-                    indirection_delta: 0,
-                    reference_indirection_delta: 0,
+                    layers: TypeLayers::NONE,
                 });
             }
             self.facts

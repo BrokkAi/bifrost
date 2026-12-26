@@ -98,7 +98,7 @@ pub(crate) const CLASS_SET_FIELD_SLOT_ARTIFACTS_SQL: &str =
             CASE WHEN length(artifact_public_digest)=32 THEN artifact_public_digest END,
             source_bytes,procedures,blocks,program_points,values_count,allocations,call_sites,
             memory_locations,captures,source_mappings,evidence,gaps,events,control_edges,
-            nested_entries,owned_text_bytes
+            nested_entries,owned_text_bytes,construction_peak
      FROM (SELECT json_extract(entry.value,'$[0]') AS artifact_ordinal,
             json_extract(entry.value,'$[1]') AS artifact_rel_path,
             CASE WHEN json_type(entry.value,'$[2]')='null' OR (json_type(entry.value,'$[2]')='text' AND hex(unhex(json_extract(entry.value,'$[2]')))=upper(json_extract(entry.value,'$[2]'))) THEN unhex(json_extract(entry.value,'$[2]')) ELSE json('invalid class-set hex blob') END AS artifact_public_digest,
@@ -117,7 +117,8 @@ pub(crate) const CLASS_SET_FIELD_SLOT_ARTIFACTS_SQL: &str =
             json_extract(entry.value,'$[15]') AS events,
             json_extract(entry.value,'$[16]') AS control_edges,
             json_extract(entry.value,'$[17]') AS nested_entries,
-            json_extract(entry.value,'$[18]') AS owned_text_bytes
+            json_extract(entry.value,'$[18]') AS owned_text_bytes,
+            json_extract(entry.value,'$[19]') AS construction_peak
            FROM class_set_field_slot_indexes AS parent, json_each(parent.artifacts_jsonb) AS entry
            WHERE parent.index_id=?1)
      WHERE 1 ORDER BY artifact_ordinal LIMIT ?2";
@@ -342,7 +343,7 @@ fn load_index(
             ("slots_jsonb", 7, slot_count),
             ("stores_jsonb", 7, store_count),
             ("atoms_jsonb", 16, atom_count),
-            ("artifacts_jsonb", 19, artifact_count),
+            ("artifacts_jsonb", 20, artifact_count),
         ],
         // Every row carries at most 1 KiB of positional framing and scalars;
         // control characters expand up to 6 bytes (\u00XX) in JSON / SQLite JSONB.
@@ -519,6 +520,18 @@ fn load_artifacts(
                 })?,
                 "artifact",
             )?,
+            construction_peak: match row.get::<_, rusqlite::types::Value>(20)? {
+                rusqlite::types::Value::Integer(peak) => u64::try_from(peak).map_err(|_| {
+                    StoreError::corrupt(
+                        "class-set field-slot artifact construction peak is invalid",
+                    )
+                })?,
+                _ => {
+                    return Err(StoreError::corrupt(
+                        "class-set field-slot artifact construction peak is corrupt",
+                    ));
+                }
+            },
             work: semantic_work_from_values(
                 &(4..20)
                     .map(|column| row.get::<_, i64>(column))
@@ -783,6 +796,9 @@ fn insert_index(
                 artifact_work[13],
                 artifact_work[14],
                 artifact_work[15],
+                i64::try_from(artifact.construction_peak).map_err(|_| StoreError::new(
+                    "class-set field-slot artifact construction peak exceeds i64"
+                ))?,
             ][1..],
         )?;
     }
@@ -1058,6 +1074,7 @@ mod tests {
             vec![ClassSetFieldSlotArtifactRow {
                 rel_path: "samplé.py".to_string(),
                 public_digest: [5; 32],
+                construction_peak: 12345,
                 work: SemanticWork {
                     procedures: 2,
                     ..SemanticWork::default()
@@ -1601,6 +1618,41 @@ mod tests {
         }
         assert_eq!(load(&store, &existing.key).unwrap(), Some(existing));
         assert_eq!(table_counts(&store), [1, 1, 1, 3, 0]);
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21670: persisted field-slot artifacts lost their construction peak"
+    )]
+    fn class_set_field_slot_construction_peak_round_trip_and_corruption() {
+        for expression in [
+            "jsonb_set(artifacts_jsonb,'$[0][19]',12346)",
+            "jsonb_set(artifacts_jsonb,'$[0][19]',-1)",
+            "jsonb_set(artifacts_jsonb,'$[0][19]',NULL)",
+            "jsonb_set(artifacts_jsonb,'$[0][19]','text')",
+            "jsonb_set(artifacts_jsonb,'$[0][19]',1.5)",
+            "jsonb_remove(artifacts_jsonb,'$[0][19]')",
+        ] {
+            let store = AnalyzerStore::open_ephemeral().unwrap();
+            let expected = row();
+            assert!(expected.artifacts[0].construction_peak > 0);
+            assert!(
+                store
+                    .publish_class_set_field_slot_index(expected.clone(), &CancellationToken::new())
+                    .unwrap()
+            );
+            assert_eq!(load(&store, &expected.key).unwrap(), Some(expected.clone()));
+            store.conn.lock().unwrap().execute_batch(&format!(
+                "UPDATE class_set_field_slot_indexes SET artifacts_jsonb={expression}, artifacts_jsonb_bytes=length({expression});"
+            )).unwrap();
+            assert!(
+                load(&store, &expected.key).unwrap_err().is_corrupt(),
+                "{expression}"
+            );
+        }
+        let mut overflow = row();
+        overflow.artifacts[0].construction_peak = u64::MAX;
+        assert!(reconstruct(overflow).is_err());
     }
 
     #[test]

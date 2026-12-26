@@ -228,7 +228,16 @@ impl RustBarrierContext<'_> {
                 let source = prepared.source();
                 let literal = match expression.kind() {
                     "boolean_literal" | "true" | "false" => Some("bool"),
-                    "char_literal" => Some("char"),
+                    // A byte literal (`b'a'`) shares this kind but is a `u8`.
+                    "char_literal" => {
+                        match brokk_bifrost_rust::syntax::rust_literal_type(expression, source) {
+                            Some(brokk_bifrost_rust::syntax::RustLiteralType::Exact {
+                                primitive,
+                                reference_layers: 0,
+                            }) => Some(primitive),
+                            _ => None,
+                        }
+                    }
                     "integer_literal" => {
                         super::semantic::rust_integer_literal_parts(source, expression)
                             .and_then(|(_, suffix)| (!suffix.is_empty()).then_some(suffix))
@@ -1522,6 +1531,62 @@ mod tests {
             reads.load(Ordering::Relaxed),
             0,
             "prepared syntax must not start another transaction"
+        );
+    }
+
+    #[test]
+    #[hardwon("#22898: a byte literal was observed as char")]
+    fn byte_literal_is_not_observed_as_char() {
+        use crate::analyzer::semantic::ObservationPhase;
+        let project = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='byte_barrier'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "fn sink<T>(_: T) {} pub fn probe() { sink('a'); sink(b'a'); }",
+            )
+            .build();
+        let (workspace, rust) =
+            crate::analyzer::rust::test_support::certified_analyzer(project.root());
+        let cancellation = CancellationToken::default();
+        let mut budget = SemanticBudget::default();
+        let mut request = SemanticRequest::new(&mut budget, &cancellation);
+        let artifact = workspace
+            .materialize_program_semantics(&project.file("src/lib.rs"), &mut request)
+            .unwrap()
+            .available_value()
+            .cloned()
+            .unwrap();
+        let procedure = artifact
+            .procedures()
+            .iter()
+            .find(|procedure| procedure.call_sites().len() == 2)
+            .unwrap();
+        let procedure = artifact.procedure_handle(procedure.id()).unwrap();
+        let context = open(&rust, &cancellation).unwrap();
+        let observed = procedure
+            .semantics()
+            .call_sites()
+            .iter()
+            .map(|call| {
+                let observation = BarrierObservation::new(
+                    procedure.point_handle(call.point).unwrap(),
+                    call.arguments[0].value,
+                    ObservationPhase::BeforeEffects,
+                );
+                context.observed_type(&observation, &mut request).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let char_type = ObservedValueType::Named {
+            canonical: "char".to_owned(),
+        };
+        assert_eq!(observed[0], char_type);
+        assert!(
+            !matches!(observed[1], ObservedValueType::Named { .. }),
+            "{:?}",
+            observed[1]
         );
     }
 

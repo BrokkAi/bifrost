@@ -539,6 +539,9 @@ pub enum DefinitionLookupReason {
     ConsultedImportGap,
     SelectedGlobRouteMissing,
     UnprovedClosedWorld,
+    /// A method call reached an external boundary, but the workspace declares
+    /// a method of the same name that the call can dispatch to.
+    WorkspaceMethodRival,
     LexicalBindingUnproven,
     Execution(crate::analyzer::read_ledger::DerivationExecutionCause),
     /// A Python receiver prefix exceeded the deterministic exact-origin step
@@ -702,6 +705,7 @@ impl CallEvidence {
             external_callee_identity,
             selection_callable: _,
             binding_external_call,
+            member_value_unproven: _,
         } = self;
         call_evidence_retained_heap_bytes(
             source_member_evidence,
@@ -761,6 +765,10 @@ pub(super) fn call_evidence_retained_heap_bytes(
         })
         + model_member_selection.as_ref().map_or(0, |selection| {
             allocation_size(std::mem::size_of_val(selection.as_ref()))
+                + selection
+                    .undeclared_owner
+                    .as_ref()
+                    .map_or(0, external_owner_heap_bytes)
                 + allocated_vec_slot_bytes(&selection.identityless_shapes)
                 + allocated_vec_slot_bytes(&selection.candidates)
                 + selection
@@ -1434,6 +1442,9 @@ fn definition_reason_incomplete_read(reason: &DefinitionLookupReason) -> QueryRe
         DefinitionLookupReason::UnprovedClosedWorld => {
             ProofStop::Provider(P::ResolutionUnprovedClosedWorld)
         }
+        DefinitionLookupReason::WorkspaceMethodRival => {
+            ProofStop::Content("resolution_workspace_method_rival")
+        }
         DefinitionLookupReason::LexicalBindingUnproven => {
             ProofStop::Provider(P::ResolutionLexicalBindingUnproven)
         }
@@ -1471,6 +1482,7 @@ fn definition_reason_execution_cause(
             ReasonClass::FrozenRow("LexicalBindingUnproven")
         }
         DefinitionLookupReason::UnprojectedDefinition { .. }
+        | DefinitionLookupReason::WorkspaceMethodRival
         | DefinitionLookupReason::ReceiverPrefixBound
         | DefinitionLookupReason::SelectedGlobRouteMissing
         | DefinitionLookupReason::Execution(_)
@@ -1787,8 +1799,14 @@ impl CallTargetLookupOutcome {
     /// route that decides instead -- by language, as this one did until #3496
     /// -- silently drops the proof of any language it has not been taught
     /// about.
+    ///
+    /// A call runs the member's value, so an unproven value opens the outcome
+    /// here, once for every consumer of call targets.
     #[doc(hidden)]
-    pub fn from_resolution(resolution: DefinitionResolution) -> Self {
+    pub fn from_resolution(mut resolution: DefinitionResolution) -> Self {
+        resolution
+            .evidence
+            .open_unproven_member_value(&mut resolution.outcome);
         Self {
             source_member_evidence: resolution.evidence.source_member_evidence,
             fixed_array_source: resolution.evidence.fixed_array_source,
@@ -1833,6 +1851,8 @@ impl CallTargetLookupOutcome {
                 external_callee_identity: self.external_callee_identity,
                 selection_callable: self.selection_callable,
                 binding_external_call: self.binding_external_call,
+                // `from_resolution` already opened the outcome for this gap.
+                member_value_unproven: false,
             },
             call_binding_discharge_digests: Vec::new(),
         }
@@ -2656,6 +2676,16 @@ impl ExactExternalCallProof {
     pub const fn has_receiver(&self) -> bool {
         matches!(self.call_application, CallApplicationKind::BoundReceiver)
     }
+
+    /// Whether the proof names a declaration without selecting the body that
+    /// runs: a selection that stopped at an unjoined trait item, or an open
+    /// call that has no receiver (#16311).
+    #[doc(hidden)]
+    pub fn selects_declaration_only(&self) -> bool {
+        self.declaration_only
+            || (self.dispatch_extensibility() == Some(DispatchExtensibility::Open)
+                && !self.has_receiver())
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -2723,6 +2753,12 @@ pub struct CallEvidence {
     /// Exact declaration/application for call binding, separate from dispatch.
     #[doc(hidden)]
     pub binding_external_call: Option<ExactExternalCallProof>,
+    /// The outcome proves which member declaration the name selects, but not
+    /// what that member holds: a Python class-body value may be a descriptor or
+    /// any object. A reader that asks about the value or the callable applies
+    /// [`Self::open_unproven_member_value`] first.
+    #[doc(hidden)]
+    pub member_value_unproven: bool,
 }
 
 /// Query-local facts for one projected member association at the caller site.
@@ -2744,6 +2780,29 @@ pub struct SourceMemberCallEvidence {
 }
 
 impl CallEvidence {
+    /// Turn a complete declaration answer into the answer about the member's
+    /// value, which stays incomplete while the value is unproven. The selected
+    /// declaration and every existing gap stay on the outcome.
+    #[doc(hidden)]
+    pub fn open_unproven_member_value(&self, outcome: &mut DefinitionLookupOutcome) {
+        if !self.member_value_unproven || outcome.status != DefinitionLookupStatus::Resolved {
+            return;
+        }
+        assert!(
+            self.exact_external_call.is_none() && self.binding_external_call.is_none(),
+            "an exact external call cannot select a member whose value is unproven"
+        );
+        outcome.status = DefinitionLookupStatus::Incomplete;
+        outcome.diagnostics.insert(
+            0,
+            DefinitionLookupDiagnostic {
+                kind: "incomplete_binding".into(),
+                message: "the selected member declaration is proven, but its value is not".into(),
+                claim: None,
+            },
+        );
+    }
+
     /// One exact external member a resolver selected for a call. The proof
     /// states the owner, member, receiver application and arity together, and
     /// the identity names the same member for the common dispatch path, so a
@@ -2772,6 +2831,7 @@ impl CallEvidence {
             authority,
             selection_callable: false,
             binding_external_call: None,
+            member_value_unproven: false,
         }
     }
 
@@ -7661,8 +7721,13 @@ pub fn navigation_lookup_outcome(
     operation: NavigationOperation,
 ) -> NavigationLookupOutcome {
     let DefinitionResolution {
-        outcome, evidence, ..
+        mut outcome,
+        evidence,
+        ..
     } = resolution;
+    if let Some(support) = language_support_for_hook(language, "attach_navigation_claim") {
+        support.attach_navigation_claim(&mut outcome);
+    }
     let DefinitionLookupOutcome {
         selection_reason: _,
         mut selected_sites,
@@ -8319,6 +8384,7 @@ mod tests {
         }));
         resolution.evidence.model_member_selection =
             Some(Box::new(ProjectedNativeModelMemberSelection {
+                undeclared_owner: None,
                 outcome: None,
                 identityless_shapes: shapes,
                 native_target_count: 0,
@@ -8462,6 +8528,7 @@ mod tests {
                 DefinitionLookupReason::Execution(_) => 11,
                 DefinitionLookupReason::QueryRead { .. } => 12,
                 DefinitionLookupReason::ReceiverPrefixBound => 13,
+                DefinitionLookupReason::WorkspaceMethodRival => 14,
             }
         }
         let semantic = SemanticId::for_test("reason table");
@@ -8705,6 +8772,7 @@ mod tests {
                 Some(Cause::Provider),
             ),
             (DefinitionLookupReason::ReceiverPrefixBound, None),
+            (DefinitionLookupReason::WorkspaceMethodRival, None),
             (
                 DefinitionLookupReason::QueryRead {
                     semantic,
@@ -8732,7 +8800,7 @@ mod tests {
             rows.push((DefinitionLookupReason::Execution(cause), Some(cause)));
             rows.push((DefinitionLookupReason::QueryRead { semantic, cause: Read::ProofStopped { stop: ProofStop::with_cause(brokk_bifrost_core::analyzer::query_read_incomplete::ProviderProofStop::Incomplete, cause), scope: Read::GLOBAL_STOP } }, Some(cause)));
         }
-        let mut seen_definition = [false; 14];
+        let mut seen_definition = [false; 15];
         for (reason, expected) in rows {
             seen_definition[definition_index(&reason)] = true;
             for label in labels {
@@ -9439,6 +9507,7 @@ mod native_point_identity {
                 external_callee_identity,
                 selection_callable: _,
                 binding_external_call,
+                member_value_unproven: _,
             } = self;
             // NativeResolutionCompletion carries SelectedContextIdentities:
             // its query-local registry must never cross selected operations.
@@ -9463,6 +9532,7 @@ mod native_point_identity {
         candidates,
         complete,
         outcome,
+        undeclared_owner,
         identityless_shapes
     );
     fields!(

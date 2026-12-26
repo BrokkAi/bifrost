@@ -1663,6 +1663,9 @@ fn python_initialization_walk_stops_where_cancellation_lands() {
 }
 
 #[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22216: unavailable navigation must not be resolved by an overlay"
+)]
 fn terminal_navigation_status_cannot_be_resolved_by_semantic_overlay() {
     use brokk_bifrost_analysis::analyzer::semantic_model::catalog::CatalogCoordinate;
 
@@ -1843,21 +1846,53 @@ fn terminal_navigation_status_cannot_be_resolved_by_semantic_overlay() {
     };
     let scope = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
     let mut render_cache = DefinitionCandidateRenderCache::default();
+    for (status, expected) in [
+        (DefinitionLookupStatus::Cancelled, "cancelled"),
+        (DefinitionLookupStatus::Unavailable, "unavailable"),
+    ] {
+        let mut outcome = outcome.clone();
+        outcome.status = status;
+        let result = crate::searchtools::navigation::render_definition_lookup(
+            fixture.analyzer.analyzer(),
+            scope.token(),
+            crate::searchtools::navigation::DefinitionReferenceQuery {
+                path: "main.go".to_owned(),
+                line: None,
+                column: None,
+            },
+            &file,
+            outcome,
+            NavigationOperation::Definition,
+            &mut render_cache,
+        );
+
+        assert_eq!(result.status, expected, "{result:#?}");
+        assert!(result.definitions.is_empty(), "{result:#?}");
+        assert!(!result.completion.is_complete(), "{result:#?}");
+    }
+
+    // The analyzer does not hold this file, so its structure cannot show
+    // whether the raw name is called with a receiver (#22346).
+    let unread = ProjectFile::new(fixture.project_root(), "unread.go");
+    let mut raw_name = outcome;
+    raw_name.status = DefinitionLookupStatus::NoDefinition;
+    let site = raw_name.reference.as_mut().expect("fixture reference");
+    site.path = "unread.go".to_owned();
+    site.text = "External".to_owned();
     let result = crate::searchtools::navigation::render_definition_lookup(
         fixture.analyzer.analyzer(),
         scope.token(),
         crate::searchtools::navigation::DefinitionReferenceQuery {
-            path: "main.go".to_owned(),
+            path: "unread.go".to_owned(),
             line: None,
             column: None,
         },
-        &file,
-        outcome,
+        &unread,
+        raw_name,
         NavigationOperation::Definition,
         &mut render_cache,
     );
-
-    assert_eq!(result.status, "cancelled", "{result:#?}");
+    assert_eq!(result.status, "incomplete", "{result:#?}");
     assert!(result.definitions.is_empty(), "{result:#?}");
     assert!(!result.completion.is_complete(), "{result:#?}");
 }
@@ -2852,8 +2887,7 @@ fn rust_associated_type_directional_navigation() {
             key,
             ReadKey::Lookup {
                 kind: LookupKind::RustBoundTraitImplInventory
-                    | LookupKind::RustUnresolvedTraitImplInventory
-                    | LookupKind::RustMacroExpansionInventory,
+                    | LookupKind::RustUnresolvedTraitImplInventory,
                 ..
             }
         )),
@@ -3099,4 +3133,353 @@ fn definition_preparation_preserves_cancellation_and_timeout() {
         );
         assert_eq!(reference.results[0].diagnostics[0].kind, kind);
     }
+}
+
+fn receiver_results(
+    source: &str,
+    owner: &str,
+) -> (
+    crate::searchtools::navigation::TypeLookupResult,
+    crate::searchtools::navigation::DefinitionLookupResult,
+) {
+    use crate::searchtools::navigation::{
+        DefinitionReferenceQuery, GetTypeParams, TypeReferenceQuery, get_type_by_location,
+        render_definition_lookup,
+    };
+    use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::{
+        DefinitionLookupStatus, NavigationLookupOutcome,
+    };
+    use brokk_bifrost_analysis::navigation::NavigationOperation;
+    use brokk_bifrost_core::analyzer::query_token::QueryScope;
+    use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
+
+    let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
+        Language::Rust,
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+            ),
+            ("src/lib.rs", source),
+        ],
+    );
+    let analyzer = fixture.analyzer.analyzer();
+    let pack_id = "fixture.receiver-owner";
+    let pack = serde_json::json!({
+        "schema_version": 2, "pack_id": pack_id, "version": "1.0.0",
+        "producer": {"name": "fixture", "version": "1.0.0"},
+        "language": "rust", "ecosystem": "cargo",
+        "compatibility": {"bifrost": "*", "toolchains": []},
+        "provenance": {"source": "fixture"}, "license": "NOASSERTION",
+        "completeness": "complete", "safety": {"generated_code_only": false, "review_required": false},
+        "shards": [{"id": "declarations.fixture", "activation": [{}], "payload": {
+            "kind": "declaration_facts",
+            "types": [{"id": "type.record", "name": owner, "type_kind": "struct", "visibility": "public",
+                "locator": {"kind": "artifact", "path": "api.rs", "symbol": owner}}],
+            "members": [{"id": "member.modeled", "owner": "type.record", "name": "modeled", "member_kind": "method", "visibility": "public",
+                "signature": {"parameters": []},
+                "locator": {"kind": "artifact", "path": "api.rs", "symbol": format!("{owner}.modeled")}}],
+            "relations": []
+        }}]
+    });
+    brokk_bifrost_analysis::test_support::activate_rust_declaration_pack(analyzer, pack_id, &pack);
+    let receiver = source.find("x.modeled").unwrap();
+    let line_start = source[..receiver].rfind('\n').unwrap() + 1;
+    let type_result = get_type_by_location(
+        analyzer,
+        GetTypeParams {
+            references: vec![TypeReferenceQuery {
+                path: "src/lib.rs".to_owned(),
+                line: Some(2),
+                column: Some(receiver - line_start + 1),
+            }],
+        },
+    );
+    let result = type_result.results.into_iter().next().unwrap();
+    let focus = receiver + 2;
+    let outcome = NavigationLookupOutcome {
+        modeled_definitions: Vec::new(),
+        evidence: Default::default(),
+        status: DefinitionLookupStatus::NoDefinition,
+        reference: Some(ResolvedReferenceSite {
+            path: "src/lib.rs".to_owned(),
+            text: "modeled".to_owned(),
+            range: Range {
+                start_byte: focus,
+                end_byte: focus + 7,
+                start_line: 1,
+                end_line: 1,
+            },
+            focus_start_byte: focus,
+            focus_end_byte: focus + 7,
+        }),
+        targets: Vec::new(),
+        lexical_definition: None,
+        diagnostics: Vec::new(),
+        structure_unavailable: false,
+        unproven_link_unit: false,
+        truncated: false,
+    };
+    let scope = AnalyzerQueryScope::new(analyzer);
+    let mut cache = DefinitionCandidateRenderCache::default();
+    let rendered = render_definition_lookup(
+        analyzer,
+        scope.token(),
+        DefinitionReferenceQuery {
+            path: "src/lib.rs".to_owned(),
+            line: Some(2),
+            column: Some(focus - line_start + 1),
+        },
+        &ProjectFile::new(fixture.project_root(), "src/lib.rs"),
+        outcome,
+        NavigationOperation::Definition,
+        &mut cache,
+    );
+    (result, rendered)
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22235: the observed pass skipped the public request refusals"
+)]
+fn observed_pass_refuses_the_requests_the_public_pass_refuses() {
+    use crate::searchtools::{
+        DefinitionReferenceQuery, GetDefinitionParams, get_definitions_by_location,
+    };
+    use brokk_bifrost_analysis::analyzer::{AnalyzerConfig, WorkspaceAnalyzer};
+    let fixture = crate::inline_project::InlineTestProject::with_language(Language::Java)
+        .file("A.java", "class A {}\n")
+        .build();
+    let workspace =
+        WorkspaceAnalyzer::build_persisted(fixture.project_dyn(), AnalyzerConfig::default())
+            .unwrap();
+    let analyzer = workspace.analyzer();
+    let params = || GetDefinitionParams {
+        references: vec![
+            DefinitionReferenceQuery {
+                path: "A.java".into(),
+                line: Some(1),
+                column: Some(1),
+            };
+            crate::searchtools::DEFINITION_LOOKUP_MAX_REFERENCES + 1
+        ],
+    };
+    let public = get_definitions_by_location(analyzer, params()).results;
+    let observed = crate::searchtools::observe_definition_pass(analyzer, params());
+    assert_eq!(public.len(), 1);
+    assert_eq!(observed.len(), 1);
+    assert_eq!(public[0].diagnostics[0].kind, "too_many_references");
+    assert_eq!(
+        serde_json::to_value(&observed[0].result).unwrap(),
+        serde_json::to_value(&public[0]).unwrap()
+    );
+    assert_eq!(observed[0].focus, None);
+}
+
+#[test]
+fn resolved_receiver_type_selects_modeled_member() {
+    let source = "pub struct Record;\npub fn run(mut x: &mut Record) { x.modeled(); }\n";
+    let (ty, rendered) = receiver_results(source, "fixture.Record");
+    assert_eq!(ty.status, "resolved", "{ty:#?}");
+    assert_eq!(ty.types.len(), 1, "{ty:#?}");
+    assert_eq!(rendered.status, "resolved", "{rendered:#?}");
+    assert!(rendered.completion.is_complete(), "{rendered:#?}");
+    assert_eq!(rendered.definitions.len(), 1, "{rendered:#?}");
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22216: incomplete receiver type must not prove a modeled member"
+)]
+fn incomplete_receiver_type_does_not_prove_modeled_member() {
+    let source = "pub struct Record;\nfn run(r: &Record, flag: bool) { let x = if flag { r } else { panic!() }; x.modeled(); }\n";
+    let (ty, rendered) = receiver_results(source, "fixture.Record");
+    assert_eq!(ty.status, "incomplete", "{ty:#?}");
+    assert_eq!(ty.types.len(), 1, "{ty:#?}");
+    assert_eq!(rendered.status, "incomplete", "{rendered:#?}");
+    assert!(rendered.definitions.is_empty(), "{rendered:#?}");
+    assert!(!rendered.completion.is_complete(), "{rendered:#?}");
+    assert!(
+        rendered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "receiver_owner_unknown"),
+        "{rendered:#?}"
+    );
+}
+
+#[test]
+#[brokk_bifrost_test_macros::hardwon(
+    "#22216: a doubtful receiver selected a same-name member of an unrelated type"
+)]
+fn doubtful_receiver_does_not_select_unrelated_modeled_member() {
+    let source = "pub struct Record;\nfn run(r: &Record, flag: bool) { let x = if flag { r } else { panic!() }; x.modeled(); }\n";
+    let (ty, rendered) = receiver_results(source, "fixture.Other");
+    assert_eq!(ty.status, "incomplete", "{ty:#?}");
+    assert_eq!(ty.types.len(), 1, "{ty:#?}");
+    assert_eq!(rendered.status, "incomplete", "{rendered:#?}");
+    assert!(rendered.definitions.is_empty(), "{rendered:#?}");
+    assert!(!rendered.completion.is_complete(), "{rendered:#?}");
+    assert!(
+        rendered
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.kind == "receiver_owner_unknown"),
+        "{rendered:#?}"
+    );
+}
+
+#[test]
+fn receiver_owner_veto_judges_owner_members_by_call_arity() {
+    use crate::searchtools::navigation::{
+        DefinitionReferenceQuery, GetDefinitionParams, get_definitions_by_location,
+    };
+    use brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelActivationEvidence;
+
+    let source = "package fixture;\n@com.acme.GenerateBuilder class Derived {} class Use { void run(Derived x) { x.f(); x.f(1); } }\n";
+    let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
+        Language::Java,
+        &[("src/fixture/Derived.java", source)],
+    );
+    let analyzer = fixture.analyzer.analyzer();
+    let mut pack: serde_json::Value = serde_json::from_slice(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../bifrost-analysis/testdata/semantic-model-packs/generator-rules-v1.json"
+    )))
+    .unwrap();
+    pack["pack_id"] = serde_json::json!("fixture.receiver-generator");
+    pack["completeness"] = serde_json::json!("complete");
+    pack["safety"] = serde_json::json!({"generated_code_only": false, "review_required": false});
+    pack["shards"][0]["activation"] = serde_json::json!([{}]);
+    pack["shards"][0]["payload"]["rules"][0]["emissions"] = serde_json::json!([{
+        "kind":"declaration", "id":{"op":"literal", "value":"fixture.derived.one"},
+        "name":{"op":"literal", "value":"f"},
+        "declaration":{"kind":"member", "owner":{"op":"literal", "value":"type.derived"},
+            "member_kind":"method", "visibility":"public", "signature":{"parameters":[
+                {"name":{"op":"literal","value":"arg"},"type":{"kind":"named","name":{"op":"literal","value":"int"}}}
+            ]}}
+    }]);
+    pack["shards"].as_array_mut().unwrap().push(serde_json::json!({
+        "id":"declarations.fixture", "activation":[{}], "payload":{
+            "kind":"declaration_facts", "types":[
+                {"id":"type.object", "name":"java.lang.Object", "type_kind":"class", "visibility":"public", "locator":{"kind":"artifact", "path":"api", "symbol":"java.lang.Object"}},
+                {"id":"type.derived", "name":"fixture.Derived", "type_kind":"class", "visibility":"public", "locator":{"kind":"artifact", "path":"api", "symbol":"fixture.Derived"}}
+            ], "members":[], "relations":[]
+        }
+    }));
+    let catalog = brokk_bifrost_analysis::test_support::embedded_session_semantic_pack_fixture(
+        "fixture.receiver-generator",
+        serde_json::to_vec(&pack).unwrap(),
+    );
+    let activation = brokk_bifrost_analysis::test_support::activate_semantic_model_fixture(
+        analyzer,
+        &catalog,
+        "fixture.receiver-generator",
+        SemanticModelActivationEvidence {
+            language: "java".into(),
+            ecosystem: "maven".into(),
+            authored_block: None,
+            package: None,
+            module: None,
+            toolchain: None,
+            target: None,
+            configuration: None,
+            production_input_digest: None,
+            verified_raw_artifacts: Vec::new(),
+        },
+    );
+    assert!(
+        matches!(
+            activation,
+            brokk_bifrost_analysis::analyzer::semantic_model::SemanticModelRuntimeOutcome::Ready { .. }
+        ),
+        "{activation:?}"
+    );
+    let _scope =
+        brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope::with_outer_request(
+            analyzer,
+            brokk_bifrost_analysis::analyzer::OuterRequest::new(),
+        );
+    let line_start = source.find('\n').unwrap() + 1;
+    let references = ["x.f()", "x.f(1)"].map(|call| DefinitionReferenceQuery {
+        path: "src/fixture/Derived.java".into(),
+        line: Some(2),
+        column: Some(source.find(call).unwrap() + 2 - line_start + 1),
+    });
+    let results = get_definitions_by_location(
+        analyzer,
+        GetDefinitionParams {
+            references: references.into(),
+        },
+    )
+    .results;
+    let [negative, selected] = results.as_slice() else {
+        panic!("{results:#?}")
+    };
+    assert_eq!(negative.status, "no_definition", "{negative:#?}");
+    assert!(negative.completion.is_complete(), "{negative:#?}");
+    assert!(negative.definitions.is_empty(), "{negative:#?}");
+    assert!(
+        !negative
+            .diagnostics
+            .iter()
+            .any(|d| d.kind == "receiver_owner_member_unselected"),
+        "{negative:#?}"
+    );
+    // The applicable call controls that the same owner reaches the veto.
+    assert_eq!(selected.status, "incomplete", "{selected:#?}");
+    assert!(selected.definitions.is_empty(), "{selected:#?}");
+    assert!(
+        selected.diagnostics.iter().any(|diagnostic| {
+            diagnostic.kind == "receiver_owner_member_unselected"
+                && diagnostic.message.contains("type.derived")
+                && diagnostic.message.contains("fixture.derived.one")
+        }),
+        "{selected:#?}"
+    );
+}
+
+#[test]
+fn definition_target_status_partition_is_exhaustive() {
+    use brokk_bifrost_analysis::analyzer::usages::get_definition::DefinitionLookupStatus as Status;
+    use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
+    // Match the source enum without a wildcard so a new status requires review.
+    fn expected(status: Status) -> bool {
+        match status {
+            Status::Resolved | Status::NoDefinition | Status::NotAReference => true,
+            Status::Unavailable
+            | Status::Incomplete
+            | Status::Cancelled
+            | Status::UnresolvableImportBoundary
+            | Status::Ambiguous
+            | Status::UnsupportedLanguage
+            | Status::InvalidLocation
+            | Status::NotFound
+            | Status::ExceededBudget(_) => false,
+        }
+    }
+    for status in [
+        Status::Resolved,
+        Status::NoDefinition,
+        Status::NotAReference,
+        Status::Unavailable,
+        Status::Incomplete,
+        Status::Cancelled,
+        Status::UnresolvableImportBoundary,
+        Status::Ambiguous,
+        Status::UnsupportedLanguage,
+        Status::InvalidLocation,
+        Status::NotFound,
+        Status::ExceededBudget(ReceiverBudgetLimit::TotalWork),
+    ] {
+        assert_eq!(
+            super::definitions::definition_status_proves_targets(status.as_str()),
+            expected(status),
+            "{status:?}"
+        );
+    }
+    assert!(super::definitions::definition_status_proves_targets(
+        "no_declaration"
+    ));
 }

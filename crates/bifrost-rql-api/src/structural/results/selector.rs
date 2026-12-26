@@ -10,6 +10,8 @@ pub struct SelectorCallSiteFacts {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SelectorExpressionSiteFacts {
+    /// Source bytes of the call this input is written in.
+    pub call_byte_range: std::ops::Range<usize>,
     pub input_kind: &'static str,
     pub parameter_index: Option<usize>,
     pub parameter_name: Option<String>,
@@ -19,6 +21,8 @@ pub struct SelectorCallArgumentFacts {
     pub id: String,
     pub group_id: String,
     pub site_id: String,
+    /// Source bytes of the call this argument is written in.
+    pub call_byte_range: std::ops::Range<usize>,
     pub argument_index: usize,
 }
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +37,8 @@ pub struct SelectorCallBindingFacts {
     pub path: String,
     pub language: &'static str,
     pub range: CodeQueryRange,
+    /// Source bytes of the whole call, also on a row that spans one actual.
+    pub call_byte_range: std::ops::Range<usize>,
     pub group_id: Option<String>,
     pub argument_id: Option<String>,
     pub binding_id: Option<String>,

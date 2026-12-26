@@ -33,7 +33,7 @@ pub(super) struct EndpointRows<'a, 'store, 'input> {
     pub(super) base: &'a dyn BatchResolutionFragmentSource,
     pub(super) cancellation: &'a CancellationToken,
     pub(super) session: &'a ResolutionSession,
-    pub(super) topologies: &'a [i64],
+    pub(super) demand: &'a super::forward::RustDemandPreparation,
     pub(super) export_topologies: &'a super::forward::RustExportTopologies,
 }
 
@@ -195,6 +195,15 @@ impl<'a, 'store> EndpointRows<'a, 'store, '_> {
     /// names its own crate, which this request compiles no route for, so the
     /// half has no answer here and says so. Leaving it unasked made the
     /// lookup a complete absence.
+    ///
+    /// A graph unit asks its whole dependency closure, and nothing here says
+    /// which of those crates a lookup came from. When several place the file,
+    /// one could answer for another, so the half has no answer either.
+    ///
+    /// A file no selected crate places at all is incomplete for the same
+    /// reason. Every healthy Rust file is placed, if only in its own detached
+    /// crate, so this one lost its placements: its package's target root or
+    /// manifest is one this workspace could not derive.
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn modules(&self, fragment: BindingFragmentId) -> Result<(Vec<Module>, ResolutionCompletion)> {
         let mount = self
@@ -204,14 +213,28 @@ impl<'a, 'store> EndpointRows<'a, 'store, '_> {
         let modules = (RustCrateRows { ready: self.ready }).modules_for_mount(
             self.mount_table(),
             mount.ordinal(),
-            self.topologies,
+            &self.demand.topologies,
             self.cancellation,
         )?;
+        if modules.is_empty() {
+            let completion = sql::placed_in_no_selected_crate(
+                &self.ready.context_identities,
+                mount.persisted_relative_path(),
+            );
+            return Ok((modules, completion));
+        }
         // Preserve distinct target roots for a file shared by Cargo targets.
         // A dependency's placement cannot answer `crate::` from the requester's
         // source, even when that dependency contains the same file.
-        let (asked, outside): (Vec<_>, Vec<_>) =
+        let (mut asked, mut outside): (Vec<_>, Vec<_>) =
             modules.into_iter().partition(|module| module.requested);
+        if self.demand.one_origin
+            && asked
+                .windows(2)
+                .any(|pair| pair[0].crate_summary != pair[1].crate_summary)
+        {
+            outside.append(&mut asked);
+        }
         let completion = match (asked.is_empty(), outside.as_slice()) {
             (true, [first, ..]) => sql::placed_outside_request_crates(
                 self.ready.inventory.connection(),
@@ -497,6 +520,10 @@ pub(crate) struct RustHalfRows<'a, 'store, 'input> {
     prefix_source_scope: Option<ResolutionScopeId>,
     placed_topologies: Vec<i64>,
     prelude_modules: Vec<Module>,
+    // Placements whose own block certainly binds the first name of a
+    // function-local `use`, by crate summary and module path. The prelude
+    // cannot supply the name there.
+    prelude_hidden_placements: Vec<(i64, String)>,
     prefix_has_no_placements: bool,
     fallback_name: Option<String>,
 }
@@ -542,8 +569,7 @@ impl<'a, 'store, 'input> EndpointRows<'a, 'store, 'input> {
         // question once per placement, and only the placement whose
         // summary declares the dependency can bind the root; claiming the
         // boundary per placement said a workspace crate left the
-        // workspace. The graph route's copy of this guard says the same
-        // thing (`rust_crate_context.rs`), and the two must not drift.
+        // workspace.
         let root_names_a_workspace_crate = false;
         let external_root_bindings = Vec::new();
         let external_type_import_scopes = Vec::new();
@@ -611,19 +637,6 @@ impl<'a, 'store, 'input> EndpointRows<'a, 'store, 'input> {
             .iter()
             .map(|module| module.crate_summary)
             .collect::<Vec<_>>();
-        let prelude_modules = modules
-            .iter()
-            .filter(|module| {
-                source.is_import
-                    || lexical.node_is_scope_head_in(
-                        scope_ordinals,
-                        source.scope,
-                        module.fragment,
-                        module.scope,
-                    )
-            })
-            .cloned()
-            .collect();
         let route_coverage = if external_route_obligations_represented(&pending_completion)
             && modules
                 .iter()
@@ -633,13 +646,39 @@ impl<'a, 'store, 'input> EndpointRows<'a, 'store, 'input> {
         } else {
             Coverage::Incomplete
         };
+        // A reference belongs to the module whose scope it starts in. The
+        // target of a function-local `use` starts in a block, which belongs
+        // to the module around it.
+        let mut owners = if source.is_import {
+            modules.clone()
+        } else {
+            Vec::new()
+        };
+        let mut start = *scope_ordinals
+            .get(&scope)
+            .expect("scope batch includes the source scope");
+        while owners.is_empty()
+            && let Some((fragment, scope)) = start
+        {
+            owners.extend(
+                modules
+                    .iter()
+                    .filter(|module| (module.fragment, module.scope) == (fragment, scope))
+                    .cloned(),
+            );
+            start = self
+                .ready
+                .lexical_source()
+                .lookup_scope_parent(fragment, scope, self.cancellation)?
+                .map(|parent| (fragment, parent));
+        }
         Ok(RustHalfRows {
             rows: self,
             source,
             plan,
             scope_ordinals,
             lexical,
-            modules,
+            modules: owners.clone(),
             resolved,
             source_completion: pending_completion,
             known_prefix,
@@ -655,10 +694,57 @@ impl<'a, 'store, 'input> EndpointRows<'a, 'store, 'input> {
             local_type_prefix_is_decided,
             prefix_source_scope,
             placed_topologies,
-            prelude_modules,
+            prelude_modules: owners,
+            prelude_hidden_placements: Vec::new(),
             prefix_has_no_placements: false,
             fallback_name: None,
         })
+    }
+}
+impl RustHalfRows<'_, '_, '_> {
+    /// Answer a function-local `use` whose first name a block binds, and
+    /// report whether one does. Any other source is left to the module route
+    /// and the lexical walk.
+    fn local_use_targets(
+        &mut self,
+        module: &Module,
+        facts: &mut PlacementFacts<<Self as super::super::demand_closure::HalfRules>::Target>,
+    ) -> Result<bool> {
+        // The starting scope of a reference with a prefix is its prefix's. In
+        // edition 2015 no block takes part in the lookup of a `use` path.
+        let Some(&Some((_, scope))) = self.scope_ordinals.get(&self.source.scope) else {
+            return Ok(false);
+        };
+        if self.source.is_import
+            || self.source.prefix.is_some()
+            || scope == module.scope
+            || module.edition == "2015"
+        {
+            return Ok(false);
+        }
+        let local = RustCrateRows {
+            ready: self.rows.ready,
+        }
+        .local_use_binding(
+            module,
+            scope,
+            self.source.identity,
+            self.source.token,
+            &self.source.route,
+            &self.source.demand,
+        )?;
+        facts.completion = facts.completion.combine(&local.completion);
+        let Some(targets) = local.targets else {
+            return Ok(false);
+        };
+        if local.hides_outer_name {
+            self.prelude_hidden_placements
+                .push((module.crate_summary, module.path.clone()));
+        }
+        // No outer scope and no crate can answer a name that a block binds.
+        self.unsupported_local_import_target.set(targets.is_empty());
+        facts.targets.extend(targets);
+        Ok(true)
     }
 }
 impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
@@ -686,16 +772,6 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
     }
     fn placement(&self, module: &Module, tag: ClosureTag) -> Option<PlacementFacts<Self::Target>> {
         self.unsupported_local_import_target.set(false);
-        if !self.source.is_import
-            && !self.lexical.node_is_scope_head_in(
-                self.scope_ordinals,
-                self.source.scope,
-                module.fragment,
-                module.scope,
-            )
-        {
-            return None;
-        }
         Some(PlacementFacts {
             tag,
             completion: module.overlay_completion.combine(&self.plan.completion),
@@ -749,6 +825,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                                 row.get::<_, i64>(2)?,
                                 row.get::<_, u32>(3)?,
                                 row.get::<_, String>(4)?,
+                                row.get::<_, Option<String>>(5)?,
                             ))
                         },
                     )?
@@ -757,12 +834,8 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             }
             self.known_prefix |= !prefix_starts.is_empty();
             self.prefix_has_no_placements = prefix_starts.is_empty();
-            if prefix_starts
-                .iter()
-                .any(|(_, path, _, _, _)| path.is_some())
-                && prefix_starts
-                    .iter()
-                    .any(|(_, path, _, _, _)| path.is_none())
+            if prefix_starts.iter().any(|(_, path, ..)| path.is_some())
+                && prefix_starts.iter().any(|(_, path, ..)| path.is_none())
             {
                 let rel_path = self
                     .rows
@@ -792,7 +865,8 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                             demand,
                         ));
             }
-            for (id, path, subject_blob, subject_site, subject_path) in prefix_starts {
+            for (id, path, subject_blob, subject_site, subject_path, unplaced_gap) in prefix_starts
+            {
                 if let Some(path) = path {
                     starts.push(PlacementStart::Route {
                         rank: None,
@@ -800,6 +874,20 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                         cursor: WalkCursor::container(facts.tag, id, path, route.len().min(1)),
                         anchor: ResolutionRootImportAnchor::Lexical,
                     });
+                } else if let Some(detail) = unplaced_gap {
+                    // The crate declares this module but holds no file for it,
+                    // so what the route would find in it is open. The walk of
+                    // `crate::o::m` reports the same gap when it misses `o`
+                    // (#22696).
+                    facts.completion =
+                        facts.completion.combine(&ResolutionCompletion::incomplete([
+                            ResolutionIncompleteReason::UnsupportedSemantic(sql::inventory_reason(
+                                conn,
+                                self.rows.ready.inventory.rust_reason_coordinates(),
+                                &self.rows.ready.context_identities,
+                                &detail,
+                            )?),
+                        ]));
                 } else if route.is_empty() {
                     starts.push(PlacementStart::Member((
                         subject_blob,
@@ -1015,7 +1103,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
         facts: &mut PlacementFacts<Self::Target>,
     ) -> Result<Option<bool>> {
         if self.resolved.is_some() || !self.source.is_import {
-            self.unblocked_import_placement = true;
+            self.unblocked_import_placement |= !self.local_use_targets(module, facts)?;
             return Ok(Some(true));
         }
         let lexical = self.lexical;
@@ -1101,12 +1189,13 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             && !self.unsupported_local_import_target.get()
             && self.source.prefix.is_none()
             && !(self.source.is_import && self.source.route.is_empty())
-            && self.lexical.node_is_scope_head_in(
-                self.scope_ordinals,
-                self.source.scope,
-                module.fragment,
-                module.scope,
-            )
+            && (!self.source.is_import
+                || self.lexical.node_is_scope_head_in(
+                    self.scope_ordinals,
+                    self.source.scope,
+                    module.fragment,
+                    module.scope,
+                ))
         {
             vec![PlacementStart::Route {
                 rank: None,
@@ -1249,7 +1338,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             .get(&self.source.scope)
             .copied()
             .flatten()
-            .filter(|(fragment, _)| *fragment == module.fragment)
+            .filter(|(fragment, _)| self.source.is_import && *fragment == module.fragment)
             .map_or(module.scope, |(_, owner_scope)| owner_scope);
         let selected = self.rows.route_starts(
             module,
@@ -1380,11 +1469,21 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             sql::namespace(demand.namespace()),
             &target.2,
         )?);
+        // An open inventory already leaves the name open. A closed one lists the
+        // module's exports, and a type name that two containers claim is not one
+        // of them, so only its recorded gap denies the absence (#15985).
+        let missed = if demand.namespace() == ResolutionNamespace::Type
+            && inventory == ResolutionCompletion::Complete
+        {
+            unmounted.combine(&rows.recorded_name_gaps(target.0, &target.1, &target.2)?)
+        } else {
+            unmounted
+        };
         // Preserve the already-read witness BEFORE the lexical boundary-only
         // replacement below; the replacement must not upgrade route coverage.
         if self.source.is_import
             && (!external_route_obligations_represented(&inventory)
-                || !external_route_obligations_represented(&unmounted))
+                || !external_route_obligations_represented(&missed))
         {
             self.route_coverage.set(Coverage::Incomplete);
         }
@@ -1404,7 +1503,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
                 }
             }));
         }
-        Ok(inventory.combine(&unmounted))
+        Ok(inventory.combine(&missed))
     }
     #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
     fn empty_placement(
@@ -1433,6 +1532,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             && self.source.prefix.is_none()
             && self.source.anchor != ResolutionRootImportAnchor::Absolute
             && !placement_reached
+            && !self.unsupported_local_import_target.get()
             && facts.members.is_empty()
             && let Some(root) = self.source.route.first()
             && !sql::is_module_anchor(root.spelling())
@@ -1507,6 +1607,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
         if !self.source.is_import
             && self.source.prefix.is_none()
             && self.source.route.is_empty()
+            && !self.unsupported_local_import_target.get()
             && facts.members.is_empty()
             && (self.source.demand.namespace() == ResolutionNamespace::Macro
                 || sql::prelude_boundary(
@@ -1655,7 +1756,7 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             _ => false,
         };
         let accepts_external_root = !observation.answered_placements.is_empty()
-            && (!self.source.is_import || self.unblocked_import_placement)
+            && self.unblocked_import_placement
             && !observation.route_reached_a_target
             && !self.root_names_a_workspace_crate;
         let accepts_external_prefix = !self.known_prefix
@@ -1822,7 +1923,12 @@ impl super::super::demand_closure::HalfRules for RustHalfRows<'_, '_, '_> {
             let mut first_boundary = None;
             let mut same_enabled_crate = !self.source.rust_lexically_shadowable;
             for module in &self.prelude_modules {
-                if implicit_prelude(self.rows.ready, module)? != RustImplicitPrelude::Enabled {
+                if self
+                    .prelude_hidden_placements
+                    .iter()
+                    .any(|(summary, path)| (*summary, path) == (module.crate_summary, &module.path))
+                    || implicit_prelude(self.rows.ready, module)? != RustImplicitPrelude::Enabled
+                {
                     same_enabled_crate = false;
                     continue;
                 }
@@ -1929,7 +2035,16 @@ pub(super) const PREFIX_MODULES: &str = "WITH RECURSIVE graph(summary_id, unit_k
  CROSS JOIN selected_rust_unit_summaries AS target
   ON target.unit_key=dependency.dependency_unit_key
 ) SELECT placement.summary_id, modules.container_path, authority.blob_id, authority.source_site,
- mount.persisted_relative_path
+ mount.persisted_relative_path,
+ -- The gap of a module whose file the selection does not hold.
+ (SELECT json(gap.detail) FROM main.rust_resolution_unit_summary_gaps AS gap
+  WHERE gap.summary_id=placement.summary_id AND gap.gap_kind='unplaced_module'
+   AND gap.subject=placement.container_path || '::' || external.module_name
+  UNION ALL
+  SELECT json(gap.detail) FROM temp.selected_rust_unplaced_gaps AS gap
+  WHERE gap.summary_id=placement.summary_id AND gap.gap_kind='unplaced_module'
+   AND gap.subject=placement.container_path || '::' || external.module_name
+  LIMIT 1)
  FROM selected_resolution_mounts AS mount
  CROSS JOIN resolution_rust_declaration_authorities AS authority
   ON authority.blob_id=mount.blob_id AND authority.semantic_key=?2
@@ -1943,6 +2058,15 @@ pub(super) const PREFIX_MODULES: &str = "WITH RECURSIVE graph(summary_id, unit_k
  LEFT JOIN main.resolution_unit_summary_containers AS modules
   ON modules.summary_id=owner.summary_id
   AND modules.container_path=placement.container_path || '::' || unit.identifier
+ -- A gap names a module path, not a declaration, and an enum in a block can have
+ -- the module's name. Only a `mod name;` that the module walk follows from this
+ -- scope owns the gap.
+ LEFT JOIN source_rust_module_routes AS route
+  ON route.blob_id=authority.blob_id AND route.declaration_id=authority.declaration
+  AND route.scope_ordinal=placement.scope_ordinal
+ LEFT JOIN source_rust_module_declarations AS external
+  ON external.blob_id=route.blob_id AND external.declaration_id=route.declaration_id
+  AND external.body_occurrence_id IS NULL
  WHERE mount.mount_ordinal=?1 AND placement.summary_id IN (SELECT summary_id FROM graph)";
 
 #[cfg(any(test, feature = "test-support"))]

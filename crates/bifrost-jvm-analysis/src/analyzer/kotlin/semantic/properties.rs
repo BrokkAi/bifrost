@@ -296,7 +296,7 @@ pub(super) fn property_index<'tree>(
 impl<'tree> LoweringContext<'tree, '_> {
     /// A lexical receiver is only the class receiver when no intervening
     /// receiver-bearing or lambda boundary can change what `this` denotes.
-    fn receiver_owner(&self, receiver: Node<'tree>) -> Option<Node<'tree>> {
+    pub(super) fn receiver_owner(&self, receiver: Node<'tree>) -> Option<Node<'tree>> {
         let mut current_receiver = receiver;
         let mut members = Vec::new();
         let owner = loop {
@@ -312,7 +312,10 @@ impl<'tree> LoweringContext<'tree, '_> {
                 continue;
             }
             if current_receiver.kind() == "simple_identifier" {
-                let name = node_text(self.prepared.source(), current_receiver)?;
+                let name = brokk_bifrost_jvm::kotlin::declarations::kotlin_identifier_text(
+                    current_receiver,
+                    self.prepared.source(),
+                );
                 let local = self.local_at(name, current_receiver.start_byte());
                 let value = local.or_else(|| {
                     (!self.captured_bindings.contains_key(name))
@@ -370,16 +373,8 @@ impl<'tree> LoweringContext<'tree, '_> {
             {
                 continue;
             }
-            let name = kotlin_identifier_text(member, self.prepared.source());
-            let fact = self.properties.get(owner, name)?;
-            if !fact.default_getter_eligible {
-                return None;
-            }
-            owner = if let Some(written) = fact.declared_type {
-                self.source_class_for_type(written)?
-            } else {
-                self.constructor_owner(fact.initializer?)?
-            };
+            let fact = self.property_on_owner(owner, member)?;
+            owner = self.advance_property_owner(fact)?;
         }
         Some(owner)
     }
@@ -487,13 +482,34 @@ impl<'tree> LoweringContext<'tree, '_> {
         Some(candidate)
     }
 
+    pub(super) fn property_on_owner(
+        &self,
+        owner: Node<'tree>,
+        member: Node<'tree>,
+    ) -> Option<&PropertyFact<'tree>> {
+        self.properties.get(
+            owner,
+            kotlin_identifier_text(member, self.prepared.source()),
+        )
+    }
+
+    pub(super) fn advance_property_owner(&self, fact: &PropertyFact<'tree>) -> Option<Node<'tree>> {
+        if !fact.default_getter_eligible {
+            return None;
+        }
+        if let Some(written) = fact.declared_type {
+            self.source_class_for_type(written)
+        } else {
+            self.constructor_owner(fact.initializer?)
+        }
+    }
+
     pub(super) fn property_for(
         &self,
         receiver: Node<'tree>,
         member: Node<'tree>,
     ) -> Option<(&PropertyFact<'tree>, Node<'tree>)> {
         let owner = self.receiver_owner(receiver)?;
-        let name = kotlin_identifier_text(member, self.prepared.source());
-        Some((self.properties.get(owner, name)?, owner))
+        Some((self.property_on_owner(owner, member)?, owner))
     }
 }

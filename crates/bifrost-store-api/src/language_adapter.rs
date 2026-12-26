@@ -28,6 +28,19 @@ fn package_storage_content_qualifier(package_name: &str) -> String {
     package_name.to_owned()
 }
 
+/// A selected source whose declaration names cannot be established.
+#[derive(Clone, Debug)]
+pub struct WithheldDeclarationIdentity {
+    pub input_path: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Per-sync probe that resolves whether a mounted file's declaration
+/// identities are withheld, allowing an adapter to share parsed configuration
+/// decisions across files in one sync pass.
+pub type WithheldIdentityProbe<'a> =
+    Box<dyn FnMut(&ProjectFile) -> Result<Option<WithheldDeclarationIdentity>> + 'a>;
+
 /// Language-specific storage behavior shared by the analyzer store and resolution.
 ///
 /// Connection-taking hydration hooks run inside the caller's read transaction.
@@ -84,7 +97,40 @@ pub trait StoreLanguageAdapter: Send + Sync + 'static {
     ) -> Result<String> {
         self.hydrate_content_qualifier(content_qualifier, file)
     }
+    fn withheld_module_terminals<'a>(&self, _file: &'a ProjectFile) -> [Option<&'a str>; 2] {
+        [None, None]
+    }
+
+    fn tracks_unresolved_anchor_inventory(&self) -> bool {
+        self.missing_path_module_is_unresolved()
+    }
+
+    fn withheld_declaration_identity(
+        &self,
+        _file: &ProjectFile,
+    ) -> Result<Option<WithheldDeclarationIdentity>> {
+        Ok(None)
+    }
+
+    /// Per-sync probe that may reuse parsed workspace configuration decisions
+    /// across files without retaining cross-generation state on the adapter.
+    fn withheld_identity_probe<'a>(&'a self) -> WithheldIdentityProbe<'a> {
+        Box::new(|file| self.withheld_declaration_identity(file))
+    }
+
     fn default_package_anchor(&self) -> Option<PackageAnchor> {
+        None
+    }
+    /// Whether a unit is source-owned content without a workspace identity.
+    fn content_only_declaration(&self, _unit: &CodeUnit) -> bool {
+        false
+    }
+
+    /// A source-owned declaration whose selected module is unavailable.
+    fn content_only_persisted_unit_fq(
+        &self,
+        _unit: &CodeUnit,
+    ) -> Option<crate::declaration_candidates::PersistedUnitFq> {
         None
     }
     fn resolve_package_anchor(
@@ -150,6 +196,10 @@ pub trait StoreLanguageAdapter: Send + Sync + 'static {
     }
     fn path_synthetic_module_unit(&self, _file: &ProjectFile) -> Option<CodeUnit> {
         None
+    }
+    /// A missing path module withholds the file's placement projection.
+    fn missing_path_module_is_unresolved(&self) -> bool {
+        false
     }
     /// Construct a predicate candidate from the selected path projection,
     /// without reading declaration content or looking up the published name.

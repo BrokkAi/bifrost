@@ -890,6 +890,21 @@ impl SemanticRole {
     }
 }
 
+/// Prefix of the segment that spells a Rust field's key, `named:f` or `tuple:0`.
+pub const RUST_FIELD_KEY_PREFIX: &str = "rust-field:";
+
+/// How the locators of two field accesses relate, strongest evidence first, so
+/// a path relates as the maximum of its steps. Only `Same` can answer a demand,
+/// bind a member or prove coverage, and only `Different` proves two members
+/// apart. `OwnerUnproven` adds a possible flow beside whatever else holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FieldMatch {
+    Same,
+    /// The keys agree, and one side does not know which struct declares it.
+    OwnerUnproven,
+    Different,
+}
+
 /// Workspace path of every Rust field-member identity. The path is synthetic
 /// and no source file owns it, so a member locator with this path names one
 /// field in every artifact.
@@ -1102,6 +1117,56 @@ impl SemanticLocator {
     /// read. Every other locator is tied to the artifact that holds it.
     pub fn is_artifact_independent_field(&self) -> bool {
         self.path().as_str() == RUST_FIELD_MEMBER_PATH
+    }
+
+    /// The key a field spells after the dot, for a Rust field locator. A field
+    /// whose struct the file declares carries it beside its declaration, and a
+    /// field whose struct is unknown there carries nothing else.
+    pub fn rust_field_key(&self) -> Option<&str> {
+        self.declaration()
+            .segments()
+            .last()?
+            .name()?
+            .strip_prefix(RUST_FIELD_KEY_PREFIX)
+    }
+
+    /// Whether two field locators name one member. The declaration anchor
+    /// identifies a member across the declaration chains of its use sites. A
+    /// locator without a declaration has only its key, so beside a declared
+    /// one it can match but not prove the owner.
+    pub fn field_match(&self, other: &Self) -> FieldMatch {
+        if self == other {
+            return FieldMatch::Same;
+        }
+        match (
+            self.is_artifact_independent_field(),
+            other.is_artifact_independent_field(),
+        ) {
+            (true, true) => FieldMatch::Different,
+            (false, false) => {
+                if self.mount == other.mount
+                    && self.path == other.path
+                    && self.language == other.language
+                    && self.role == other.role
+                    && self.anchor == other.anchor
+                {
+                    FieldMatch::Same
+                } else {
+                    FieldMatch::Different
+                }
+            }
+            _ => {
+                if self.mount == other.mount
+                    && self.language == other.language
+                    && self.rust_field_key().is_some()
+                    && self.rust_field_key() == other.rust_field_key()
+                {
+                    FieldMatch::OwnerUnproven
+                } else {
+                    FieldMatch::Different
+                }
+            }
+        }
     }
 
     /// Whether this locator belongs to the same structured procedure

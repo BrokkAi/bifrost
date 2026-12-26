@@ -1154,7 +1154,9 @@ pub fn try_parse_go_file_in_project(
 }
 
 /// Shared grammar classification for declaration and native type projections.
-pub(crate) fn go_synthetic_name(node: Node<'_>) -> String {
+pub(crate) fn go_synthetic_name(
+    node: Node<'_>,
+) -> brokk_bifrost_core::analyzer::tree_walk::SyntheticName {
     brokk_bifrost_core::analyzer::tree_walk::synthetic_name(
         node,
         |candidate| match candidate.kind() {
@@ -1174,7 +1176,6 @@ pub(crate) fn go_synthetic_name(node: Node<'_>) -> String {
                     .is_some_and(|parent| parent.kind() == "source_file")
         },
     )
-    .to_string()
 }
 
 #[cfg(test)]
@@ -1356,6 +1357,7 @@ where
     source_imports: Vec<SourceImportFact>,
     generic_imports: Vec<SourceImportId>,
     source_declaration_units: Vec<(SourceDeclarationId, CodeUnit)>,
+    next_synthetic_ranks: brokk_bifrost_core::hash::HashMap<(FqName, &'static str), usize>,
     body_count: brokk_bifrost_core::analyzer::tree_walk::ActiveBodyCounts<'structural>,
 }
 
@@ -1394,6 +1396,7 @@ where
             source_imports: Vec::new(),
             generic_imports: Vec::new(),
             source_declaration_units: Vec::new(),
+            next_synthetic_ranks: Default::default(),
             body_count: Default::default(),
         }
     }
@@ -1535,20 +1538,12 @@ where
         }
         match node.kind() {
             "struct_type" => {
-                let name = go_synthetic_name(node);
-                let owner = self.synthetic_owner(node);
-                let fq = owner
-                    .as_ref()
-                    .map(|owner| owner.fq().clone())
-                    .unwrap_or_else(|| go_package_fq(&self.package_name))
-                    .with_pushed(segment_interner().intern(&name, SegmentKind::Type));
+                let (short_name, fq) = self.synthetic_scope(node, SegmentKind::Type);
                 let unit = CodeUnit::new_fq(
                     self.file.clone(),
                     CodeUnitType::Class,
                     self.package_name.clone(),
-                    owner.as_ref().map_or(name.clone(), |owner| {
-                        format!("{}.{}", owner.short_name(), name)
-                    }),
+                    short_name,
                     fq,
                 );
                 GoDeclarationContext::TypeOwner {
@@ -1649,6 +1644,12 @@ where
                 }
                 _ => GoDeclarationContext::Inactive,
             },
+            "source_file" => context,
+            // The grammar accepts statements at file level. Only a direct
+            // child of the file declares at package level.
+            _ if matches!(&context, GoDeclarationContext::TopLevel) => {
+                GoDeclarationContext::Inactive
+            }
             _ => context,
         }
     }
@@ -1836,8 +1837,14 @@ where
         self.register_function(node, Some(parent));
     }
 
-    fn synthetic_owner(&self, node: Node<'_>) -> Option<CodeUnit> {
-        self.source_declaration_units
+    /// Name the synthetic scope at `node` within its nearest registered
+    /// declaration. The grammar accepts statements at file level, and a method
+    /// without a receiver type registers nothing, so the scope may have no such
+    /// declaration. The package then qualifies it.
+    fn synthetic_scope(&mut self, node: Node<'_>, kind: SegmentKind) -> (String, FqName) {
+        let mut synthetic = go_synthetic_name(node);
+        let owner = self
+            .source_declaration_units
             .iter()
             .filter_map(|(_, unit)| {
                 self.parsed
@@ -1850,7 +1857,26 @@ where
                     .min_by_key(|(width, _)| *width)
             })
             .min_by_key(|(width, _)| *width)
-            .map(|(_, unit)| unit.clone())
+            .map(|(_, unit)| unit);
+        let owner_fq = owner.map_or_else(
+            || go_package_fq(&self.package_name),
+            |owner| owner.fq().clone(),
+        );
+        // Several owners can share one name: `init` and `_` may repeat, and
+        // methods without a receiver type all fall back to the package. The
+        // syntactic rank restarts in each owner, so continue it across them.
+        let next = self
+            .next_synthetic_ranks
+            .entry((owner_fq.clone(), synthetic.kind))
+            .or_default();
+        synthetic.rank = synthetic.rank.max(*next);
+        *next = synthetic.rank + 1;
+        let name = synthetic.to_string();
+        let fq = owner_fq.with_pushed(segment_interner().intern(&name, kind));
+        match owner {
+            Some(owner) => (format!("{}.{name}", owner.short_name()), fq),
+            None => (name, fq),
+        }
     }
 
     fn register_type_spec(&mut self, node: Node<'_>) -> Option<GoDeclarationContext> {
@@ -1868,17 +1894,11 @@ where
             .parent()
             .and_then(|parent| parent.parent())
             .is_some_and(|parent| parent.kind() == "source_file");
-        let mut fq = go_package_fq(&self.package_name);
-        let short_name = if file_scope {
-            name.to_string()
+        let (short_name, fq) = if file_scope {
+            (name.to_string(), go_package_fq(&self.package_name))
         } else {
-            let scope = go_synthetic_name(node);
-            let owner = self
-                .synthetic_owner(node)
-                .expect("local type has a named owner");
-            fq = owner.fq().clone();
-            fq = fq.with_pushed(segment_interner().intern(&scope, SegmentKind::Member));
-            format!("{}.{scope}.{name}", owner.short_name())
+            let (scope, fq) = self.synthetic_scope(node, SegmentKind::Member);
+            (format!("{scope}.{name}"), fq)
         };
         let fq = fq.with_pushed(segment_interner().intern(name, SegmentKind::Type));
         let code_unit = CodeUnit::new_fq(
@@ -2414,6 +2434,35 @@ mod coordinated_producer_tests {
                 "recovered syntax cannot certify an exhaustive reference set"
             );
         }
+    }
+
+    #[test]
+    #[hardwon("#22702: a local type under unregistered file-level syntax panicked the producer")]
+    fn local_types_without_a_registered_owner_are_qualified_by_the_package() {
+        // The grammar accepts statements at file level, so these inputs reach
+        // the type without an ERROR ancestor.
+        for source in [
+            "package p\nx() { type Y struct { x []Y } }\n",
+            "package p\nfunc () { type Y struct { x []Y } }\n",
+            "package p\nfunc () m() { type Y struct { x []Y } }\n",
+            "package p\nfunc (r func()) m() { type Y struct { x []Y } }\n",
+        ] {
+            let parsed = parse(source);
+            assert_eq!(
+                declaration_names(&parsed),
+                ["$local$0.Y", "$local$0.Y.x"].map(str::to_owned).into(),
+                "{source:?}"
+            );
+        }
+        // A registered owner still qualifies its own local types.
+        assert_eq!(
+            declaration_names(&parse(
+                "package p\nx() { type Y int }\nfunc F() { type Y int }\n"
+            )),
+            ["$local$0.Y", "F", "F.$local$0.Y"]
+                .map(str::to_owned)
+                .into(),
+        );
     }
 
     #[test]

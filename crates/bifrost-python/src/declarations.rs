@@ -33,34 +33,16 @@ use brokk_bifrost_core::analyzer::tree_walk::{
 use brokk_bifrost_core::analyzer::{CodeUnit, ProjectFile};
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use brokk_bifrost_core::path_normalization::NormalizePath;
-use brokk_bifrost_core::text_utils::{compute_line_starts, find_line_index_for_offset};
+use brokk_bifrost_core::text_utils::{
+    compute_line_starts, find_line_index_for_offset, nfkc_normalize,
+};
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::source_properties::{python_annotation_references, python_return_type_identity};
-use crate::structural::{PYTHON_STRUCTURAL_SPEC, python_parenthesized_expression_child};
-
-/// Build the structured module-path prefix for a Python declaration.
-///
-/// Ordinary modules render as a dotted path such as `mypkg.subpkg.mymodule`,
-/// with each original path component represented by one
-/// [`SegmentKind::Package`] segment. Hidden directories such as `.agent` and
-/// `.github` are also legal components in the analyzer's path-derived Python
-/// convention, but their leading dot is ambiguous after a rendered name has
-/// been joined.
-///
-/// Build the structured name from the file path's original components so
-/// hidden-directory segments stay intact in cold extraction, synthesized module
-/// units, and persisted reconstruction.
-pub fn python_module_fq(project: &dyn Project, file: &ProjectFile) -> FqName {
-    FqName::from_package_components(&python_module_components(project, file))
-}
-
-fn python_module_components(project: &dyn Project, file: &ProjectFile) -> Vec<String> {
-    python_module_components_from_root(file, &python_import_root(project, file))
-}
+use crate::structural::{PYTHON_STRUCTURAL_SPEC, python_unwrap_parenthesized};
 
 /// Restore a published module identity without probing packaging inputs.
 /// Match whole path components so a hidden directory's leading dot stays inside
@@ -86,7 +68,7 @@ pub fn python_module_components_from_name(file: &ProjectFile, name: &str) -> Opt
 /// resolves against, so one file has one valid absolute name per ancestor
 /// directory on that path. Each is a suffix of this one, except an initializer
 /// directly at the import root, which is named `__init__`.
-/// [`python_import_root`] picks the single name that becomes the module's
+/// [`python_import_root_selection`] picks the single name that becomes the module's
 /// identity; this is what an import written against any deeper root has to be
 /// matched against (#3506).
 pub fn python_project_module_components(file: &ProjectFile) -> Vec<String> {
@@ -111,6 +93,20 @@ pub fn python_module_components_from_root(
     components
 }
 
+/// Decode packaging inputs consistently across live and retained reads.
+/// TOML requires UTF-8; Python setup sources use the project source decoder.
+pub fn decode_python_packaging_manifest(path: &Path, bytes: Vec<u8>) -> std::io::Result<String> {
+    if path
+        .file_name()
+        .is_some_and(|name| name == "pyproject.toml")
+    {
+        String::from_utf8(bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+    } else {
+        brokk_bifrost_core::analyzer::project::decode_source_bytes(bytes)
+    }
+}
+
 /// Availability of a selected packaging configuration source.
 pub enum PythonImportRootConfigSource<'a> {
     Absent,
@@ -118,9 +114,28 @@ pub enum PythonImportRootConfigSource<'a> {
     Unavailable,
 }
 
+/// Whether a selected package marker file (`__init__.py`) exists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PythonMarkerPresence {
+    Present,
+    Absent,
+    /// The marker was refused, is not a regular file or could not be
+    /// determined: neither its presence nor its absence is known.
+    Unavailable,
+}
+
 /// Structured, selected inputs to the shared Python packaging-root algorithm.
 pub trait PythonImportRootInputs {
     fn contains(&self, relative_path: &Path) -> bool;
+    /// Presence of one package marker. An implementation that cannot see an
+    /// unavailable marker keeps the default, which is exactly `contains`.
+    fn marker_presence(&self, relative_path: &Path) -> PythonMarkerPresence {
+        if self.contains(relative_path) {
+            PythonMarkerPresence::Present
+        } else {
+            PythonMarkerPresence::Absent
+        }
+    }
     fn configuration_source(&self, relative_path: &Path) -> std::io::Result<Option<Cow<'_, str>>>;
     fn configuration_roots(
         &self,
@@ -146,47 +161,47 @@ impl PythonImportRootInputs for ProjectImportRootInputs<'_> {
         self.0.file_by_rel_path(relative_path).is_some()
     }
     fn configuration_source(&self, relative_path: &Path) -> std::io::Result<Option<Cow<'_, str>>> {
-        Ok(self
-            .0
-            .file_by_rel_path(relative_path)
-            .and_then(|file| self.0.read_source(&file).ok())
-            .map(Cow::Owned))
+        match self.configuration_source_status(relative_path)? {
+            PythonImportRootConfigSource::Present(source) => Ok(Some(source)),
+            PythonImportRootConfigSource::Absent => Ok(None),
+            PythonImportRootConfigSource::Unavailable => {
+                Err(std::io::Error::other("Python configuration is unavailable"))
+            }
+        }
+    }
+    fn marker_presence(&self, relative_path: &Path) -> PythonMarkerPresence {
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        match self.0.lookup_literal(relative_path) {
+            (Some(_), WorkspacePathKind::File) => PythonMarkerPresence::Present,
+            (None, WorkspacePathKind::Absent) => PythonMarkerPresence::Absent,
+            _ => PythonMarkerPresence::Unavailable,
+        }
     }
     fn configuration_source_status(
         &self,
         relative_path: &Path,
     ) -> std::io::Result<PythonImportRootConfigSource<'_>> {
-        let Some(file) = self.0.file_by_rel_path(relative_path) else {
-            return Ok(PythonImportRootConfigSource::Absent);
-        };
-        Ok(match self.0.read_source(&file) {
-            Ok(source) => PythonImportRootConfigSource::Present(Cow::Owned(source)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                PythonImportRootConfigSource::Absent
-            }
-            Err(_) => PythonImportRootConfigSource::Unavailable,
+        use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+        // Only a proven absence is absence. A refused, non-regular or
+        // undeterminable path must not read as a missing manifest.
+        Ok(match self.0.lookup_literal(relative_path) {
+            (None, WorkspacePathKind::Absent) => PythonImportRootConfigSource::Absent,
+            (Some(file), WorkspacePathKind::File) => match self.0.read_file_snapshot(&file) {
+                Ok(snapshot) => {
+                    match decode_python_packaging_manifest(relative_path, snapshot.bytes().to_vec())
+                    {
+                        Ok(source) => PythonImportRootConfigSource::Present(Cow::Owned(source)),
+                        Err(_) => PythonImportRootConfigSource::Unavailable,
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    PythonImportRootConfigSource::Absent
+                }
+                Err(_) => PythonImportRootConfigSource::Unavailable,
+            },
+            _ => PythonImportRootConfigSource::Unavailable,
         })
     }
-}
-
-/// The directory `file`'s path-derived Python module name is relative to: the
-/// analyzer's stand-in for the `sys.path` entry an absolute import of that
-/// module would be resolved against.
-///
-/// It is the nearest configured setuptools import root, else the parent of the
-/// outermost `__init__.py` package chain above the file, else the project root.
-/// The result is always a prefix of the file's own relative path, and it is
-/// what makes two same-named modules in one snapshot distinguishable:
-/// `registry/purview-registry/registry/models.py` and
-/// `registry/sql-registry/registry/models.py` are both the module
-/// `registry.models`, but they belong to different roots (#3475).
-pub fn python_import_root(project: &dyn Project, file: &ProjectFile) -> PathBuf {
-    python_import_root_with_inputs(
-        file.root(),
-        file.rel_path(),
-        &ProjectImportRootInputs(project),
-    )
-    .expect("raw project import-root inputs are infallible")
 }
 
 /// Why a selected packaging manifest cannot establish a Python import root.
@@ -196,6 +211,12 @@ pub enum PythonImportRootUnknownCause {
     InvalidToml,
     InvalidTomlShape,
     InvalidSetupSyntax,
+    /// A recognized top-level `setup()` call whose root arguments cannot be
+    /// determined without executing it (`*args`, `**kwargs`, variables).
+    DynamicSetupArguments,
+    /// A well-formed declaration that does not name one static import root,
+    /// such as a `package-dir` table with non-empty keys.
+    UnsupportedPackagingShape,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +237,18 @@ pub enum PythonImportRootOutcome {
     Unknown(PythonImportRootUnknown),
 }
 
+/// Select the source's root from the selected project view.
+pub fn python_import_root_selection(
+    project: &dyn Project,
+    file: &ProjectFile,
+) -> PythonImportRootOutcome {
+    python_import_root_selection_typed(
+        file.root(),
+        file.rel_path(),
+        &ProjectImportRootInputs(project),
+    )
+}
+
 /// Select from one snapshot, preserving unavailable packaging evidence.
 pub fn python_import_root_selection_typed(
     workspace_root: &Path,
@@ -223,6 +256,7 @@ pub fn python_import_root_selection_typed(
     inputs: &impl PythonImportRootInputs,
 ) -> PythonImportRootOutcome {
     use PythonImportRootOutcome::{Selected, Unknown};
+    let workspace_root = workspace_root.to_path_buf().normalize();
     let Some(parent) = relative_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Selected(PythonImportRootSelection {
             canonical: PathBuf::new(),
@@ -230,7 +264,7 @@ pub fn python_import_root_selection_typed(
         });
     };
     for directory in parent.ancestors() {
-        for name in ["pyproject.toml", "setup.py"] {
+        for name in PYTHON_MANIFEST_NAMES {
             let path = directory.join(name);
             let source = match inputs.configuration_source_status(&path) {
                 Ok(PythonImportRootConfigSource::Present(source)) => source,
@@ -256,7 +290,7 @@ pub fn python_import_root_selection_typed(
                 .iter()
                 .map(|entry| workspace_root.join(directory).join(entry).normalize())
                 .filter_map(|root| {
-                    root.strip_prefix(workspace_root)
+                    root.strip_prefix(&workspace_root)
                         .ok()
                         .map(Path::to_path_buf)
                 })
@@ -271,55 +305,85 @@ pub fn python_import_root_selection_typed(
             }
         }
     }
-    let canonical = parent
-        .ancestors()
-        .filter(|p| inputs.contains(&p.join("__init__.py")))
-        .last()
+    // The package root is the parent of the outermost marker. A marker the
+    // selection cannot see changes that answer only if it lies above the
+    // outermost present one, or if none is present; nearer unavailable markers
+    // sit inside a chain whose outer end is already known.
+    let mut outermost = None;
+    let mut unavailable_above: Vec<(&Path, PathBuf)> = Vec::new();
+    for directory in parent.ancestors() {
+        let marker = directory.join(PYTHON_PACKAGE_MARKER_NAMES[0]);
+        match inputs.marker_presence(&marker) {
+            PythonMarkerPresence::Present => {
+                outermost = Some(directory);
+                unavailable_above.clear();
+            }
+            PythonMarkerPresence::Unavailable => unavailable_above.push((directory, marker)),
+            PythonMarkerPresence::Absent => {}
+        }
+    }
+    let canonical = outermost
         .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new(""))
-        .to_path_buf();
+        .unwrap_or_else(|| Path::new(""));
+    // An unavailable marker above the outermost present one changes the root
+    // exactly when, were it present, the parent of that directory would
+    // differ from the root already selected.
+    fn parent_of(directory: &Path) -> &Path {
+        directory.parent().unwrap_or_else(|| Path::new(""))
+    }
+    if let Some((_, manifest)) = unavailable_above
+        .into_iter()
+        .rev()
+        .find(|(directory, _)| parent_of(directory) != canonical)
+    {
+        return Unknown(PythonImportRootUnknown {
+            manifest,
+            cause: PythonImportRootUnknownCause::Unavailable,
+        });
+    }
     Selected(PythonImportRootSelection {
-        canonical,
+        canonical: canonical.to_path_buf(),
         declared: None,
     })
 }
 
 /// Interpret one selected manifest without applying file-relative precedence.
+///
+/// `Ok(vec![])` declares no root, so the caller continues to the next manifest.
+/// `Err` means the manifest is a recognized packaging declaration whose root
+/// cannot be determined statically; nothing may fall through past it (#22070).
 pub fn parse_python_packaging_roots(
     path: &Path,
     source: &str,
 ) -> Result<Vec<String>, PythonImportRootUnknownCause> {
-    if path
-        .file_name()
-        .is_some_and(|name| name == "pyproject.toml")
-    {
-        return parse_setuptools_where_entries_checked(source);
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some("pyproject.toml") => parse_pyproject_packaging_roots(source),
+        Some("setup.py") => parse_setup_py_packaging_roots(source),
+        _ => Ok(Vec::new()),
     }
+}
+
+/// Read every `setup()` call of one `setup.py` and require them to agree.
+fn parse_setup_py_packaging_roots(
+    source: &str,
+) -> Result<Vec<String>, PythonImportRootUnknownCause> {
     let tree = parse_python_tree(source).ok_or(PythonImportRootUnknownCause::InvalidSetupSyntax)?;
     let root = tree.root_node();
     if root.has_error() {
         return Err(PythonImportRootUnknownCause::InvalidSetupSyntax);
     }
-    let mut chosen = None;
-    let mut uninformative = false;
+    let mut readings = Vec::new();
     for (call, bindings) in setup_py_setup_calls(source, root) {
-        let args = setup_root_arguments(call, source, &bindings);
-        let candidate = args
-            .checked_root()
-            .map_err(|_| PythonImportRootUnknownCause::Unavailable)?;
-        if let Some(candidate) = candidate {
-            if uninformative || chosen.as_ref().is_some_and(|old| old != &candidate) {
-                uninformative = true;
-            }
-            chosen = Some(candidate);
-        } else {
-            uninformative = true;
-        }
+        readings.push(setup_root_arguments(call, source, &bindings).outcome()?);
     }
-    if uninformative {
+    let mut readings = readings.into_iter();
+    let Some(first) = readings.next() else {
         return Ok(Vec::new());
+    };
+    if readings.any(|reading| reading != first) {
+        return Err(PythonImportRootUnknownCause::DynamicSetupArguments);
     }
-    Ok(chosen
+    Ok(first
         .into_iter()
         .map(|path| path.to_string_lossy().into_owned())
         .collect())
@@ -340,6 +404,9 @@ struct SetupRootArguments {
     package_dir: Option<RootReading>,
     malformed: bool,
     ambiguous: bool,
+    dynamic_packages: bool,
+    dynamic_package_dir: bool,
+    unsupported_package_dir: bool,
 }
 impl SetupRootArguments {
     fn root(&self) -> Option<PathBuf> {
@@ -352,20 +419,35 @@ impl SetupRootArguments {
         }
         self.packages.as_ref()?.as_ref().ok()?.clone()
     }
-    fn checked_root(&self) -> RootReading {
+    /// The root this call declares, `None` when it declares none, or why the
+    /// arguments of a recognized call cannot be read statically.
+    fn outcome(&self) -> Result<Option<PathBuf>, PythonImportRootUnknownCause> {
+        use PythonImportRootUnknownCause::{
+            DynamicSetupArguments, InvalidSetupSyntax, UnsupportedPackagingShape,
+        };
         if self.malformed {
-            return Err(MalformedSetupArgument);
+            return Err(InvalidSetupSyntax);
         }
         for reading in [&self.packages, &self.package_dir].into_iter().flatten() {
-            let path = reading.as_ref().map_err(|_| MalformedSetupArgument)?;
+            let path = reading.as_ref().map_err(|_| InvalidSetupSyntax)?;
             if path
                 .as_ref()
                 .is_some_and(|path| invalid_setup_root(&path.to_string_lossy()))
             {
-                return Err(MalformedSetupArgument);
+                return Err(InvalidSetupSyntax);
             }
         }
-        Ok(self.root())
+        if self.ambiguous || self.dynamic_package_dir {
+            return Err(DynamicSetupArguments);
+        }
+        if self.unsupported_package_dir {
+            return Err(UnsupportedPackagingShape);
+        }
+        let root = self.root();
+        if root.is_none() && self.dynamic_packages {
+            return Err(DynamicSetupArguments);
+        }
+        Ok(root)
     }
 }
 
@@ -380,14 +462,14 @@ fn invalid_setup_root(text: &str) -> bool {
 }
 
 fn invalid_setup_literal_root(node: Node<'_>, source: &str) -> bool {
-    let node = setup_py_unwrap_parenthesized(node);
+    let node = python_unwrap_parenthesized(node);
     matches!(node.kind(), "string" | "concatenated_string")
         && crate::decode_python_string_value(node, source)
             .is_ok_and(|text| invalid_setup_root(&text))
 }
 
 fn classify_setup_string<'a>(node: Node<'_>, source: &'a str) -> SetupString<'a> {
-    let node = setup_py_unwrap_parenthesized(node);
+    let node = python_unwrap_parenthesized(node);
     let is_bytes = |item: Node<'_>| {
         let mut cursor = item.walk();
         item.children(&mut cursor).any(|part| {
@@ -433,7 +515,7 @@ fn classify_setup_string<'a>(node: Node<'_>, source: &'a str) -> SetupString<'a>
         "unary_operator"
             if node.child_by_field_name("argument").is_some_and(|child| {
                 matches!(
-                    setup_py_unwrap_parenthesized(child).kind(),
+                    python_unwrap_parenthesized(child).kind(),
                     "integer" | "float" | "true" | "false"
                 )
             }) =>
@@ -470,7 +552,7 @@ fn setup_root_arguments(
             continue;
         };
         let name = py_node_text(name, source).trim();
-        let value = setup_py_unwrap_parenthesized(value);
+        let value = python_unwrap_parenthesized(value);
         if name == "packages" {
             let reading = if value.kind() == "none" {
                 Ok(None)
@@ -492,6 +574,7 @@ fn setup_root_arguments(
                 if malformed {
                     Err(MalformedSetupArgument)
                 } else {
+                    result.dynamic_packages |= count > 0 && !legacy_valid;
                     Ok((count > 0 && legacy_valid).then(PathBuf::new))
                 }
             } else if value.kind() == "call"
@@ -604,21 +687,28 @@ fn setup_root_arguments(
                 if bad {
                     Err(MalformedSetupArgument)
                 } else if valid {
-                    Ok(root.unwrap_or_else(|| Some(PathBuf::new())))
+                    let reading = root.unwrap_or_else(|| Some(PathBuf::new()));
+                    result.dynamic_packages |= reading.is_none();
+                    Ok(reading)
                 } else {
+                    result.dynamic_packages = true;
                     Ok(None)
                 }
             } else if matches!(
                 value.kind(),
                 "list_comprehension" | "set_comprehension" | "generator_expression"
             ) {
+                result.dynamic_packages = true;
                 Ok(None)
             } else if matches!(value.kind(), "string" | "concatenated_string") {
                 Err(MalformedSetupArgument)
             } else {
                 match classify_setup_string(value, source) {
                     SetupString::Text(_) | SetupString::NotAString => Err(MalformedSetupArgument),
-                    SetupString::Unevaluated => Ok(None),
+                    SetupString::Unevaluated => {
+                        result.dynamic_packages = true;
+                        Ok(None)
+                    }
                 }
             };
             if result.packages.is_some() {
@@ -635,12 +725,14 @@ fn setup_root_arguments(
                 let mut cursor = value.walk();
                 let mut count = 0;
                 let mut legacy_root = None;
+                let mut dynamic = false;
                 for pair in value
                     .named_children(&mut cursor)
                     .filter(|n| n.kind() != "comment")
                 {
                     count += 1;
                     if pair.kind() != "pair" {
+                        dynamic = true;
                         continue;
                     }
                     for field in ["key", "value"] {
@@ -653,6 +745,7 @@ fn setup_root_arguments(
                                 }
                                 SetupString::NotAString => true,
                                 SetupString::Unevaluated => {
+                                    dynamic = true;
                                     result.malformed |= field == "value"
                                         && invalid_setup_literal_root(node, source);
                                     false
@@ -671,6 +764,9 @@ fn setup_root_arguments(
                         legacy_root = Some(PathBuf::from(root));
                     }
                 }
+                result.dynamic_package_dir |= dynamic;
+                result.unsupported_package_dir |=
+                    !dynamic && count > 0 && (count > 1 || legacy_root.is_none());
                 if bad {
                     Err(MalformedSetupArgument)
                 } else if count == 0 {
@@ -681,13 +777,17 @@ fn setup_root_arguments(
                     Ok(None)
                 }
             } else if value.kind() == "dictionary_comprehension" {
+                result.dynamic_package_dir = true;
                 Ok(None)
             } else if matches!(value.kind(), "string" | "concatenated_string") {
                 Err(MalformedSetupArgument)
             } else {
                 match classify_setup_string(value, source) {
                     SetupString::Text(_) | SetupString::NotAString => Err(MalformedSetupArgument),
-                    SetupString::Unevaluated => Ok(None),
+                    SetupString::Unevaluated => {
+                        result.dynamic_package_dir = true;
+                        Ok(None)
+                    }
                 }
             };
             if result.package_dir.is_some() {
@@ -701,13 +801,93 @@ fn setup_root_arguments(
     result
 }
 
-fn parse_setuptools_where_entries_checked(
+/// Look up `path` in a parsed `pyproject.toml`: `None` when a key is absent,
+/// `InvalidTomlShape` when an intermediate value is not a table.
+fn pyproject_entry<'a>(
+    document: &'a toml::Value,
+    path: &[&str],
+) -> Result<Option<&'a toml::Value>, PythonImportRootUnknownCause> {
+    let mut node = document;
+    for key in path {
+        let table = node
+            .as_table()
+            .ok_or(PythonImportRootUnknownCause::InvalidTomlShape)?;
+        let Some(next) = table.get(*key) else {
+            return Ok(None);
+        };
+        node = next;
+    }
+    Ok(Some(node))
+}
+
+/// A manifest-relative path in lexical normal form (`"."`, `""` and `"./src/"`
+/// become `""` and `"src"`). Relative parent components are retained when
+/// they cannot be cancelled; the workspace boundary is checked after joining.
+fn normalize_pyproject_rel_path(text: &str) -> Result<PathBuf, PythonImportRootUnknownCause> {
+    use std::path::Component;
+    if invalid_setup_root(text) {
+        return Err(PythonImportRootUnknownCause::InvalidTomlShape);
+    }
+    let mut normalized = PathBuf::new();
+    for component in Path::new(text).components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else {
+                    normalized.push("..");
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(PythonImportRootUnknownCause::InvalidTomlShape);
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn pyproject_rel_path(value: &toml::Value) -> Result<PathBuf, PythonImportRootUnknownCause> {
+    normalize_pyproject_rel_path(
+        value
+            .as_str()
+            .ok_or(PythonImportRootUnknownCause::InvalidTomlShape)?,
+    )
+}
+
+/// Parse the statically supported setuptools root declarations.
+fn parse_pyproject_packaging_roots(
     source: &str,
 ) -> Result<Vec<String>, PythonImportRootUnknownCause> {
     let document: toml::Value = source
         .parse()
         .map_err(|_| PythonImportRootUnknownCause::InvalidToml)?;
-    let mut node = &document;
+    let where_roots = setuptools_where_roots(&document)?;
+    let directory = setuptools_package_dir_root(&document)?;
+    let Some(directory) = directory else {
+        return Ok(where_roots);
+    };
+    if where_roots
+        .iter()
+        .any(|entry| normalize_pyproject_rel_path(entry).ok().as_ref() != Some(&directory))
+    {
+        return Err(PythonImportRootUnknownCause::UnsupportedPackagingShape);
+    }
+    Ok(vec![if directory.as_os_str().is_empty() {
+        ".".to_owned()
+    } else {
+        path_components(&directory).join("/")
+    }])
+}
+
+fn setuptools_where_roots(
+    document: &toml::Value,
+) -> Result<Vec<String>, PythonImportRootUnknownCause> {
+    let mut node = document;
     for key in ["tool", "setuptools", "packages", "find", "where"] {
         let table = node
             .as_table()
@@ -738,42 +918,31 @@ fn parse_setuptools_where_entries_checked(
         .collect()
 }
 
-/// Select a root using configuration bytes and membership from one snapshot.
-pub fn python_import_root_with_inputs(
-    root: &Path,
-    relative_path: &Path,
-    inputs: &impl PythonImportRootInputs,
-) -> std::io::Result<PathBuf> {
-    python_import_root_selection_with_inputs(root, relative_path, inputs)
-        .map(|selection| selection.0)
-}
-
-/// Select canonical placement and preserve whether a manifest declared it.
-pub fn python_import_root_selection_with_inputs(
-    root: &Path,
-    relative_path: &Path,
-    inputs: &impl PythonImportRootInputs,
-) -> std::io::Result<(PathBuf, Option<PathBuf>)> {
-    let Some(parent_rel) = relative_path.parent() else {
-        return Ok((PathBuf::new(), None));
+/// `tool.setuptools.package-dir`: only the `"" = root` mapping is one static
+/// root; a mapping for a named package is a different arrangement.
+fn setuptools_package_dir_root(
+    document: &toml::Value,
+) -> Result<Option<PathBuf>, PythonImportRootUnknownCause> {
+    let Some(value) = pyproject_entry(document, &["tool", "setuptools", "package-dir"])? else {
+        return Ok(None);
     };
-    if parent_rel.as_os_str().is_empty() {
-        return Ok((PathBuf::new(), None));
-    }
-    if let Some(import_root_rel) = python_configured_import_root(root, parent_rel, inputs)? {
-        return Ok((import_root_rel.clone(), Some(import_root_rel)));
-    }
-    let mut effective_package_root_rel: Option<&Path> = None;
-    for path in parent_rel.ancestors() {
-        if inputs.contains(&path.join("__init__.py")) {
-            effective_package_root_rel = Some(path);
+    let table = value
+        .as_table()
+        .ok_or(PythonImportRootUnknownCause::InvalidTomlShape)?;
+    let mut root = None;
+    let mut named_package = false;
+    for (key, value) in table {
+        let path = pyproject_rel_path(value)?;
+        if key.is_empty() {
+            root = Some(path);
+        } else {
+            named_package = true;
         }
     }
-    let root = effective_package_root_rel
-        .and_then(Path::parent)
-        .unwrap_or_else(|| Path::new(""))
-        .to_path_buf();
-    Ok((root, None))
+    if named_package {
+        return Err(PythonImportRootUnknownCause::UnsupportedPackagingShape);
+    }
+    Ok(root)
 }
 
 fn python_package_components_for_file(file: &ProjectFile, import_root_rel: &Path) -> Vec<String> {
@@ -787,74 +956,18 @@ fn python_package_components_for_file(file: &ProjectFile, import_root_rel: &Path
 }
 
 /// Packaging inputs retained by the analyzer and selected by environment staging.
-pub const PYTHON_CONFIGURATION_INPUT_NAMES: [&str; 3] =
-    ["pyproject.toml", "setup.py", "__init__.py"];
+pub const PYTHON_CONFIGURATION_INPUT_NAMES: [&str; 3] = [
+    PYTHON_MANIFEST_NAMES[0],
+    PYTHON_MANIFEST_NAMES[1],
+    PYTHON_PACKAGE_MARKER_NAMES[0],
+];
 
-/// Find the nearest setuptools import root that contains this source file.
-///
-/// `pyproject.toml` roots take precedence over legacy `setup.py` evidence at
-/// each ancestor. An unrelated or malformed packaging file does not change the
-/// existing `__init__.py` package-root convention.
-pub fn python_configured_import_root(
-    workspace_root: &Path,
-    parent_rel: &Path,
-    inputs: &impl PythonImportRootInputs,
-) -> std::io::Result<Option<PathBuf>> {
-    let mut manifest_dir_rel = Some(parent_rel);
-    while let Some(directory) = manifest_dir_rel {
-        let manifest_dir = workspace_root.join(directory);
-        let mut roots = inputs
-            .configuration_source(&directory.join("pyproject.toml"))?
-            .map(|source| parse_setuptools_where_entries(&source))
-            .unwrap_or_default()
-            .iter()
-            .map(|entry| manifest_dir.join(entry).normalize())
-            .filter_map(|root| {
-                root.strip_prefix(workspace_root)
-                    .ok()
-                    .map(Path::to_path_buf)
-            })
-            .filter(|root| parent_rel.starts_with(root))
-            .collect::<Vec<_>>();
-        roots.sort_by_key(|root| root.components().count());
-        if let Some(root) = roots.pop() {
-            return Ok(Some(root));
-        }
-        if let Some(package_dir) = inputs
-            .configuration_source(&directory.join("setup.py"))?
-            .and_then(|source| parse_setuptools_setup_py_import_root(&source))
-        {
-            let root = manifest_dir.join(package_dir).normalize();
-            if let Ok(root) = root.strip_prefix(workspace_root)
-                && parent_rel.starts_with(root)
-            {
-                return Ok(Some(root.to_path_buf()));
-            }
-        }
-        manifest_dir_rel = directory.parent();
-    }
-    Ok(None)
-}
+/// Packaging manifests that can declare a Python import root, nearest first
+/// within a directory.
+pub const PYTHON_MANIFEST_NAMES: [&str; 2] = ["pyproject.toml", "setup.py"];
 
-/// The root a packaging manifest declares for this file, whether that root is
-/// the project root itself or a directory below it.
-///
-/// `pyproject.toml`'s `tool.setuptools.packages.find.where` and `setup.py`'s
-/// `package_dir` state where a project's packages begin: a file below one of
-/// them is named from that directory and from nowhere else. `where = ["."]`
-/// declares the project root, and a declaration of the project root is a
-/// declaration like any other: it says this project's packages begin here, so a
-/// shorter spelling below that root names a different arrangement of the same
-/// directories. Only a project whose packaging configuration does not cover
-/// this file answers `None` (#3506).
-pub fn python_declared_import_root(project: &dyn Project, file: &ProjectFile) -> Option<PathBuf> {
-    let parent_rel = file.rel_path().parent()?;
-    if parent_rel.as_os_str().is_empty() {
-        return None;
-    }
-    python_configured_import_root(file.root(), parent_rel, &ProjectImportRootInputs(project))
-        .expect("raw project import-root inputs are infallible")
-}
+/// Files whose presence marks a directory as a package.
+pub const PYTHON_PACKAGE_MARKER_NAMES: [&str; 1] = ["__init__.py"];
 
 /// The directory the package a repeated spelling starts from has to add to its
 /// own `__path__` for `source_root_rel` to be a root the specifier is written
@@ -900,27 +1013,13 @@ pub(crate) fn python_repeated_root_extension_dir(
 /// binding must supply packages. A literal package_dir establishes the root;
 /// otherwise packages must be a nonempty literal collection or supported
 /// discovery call. Unsupported shapes and shadowed imports declare no root.
+#[cfg(test)]
 fn parse_setuptools_setup_py_import_root(source: &str) -> Option<PathBuf> {
-    let tree = parse_python_tree(source)?;
-    let root = tree.root_node();
-    if root.has_error() {
-        return None;
-    }
-    setuptools_setup_py_import_root_from_tree(source, root)
-}
-
-fn setuptools_setup_py_import_root_from_tree(source: &str, root: Node<'_>) -> Option<PathBuf> {
-    let mut import_root = None;
-    for (call, setup_bindings) in setup_py_setup_calls(source, root) {
-        let candidate = setup_root_arguments(call, source, &setup_bindings).root()?;
-        if import_root
-            .replace(candidate.clone())
-            .is_some_and(|root| root != candidate)
-        {
-            return None;
-        }
-    }
-    import_root
+    parse_setup_py_packaging_roots(source)
+        .ok()?
+        .into_iter()
+        .next()
+        .map(PathBuf::from)
 }
 
 /// Read a setuptools declaration from a selected source snapshot.
@@ -1194,34 +1293,6 @@ fn setup_py_call_imported_function<'a>(
     setup_bindings.get(&path).map(String::as_str)
 }
 
-fn setup_py_unwrap_parenthesized(node: Node<'_>) -> Node<'_> {
-    brokk_bifrost_core::analyzer::tree_walk::unwrap_parenthesized_expression_with(
-        node,
-        python_parenthesized_expression_child,
-    )
-}
-
-fn parse_setuptools_where_entries(source: &str) -> Vec<String> {
-    let Ok(document) = source.parse::<toml::Value>() else {
-        return Vec::new();
-    };
-    document
-        .get("tool")
-        .and_then(|tool| tool.get("setuptools"))
-        .and_then(|setuptools| setuptools.get("packages"))
-        .and_then(|packages| packages.get("find"))
-        .and_then(|find| find.get("where"))
-        .and_then(toml::Value::as_array)
-        .map(|entries| {
-            entries
-                .iter()
-                .filter_map(toml::Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 fn path_components(path: &Path) -> Vec<String> {
     path.components()
         .map(|component| component.as_os_str().to_string_lossy().to_string())
@@ -1255,9 +1326,19 @@ pub struct Scope {
     /// function) has no `code_unit` of its own to read `.fq()` from.
     fq: FqName,
     code_unit: Option<CodeUnit>,
-    method_receiver: Option<(String, PythonReceiverStability)>,
+    method_receiver: Option<MethodReceiver>,
     // Frames share one scope inventory rather than copying directive names.
     globals: Rc<HashSet<String>>,
+}
+
+/// The parameter that holds the object an undecorated method is called on.
+#[derive(Clone)]
+struct MethodReceiver {
+    name: String,
+    stability: PythonReceiverStability,
+    /// False when the parameter holds the class. A write through it still
+    /// declares the member, but gives an instance no value of its own.
+    holds_instance: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1319,7 +1400,7 @@ where
     generic_imports: Vec<SourceImportId>,
     source_declaration_units: Vec<(SourceDeclarationId, CodeUnit)>,
     receiver_field_owners: HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
-    receiver_field_witnesses: HashMap<CodeUnit, (CodeUnit, Vec<(usize, usize)>)>,
+    receiver_field_witnesses: crate::resolution::ReceiverFieldWrites,
     // Source links can outlive the indexed unit when an enclosing class is replaced.
     // This membership belongs only to the current file walk.
     source_declaration_unit_keys: HashSet<CodeUnit>,
@@ -2022,12 +2103,11 @@ where
                     .and_then(|receiver| {
                         let stability =
                             python_callable_receiver_stability(node, self.source, &receiver);
-                        (stability != PythonReceiverStability::Unstable).then(|| {
-                            (
-                                python_receiver_canonical_name_for(&receiver, node, self.source)
-                                    .into_owned(),
-                                stability,
-                            )
+                        (stability != PythonReceiverStability::Unstable).then(|| MethodReceiver {
+                            name: python_receiver_canonical_name_for(&receiver, node, self.source)
+                                .into_owned(),
+                            stability,
+                            holds_instance: python_method_receives_instance(node, self.source),
                         })
                     }),
                 globals: scope_global_names(node, self.source),
@@ -2194,10 +2274,10 @@ where
         else {
             return;
         };
-        let Some((receiver, stability)) = function.method_receiver.as_ref() else {
+        let Some(receiver) = function.method_receiver.as_ref() else {
             return;
         };
-        if matches!(stability, PythonReceiverStability::PrefixBeforeByte(cutoff) if assignment_end > *cutoff)
+        if matches!(receiver.stability, PythonReceiverStability::PrefixBeforeByte(cutoff) if assignment_end > cutoff)
         {
             return;
         }
@@ -2210,7 +2290,7 @@ where
         let Some(parent_cu) = parent.code_unit.clone() else {
             return;
         };
-        for (name, node) in collect_self_assigned_attributes(left, self.source, receiver) {
+        for (name, node) in collect_self_assigned_attributes(left, self.source, &receiver.name) {
             let code_unit = CodeUnit::new_fq(
                 self.file.clone(),
                 CodeUnitType::Field,
@@ -2221,7 +2301,7 @@ where
                     .clone()
                     .with_pushed(segment_interner().intern(&name, SegmentKind::Member)),
             );
-            if runtime_write {
+            if runtime_write && receiver.holds_instance {
                 self.receiver_field_witnesses
                     .entry(code_unit.clone())
                     .or_insert_with(|| (parent_cu.clone(), Vec::new()))
@@ -2284,7 +2364,7 @@ where
             &mut PrimarySourceFactCollector<'source>,
             &[(SourceDeclarationId, CodeUnit)],
             &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
-            &HashMap<CodeUnit, (CodeUnit, (usize, usize))>,
+            &crate::resolution::ReceiverFieldWrites,
         ) -> NativeSourceBridges,
     ) {
         let PythonVisitor {
@@ -2297,7 +2377,7 @@ where
             generic_imports,
             source_declaration_units,
             mut receiver_field_owners,
-            receiver_field_witnesses,
+            mut receiver_field_witnesses,
             python_source_facts,
             python_callable_return_by_node: _,
             overload_decorators,
@@ -2319,19 +2399,19 @@ where
                 .get(unit)
                 .is_some_and(|ranges| ranges.contains(&range))
         });
-        // Select the first runtime write in the currently published class.
-        let receiver_field_witnesses = receiver_field_witnesses
-            .into_iter()
-            .filter_map(|(unit, (owner, writes))| {
-                let ranges = parsed.ranges.get(&owner)?;
-                let write = writes.into_iter().find(|(start, _)| {
-                    ranges
-                        .iter()
-                        .any(|range| range.start_byte <= *start && *start < range.end_byte)
-                })?;
-                Some((unit, (owner, write)))
-            })
-            .collect::<HashMap<_, _>>();
+        // Keep the runtime writes in the currently published class. A field
+        // without one is only annotated.
+        receiver_field_witnesses.retain(|_, (owner, writes)| {
+            let Some(ranges) = parsed.ranges.get(owner) else {
+                return false;
+            };
+            writes.retain(|(start, _)| {
+                ranges
+                    .iter()
+                    .any(|range| range.start_byte <= *start && *start < range.end_byte)
+            });
+            !writes.is_empty()
+        });
         let (native_site_occurrences, native_declaration_sources) = native_step(
             parsed,
             &mut source_facts,
@@ -2400,11 +2480,32 @@ pub fn parse_python_file(
     source: &str,
     tree: &Tree,
 ) -> ParsedFile {
+    let components = match python_import_root_selection(project, file) {
+        PythonImportRootOutcome::Selected(selection) => Some(python_module_components_from_root(
+            file,
+            &selection.canonical,
+        )),
+        PythonImportRootOutcome::Unknown(_) => None,
+    };
+    parse_python_file_for_module(file, source, tree, components)
+}
+
+/// Parse source-owned facts without claiming a workspace module identity.
+pub fn parse_python_content_file(file: &ProjectFile, source: &str, tree: &Tree) -> ParsedFile {
+    parse_python_file_for_module(file, source, tree, None)
+}
+
+fn parse_python_file_for_module(
+    file: &ProjectFile,
+    source: &str,
+    tree: &Tree,
+    module_components: Option<Vec<String>>,
+) -> ParsedFile {
     parse_python_file_with_step(
-        project,
         file,
         source,
         tree,
+        module_components,
         |parsed, collector, units, receiver_fields, receiver_witnesses| {
             // Class replacement withdraws old descendant CodeUnits, while their
             // source occurrences and lexical identities remain in the native facts.
@@ -2425,25 +2526,28 @@ pub fn parse_python_file(
 }
 
 fn parse_python_file_with_step<'source>(
-    project: &dyn Project,
     file: &ProjectFile,
     source: &'source str,
     tree: &Tree,
+    module_components: Option<Vec<String>>,
     native_step: impl FnOnce(
         &mut ParsedFile,
         &mut PrimarySourceFactCollector<'source>,
         &[(SourceDeclarationId, CodeUnit)],
         &HashMap<CodeUnit, (SourceDeclarationId, CodeUnit)>,
-        &HashMap<CodeUnit, (CodeUnit, (usize, usize))>,
+        &crate::resolution::ReceiverFieldWrites,
     ) -> NativeSourceBridges,
 ) -> ParsedFile {
-    let module_components = python_module_components(project, file);
+    let has_module = module_components.is_some();
+    let module_components = module_components.unwrap_or_default();
     let module_name = module_components.join(".");
     let module_fq = FqName::from_package_components(&module_components);
     let mut parsed = ParsedFile::new(module_name.clone());
     let root = tree.root_node();
 
-    let module_code_unit = module_code_unit_from_fq(file, &module_components, module_fq.clone());
+    let module_code_unit = has_module
+        .then(|| module_code_unit_from_fq(file, &module_components, module_fq.clone()))
+        .flatten();
     if let Some(module) = module_code_unit.clone() {
         parsed.add_code_unit(module, root, source, None, None);
     }
@@ -2494,18 +2598,16 @@ fn parse_python_file_with_step<'source>(
 
 pub use brokk_bifrost_core::analyzer::common::node_source_text as py_node_text;
 
-pub fn python_module_name(project: &dyn Project, file: &ProjectFile) -> String {
-    python_module_components(project, file).join(".")
-}
-
-/// Select module components using caller-owned configuration and package membership.
-/// Hydration can supply the open SQL read without changing root selection.
-pub fn python_module_components_with_inputs(
+pub fn python_module_name(
+    project: &dyn Project,
     file: &ProjectFile,
-    inputs: &impl PythonImportRootInputs,
-) -> std::io::Result<Vec<String>> {
-    let root = python_import_root_with_inputs(file.root(), file.rel_path(), inputs)?;
-    Ok(python_module_components_from_root(file, &root))
+) -> Result<String, PythonImportRootUnknown> {
+    match python_import_root_selection(project, file) {
+        PythonImportRootOutcome::Selected(selection) => {
+            Ok(python_module_components_from_root(file, &selection.canonical).join("."))
+        }
+        PythonImportRootOutcome::Unknown(unknown) => Err(unknown),
+    }
 }
 
 /// Hydrate a module unit using its already published identity.
@@ -2515,7 +2617,11 @@ pub fn module_code_unit_from_name(file: &ProjectFile, name: &str) -> Option<Code
 }
 
 pub fn module_code_unit(project: &dyn Project, file: &ProjectFile) -> Option<CodeUnit> {
-    let components = python_module_components(project, file);
+    let PythonImportRootOutcome::Selected(selection) = python_import_root_selection(project, file)
+    else {
+        return None;
+    };
+    let components = python_module_components_from_root(file, &selection.canonical);
     module_code_unit_from_components(file, &components)
 }
 
@@ -2657,7 +2763,10 @@ fn python_signature_metadata(
     let parameters = python_parameter_label_nodes(parameters_node)
         .into_iter()
         .map(|label_node| {
-            let label = py_node_text(label_node, source);
+            // A Python 2 tuple parameter can span lines, so dedent it as the
+            // signature was.
+            let label =
+                python_dedent_function_header(py_node_text(label_node, source), base_indent);
             let label_range = label_node.byte_range();
             let source_prefix = source
                 .get(header_start..label_range.start)
@@ -2666,7 +2775,7 @@ fn python_signature_metadata(
             let end_byte = start_byte + label.len();
             assert_eq!(
                 signature.get(start_byte..end_byte),
-                Some(label),
+                Some(label.as_str()),
                 "Python parameter metadata must point at its exact signature label"
             );
             ParameterMetadata::new(label, start_byte, end_byte)
@@ -3043,6 +3152,9 @@ fn collect_direct_self_assigned_attributes<'tree>(
     }
 }
 
+/// The first parameter of a method without `@staticmethod` or `@classmethod`.
+/// It holds the class, not an instance, when
+/// [`python_method_receives_instance`] is false.
 fn python_instance_method_receiver_name(node: Node<'_>, source: &str) -> Option<String> {
     if python_function_has_decorator(node, source, "staticmethod")
         || python_function_has_decorator(node, source, "classmethod")
@@ -3050,6 +3162,24 @@ fn python_instance_method_receiver_name(node: Node<'_>, source: &str) -> Option<
         return None;
     }
     python_first_parameter_name(node, source)
+}
+
+/// Whether Python binds a method of this name to the class without a decorator.
+pub(crate) fn python_method_name_receives_class(name: &str) -> bool {
+    matches!(
+        nfkc_normalize(name).as_ref(),
+        "__new__" | "__init_subclass__" | "__class_getitem__"
+    )
+}
+
+/// Whether a method's first parameter can hold an instance of its class. A
+/// decorator that returns a plain function does not change what the name says.
+pub(crate) fn python_method_receives_instance(method: Node<'_>, source: &str) -> bool {
+    !python_function_has_decorator(method, source, "staticmethod")
+        && !python_function_has_decorator(method, source, "classmethod")
+        && !method
+            .child_by_field_name("name")
+            .is_some_and(|name| python_method_name_receives_class(py_node_text(name, source)))
 }
 
 pub fn python_function_has_decorator(node: Node<'_>, source: &str, decorator_name: &str) -> bool {
@@ -3508,6 +3638,218 @@ mod primary_tests {
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
+        "#22737: a field kept only its first receiver write, so later types vanished from a complete answer"
+    )]
+    fn every_receiver_write_reaches_the_field_value() {
+        use brokk_bifrost_core::analyzer::resolution_facts::{
+            DeclarationTypeRole, ResolutionMemberAccess,
+        };
+        let init = "    def __init__(self, xs):\n        self.x = W()\n";
+        for (rest, known, unknown) in [
+            ("", &["W()"][..], false),
+            ("        self.x = V()\n", &["V()", "W()"], false),
+            (
+                "    def reset(self):\n        self.x = V()\n",
+                &["V()", "W()"],
+                false,
+            ),
+            ("        self.x = None\n", &["None", "W()"], false),
+            ("        self.x = self.y = V()\n", &["V()", "W()"], false),
+            ("        self.x += 1\n", &["W()"], true),
+            ("        (self.x) = V()\n", &["V()", "W()"], false),
+            ("        ((self.x)) = V()\n", &["V()", "W()"], false),
+            ("        (self.x,) = xs\n", &["W()"], true),
+            ("        [self.x] = xs\n", &["W()"], true),
+            ("        self.x, y = xs\n", &["W()"], true),
+            ("        for self.x in xs: pass\n", &["W()"], true),
+            ("        with xs as self.x: pass\n", &["W()"], true),
+            (
+                "        def inner():\n            self.x = V()\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "    @p.setter\n    def p(self, v):\n        self.x = V()\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "    def bad(self, other):\n        self = other\n        self.x = V()\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        def inner(self):\n            self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        def inner():\n            self = xs\n            self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        def inner():\n            global self\n            self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        def inner():\n            nonlocal self\n            self = xs\n            self.x = V()\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        def inner():\n            self = xs\n            def deep():\n                self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        def inner():\n            class D:\n                self = xs\n                def deep(s):\n                    self.x = V()\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        def inner[self]():\n            self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        class D[self]:\n            def deep(s):\n                self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        def inner():\n            self: W\n            self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        def inner():\n            (self): W\n            self.x = V()\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        class D:\n            self.x = V()\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        class D:\n            self.x = V()\n            self = xs\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        class D:\n            self = xs\n            self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        class D:\n            if xs: self = xs\n            self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        class D:\n            global self\n            self.x = V()\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        class D:\n            nonlocal self\n            self = xs\n            self.x = V()\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        class D:\n            self = xs\n            y = [0 for self.x in xs]\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        def inner(self=[0 for self.x in xs]): pass\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        [0 for self in [0 for self.x in xs]]\n",
+                &["W()"],
+                true,
+            ),
+            (
+                "        [[0 for self.x in xs] for self in xs]\n",
+                &["W()"],
+                false,
+            ),
+            (
+                "        y = self.x = self.y = V()\n",
+                &["V()", "W()"],
+                false,
+            ),
+            (
+                "        [0 for self in xs for self.x in xs]\n",
+                &["W()"],
+                false,
+            ),
+            ("        [0 for self.x in xs]\n", &["W()"], true),
+            ("        xs.x = V()\n", &["W()"], false),
+        ] {
+            for annotation in ["", "    x: W\n"] {
+                let source = format!("class C:\n{annotation}{init}{rest}");
+                let parsed = parse(&source);
+                let facts = &parsed.resolution_facts;
+                let text = |site: ResolutionSiteId| {
+                    let site = facts.sites[site.index()];
+                    &source[site.start_byte..site.end_byte]
+                };
+                let member = facts
+                    .member_owners
+                    .iter()
+                    .find(|row| {
+                        text(row.member) == "x" && row.access == ResolutionMemberAccess::Instance
+                    })
+                    .expect("instance field")
+                    .member;
+                let values = facts
+                    .declaration_type_slots
+                    .iter()
+                    .filter(|row| {
+                        row.declaration == member && row.role == DeclarationTypeRole::Value
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(values.len(), 1, "one value per field: {source}");
+                let mut pending = vec![values[0].slot];
+                let mut seen = HashSet::default();
+                while let Some(slot) = pending.pop() {
+                    if seen.insert(slot) {
+                        pending.extend(
+                            facts
+                                .type_transfers
+                                .iter()
+                                .filter(|row| row.output == slot)
+                                .map(|row| row.input),
+                        );
+                    }
+                }
+                let sites = seen
+                    .iter()
+                    .map(|slot| facts.type_slots[slot.index()].site)
+                    .collect::<HashSet<_>>();
+                let mut reached = sites
+                    .iter()
+                    .map(|site| text(*site))
+                    .filter(|text| ["W()", "V()", "None"].contains(text))
+                    .collect::<Vec<_>>();
+                reached.sort_unstable();
+                assert_eq!(reached, known, "{source}");
+                assert_eq!(
+                    facts.gaps.iter().any(|gap| sites.contains(&gap.site)),
+                    unknown,
+                    "{source}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
         "#21280: receiver canonical names preserve equivalent spellings"
     )]
     fn receiver_canonical_spelling_and_shadowing() {
@@ -3891,7 +4233,7 @@ mod primary_tests {
     fn snapshot_root_declaration_witness() {
         use brokk_bifrost_core::analyzer::project::{FilesystemProject, Project};
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().canonicalize().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
         std::fs::create_dir_all(root.join("source").join("pkg")).unwrap();
         std::fs::write(
             root.join("pyproject.toml"),
@@ -3915,7 +4257,7 @@ mod primary_tests {
     }
 
     #[test]
-    fn setup_py_unwrap_parenthesized_skips_comments() {
+    fn python_unwrap_parenthesized_skips_comments() {
         let source = "VALUE = (\n    # before\n    \"value\"  # after\n)\n";
         let tree = parse_python_tree(source).expect("Python fixture tree");
         let mut pending = vec![tree.root_node()];
@@ -3928,10 +4270,7 @@ mod primary_tests {
             pending.extend(node.named_children(&mut cursor));
         };
 
-        assert_eq!(
-            setup_py_unwrap_parenthesized(parenthesized).kind(),
-            "string"
-        );
+        assert_eq!(python_unwrap_parenthesized(parenthesized).kind(), "string");
     }
 
     #[test]
@@ -5115,6 +5454,23 @@ mod issue_21881_typed_root_tests {
     use super::*;
     use std::collections::HashMap;
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: undecodable manifest text cannot select a fallback root"
+    )]
+    fn manifest_decoding_matches_format() {
+        assert!(
+            decode_python_packaging_manifest(Path::new("pyproject.toml"), b"# \xff".to_vec())
+                .is_err()
+        );
+        assert!(
+            decode_python_packaging_manifest(Path::new("setup.py"), b"# \xff".to_vec()).is_ok()
+        );
+        assert!(
+            decode_python_packaging_manifest(Path::new("setup.py"), b"# \xff\0".to_vec()).is_err()
+        );
+    }
+
     struct Inputs(HashMap<PathBuf, String>);
     impl PythonImportRootInputs for Inputs {
         fn contains(&self, path: &Path) -> bool {
@@ -5122,6 +5478,140 @@ mod issue_21881_typed_root_tests {
         }
         fn configuration_source(&self, path: &Path) -> std::io::Result<Option<Cow<'_, str>>> {
             Ok(self.0.get(path).map(|value| Cow::Borrowed(value.as_str())))
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: content facts do not depend on a selected module"
+    )]
+    fn content_only_parse_has_relative_declarations_and_source_facts() {
+        let source = "class Widget:\n    def run(self):\n        return helper()\n";
+        let tree = parse_python_tree(source).unwrap();
+        for path in ["bad/src/x.py", "good/src/y.py"] {
+            let file = ProjectFile::new(std::env::temp_dir(), path);
+            let parsed = parse_python_content_file(&file, source, &tree);
+            let units = parsed.declarations();
+            assert!(units.iter().any(|unit| unit.fq_name() == "Widget"));
+            assert!(units.iter().all(|unit| !unit.is_module()));
+            assert!(parsed.source_facts.is_some());
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22070: static pyproject package-dir roots must apply to declaration indexing as well as typed root selection"
+    )]
+    fn package_dir_selects_namespace_declaration_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let inputs = Inputs(HashMap::from([(
+            PathBuf::from("pyproject.toml"),
+            "[tool.setuptools.package-dir]\n'' = 'src'".into(),
+        )]));
+        let file = ProjectFile::new(&root, "src/pkg/mod.py");
+        let canonical = PathBuf::from("src");
+        assert_eq!(
+            python_import_root_selection_typed(&root, file.rel_path(), &inputs),
+            PythonImportRootOutcome::Selected(PythonImportRootSelection {
+                canonical: canonical.clone(),
+                declared: Some(canonical.clone())
+            })
+        );
+        assert_eq!(
+            python_package_components_for_file(&file, &canonical),
+            vec!["pkg"]
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22070: absolute where roots retain workspace containment across readers"
+    )]
+    fn absolute_manifest_roots_match_live_and_typed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let inside = root.join("src");
+        let outside = root.parent().unwrap().join("outside-22070");
+        for (entry, expected) in [(&inside, Some(PathBuf::from("src"))), (&outside, None)] {
+            let inputs = Inputs(HashMap::from([(
+                PathBuf::from("pyproject.toml"),
+                format!(
+                    "[tool.setuptools.packages.find]\nwhere = ['{}']",
+                    entry.display()
+                ),
+            )]));
+            let source = Path::new("src/pkg/mod.py");
+            let selected = python_import_root_selection_typed(&root, source, &inputs);
+            assert_eq!(
+                selected,
+                PythonImportRootOutcome::Selected(PythonImportRootSelection {
+                    canonical: expected.clone().unwrap_or_default(),
+                    declared: expected
+                })
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22070: native separators in where roots remain selectable"
+    )]
+    fn windows_where_root_matches_live_and_typed() {
+        let inputs = Inputs(HashMap::from([(
+            PathBuf::from("pyproject.toml"),
+            "[tool.setuptools.packages.find]\nwhere = ['src\\python']".into(),
+        )]));
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap().normalize();
+        let source = Path::new("src/python/pkg/mod.py");
+        let expected = PathBuf::from("src").join("python");
+        assert_eq!(
+            python_import_root_selection_typed(&root, source, &inputs),
+            PythonImportRootOutcome::Selected(PythonImportRootSelection {
+                canonical: expected.clone(),
+                declared: Some(expected)
+            })
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22070: normalize relative setuptools roots before workspace containment"
+    )]
+    fn relative_manifest_roots_match_live_and_typed() {
+        for (manifest, entry, source, canonical, declared) in [
+            (
+                "pyproject.toml",
+                "src/../lib",
+                "lib/pkg/mod.py",
+                "lib",
+                Some("lib"),
+            ),
+            (
+                "sub/pyproject.toml",
+                "../sub/lib",
+                "sub/lib/pkg/mod.py",
+                "sub/lib",
+                Some("sub/lib"),
+            ),
+            ("pyproject.toml", "../outside", "pkg/mod.py", "", None),
+        ] {
+            let inputs = Inputs(HashMap::from([(
+                PathBuf::from(manifest),
+                format!("[tool.setuptools.packages.find]\nwhere = ['{entry}']"),
+            )]));
+            let root = Path::new("/workspace");
+            let source = Path::new(source);
+            let expected = PythonImportRootSelection {
+                canonical: PathBuf::from(canonical),
+                declared: declared.map(PathBuf::from),
+            };
+            assert_eq!(
+                python_import_root_selection_typed(root, source, &inputs),
+                PythonImportRootOutcome::Selected(expected.clone())
+            );
         }
     }
 
@@ -5161,13 +5651,6 @@ mod issue_21881_typed_root_tests {
             );
             python_import_root_selection_typed(Path::new("/workspace"), Path::new(source), &inputs)
         }
-        assert!(matches!(
-            decide(
-                &[("pkg/pyproject.toml", "[tool.setuptools]\npackages=['pkg']")],
-                "pkg/src/x.py"
-            ),
-            PythonImportRootOutcome::Selected(_)
-        ));
         let valid = "[tool.setuptools.packages.find]\nwhere = ['src']";
         let bad = "[bad";
         assert!(matches!(
@@ -5213,7 +5696,10 @@ mod issue_21881_typed_root_tests {
                 )],
                 "pkg/src/x.py"
             ),
-            PythonImportRootOutcome::Selected(_)
+            PythonImportRootOutcome::Unknown(PythonImportRootUnknown {
+                cause: PythonImportRootUnknownCause::DynamicSetupArguments,
+                ..
+            })
         ));
         assert!(matches!(
             decide(
@@ -5239,7 +5725,7 @@ mod issue_21881_typed_root_tests {
             let source = format!("from setuptools import setup, find_packages\n{call}\n");
             assert_eq!(
                 parse_python_packaging_roots(Path::new("setup.py"), &source),
-                Err(PythonImportRootUnknownCause::Unavailable),
+                Err(PythonImportRootUnknownCause::InvalidSetupSyntax),
                 "{call}"
             );
         }
@@ -5247,7 +5733,7 @@ mod issue_21881_typed_root_tests {
             "from setuptools import setup\nsetup(packages=discover(), package_dir=locations)\n";
         assert_eq!(
             parse_python_packaging_roots(Path::new("setup.py"), source),
-            Ok(vec![])
+            Err(PythonImportRootUnknownCause::DynamicSetupArguments)
         );
     }
     #[test]
@@ -5281,7 +5767,7 @@ mod issue_21881_typed_root_tests {
             } else {
                 assert_eq!(
                     answer,
-                    Err(PythonImportRootUnknownCause::Unavailable),
+                    Err(PythonImportRootUnknownCause::InvalidSetupSyntax),
                     "{call}"
                 );
             }
@@ -5297,28 +5783,49 @@ mod issue_21881_typed_root_tests {
         assert_eq!(parse_setuptools_setup_py_import_root(absolute), None);
         assert!(matches!(
             parse_python_packaging_roots(Path::new("setup.py"), absolute),
-            Err(PythonImportRootUnknownCause::Unavailable)
+            Err(PythonImportRootUnknownCause::InvalidSetupSyntax)
         ));
         let damaged =
             "from setuptools import setup\nsetup(packages=['x'], package_dir={'': 's\u{fffd}'})\n";
         assert_eq!(parse_setuptools_setup_py_import_root(damaged), None);
         assert!(matches!(
             parse_python_packaging_roots(Path::new("setup.py"), damaged),
-            Err(PythonImportRootUnknownCause::Unavailable)
+            Err(PythonImportRootUnknownCause::InvalidSetupSyntax)
         ));
-        for call in [
-            "setup(packages=['pkg'], package_dir={'pkg': 'src'})",
-            "setup(packages=['pkg'], package_dir=locations)",
-            "setup(package_dir={'': 'src'})",
-            "setup(packages=['x'], **kwargs)",
-            "setup(packages=[p for p in xs])",
-            "setup(packages={p for p in xs})",
-            "setup(packages=(p for p in xs))",
-            "setup(package_dir={k: v for k, v in xs})",
+        for (call, expected) in [
+            (
+                "setup(packages=['pkg'], package_dir={'pkg': 'src'})",
+                Err(PythonImportRootUnknownCause::UnsupportedPackagingShape),
+            ),
+            (
+                "setup(packages=['pkg'], package_dir=locations)",
+                Err(PythonImportRootUnknownCause::DynamicSetupArguments),
+            ),
+            ("setup(package_dir={'': 'src'})", Ok(vec![])),
+            (
+                "setup(packages=['x'], **kwargs)",
+                Err(PythonImportRootUnknownCause::DynamicSetupArguments),
+            ),
+            (
+                "setup(packages=[p for p in xs])",
+                Err(PythonImportRootUnknownCause::DynamicSetupArguments),
+            ),
+            (
+                "setup(packages={p for p in xs})",
+                Err(PythonImportRootUnknownCause::DynamicSetupArguments),
+            ),
+            (
+                "setup(packages=(p for p in xs))",
+                Err(PythonImportRootUnknownCause::DynamicSetupArguments),
+            ),
+            (
+                "setup(package_dir={k: v for k, v in xs})",
+                Err(PythonImportRootUnknownCause::DynamicSetupArguments),
+            ),
         ] {
             assert_eq!(
                 parse_python_packaging_roots(Path::new("setup.py"), &format!("{prefix}{call}\n")),
-                Ok(vec![]),
+                expected,
                 "{call}"
             );
         }
@@ -5338,7 +5845,7 @@ mod issue_21881_typed_root_tests {
                         Path::new("setup.py"),
                         &format!("{prefix}{call}\n")
                     ),
-                    Err(PythonImportRootUnknownCause::Unavailable)
+                    Err(PythonImportRootUnknownCause::InvalidSetupSyntax)
                 ),
                 "{call}"
             );
@@ -5347,7 +5854,7 @@ mod issue_21881_typed_root_tests {
             "from setuptools import setup\nsetup(packages=discover())\nsetup(packages=[b'x'])\n";
         assert!(matches!(
             parse_python_packaging_roots(Path::new("setup.py"), later),
-            Err(PythonImportRootUnknownCause::Unavailable)
+            Err(PythonImportRootUnknownCause::DynamicSetupArguments)
         ));
     }
     #[test]
@@ -5400,7 +5907,7 @@ mod issue_21881_typed_root_tests {
             let statement = tree.root_node().named_child(0).unwrap();
             let assignment = statement.named_child(0).unwrap();
             let value = assignment.child_by_field_name("right").unwrap();
-            kinds.insert(setup_py_unwrap_parenthesized(value).kind().to_owned());
+            kinds.insert(python_unwrap_parenthesized(value).kind().to_owned());
             let actual = match classify_setup_string(value, &source) {
                 SetupString::Text(_) => 0,
                 SetupString::Unevaluated => 1,
@@ -5430,5 +5937,405 @@ mod issue_21881_typed_root_tests {
             classify_setup_string(value, source),
             SetupString::Unevaluated
         ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22070: well-formed pyproject.toml packaging tables name a root or report why they cannot"
+    )]
+    fn pyproject_packaging_tables() {
+        use PythonImportRootUnknownCause::{InvalidTomlShape, UnsupportedPackagingShape};
+        let roots = |toml: &str| parse_python_packaging_roots(Path::new("pyproject.toml"), toml);
+        let ok = |names: &[&str]| Ok(names.iter().map(|name| (*name).to_owned()).collect());
+        for (toml, expected) in [
+            ("", ok(&[])),
+            ("[tool.setuptools.package-dir]\n'' = 'src'", ok(&["src"])),
+            (
+                "[tool.setuptools]\npackage-dir = { '' = 'lib' }",
+                ok(&["lib"]),
+            ),
+            (
+                "[tool.setuptools.package-dir]\n'' = 'src'\nother = 'elsewhere'",
+                Err(UnsupportedPackagingShape),
+            ),
+            (
+                "[tool.setuptools.package-dir]\nother = 'elsewhere'",
+                Err(UnsupportedPackagingShape),
+            ),
+            (
+                "[tool.setuptools.package-dir]\n'' = 3",
+                Err(InvalidTomlShape),
+            ),
+            (
+                "[tool.setuptools.package-dir]\n'' = '/abs'",
+                Err(InvalidTomlShape),
+            ),
+            (
+                "[tool.setuptools]\npackage-dir = 'src'",
+                Err(InvalidTomlShape),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['./src/']\n[tool.setuptools.package-dir]\n'' = 'src'",
+                ok(&["src"]),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['src']\n[tool.setuptools.package-dir]\n'' = 'lib'",
+                Err(UnsupportedPackagingShape),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['../src']",
+                ok(&["../src"]),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['src/../lib']",
+                ok(&["src/../lib"]),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['src/../lib']\n[tool.setuptools.package-dir]\n'' = 'lib'",
+                ok(&["lib"]),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['src/..']",
+                ok(&["src/.."]),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['a/../../shared']",
+                ok(&["a/../../shared"]),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['src\\python']",
+                ok(&["src\\python"]),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['/abs/src']\n[tool.setuptools.package-dir]\n'' = 'src'",
+                Err(UnsupportedPackagingShape),
+            ),
+            (
+                "[tool.setuptools.packages.find]\nwhere = ['src/../src']\n[tool.setuptools.package-dir]\n'' = 'src'",
+                ok(&["src"]),
+            ),
+        ] {
+            assert_eq!(roots(toml), expected, "{toml}");
+        }
+        // An unrecognized manifest name is not parsed as setup.py.
+        assert_eq!(
+            parse_python_packaging_roots(Path::new("other.cfg"), "setup(**options)"),
+            Ok(vec![])
+        );
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22070: a recognized setup() call with arguments that cannot be read statically is unknown, not absent"
+    )]
+    fn setup_py_tri_state() {
+        use PythonImportRootUnknownCause::{DynamicSetupArguments, UnsupportedPackagingShape};
+        let prefix = "from setuptools import setup, find_packages\n";
+        let roots = |source: &str| parse_python_packaging_roots(Path::new("setup.py"), source);
+        let ok = |names: &[&str]| Ok(names.iter().map(|name| (*name).to_owned()).collect());
+        for (source, expected) in [
+            ("", ok(&[])),
+            ("def setup(**kwargs): pass\nsetup(**kwargs)\n", ok(&[])),
+            ("from unrelated import setup\nsetup(**kwargs)\n", ok(&[])),
+            ("setup = other\nsetup(packages=variable)\n", ok(&[])),
+            (
+                "from setuptools import setup\ndef f():\n    setup(**kwargs)\n",
+                ok(&[]),
+            ),
+            ("setup(name='x')", ok(&[])),
+            (
+                "from setuptools import setup\nsetup(name='x', version='1')\n",
+                ok(&[]),
+            ),
+            (
+                "from setuptools import setup\nsetup(package_dir={'': 'src'})\n",
+                ok(&[]),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=['a'])\n",
+                ok(&[""]),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=discover(), package_dir={'': 'src'})\n",
+                ok(&["src"]),
+            ),
+            (
+                "from setuptools import setup, find_packages\nsetup(packages=find_packages(where=variable), package_dir={'': 'src'})\n",
+                ok(&["src"]),
+            ),
+            (
+                "from setuptools import setup\nsetup(**kwargs)\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup(*args)\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup({'packages': []})\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=['a'], packages=['b'])\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=discover())\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup(package_dir=locations)\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=['a'], package_dir=dict())\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup, find_packages\nsetup(packages=find_packages(where=variable))\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup, find_packages\nsetup(packages=find_packages(variable))\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup, find_packages\nsetup(packages=find_packages(**options))\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=find_packages())\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup(package_dir={'pkg': 'src'})\n",
+                Err(UnsupportedPackagingShape),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=['a'], package_dir={'': 'a', 'b': 'c'})\n",
+                Err(UnsupportedPackagingShape),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=['a'], package_dir={'': 'x'})\nsetup(packages=['a'], package_dir={'': 'y'})\n",
+                Err(DynamicSetupArguments),
+            ),
+            (
+                "from setuptools import setup\nsetup(packages=['a'], package_dir={'': 'x'})\nsetup(name='b')\n",
+                Err(DynamicSetupArguments),
+            ),
+        ] {
+            assert_eq!(roots(source), expected, "{source}");
+        }
+        assert_eq!(
+            roots(&format!(
+                "{prefix}setup(packages=find_packages(where='src'))\n"
+            )),
+            ok(&["src"])
+        );
+        // The live reader reads the same shapes and answers no root for an unknown one.
+        assert_eq!(
+            parse_setuptools_setup_py_import_root(&format!("{prefix}setup(**options)\n")),
+            None
+        );
+        assert_eq!(
+            parse_setuptools_setup_py_import_root(&format!(
+                "{prefix}setup(packages=['a'], package_dir={{'': 'src'}})\n"
+            )),
+            Some(PathBuf::from("src"))
+        );
+    }
+}
+
+#[cfg(test)]
+mod issue_21881_marker_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    struct Markers {
+        present: HashSet<PathBuf>,
+        unavailable: HashSet<PathBuf>,
+        manifests: HashSet<PathBuf>,
+    }
+    impl PythonImportRootInputs for Markers {
+        fn contains(&self, path: &Path) -> bool {
+            self.present.contains(path) || self.manifests.contains(path)
+        }
+        fn marker_presence(&self, path: &Path) -> PythonMarkerPresence {
+            if self.unavailable.contains(path) {
+                PythonMarkerPresence::Unavailable
+            } else if self.present.contains(path) {
+                PythonMarkerPresence::Present
+            } else {
+                PythonMarkerPresence::Absent
+            }
+        }
+        fn configuration_source(&self, path: &Path) -> std::io::Result<Option<Cow<'_, str>>> {
+            Ok(self.manifests.contains(path).then_some(Cow::Borrowed(
+                "[tool.setuptools.packages.find]\nwhere = ['src']",
+            )))
+        }
+    }
+
+    fn markers(present: &[&str], unavailable: &[&str], manifests: &[&str]) -> Markers {
+        let set = |paths: &[&str]| paths.iter().map(PathBuf::from).collect();
+        Markers {
+            present: set(present),
+            unavailable: set(unavailable),
+            manifests: set(manifests),
+        }
+    }
+
+    fn select(inputs: &Markers, source: &str) -> PythonImportRootOutcome {
+        python_import_root_selection_typed(Path::new("/workspace"), Path::new(source), inputs)
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: an unavailable __init__.py above the outermost present marker changes the package root"
+    )]
+    fn an_unavailable_marker_matters_only_above_the_outermost_present_one() {
+        // Unavailable marker above the outermost present one.
+        let above = markers(&["a/b/__init__.py"], &["a/__init__.py"], &[]);
+        assert!(
+            matches!(
+                select(&above, "a/b/c/mod.py"),
+                PythonImportRootOutcome::Unknown(PythonImportRootUnknown {
+                    cause: PythonImportRootUnknownCause::Unavailable,
+                    ..
+                })
+            ),
+            "{:?}",
+            select(&above, "a/b/c/mod.py")
+        );
+        // No present marker and an unavailable one directly below the project
+        // root: were it present, its parent is still the project root.
+        let none = markers(&[], &["a/__init__.py"], &[]);
+        assert_eq!(
+            select(&none, "a/b/mod.py"),
+            PythonImportRootOutcome::Selected(PythonImportRootSelection {
+                canonical: PathBuf::new(),
+                declared: None,
+            })
+        );
+        // An unavailable marker deeper than that could move the root.
+        let deeper = markers(&[], &["a/b/__init__.py"], &[]);
+        assert!(matches!(
+            select(&deeper, "a/b/c/mod.py"),
+            PythonImportRootOutcome::Unknown(_)
+        ));
+        // Unavailable marker below the outermost present one: the chain end is known.
+        let below = markers(&["a/__init__.py"], &["a/b/__init__.py"], &[]);
+        assert_eq!(
+            select(&below, "a/b/c/mod.py"),
+            PythonImportRootOutcome::Selected(PythonImportRootSelection {
+                canonical: PathBuf::new(),
+                declared: None,
+            })
+        );
+        // A present marker keeps its answer when no marker is unavailable.
+        let clean = markers(&["a/__init__.py"], &[], &[]);
+        assert!(matches!(
+            select(&clean, "a/b/mod.py"),
+            PythonImportRootOutcome::Selected(_)
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: an unavailable root __init__.py cannot move the root of a depth-one package"
+    )]
+    fn an_unavailable_root_marker_above_a_depth_one_package_keeps_the_project_root() {
+        let inputs = markers(&["pkg/__init__.py"], &["__init__.py"], &[]);
+        assert_eq!(
+            select(&inputs, "pkg/mod.py"),
+            PythonImportRootOutcome::Selected(PythonImportRootSelection {
+                canonical: PathBuf::new(),
+                declared: None,
+            })
+        );
+    }
+
+    /// The selection is `Selected(r)` exactly when every way of resolving the
+    /// unavailable markers yields the same root `r`.
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21881: marker fallback must be unknown exactly when some completion changes the root"
+    )]
+    fn the_marker_ladder_is_selected_exactly_when_every_completion_agrees() {
+        fn concrete_root(dirs: &[PathBuf], present: &[bool]) -> PathBuf {
+            // The outermost present marker is the shortest directory.
+            let outermost = (0..dirs.len()).find(|index| present[*index]);
+            outermost
+                .and_then(|index| dirs[index].parent())
+                .unwrap_or_else(|| Path::new(""))
+                .to_path_buf()
+        }
+        for depth in 1..=5usize {
+            let components = (0..depth)
+                .map(|index| format!("d{index}"))
+                .collect::<Vec<_>>();
+            // Directories from the project root down to the file's parent.
+            let dirs = (0..=depth)
+                .map(|length| components[..length].iter().collect::<PathBuf>())
+                .collect::<Vec<_>>();
+            let file = format!("{}/mod.py", components.join("/"));
+            for code in 0..3usize.pow(dirs.len() as u32) {
+                let states = (0..dirs.len())
+                    .map(|index| (code / 3usize.pow(index as u32)) % 3)
+                    .collect::<Vec<_>>();
+                let (mut present, mut unavailable) = (Vec::new(), Vec::new());
+                for (directory, state) in dirs.iter().zip(&states) {
+                    let marker = directory.join("__init__.py");
+                    match state {
+                        1 => present.push(marker),
+                        2 => unavailable.push(marker),
+                        _ => {}
+                    }
+                }
+                let unknown_indices = (0..dirs.len())
+                    .filter(|index| states[*index] == 2)
+                    .collect::<Vec<_>>();
+                let mut roots = std::collections::BTreeSet::new();
+                for completion in 0..(1usize << unknown_indices.len()) {
+                    let mut concrete = states.iter().map(|state| *state == 1).collect::<Vec<_>>();
+                    for (bit, index) in unknown_indices.iter().enumerate() {
+                        concrete[*index] = completion >> bit & 1 == 1;
+                    }
+                    roots.insert(concrete_root(&dirs, &concrete));
+                }
+                let inputs = Markers {
+                    present: present.iter().cloned().collect(),
+                    unavailable: unavailable.iter().cloned().collect(),
+                    manifests: HashSet::new(),
+                };
+                let outcome = select(&inputs, &file);
+                match (roots.len(), &outcome) {
+                    (1, PythonImportRootOutcome::Selected(selection)) => assert_eq!(
+                        Some(&selection.canonical),
+                        roots.iter().next(),
+                        "{file} states {states:?}"
+                    ),
+                    (1, other) => {
+                        panic!("{file} states {states:?}: expected Selected, got {other:?}")
+                    }
+                    (_, PythonImportRootOutcome::Unknown(_)) => {}
+                    (_, other) => panic!(
+                        "{file} states {states:?}: completions {roots:?} disagree, got {other:?}"
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_nearer_manifest_wins_before_the_marker_fallback() {
+        let inputs = markers(&[], &["a/__init__.py"], &["a/pyproject.toml"]);
+        assert_eq!(
+            select(&inputs, "a/src/mod.py"),
+            PythonImportRootOutcome::Selected(PythonImportRootSelection {
+                canonical: PathBuf::from("a/src"),
+                declared: Some(PathBuf::from("a/src")),
+            })
+        );
     }
 }

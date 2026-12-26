@@ -9356,7 +9356,10 @@ mod cause_tests {
             PolicyUnit::new(
                 key.clone(),
                 None,
-                PolicyUnitProduct::Prefix("{}".into(), 0),
+                PolicyUnitProduct::Prefix(
+                    crate::units::EncodedUnitProduct::raw_for_test("{}".into()),
+                    0,
+                ),
                 Vec::new(),
                 brokk_bifrost_analysis::analyzer::invalidation::BudgetMode::Exhaustive,
                 vec![snapshot],

@@ -144,6 +144,138 @@ pub fn observe_selected_store_failure(error: &super::store_error::StoreError) {
     });
 }
 
+/// Why a configuration input path could not be captured or proven absent.
+/// The persisted text is the codec; the OS error is never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub enum UnavailableConfigurationCause {
+    /// A contained read refused the path (it leaves the workspace).
+    Refused,
+    /// The path names a directory or other non-regular entry.
+    NonRegular,
+    /// The selected view could not determine the path kind.
+    Indeterminate,
+    /// A read of a path observed as a file failed for a path-local reason.
+    ReadUnavailable,
+    /// The configuration input exceeded its capture limit.
+    Oversized,
+}
+
+impl UnavailableConfigurationCause {
+    #[doc(hidden)]
+    pub const ALL: [Self; 5] = [
+        Self::Refused,
+        Self::NonRegular,
+        Self::Indeterminate,
+        Self::ReadUnavailable,
+        Self::Oversized,
+    ];
+
+    #[doc(hidden)]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::NonRegular => "non_regular",
+            Self::Indeterminate => "indeterminate",
+            Self::ReadUnavailable => "read_unavailable",
+            Self::Oversized => "oversized",
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|cause| cause.as_str() == text)
+    }
+
+    /// The cause that dominates when one stored key is reached by several
+    /// distinct files: an undeterminable path outranks a refused one, which
+    /// outranks a non-regular one. The result does not depend on order.
+    #[doc(hidden)]
+    pub fn merge(self, other: Self) -> Self {
+        let rank = |cause: Self| match cause {
+            Self::Indeterminate => 4,
+            Self::Refused => 3,
+            Self::NonRegular => 2,
+            Self::ReadUnavailable => 1,
+            Self::Oversized => 0,
+        };
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+
+    /// Key typed unavailable files by the string the stored configuration
+    /// and source rows use. Distinct files that fold to one key merge by
+    /// [`Self::merge`].
+    #[doc(hidden)]
+    pub fn fold_by_key(
+        unavailable: std::collections::BTreeMap<crate::analyzer::ProjectFile, Self>,
+        key: impl Fn(&crate::analyzer::ProjectFile) -> String,
+    ) -> std::collections::BTreeMap<String, Self> {
+        let mut folded = std::collections::BTreeMap::<String, Self>::new();
+        for (file, cause) in unavailable {
+            folded
+                .entry(key(&file))
+                .and_modify(|existing| *existing = existing.merge(cause))
+                .or_insert(cause);
+        }
+        folded
+    }
+
+    /// Classify a failed read of a configuration path the selected view
+    /// observed as a file: a contained-read refusal, a non-regular entry, or
+    /// any other path-local failure.
+    #[doc(hidden)]
+    pub fn from_io_error(error: &std::io::Error) -> Self {
+        if crate::contained_read::refusal(error).is_some() {
+            Self::Refused
+        } else if crate::contained_read::NonRegularFile::is(error) {
+            Self::NonRegular
+        } else {
+            Self::ReadUnavailable
+        }
+    }
+
+    /// The workspace path kind reported for a selected unavailable cause.
+    #[doc(hidden)]
+    pub const fn path_kind(self) -> super::project_reads::WorkspacePathKind {
+        use super::project_reads::WorkspacePathKind;
+        match self {
+            Self::Refused => WorkspacePathKind::Refused,
+            Self::NonRegular => WorkspacePathKind::Other,
+            Self::Indeterminate | Self::ReadUnavailable => WorkspacePathKind::Indeterminate,
+            Self::Oversized => WorkspacePathKind::File,
+        }
+    }
+}
+
+/// One selected configuration coordinate's status without copying its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub enum SelectedCoordinateStatus {
+    /// Retained bytes exist for this coordinate in the selected generation.
+    Held,
+    /// The selected generation records this coordinate as absent.
+    Absent,
+    /// The selected generation recorded this coordinate as unavailable.
+    Unavailable(UnavailableConfigurationCause),
+}
+
+impl SelectedCoordinateStatus {
+    /// The workspace path kind reported for this selected coordinate status.
+    #[doc(hidden)]
+    pub const fn path_kind(self) -> super::project_reads::WorkspacePathKind {
+        use super::project_reads::WorkspacePathKind;
+        match self {
+            Self::Held => WorkspacePathKind::File,
+            Self::Absent => WorkspacePathKind::Absent,
+            Self::Unavailable(cause) => cause.path_kind(),
+        }
+    }
+}
+
 /// The canonical registry of structured configuration formats.
 ///
 /// Configuration formats are deliberately separate from programming

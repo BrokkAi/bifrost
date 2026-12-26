@@ -169,6 +169,15 @@ pub(in crate::analyzer::store) trait ForeignBridge {
     }
 }
 
+/// Whether an import's root lookup reads the extern prelude.
+enum PreludeRoot {
+    /// Never: the prelude is off, or a scope hides the name for good.
+    Unread,
+    /// Not yet: an enclosing scope or a visible import can still hide it.
+    Waiting,
+    Ready(super::arena::KeyId),
+}
+
 /// The synthetic prelude target: an extern dependency root reached by a
 /// position-zero type lookup. It has no declaration witness.
 #[derive(Clone, Debug)]
@@ -226,7 +235,6 @@ pub(in crate::analyzer::store) struct Solver<'a> {
     pub(in crate::analyzer::store) glob_edges_initialized: bool,
     pub(in crate::analyzer::store) source_open_static_done: bool,
     pub(in crate::analyzer::store) fallback_dirty: BTreeSet<(OwnerId, StrId, StrId)>,
-    pub(in crate::analyzer::store) fallback_blocked: BTreeSet<(OwnerId, StrId, StrId)>,
     pub(in crate::analyzer::store) present_all_dirty: bool,
     pub(in crate::analyzer::store) declaration_dirty: BTreeSet<(OwnerId, StrId, StrId)>,
     #[expect(
@@ -463,7 +471,6 @@ impl<'a> Solver<'a> {
             glob_edges_initialized: false,
             source_open_static_done: false,
             fallback_dirty: BTreeSet::new(),
-            fallback_blocked: BTreeSet::new(),
             present_all_dirty: false,
             declaration_dirty: BTreeSet::new(),
             stage4_row_charges: BTreeMap::new(),
@@ -2911,11 +2918,14 @@ impl Solver<'_> {
     }
 
     pub(in crate::analyzer::store) fn issue_certificates(&mut self) -> Result<usize> {
+        // Taken before the loop: a certificate issued below can make a prelude
+        // read ready, and only the next saturation performs that read.
+        let waiting = self.imports_waiting_for_prelude();
         let mut issued = 0;
         loop {
-            let paths = self.path_complete_pass()?;
+            let paths = self.path_complete_pass(&waiting)?;
             issued += paths;
-            let imports = self.import_complete_pass()?;
+            let imports = self.import_complete_pass(&waiting)?;
             issued += imports;
             if paths == 0 && imports == 0 {
                 return Ok(issued);
@@ -3523,44 +3533,105 @@ impl Solver<'_> {
             })
     }
 
-    fn unreleased_named_import(
+    /// The named imports of `name` that `owner` sees. A mask owner sees its
+    /// base owner's imports except the one it masks.
+    fn visible_named_imports(
         &self,
         owner: OwnerId,
         name: StrId,
-        namespace: StrId,
-        exclude_mask_import: bool,
-    ) -> bool {
+    ) -> impl Iterator<Item = &ImportKey> {
+        let base = self
+            .state
+            .masks
+            .get(&owner)
+            .map_or(owner, |mask| mask.base_owner);
         self.named_imports_by_owner_name
-            .get(&(owner, name))
+            .get(&(base, name))
             .into_iter()
             .flatten()
-            .any(|key| {
-                !self.releases_namespace(key, namespace)
-                    && !(exclude_mask_import
-                        && self.state.masks.contains_key(&owner)
-                        && self.mask_excludes(owner, key))
-            })
+            .filter(move |key| !self.mask_excludes(owner, key))
     }
 
-    fn ancestor_blocks_prelude(&self, owner: OwnerId, name: StrId) -> bool {
-        let mut current = self.state.owner(owner).parent_owner;
-        let mut visited = BTreeSet::new();
-        while let Some(ancestor) = current {
-            if !visited.insert(ancestor) {
-                return true;
-            }
-            if !self
-                .state
-                .complete
-                .contains(&(ancestor, self.known.type_, name))
-                || self.strong_type_target(ancestor, name)
-                || self.unreleased_named_import(ancestor, name, self.known.type_, false)
-            {
-                return true;
-            }
-            current = self.state.owner(ancestor).parent_owner;
+    fn unreleased_named_import(&self, owner: OwnerId, name: StrId, namespace: StrId) -> bool {
+        self.visible_named_imports(owner, name)
+            .any(|key| !self.releases_namespace(key, namespace))
+    }
+
+    /// Whether a named import hides `name` from every outer scope for good.
+    /// Rust reserves all three namespaces for an import that resolves in none,
+    /// and releases the others once it resolves in one. An import that is still
+    /// incomplete in any namespace can release this one later, so callers must
+    /// keep waiting on the outer scopes until all three are certified.
+    fn named_import_reserves(&self, owner: OwnerId, name: StrId, namespace: StrId) -> bool {
+        self.visible_named_imports(owner, name).any(|key| {
+            [self.known.type_, self.known.value, self.known.macro_]
+                .into_iter()
+                .all(|each| self.state.import_complete.contains(&(*key, each)))
+                && !self.releases_namespace(key, namespace)
+        })
+    }
+
+    /// How an import's root lookup of `name` at `owner` relates to the extern
+    /// prelude, which Rust reads only after every enclosing scope.
+    fn prelude_root(&self, key: &ImportKey, owner: OwnerId, name: StrId) -> PreludeRoot {
+        use brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude;
+        let Some(dependency) = self
+            .dependencies_by_extern
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .find_map(|&index| self.arena.dependencies[index].dependency_key)
+        else {
+            return PreludeRoot::Unread;
+        };
+        let context = self.state.owner(owner);
+        let private_inventory = self.identity() == Some(context.crate_key)
+            && context.module_path == self.known.empty
+            && context.blob_id == 0
+            && context.binder_scope == -1;
+        if private_inventory
+            || self.import(key).is_extern_crate
+            || self.extern_prelude_availability(key, owner) != RustImplicitPrelude::Enabled
+        {
+            return PreludeRoot::Unread;
         }
-        false
+        let mut waiting = false;
+        let mut scope = Some(owner);
+        let mut visited = BTreeSet::new();
+        while let Some(current) = scope {
+            assert!(visited.insert(current), "owner parents are acyclic");
+            if self.strong_type_target(current, name)
+                || self.named_import_reserves(current, name, self.known.type_)
+            {
+                return PreludeRoot::Unread;
+            }
+            waiting |= self.unreleased_named_import(current, name, self.known.type_)
+                || (current != owner
+                    && !self
+                        .state
+                        .complete
+                        .contains(&(current, self.known.type_, name)));
+            scope = self.state.owner(current).parent_owner;
+        }
+        if waiting {
+            PreludeRoot::Waiting
+        } else {
+            PreludeRoot::Ready(dependency)
+        }
+    }
+
+    /// The imports whose root can still turn out to be an extern crate.
+    fn imports_waiting_for_prelude(&self) -> BTreeSet<ImportKey> {
+        self.dependency_lookups
+            .values()
+            .flatten()
+            .filter(|&&(key, position, owner, namespace, name)| {
+                position == 0
+                    && namespace == self.known.type_
+                    && matches!(self.prelude_root(&key, owner, name), PreludeRoot::Waiting)
+            })
+            .map(|&(key, ..)| key)
+            .collect()
     }
 
     fn visible_extern_root(&self, root: OwnerId, name: StrId) -> bool {
@@ -3682,59 +3753,9 @@ impl Solver<'_> {
                 if position != 0 || namespace != self.known.type_ {
                     continue;
                 }
-                let Some(dependency) = self
-                    .arena
-                    .dependencies
-                    .iter()
-                    .find(|dependency| {
-                        dependency.extern_name == name && dependency.dependency_key.is_some()
-                    })
-                    .and_then(|dependency| dependency.dependency_key)
-                else {
+                let PreludeRoot::Ready(dependency) = self.prelude_root(&key, owner, name) else {
                     continue;
                 };
-                let source = self.import(&key);
-                if source.is_extern_crate {
-                    continue;
-                }
-                if self.extern_prelude_availability(&key, owner)
-                    != brokk_bifrost_core::analyzer::rust_facts::RustImplicitPrelude::Enabled
-                {
-                    continue;
-                }
-                let context = self.state.owner(owner);
-                if context.crate_key == identity
-                    && context.module_path == self.known.empty
-                    && context.blob_id == 0
-                    && context.binder_scope == -1
-                {
-                    continue;
-                }
-                if context.parent_owner.is_some() && self.ancestor_blocks_prelude(owner, name) {
-                    continue;
-                }
-                if self.strong_type_target(owner, name) {
-                    continue;
-                }
-                let base = self
-                    .state
-                    .masks
-                    .get(&owner)
-                    .map(|mask| mask.base_owner)
-                    .unwrap_or(owner);
-                let blocker = self
-                    .named_imports_by_owner_name
-                    .get(&(base, name))
-                    .into_iter()
-                    .flatten()
-                    .any(|blocker_key| {
-                        !(self.state.masks.contains_key(&owner)
-                            && self.mask_excludes(owner, blocker_key))
-                            && !self.releases_namespace(blocker_key, self.known.type_)
-                    });
-                if blocker {
-                    continue;
-                }
                 reads.push(PreludeRead {
                     key,
                     position,
@@ -3915,44 +3936,15 @@ impl Solver<'_> {
 
     pub(in crate::analyzer::store) fn fallback_requests(&mut self) -> Result<usize> {
         let mut added = 0;
-        let mut complete = std::mem::take(&mut self.fallback_dirty);
-        complete.extend(std::mem::take(&mut self.fallback_blocked));
-        if complete.is_empty() {
-            return Ok(0);
-        }
-        for (owner, namespace, name) in complete {
-            let state_owner = self.state.owner(owner);
-            let Some(parent) = state_owner.parent_owner else {
-                continue;
-            };
-            let _ = parent;
-            let has_target = self.target_index.contains_key(&(owner, namespace, name));
-            if has_target {
+        for (owner, namespace, name) in std::mem::take(&mut self.fallback_dirty) {
+            if self.state.owner(owner).parent_owner.is_none()
+                || self.target_index.contains_key(&(owner, namespace, name))
+            {
                 continue;
             }
-            let base = self
-                .state
-                .masks
-                .get(&owner)
-                .map(|mask| mask.base_owner)
-                .unwrap_or(owner);
-            let blocked = self
-                .named_imports_by_owner_name
-                .get(&(base, name))
-                .into_iter()
-                .flatten()
-                .any(|key| {
-                    if let Some(mask) = self.state.masks.get(&owner)
-                        && key.blob_id == mask.blob_id
-                        && key.import_ordinal == mask.import_ordinal
-                        && key.module_path == mask.module_path
-                    {
-                        return false;
-                    }
-                    !self.releases_namespace(key, namespace)
-                });
-            if blocked {
-                self.fallback_blocked.insert((owner, namespace, name));
+            if self.unreleased_named_import(owner, name, namespace) {
+                // Ask again next pass: the import can still release the namespace.
+                self.fallback_dirty.insert((owner, namespace, name));
                 continue;
             }
             if self.state.fallback.insert((owner, namespace, name)) {
@@ -4076,6 +4068,14 @@ impl Solver<'_> {
                 }
             }
         }
+        // `use ::dep as f` resolves its last segment in the extern prelude. An
+        // `extern crate` read binds the same namespace the arm above records.
+        for read in self.prelude_reads() {
+            let import = self.import(&read.key);
+            if read.position == import.segments && import.bound_name.is_some() {
+                wanted.push((read.key, self.known.type_));
+            }
+        }
         self.shuffle(&mut wanted);
         for (key, namespace) in wanted {
             if !self.state.import_present.contains(&(key, namespace)) {
@@ -4096,8 +4096,6 @@ impl Solver<'_> {
                 }
             }
             if self.state.import_present.insert((key, namespace)) {
-                let blocked = std::mem::take(&mut self.fallback_blocked);
-                self.fallback_dirty.extend(blocked);
                 for other in [self.known.type_, self.known.value, self.known.macro_] {
                     if other != namespace {
                         self.queue_released_glob_targets(key, other);
@@ -4218,7 +4216,10 @@ impl Solver<'_> {
         Ok(added)
     }
 
-    pub(in crate::analyzer::store) fn path_complete_pass(&mut self) -> Result<usize> {
+    pub(in crate::analyzer::store) fn path_complete_pass(
+        &mut self,
+        waiting: &BTreeSet<ImportKey>,
+    ) -> Result<usize> {
         // In tests, compare the worklist closure to repeated original full scans
         // on every fixture that exercises certificate issuance.
         #[cfg(test)]
@@ -4228,6 +4229,7 @@ impl Solver<'_> {
                 let before = complete.len();
                 for (key, position) in complete.iter().copied().collect::<Vec<_>>() {
                     if self.state.segments.contains_key(&(key, position))
+                        && !(position == 0 && waiting.contains(&key))
                         && !self.lookup_index.get(&key).is_some_and(|lookups| {
                             lookups.iter().any(|&(at, owner, namespace, name)| {
                                 at == position
@@ -4258,14 +4260,15 @@ impl Solver<'_> {
             if self.state.path_complete.contains(&(key, position + 1)) {
                 continue;
             }
-            let blocked = self.lookup_index.get(&key).is_some_and(|lookups| {
-                lookups
-                    .iter()
-                    .any(|&(lookup_position, owner, namespace, name)| {
-                        lookup_position == position
-                            && !self.state.complete.contains(&(owner, namespace, name))
-                    })
-            });
+            let blocked = (position == 0 && waiting.contains(&key))
+                || self.lookup_index.get(&key).is_some_and(|lookups| {
+                    lookups
+                        .iter()
+                        .any(|&(lookup_position, owner, namespace, name)| {
+                            lookup_position == position
+                                && !self.state.complete.contains(&(owner, namespace, name))
+                        })
+                });
             if blocked {
                 continue;
             }
@@ -4279,7 +4282,10 @@ impl Solver<'_> {
         Ok(added)
     }
 
-    pub(in crate::analyzer::store) fn import_complete_pass(&mut self) -> Result<usize> {
+    pub(in crate::analyzer::store) fn import_complete_pass(
+        &mut self,
+        waiting: &BTreeSet<ImportKey>,
+    ) -> Result<usize> {
         let mut added = 0;
         let mut imports = self
             .state
@@ -4297,6 +4303,9 @@ impl Solver<'_> {
                     continue;
                 }
                 if !self.state.path_complete.contains(&(key, import.segments)) {
+                    continue;
+                }
+                if import.segments == 0 && waiting.contains(&key) {
                     continue;
                 }
                 if !import.is_glob {
@@ -5499,37 +5508,37 @@ impl Solver<'_> {
                     let merged = dependencies.get(&key).copied().unwrap_or(false);
                     dependencies.insert(key, merged);
                 }
-                let context = self.state.owner(owner);
-                if let Some(parent) = context.parent_owner
-                    && dependency.is_some_and(|dependency| dependency.dependency_key.is_some())
-                    && !strong_names.contains(&(owner, self.known.type_, name))
-                {
-                    let key = (
-                        candidate.owner,
-                        candidate.namespace,
-                        candidate.name,
-                        parent,
-                        self.known.type_,
-                        name,
-                        true,
-                    );
-                    let merged = dependencies.get(&key).copied().unwrap_or(false);
-                    dependencies.insert(key, merged);
+                if matches!(
+                    self.prelude_root(&candidate.key, owner, name),
+                    PreludeRoot::Unread
+                ) {
+                    continue;
+                }
+                let mut scope = self.state.owner(owner).parent_owner;
+                while let Some(parent) = scope {
+                    dependencies
+                        .entry((
+                            candidate.owner,
+                            candidate.namespace,
+                            candidate.name,
+                            parent,
+                            self.known.type_,
+                            name,
+                            true,
+                        ))
+                        .or_insert(false);
+                    scope = self.state.owner(parent).parent_owner;
                 }
             }
         }
         // Fallback positive edges.
-        let target_names = self
-            .state
-            .targets
-            .keys()
-            .map(|target| (target.owner, target.namespace, target.name))
-            .collect::<BTreeSet<_>>();
         for &(owner, namespace, name) in &self.state.names {
             let Some(parent) = self.state.owner(owner).parent_owner else {
                 continue;
             };
-            if !target_names.contains(&(owner, namespace, name)) {
+            if !self.target_index.contains_key(&(owner, namespace, name))
+                && !self.named_import_reserves(owner, name, namespace)
+            {
                 let key = (owner, namespace, name, parent, namespace, name, false);
                 dependencies.insert(key, true);
             }

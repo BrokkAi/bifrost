@@ -32,7 +32,9 @@ use super::return_type::{
     METHOD_RECEIVER_CHAIN_LIMIT_NAME, MethodAnonymousReturnCache, MethodReturnCache,
     merge_receiver_type_outcomes, method_return_type_for_owner_fqn,
 };
-use crate::java::declarations::{JavaScopeDeclaration, java_scope_declarations};
+use crate::java::declarations::{
+    JavaScopeDeclaration, java_field_access_is_selector_object, java_scope_declarations,
+};
 use crate::java::graph_support::{
     JavaSource, JavaUsageTypeResolution, java_member_types_named,
     resolve_java_usage_type_components_in,
@@ -53,8 +55,33 @@ use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisOut
 use brokk_bifrost_core::analyzer::usages::same_owner::route_same_owner;
 use tree_sitter::Node;
 
-/// The three per-scan return-type caches the walk shares across files.
+/// Closed graph keys grouped by structurally indexed owner and member.
+pub type AnnotationOwnerIndex = brokk_bifrost_core::hash::HashMap<
+    String,
+    brokk_bifrost_core::hash::HashMap<String, Vec<String>>,
+>;
+
+pub trait AnnotationOwnerLookup: Sync {
+    fn get(&self) -> &AnnotationOwnerIndex;
+}
+
+fn annotation_owner_candidates<'a>(
+    index: &'a AnnotationOwnerIndex,
+    owner: &str,
+    member: &str,
+) -> &'a [String] {
+    use brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge;
+    use brokk_bifrost_core::analyzer::model::CodeUnitType;
+    let member = crate::JavaKnowledge.normalize_terminal_name(member, CodeUnitType::Function);
+    index
+        .get(owner)
+        .and_then(|members| members.get(member.as_ref()))
+        .map_or(&[], Vec::as_slice)
+}
+
+/// The per-scan caches the walk shares across files.
 pub struct JavaEdgeScanCaches<'a> {
+    pub annotation_owners: Option<&'a dyn AnnotationOwnerLookup>,
     pub reads: &'a brokk_bifrost_core::analyzer::project_reads::ReadCapability,
     pub method_return: &'a MethodReturnCache,
     pub method_anonymous_return: &'a MethodAnonymousReturnCache,
@@ -68,6 +95,7 @@ pub struct JavaEdgeScanCaches<'a> {
 /// decoded from a persisted `FileState`, whose type is crate-private there.
 /// This is everything downstream of them -- the walk that turns one parsed file
 /// into its outbound edges.
+#[allow(clippy::too_many_arguments)]
 pub fn scan_file(
     java: &dyn JavaSource,
     token: QueryToken<'_>,
@@ -76,8 +104,11 @@ pub fn scan_file(
     input: &FileEdgeScanInput<'_>,
     class_ranges: ClassRangeIndex,
     caches: &JavaEdgeScanCaches<'_>,
+    // False keeps the pre-evidence Java graph path.
+    retains_non_graph_inbound: bool,
 ) -> PerFileEdges {
     let mut ctx = JavaScan {
+        annotation_owners: caches.annotation_owners,
         reads: caches.reads,
         java,
         graph,
@@ -89,6 +120,7 @@ pub fn scan_file(
         anonymous_return_cache: caches.method_anonymous_return,
         file_return_cache: caches.file_return,
         input,
+        retains_non_graph_inbound,
         edges: PerFileEdges::default(),
     };
     let mut bindings = LocalInferenceEngine::new(LocalInferenceConfig::default());
@@ -97,6 +129,7 @@ pub fn scan_file(
 }
 
 struct JavaScan<'a> {
+    annotation_owners: Option<&'a dyn AnnotationOwnerLookup>,
     reads: &'a brokk_bifrost_core::analyzer::project_reads::ReadCapability,
     java: &'a dyn JavaSource,
     graph: &'a JavaGraphSource<'a>,
@@ -108,6 +141,7 @@ struct JavaScan<'a> {
     anonymous_return_cache: &'a MethodAnonymousReturnCache,
     file_return_cache: &'a FileReturnCache,
     input: &'a FileEdgeScanInput<'a>,
+    retains_non_graph_inbound: bool,
     edges: PerFileEdges,
 }
 
@@ -233,7 +267,11 @@ impl JavaScan<'_> {
         };
         let start = node.start_byte();
         let end = node.end_byte();
-        if self.input.enclosing(start, end).is_some() {
+        if let Some(caller) = self.input.enclosing(start, end) {
+            if self.retains_non_graph_inbound && !self.input.is_caller(caller) {
+                self.edges
+                    .record_non_graph_inbound(self.input, callee.clone(), start, end);
+            }
             self.edges.record_kind(self.input, callee, kind, start, end);
         } else if is_module_type_reference(node) {
             self.edges.record_with_caller_kind(
@@ -366,6 +404,97 @@ fn record_reference(
     bindings: &LocalInferenceEngine<String>,
 ) {
     match node.kind() {
+        "annotation" => {
+            let Some(super::AnnotationReferences {
+                owner_terminal,
+                references,
+                proof,
+            }) = super::annotation_references_with_proof(
+                ctx.java,
+                ctx.graph,
+                ctx.file,
+                ctx.source,
+                node,
+                |owner, member| {
+                    ctx.annotation_owners.is_none_or(|index| {
+                        !annotation_owner_candidates(index.get(), owner, member).is_empty()
+                    })
+                },
+                // #22368: inverted Java builds lack in-build cancellation; the walk has a visit cap.
+                &|| true,
+            )
+            else {
+                return;
+            };
+            for (anchor, implied) in references {
+                let member = if implied {
+                    "value"
+                } else {
+                    node_text(anchor, ctx.source)
+                };
+                let element = match &proof {
+                    super::AnnotationOwnerProof::Source { owner, .. } => {
+                        super::direct_annotation_element(ctx.graph, owner, member)
+                    }
+                    super::AnnotationOwnerProof::ProvenanceOnly { .. }
+                    | super::AnnotationOwnerProof::Route { .. }
+                    | super::AnnotationOwnerProof::Gap { .. } => {
+                        super::AnnotationElement::Ambiguous
+                    }
+                };
+                match element {
+                    super::AnnotationElement::Unique(child) => {
+                        let callee = child.fq_name();
+                        let caller = ctx.input.enclosing(anchor.start_byte(), anchor.end_byte());
+                        if let Some(caller) = caller {
+                            let is_caller = ctx.input.is_caller(caller);
+                            ctx.edges.record_with_caller_kind(
+                                ctx.input,
+                                caller.clone(),
+                                callee.clone(),
+                                classify_reference_node(anchor),
+                                anchor.start_byte(),
+                                anchor.end_byte(),
+                            );
+                            if !is_caller {
+                                ctx.edges.record_unproven(
+                                    ctx.input,
+                                    callee,
+                                    anchor.start_byte(),
+                                    anchor.end_byte(),
+                                );
+                            }
+                        } else {
+                            ctx.edges.record_callee_site(
+                                ctx.input,
+                                None,
+                                &callee,
+                                anchor.start_byte(),
+                            );
+                            ctx.edges.record_unproven(
+                                ctx.input,
+                                callee,
+                                anchor.start_byte(),
+                                anchor.end_byte(),
+                            );
+                        }
+                    }
+                    super::AnnotationElement::Missing => {}
+                    super::AnnotationElement::Ambiguous => {
+                        ctx.edges.record_unproven_name_owner_filtered(
+                            ctx.input,
+                            member,
+                            anchor.start_byte(),
+                            anchor.end_byte(),
+                            owner_terminal,
+                            ctx.annotation_owners.map_or(&[], |index| {
+                                annotation_owner_candidates(index.get(), owner_terminal, member)
+                            }),
+                        );
+                    }
+                }
+            }
+        }
         "object_creation_expression" => record_constructor_reference(node, token, ctx),
         // `new Foo()` and generics resolve via the type_identifier children, so
         // a scoped parent handles all of its semantic type segments (avoids
@@ -390,6 +519,30 @@ fn record_reference(
         }
         "identifier" if is_record_pattern_type_reference(node) => {
             ctx.record_type_reference(token, node);
+        }
+        "identifier"
+            if ctx.retains_non_graph_inbound
+                && (java_field_access_is_selector_object(node)
+                    || node.parent().is_some_and(|parent| {
+                        method_reference_parts(parent).is_some_and(|(receiver, _)| receiver == node)
+                    })) =>
+        {
+            // Treat a bare qualifier as a name in a type position.
+            // Ignore value bindings: missing evidence would report the type dead.
+            let resolution = ctx.resolve_non_nested_type_resolution(token, node);
+            let candidates = match resolution {
+                JavaUsageTypeResolution::Unique(candidate) => vec![candidate],
+                JavaUsageTypeResolution::Ambiguous(candidates) => candidates,
+                JavaUsageTypeResolution::Missing => Vec::new(),
+            };
+            for candidate in candidates {
+                ctx.edges.record_non_graph_inbound(
+                    ctx.input,
+                    candidate.fq_name(),
+                    node.start_byte(),
+                    node.end_byte(),
+                );
+            }
         }
         "method_invocation" => {
             let Some(name_node) = node.child_by_field_name("name") else {

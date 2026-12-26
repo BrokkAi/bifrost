@@ -2963,6 +2963,7 @@ mod inventory_generation_tests {
                         descriptor: present,
                     },
                     completion: completion.clone(),
+                    decorators: crate::analyzer::resolution::ResolutionCompletion::Complete,
                 }))
             })
             .unwrap();

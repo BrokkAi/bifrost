@@ -3818,6 +3818,11 @@ pub fn child_fq_base(parent: Option<&CodeUnit>, fallback: impl FnOnce() -> FqNam
     parent.map_or_else(fallback, |unit| unit.fq().clone())
 }
 
+/// The text every declaration id starts with. The name tools derive the letter
+/// runs a generated identity segment (`owner$decl:v1:<digest>$anon$0`) can hold
+/// from this and the other generator constants (#21856).
+pub const DECLARATION_ID_PREFIX: &str = "decl:v1:";
+
 /// Stable, exact identity of one declaration in a workspace.
 ///
 /// The digest contains only structured analyzer identity: language, normalized
@@ -3980,7 +3985,10 @@ impl CodeUnit {
                 b"false"
             },
         );
-        DeclarationId(format!("decl:v1:{}", lower_hex_string(&hasher.finish())))
+        DeclarationId(format!(
+            "{DECLARATION_ID_PREFIX}{}",
+            lower_hex_string(&hasher.finish())
+        ))
     }
 
     /// Name one exact site of this declaration by its identity and byte span.

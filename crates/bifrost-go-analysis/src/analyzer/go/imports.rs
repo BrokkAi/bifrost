@@ -1147,6 +1147,12 @@ mod tests {
         ]);
         let app = file(&analyzer, "app/app.go");
         let late = file(&analyzer, "late/late.go");
+        let selected = analyzer.inner.file_source(&late).unwrap();
+        let oid = analyzer.inner.live_snapshot().oid_for_path(&late).unwrap();
+        assert_eq!(
+            git2::Oid::hash_object(git2::ObjectType::Blob, selected.as_bytes()).unwrap(),
+            oid
+        );
         let cancellation = CancellationToken::default();
         let contexts = analyzer.import_walk_contexts(std::slice::from_ref(&app), &cancellation);
         let before = analyzer.import_facts_build_count_for_test();
@@ -1154,27 +1160,31 @@ mod tests {
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
             let first = analyzer.import_facts();
             assert!(first.declared_package_of_file.contains_key(&late));
+            let before_reasons = scope.captured_read_incompleteness();
             std::fs::write(project.root().join("late/late.go"), &refused).unwrap();
             let outcome = analyzer
                 .inner
                 .prepared_syntax_limited(scope.token(), &late, 1_000_000);
-            assert!(matches!(outcome, Ok(None)), "{outcome:?}");
-            assert!(scope.captured_read_incompleteness().iter().any(|reason| matches!(
-                reason, brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(file) if file == &late
-            )));
+            // #22364: the retained source is the selected generation even
+            // when the working tree now contains a refused replacement.
+            let (actual_oid, tree) = outcome.unwrap().unwrap();
+            assert_eq!(actual_oid, oid);
+            assert_eq!(tree.source(), selected);
+            assert_ne!(tree.source(), refused);
+            assert_eq!(scope.captured_read_incompleteness(), before_reasons);
             let again = analyzer.import_facts();
             assert!(std::sync::Arc::ptr_eq(
                 &first.package_of_file,
                 &again.package_of_file
             ));
             assert!(again.declared_package_of_file.contains_key(&late));
-            assert!(scope.read_completion().is_err());
             first
         });
         let contexts = analyzer.import_walk_contexts(&[app], &cancellation);
         with_import_walk_contexts(&contexts, || {
             let scope = AnalyzerQueryScope::capturing_read_incompleteness(&analyzer);
             let next = analyzer.import_facts();
+            let before_reasons = scope.captured_read_incompleteness();
             assert!(!std::sync::Arc::ptr_eq(
                 &first.package_of_file,
                 &next.package_of_file
@@ -1182,11 +1192,13 @@ mod tests {
             let outcome = analyzer
                 .inner
                 .prepared_syntax_limited(scope.token(), &late, 1_000_000);
-            assert!(matches!(outcome, Ok(None)), "{outcome:?}");
-            assert!(scope.captured_read_incompleteness().iter().any(|reason| matches!(
-                reason, brokk_bifrost_analysis::analyzer::QueryReadIncomplete::StructureUnavailable(file) if file == &late
-            )));
-            assert!(scope.read_completion().is_err());
+            // #22364: the retained source is the selected generation even
+            // when the working tree now contains a refused replacement.
+            let (actual_oid, tree) = outcome.unwrap().unwrap();
+            assert_eq!(actual_oid, oid);
+            assert_eq!(tree.source(), selected);
+            assert_ne!(tree.source(), refused);
+            assert_eq!(scope.captured_read_incompleteness(), before_reasons);
         });
         assert_eq!(analyzer.import_facts_build_count_for_test() - before, 2);
     }
@@ -2229,6 +2241,18 @@ mod tests {
             }
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.0.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                // The wrapped file set stands for a complete historical listing.
+                Ok(
+                    brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                        std::sync::Arc::new(self.all_files()?),
+                        std::sync::Arc::default(),
+                    ),
+                )
             }
             fn analyzable_files(
                 &self,

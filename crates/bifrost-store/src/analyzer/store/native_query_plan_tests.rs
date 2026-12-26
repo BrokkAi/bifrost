@@ -1846,6 +1846,14 @@ pub mod shared_support {
                 rust_crate_rows::TRAIT_IMPLS_VISIBLE_AT,
             ),
             (
+                "rust_crate_rows::BLOCK_LOCAL_TRAIT_SCOPE",
+                rust_crate_rows::BLOCK_LOCAL_TRAIT_SCOPE,
+            ),
+            (
+                "rust_crate_rows::OTHER_BLOCK_LOCAL_TRAIT_METHOD",
+                rust_crate_rows::OTHER_BLOCK_LOCAL_TRAIT_METHOD,
+            ),
+            (
                 "go_unit_summaries::GO_LIVE_SUMMARY_SQL",
                 go_live_summary_sql.as_str(),
             ),
@@ -1880,6 +1888,10 @@ pub mod shared_support {
             (
                 "selected_read::rust::RUST_BOUNDARY_BINDER_SPAN_SQL",
                 crate::analyzer::store::selected_read::queries::rust::RUST_BOUNDARY_BINDER_SPAN_SQL,
+            ),
+            (
+                "selected_read::rust::RUST_BOUNDARY_GLOB_BLOCK_SQL",
+                crate::analyzer::store::selected_read::queries::rust::RUST_BOUNDARY_GLOB_BLOCK_SQL,
             ),
             (
                 "selected_read::common::MOUNT_CONTENT_BY_ORDINAL_SQL",

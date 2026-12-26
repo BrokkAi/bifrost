@@ -544,6 +544,21 @@ macro_rules! __forward_tree_sitter_wrapper_method {
             fn prefetch_parse_variants(&self, files: &[brokk_bifrost_core::analyzer::model::ProjectFile]);
         }
     };
+    (IAnalyzer indexed_source_files_of) => {
+        $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
+            fn indexed_source_files_of(&self, language: $crate::analyzer::Language) -> $crate::analyzer::QueryBatch<brokk_bifrost_core::analyzer::model::ProjectFile>;
+        }
+    };
+    (IAnalyzer selected_generation_ignore_rules) => {
+        $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
+            fn selected_generation_ignore_rules(&self, language: $crate::analyzer::Language) -> Option<[u8; 32]>;
+        }
+    };
+    (IAnalyzer selected_generation_source) => {
+        $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
+            fn selected_generation_source(&self, file: &brokk_bifrost_core::analyzer::model::ProjectFile, max_source_bytes: Option<usize>) -> Result<Option<(git2::Oid, brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot)>, $crate::analyzer::tree_sitter_analyzer::PreparedSourceFailure>;
+        }
+    };
     (IAnalyzer selected_parse_variant) => {
         $crate::analyzer::tree_sitter_analyzer::delegate_inner_methods! {
             fn selected_parse_variant(&self, file: &brokk_bifrost_core::analyzer::model::ProjectFile) -> Option<brokk_bifrost_core::gitblob::ParseVariant>;
@@ -774,6 +789,7 @@ mod tests {
             generation_membership,
             import_statements,
             in_test_region,
+            indexed_source_files_of,
             indexed_source_read_identity,
             is_access_expression,
             parse_errors,
@@ -781,6 +797,8 @@ mod tests {
             prefetch_parse_variants,
             record_indexed_source_read,
             search_symbol_candidates,
+            selected_generation_ignore_rules,
+            selected_generation_source,
             selected_parse_variant,
             snapshot_caches,
             source_file_inventory,

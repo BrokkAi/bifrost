@@ -5396,6 +5396,124 @@ pub struct CallBindingCache {
     target_lookup_probe: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SCALAR_WINDOW_REUSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Reuses pure single-file source preparation (`source`, parsed tree, line
+/// starts) and its capture receipt across scalar Rust refinements within one
+/// outer request and read capture. Each site resolves with a fresh batch
+/// resolver and publishes its own independent receipt.
+pub struct CallTargetScalarSession<'a> {
+    analyzer: &'a dyn IAnalyzer,
+    window_owner: Option<(u64, Option<u64>)>,
+    retired: bool,
+    window: Option<ActiveFileWindow>,
+}
+
+struct ActiveFileWindow {
+    file: ProjectFile,
+    prepared: super::get_definition::PreparedDefinitionSource,
+    reads: super::common::RequestReadState,
+}
+
+enum FileWindowPreparation<'a> {
+    Prepared(&'a ActiveFileWindow),
+    UnpreparedSource(Arc<str>),
+    Missing,
+}
+
+impl<'a> CallTargetScalarSession<'a> {
+    pub fn new(analyzer: &'a dyn IAnalyzer) -> Self {
+        Self {
+            analyzer,
+            window_owner: None,
+            retired: false,
+            window: None,
+        }
+    }
+
+    pub fn close_file_window(&mut self) {
+        self.window = None;
+    }
+
+    pub(crate) fn retire(&mut self) {
+        self.retired = true;
+        self.close_file_window();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_retired_for_test(&self) -> bool {
+        self.retired
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_active_window_for_test(&self) -> bool {
+        self.window.is_some()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn take_window_reuses_for_test() -> usize {
+        SCALAR_WINDOW_REUSES.replace(0)
+    }
+
+    fn prepare_file_window(&mut self, file: &ProjectFile) -> FileWindowPreparation<'_> {
+        let analyzer = self.analyzer;
+        let reused = if self.window.is_none() {
+            let (built, reads) = super::common::capture_mutable_memo_reads(
+                super::common::QueryMemoOwner::CallBinding,
+                analyzer,
+                &mut (),
+                None,
+                |_| {},
+                |_| {
+                    let source = analyzer.indexed_source(file).map(Arc::<str>::from)?;
+                    let prepared = super::get_definition::PreparedDefinitionSource::for_occurrences(
+                        analyzer,
+                        file,
+                        Arc::clone(&source),
+                    );
+                    Some((source, prepared))
+                },
+            );
+            let Some((source, prepared)) = built else {
+                return FileWindowPreparation::Missing;
+            };
+            let Some(prepared) = prepared else {
+                return FileWindowPreparation::UnpreparedSource(source);
+            };
+            let Some(reads) = reads else {
+                self.retire();
+                return FileWindowPreparation::UnpreparedSource(source);
+            };
+            self.window = Some(ActiveFileWindow {
+                file: file.clone(),
+                prepared,
+                reads,
+            });
+            false
+        } else {
+            true
+        };
+        let Some(window) = self.window.as_ref() else {
+            unreachable!("window initialized or already present");
+        };
+        if reused {
+            #[cfg(any(test, feature = "test-support"))]
+            SCALAR_WINDOW_REUSES.set(SCALAR_WINDOW_REUSES.get() + 1);
+            window.reads.replay(analyzer);
+        }
+        FileWindowPreparation::Prepared(window)
+    }
+}
+
+enum ScalarLookupStep {
+    Hit(CallTargetLookupOutcome),
+    Fresh(Option<CallTargetLookupOutcome>),
+}
+
 impl CallBindingCache {
     fn with_read_capture<T>(
         &mut self,
@@ -5410,6 +5528,15 @@ impl CallBindingCache {
         analyzer: &dyn IAnalyzer,
         operation: impl FnOnce(&mut Self) -> T,
     ) -> (T, Option<Arc<super::common::RequestReadState>>) {
+        self.capture_entry_in(analyzer, None, |cache, _| operation(cache))
+    }
+
+    fn capture_entry_in<'a, T>(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        session: Option<&mut CallTargetScalarSession<'a>>,
+        operation: impl FnOnce(&mut Self, Option<&mut CallTargetScalarSession<'a>>) -> T,
+    ) -> (T, Option<Arc<super::common::RequestReadState>>) {
         // The ledger that was current before this operation is the capture the
         // operation's reads ultimately reach. A nested capture's own ledger is
         // what its parent operation forwards into, so restoring the previous
@@ -5421,9 +5548,12 @@ impl CallBindingCache {
         let (value, reads) = super::common::capture_mutable_memo_reads(
             super::common::QueryMemoOwner::CallBinding,
             analyzer,
-            self,
+            &mut (&mut *self, session),
             None,
-            |cache| {
+            |(cache, session)| {
+                if let Some(session) = session.as_deref_mut() {
+                    session.retire();
+                }
                 let shared = cache.shared_call_targets.take();
                 if let Some(shared) = &shared {
                     shared
@@ -5434,14 +5564,14 @@ impl CallBindingCache {
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 let probe = cache.target_lookup_probe.take();
-                *cache = Self::default();
+                **cache = Self::default();
                 cache.shared_call_targets = shared;
                 #[cfg(any(test, feature = "test-support"))]
                 {
                     cache.target_lookup_probe = probe;
                 }
             },
-            |cache| operation(cache),
+            |(cache, session)| operation(cache, session.as_deref_mut()),
         );
         self.consuming_capture = enclosing_capture;
         (value, reads.map(Arc::new))
@@ -5988,6 +6118,171 @@ impl CallBindingCache {
             .cloned()
     }
 
+    /// Resolve a reached site, reusing single-file pure source preparation on
+    /// Rust misses and publishing each site with its own independent receipt.
+    pub fn resolved_call_target_in_session(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        callee_range: Range,
+        cancellation: Option<&CancellationToken>,
+        session: Option<&mut CallTargetScalarSession<'_>>,
+    ) -> Option<CallTargetLookupOutcome> {
+        let Some(session) = session else {
+            return self.resolved_call_target(analyzer, file, callee_range, cancellation);
+        };
+        if session.retired {
+            return self.resolved_call_target(analyzer, file, callee_range, cancellation);
+        }
+        self.resolve_in_session_with(analyzer, file, callee_range, cancellation, session, |_| {})
+    }
+
+    /// Resolve one reached selector row, adopting an exact singleton shared
+    /// receipt on hits and reusing single-file pure source preparation on
+    /// misses. Every resolved site publishes its own independent receipt.
+    pub fn resolved_call_target_with_exact_shared_batch_in_session(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        callee_range: Range,
+        cancellation: Option<&CancellationToken>,
+        session: Option<&mut CallTargetScalarSession<'_>>,
+    ) -> Option<CallTargetLookupOutcome> {
+        let Some(session) = session else {
+            return self.resolved_call_target_with_exact_shared_batch(
+                analyzer,
+                file,
+                callee_range,
+                cancellation,
+            );
+        };
+        if session.retired {
+            return self.resolved_call_target_with_exact_shared_batch(
+                analyzer,
+                file,
+                callee_range,
+                cancellation,
+            );
+        }
+        self.resolve_in_session_with(
+            analyzer,
+            file,
+            callee_range,
+            cancellation,
+            session,
+            |cache| {
+                if !cache
+                    .call_targets
+                    .contains_key(&(file.clone(), callee_range))
+                {
+                    cache.load_shared_singleton_call_target(
+                        analyzer,
+                        file,
+                        callee_range,
+                        cancellation,
+                    );
+                }
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_in_session_with(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        callee_range: Range,
+        cancellation: Option<&CancellationToken>,
+        session: &mut CallTargetScalarSession<'_>,
+        preload: impl FnOnce(&mut Self),
+    ) -> Option<CallTargetLookupOutcome> {
+        debug_assert!(std::ptr::addr_eq(analyzer, session.analyzer));
+        // A standalone query can have a request but no ledger. Without an
+        // enclosing request this scope gives each bare lookup a distinct owner.
+        let request = AnalyzerQueryScope::new(analyzer);
+        let owner = (
+            request.outer_request().id(),
+            analyzer
+                .current_thread_read_ledger()
+                .map(|ledger| ledger.capture_identity().0),
+        );
+        if session.window_owner != Some(owner)
+            || session
+                .window
+                .as_ref()
+                .is_some_and(|window| window.file != *file)
+        {
+            session.close_file_window();
+            session.window_owner = Some(owner);
+        }
+
+        let (step, reads) = self.capture_entry_in(analyzer, Some(session), |cache, session| {
+            preload(cache);
+            if let Some(value) = cache.scalar_hit(analyzer, file, callee_range, cancellation) {
+                return ScalarLookupStep::Hit(value);
+            }
+            if language_for_file(file) == Language::Rust
+                && !cancellation.is_some_and(CancellationToken::is_cancelled)
+                && let Some(session) = session
+                && !session.retired
+            {
+                let target = match session.prepare_file_window(file) {
+                    FileWindowPreparation::Prepared(window) => {
+                        let scope = AnalyzerQueryScope::new(analyzer);
+                        super::get_definition::resolve_call_target_batch_with_preparation(
+                            analyzer,
+                            scope.token(),
+                            vec![request_for_callee_range(file, callee_range)],
+                            file.clone(),
+                            Arc::clone(window.prepared.source()),
+                            None,
+                            Some(&window.prepared),
+                            cancellation,
+                        )
+                        .into_iter()
+                        .next()
+                    }
+                    FileWindowPreparation::UnpreparedSource(source) => {
+                        let scope = AnalyzerQueryScope::new(analyzer);
+                        resolve_call_target_batch_with_source(
+                            analyzer,
+                            scope.token(),
+                            vec![request_for_callee_range(file, callee_range)],
+                            file.clone(),
+                            source,
+                            cancellation,
+                        )
+                        .into_iter()
+                        .next()
+                    }
+                    FileWindowPreparation::Missing => None,
+                };
+                return ScalarLookupStep::Fresh(target);
+            }
+            ScalarLookupStep::Fresh(Self::lookup_scalar(
+                analyzer,
+                file,
+                callee_range,
+                cancellation,
+            ))
+        });
+        match step {
+            ScalarLookupStep::Hit(value) => Some(value),
+            ScalarLookupStep::Fresh(target) => {
+                if cancellation.is_some_and(CancellationToken::is_cancelled)
+                    || target.as_ref().is_some_and(|value| {
+                        value.outcome.status == DefinitionLookupStatus::Cancelled
+                    })
+                {
+                    session.retire();
+                } else if let (Some(value), Some(reads)) = (&target, reads) {
+                    self.retain_scalar_target(file, callee_range, value, reads);
+                }
+                target
+            }
+        }
+    }
+
     /// Consume a site from the exact selection whose batch was prefetched.
     /// A missing or mismatched selection resolves the site independently.
     pub fn resolved_selected_call_target(
@@ -6354,6 +6649,28 @@ impl CallBindingCache {
         callee_range: Range,
         cancellation: Option<&CancellationToken>,
     ) -> Option<CallTargetLookupOutcome> {
+        if let Some(value) = self.scalar_hit(analyzer, file, callee_range, cancellation) {
+            return Some(value);
+        }
+        let (target, reads) = self.capture_entry(analyzer, |_| {
+            Self::lookup_scalar(analyzer, file, callee_range, cancellation)
+        });
+        if let (Some(value), Some(reads)) = (&target, reads)
+            && !cancellation.is_some_and(CancellationToken::is_cancelled)
+            && value.outcome.status != DefinitionLookupStatus::Cancelled
+        {
+            self.retain_scalar_target(file, callee_range, value, reads);
+        }
+        target
+    }
+
+    fn scalar_hit(
+        &mut self,
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        callee_range: Range,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<CallTargetLookupOutcome> {
         if !self
             .call_targets
             .contains_key(&(file.clone(), callee_range))
@@ -6371,71 +6688,82 @@ impl CallBindingCache {
         if let Some(probe) = &self.target_lookup_probe {
             probe.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let (target, reads) = self.capture_entry(analyzer, |_| {
-            let source = analyzer.indexed_source(file).map(Arc::<str>::from)?;
-            let scope = AnalyzerQueryScope::new(analyzer);
-            let mut outcome = resolve_call_target_batch_with_source(
-                analyzer,
-                scope.token(),
-                vec![request_for_callee_range(file, callee_range)],
-                file.clone(),
-                Arc::clone(&source),
-                cancellation,
-            )
-            .into_iter()
-            .next()?;
-            if language_for_file(file) == Language::Python
-                && let Some(tree) = parse_tree_for_language(file, Language::Python, &source)
-            {
-                let evidence = ExternalCalleeFileEvidence::default();
-                let mut session = super::get_definition::ScalarCallTargetSession::new(analyzer);
-                outcome = expand_python_call_target_identity(
-                    analyzer,
-                    file,
-                    &ExternalCalleeSite {
-                        source: &source,
-                        tree: &tree,
-                        callee_start_byte: callee_range.start_byte,
-                        file_evidence: &evidence,
-                    },
-                    outcome,
-                    &mut session,
-                );
-            }
-            Some(outcome)
-        });
-        if let (Some(value), Some(reads)) = (&target, reads)
-            && !cancellation.is_some_and(CancellationToken::is_cancelled)
-            && value.outcome.status != DefinitionLookupStatus::Cancelled
+        None
+    }
+
+    fn lookup_scalar(
+        analyzer: &dyn IAnalyzer,
+        file: &ProjectFile,
+        callee_range: Range,
+        cancellation: Option<&CancellationToken>,
+    ) -> Option<CallTargetLookupOutcome> {
+        let source = analyzer.indexed_source(file).map(Arc::<str>::from)?;
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let mut outcome = resolve_call_target_batch_with_source(
+            analyzer,
+            scope.token(),
+            vec![request_for_callee_range(file, callee_range)],
+            file.clone(),
+            Arc::clone(&source),
+            cancellation,
+        )
+        .into_iter()
+        .next()?;
+        if language_for_file(file) == Language::Python
+            && let Some(tree) = parse_tree_for_language(file, Language::Python, &source)
         {
-            let mut entry = CallTargetEntry {
-                target: RequestMemoEntry {
-                    value: Arc::new(value.clone()),
-                    reads,
+            let evidence = ExternalCalleeFileEvidence::default();
+            let mut session = super::get_definition::ScalarCallTargetSession::new(analyzer);
+            outcome = expand_python_call_target_identity(
+                analyzer,
+                file,
+                &ExternalCalleeSite {
+                    source: &source,
+                    tree: &tree,
+                    callee_start_byte: callee_range.start_byte,
+                    file_evidence: &evidence,
                 },
-                preparation: None,
-                selected_batch: None,
-                charge: None,
-            };
-            // A current-request-only refusal keeps its value and receipt
-            // locally and publishes nothing; a shared site entry replays only
-            // this one site's own work. The published charge stays with the
-            // query's own entry too, so shared eviction cannot release bytes
-            // this query still holds.
-            if language_for_file(file) == Language::Rust
-                && entry.receipts_admitted()
-                && !matches!(
-                    entry.target.value.outcome.status,
-                    DefinitionLookupStatus::ExceededBudget(_) | DefinitionLookupStatus::Unavailable
-                )
-                && let Some(shared) = &self.shared_call_targets
-                && let Some(charge) = shared.insert_site(file, callee_range, entry.clone())
-            {
-                entry.charge = Some(charge);
-            }
-            self.call_targets.insert(key, entry);
+                outcome,
+                &mut session,
+            );
         }
-        target
+        Some(outcome)
+    }
+
+    fn retain_scalar_target(
+        &mut self,
+        file: &ProjectFile,
+        callee_range: Range,
+        value: &CallTargetLookupOutcome,
+        reads: Arc<super::common::RequestReadState>,
+    ) {
+        let mut entry = CallTargetEntry {
+            target: RequestMemoEntry {
+                value: Arc::new(value.clone()),
+                reads,
+            },
+            preparation: None,
+            selected_batch: None,
+            charge: None,
+        };
+        // A current-request-only refusal keeps its value and receipt
+        // locally and publishes nothing; a shared site entry replays only
+        // this one site's own work. The published charge stays with the
+        // query's own entry too, so shared eviction cannot release bytes
+        // this query still holds.
+        if language_for_file(file) == Language::Rust
+            && entry.receipts_admitted()
+            && !matches!(
+                entry.target.value.outcome.status,
+                DefinitionLookupStatus::ExceededBudget(_) | DefinitionLookupStatus::Unavailable
+            )
+            && let Some(shared) = &self.shared_call_targets
+            && let Some(charge) = shared.insert_site(file, callee_range, entry.clone())
+        {
+            entry.charge = Some(charge);
+        }
+        self.call_targets
+            .insert((file.clone(), callee_range), entry);
     }
 
     /// The exact external callee proved by the production resolver for this
@@ -8858,8 +9186,9 @@ impl CallDispatchSession {
             }
             return lookup;
         }
-        let callee_range = match classify_exact_reference_for_dispatch(
-            exact_call_reference_for_call(tree, self.language, call_span),
+        let (callee_range, invocation_role) = match classify_exact_reference_for_dispatch(
+            super::get_definition::call_sites::exact_call_for_call(tree, self.language, call_span),
+            self.language,
             || {
                 format!(
                     "range [{}, {}) is not one exact supported call expression in {}",
@@ -9073,7 +9402,7 @@ impl CallDispatchSession {
             callee_start_byte: callee_range.start_byte,
             file_evidence: &self.file_evidence,
         };
-        apply_call_target_outcome(
+        apply_call_target_outcome_with_role(
             Some(analyzer),
             &mut lookup,
             expand_imported_external_callee_with_prefetched(
@@ -9087,6 +9416,7 @@ impl CallDispatchSession {
             max_candidates,
             self.language,
             Some(&site),
+            invocation_role,
         );
         refine_selector_call_target_at_call(
             &mut lookup,
@@ -9337,7 +9667,8 @@ impl CallRelationService {
                 continue;
             }
             match classify_exact_reference_for_dispatch(
-                exact_call_reference_for_call(tree, language, call_span),
+                super::get_definition::call_sites::exact_call_for_call(tree, language, call_span),
+                language,
                 || {
                     format!(
                         "range [{}, {}) is not one exact supported call expression in {file}",
@@ -9346,13 +9677,13 @@ impl CallRelationService {
                 },
                 work,
             ) {
-                ControlFlow::Continue(range) => resolvable.push((index, range)),
+                ControlFlow::Continue((range, role)) => resolvable.push((index, range, role)),
                 ControlFlow::Break(lookup) => lookups[index] = Some(lookup),
             }
         }
         let references = resolvable
             .iter()
-            .map(|(_, range)| *range)
+            .map(|(_, range, _)| *range)
             .collect::<Vec<_>>();
         // One session holds the language's batch operation for the whole file,
         // so each call's expansion and refinement read through the operation
@@ -9373,7 +9704,9 @@ impl CallRelationService {
         // One memo for the whole file: every site below classifies its callee
         // against the same exact source and admitted syntax forest.
         let file_evidence = ExternalCalleeFileEvidence::default();
-        for ((index, callee_range), (_, outcome)) in resolvable.iter().zip(batch.resolved) {
+        for ((index, callee_range, invocation_role), (_, outcome)) in
+            resolvable.iter().zip(batch.resolved)
+        {
             let tree = syntax.tree(&call_spans[*index]);
             let mut lookup = CallDispatchLookup {
                 cancelled: batch.cancelled,
@@ -9389,7 +9722,7 @@ impl CallRelationService {
                 callee_start_byte: callee_range.start_byte,
                 file_evidence: &file_evidence,
             };
-            apply_call_target_outcome(
+            apply_call_target_outcome_with_role(
                 Some(analyzer),
                 &mut lookup,
                 expand_imported_external_callee_with_prefetched(
@@ -9403,6 +9736,7 @@ impl CallRelationService {
                 limits.max_candidates,
                 language,
                 Some(&site),
+                *invocation_role,
             );
             if language == Language::Go {
                 refine_selector_call_target_at_call(
@@ -10827,12 +11161,15 @@ pub fn unresolved_dispatch_lookup(
 }
 
 fn classify_exact_reference_for_dispatch(
-    reference: Option<ExactCallReference>,
+    call: Option<super::get_definition::call_sites::ExactCall<'_>>,
+    language: Language,
     invalid_location: impl FnOnce() -> String,
     work: CallRelationWork,
-) -> ControlFlow<CallDispatchLookup, Range> {
-    match reference {
-        Some(ExactCallReference::Resolvable(range)) => ControlFlow::Continue(range),
+) -> ControlFlow<CallDispatchLookup, (Range, super::get_definition::call_sites::CallInvocationRole)>
+{
+    let role = call.as_ref().map(|call| call.invocation_role(language));
+    match call.map(|call| call.reference) {
+        Some(ExactCallReference::Resolvable(range)) => ControlFlow::Continue((range, role.expect("call has role"))),
         Some(ExactCallReference::Unsupported(ExactCallReferenceGap::RubyCallableObject)) => {
             ControlFlow::Break(unresolved_dispatch_lookup(
                 DefinitionLookupStatus::NoDefinition,
@@ -10899,6 +11236,8 @@ pub fn apply_dispatch_outcome(
         false,
         None,
         None,
+        super::get_definition::call_sites::CallInvocationRole::Ordinary,
+        true,
     );
 }
 
@@ -11185,6 +11524,26 @@ fn apply_call_target_outcome(
     language: Language,
     site: Option<&ExternalCalleeSite<'_>>,
 ) {
+    apply_call_target_outcome_with_role(
+        analyzer,
+        lookup,
+        expanded,
+        max_targets,
+        language,
+        site,
+        super::get_definition::call_sites::CallInvocationRole::Ordinary,
+    );
+}
+
+fn apply_call_target_outcome_with_role(
+    analyzer: Option<&dyn IAnalyzer>,
+    lookup: &mut CallDispatchLookup,
+    expanded: ExpandedExternalCallee,
+    max_targets: usize,
+    language: Language,
+    site: Option<&ExternalCalleeSite<'_>>,
+    invocation_role: super::get_definition::call_sites::CallInvocationRole,
+) {
     let ExpandedExternalCallee {
         mut outcome,
         resolver_proven_identity,
@@ -11233,13 +11592,6 @@ fn apply_call_target_outcome(
     let exact_external_callee = exact_external_call
         .as_ref()
         .map(|proof| Box::<str>::from(proof.canonical_callee()));
-    let normalized_static_owner = csharp_normalized_static_owner(
-        analyzer,
-        language,
-        exact_external_callee
-            .as_deref()
-            .or_else(|| outcome.resolved_reference_target()),
-    );
     if let Some(proof) = &exact_external_call {
         debug_assert_eq!(proof.call_application(), call_application);
         debug_assert_eq!(proof.dispatch_extensibility(), dispatch_extensibility);
@@ -11302,7 +11654,9 @@ fn apply_call_target_outcome(
         unproven_link_unit,
         truncated,
         native_incomplete_source_reason,
-        normalized_static_owner,
+        analyzer,
+        invocation_role,
+        site.is_some(),
     );
 }
 
@@ -11334,6 +11688,19 @@ fn rust_boundary_class(
     class
 }
 
+fn is_external_constructor_member(language: Language, owner: &str, member: &str) -> bool {
+    match language {
+        Language::Java => member == "<init>",
+        Language::Kotlin => member == "<init>" || owner.rsplit('.').next() == Some(member),
+        Language::Scala => matches!(member, "<init>" | "this"),
+        Language::CSharp => member == ".ctor",
+        Language::Php => member == "__construct",
+        Language::JavaScript | Language::TypeScript => member == "constructor",
+        Language::Cpp => owner.rsplit("::").next() == Some(member),
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_dispatch_outcome_with_flags(
     lookup: &mut CallDispatchLookup,
@@ -11349,7 +11716,9 @@ fn apply_dispatch_outcome_with_flags(
     unproven_link_unit: bool,
     navigation_targets_truncated: bool,
     native_incomplete_source_reason: Option<Box<str>>,
-    normalized_static_owner: Option<Box<str>>,
+    analyzer: Option<&dyn IAnalyzer>,
+    invocation_role: super::get_definition::call_sites::CallInvocationRole,
+    has_structural_call: bool,
 ) {
     let DefinitionLookupOutcome {
         selection_reason: _,
@@ -11446,11 +11815,76 @@ fn apply_dispatch_outcome_with_flags(
         })
     })
     .flatten();
+    use super::get_definition::call_sites::CallInvocationRole;
+    // Claims describe the selected declaration, not every diagnostic observed
+    // while resolving it. Only a matching member claim can certify a callable.
+    let matching_member_claim = reference.as_ref().is_some_and(|reference| {
+        diagnostics.iter().any(|diagnostic| {
+            diagnostic.claim.as_ref().is_some_and(|claim| {
+                matches!(
+                    claim.kind,
+                    super::get_definition::UnindexedClaimKind::ExternalBoundary
+                        | super::get_definition::UnindexedClaimKind::ResolvedExternal
+                ) && claim.role == super::get_definition::ClaimSubjectRole::Member
+                    && claim.subjects.as_slice() == [reference.text.as_str()]
+                    && (invocation_role == CallInvocationRole::Ordinary
+                        || crate::analyzer::semantic::split_canonical_qualified_callee(
+                            &reference.text,
+                            language,
+                        )
+                        .is_some_and(|(owner, member)| {
+                            is_external_constructor_member(language, &owner, &member)
+                        }))
+            })
+        })
+    });
+    let matching_identity = external_callee_identity.as_ref().is_some_and(|identity| {
+        crate::analyzer::languages::calls_external_declarations_of(language, identity.language())
+            && (invocation_role == CallInvocationRole::Ordinary
+                || is_external_constructor_member(
+                    identity.language(),
+                    identity.owner_fqn(),
+                    identity.member(),
+                ))
+            && reference.as_ref().is_some_and(|reference| {
+                (invocation_role == CallInvocationRole::ExplicitCreation
+                    && reference.text == identity.owner_fqn())
+                    || crate::analyzer::semantic::split_canonical_qualified_callee(
+                        &reference.text,
+                        language,
+                    )
+                    .is_some_and(|(owner, member)| {
+                        owner == identity.owner_fqn() && member == identity.member()
+                    })
+            })
+    });
+    let callable_proven = exact_external_callee.is_some()
+        || open_native_member.is_some()
+        || matching_member_claim
+        || matching_identity;
+    let reject_creation =
+        invocation_role == CallInvocationRole::ExplicitCreation && !callable_proven;
+    let raw_text_allowed = !reject_creation
+        && (!matches!(
+            status,
+            DefinitionLookupStatus::Cancelled
+                | DefinitionLookupStatus::ExceededBudget(_)
+                | DefinitionLookupStatus::InvalidLocation
+                | DefinitionLookupStatus::NotAReference
+                | DefinitionLookupStatus::UnsupportedLanguage
+        ) || callable_proven)
+        && (status != DefinitionLookupStatus::NotFound || has_structural_call || callable_proven);
+    let external_callee_identity = if reject_creation || !raw_text_allowed {
+        None
+    } else {
+        external_callee_identity
+    };
     let external_callee_text: Option<Box<str>> = exact_external_callee
         .or_else(|| open_native_member.clone())
         .or_else(|| {
             reference
                 .as_ref()
+                .filter(|_| raw_text_allowed)
                 .and_then(|reference| {
                     canonical_external_callee(
                         &reference.text,
@@ -11461,11 +11895,13 @@ fn apply_dispatch_outcome_with_flags(
                 })
                 .map(Box::<str>::from)
         });
-    let normalized_static_owner = normalized_static_owner.or_else(|| {
-        external_callee_text
-            .as_deref()
-            .and_then(|callee_text| java_normalized_static_owner(callee_text, language, site))
-    });
+    let normalized_static_owner =
+        csharp_normalized_static_owner(analyzer, language, external_callee_text.as_deref())
+            .or_else(|| {
+                external_callee_text.as_deref().and_then(|callee_text| {
+                    java_normalized_static_owner(callee_text, language, site)
+                })
+            });
     let unproven_target_identity = structure_unavailable || unproven_link_unit;
     let rust_entitlements = diagnostics
         .iter()
@@ -11534,12 +11970,18 @@ fn apply_dispatch_outcome_with_flags(
         lookup.boundaries.push(CallDispatchBoundaryKind::Truncated);
     }
     if partial_external_boundary {
-        lookup.boundaries.push(CallDispatchBoundaryKind::External {
-            from_import_boundary: true,
-            callee_text: external_callee_text.clone(),
-            normalized_static_owner: normalized_static_owner.clone(),
-            external_callee_identity: external_callee_identity.clone(),
-        });
+        if reject_creation {
+            lookup.boundaries.push(CallDispatchBoundaryKind::Unresolved(
+                DefinitionLookupStatus::UnresolvableImportBoundary,
+            ));
+        } else {
+            lookup.boundaries.push(CallDispatchBoundaryKind::External {
+                from_import_boundary: true,
+                callee_text: external_callee_text.clone(),
+                normalized_static_owner: normalized_static_owner.clone(),
+                external_callee_identity: external_callee_identity.clone(),
+            });
+        }
     }
     if partial_unresolved_import {
         lookup.boundaries.push(unresolved_call_boundary(
@@ -11621,6 +12063,16 @@ fn apply_dispatch_outcome_with_flags(
     }
 
     match status {
+        _ if reject_creation
+            && !matches!(
+                status,
+                DefinitionLookupStatus::Resolved | DefinitionLookupStatus::Ambiguous
+            ) =>
+        {
+            lookup
+                .boundaries
+                .push(CallDispatchBoundaryKind::Unresolved(status))
+        }
         DefinitionLookupStatus::Resolved | DefinitionLookupStatus::Ambiguous
             if lookup.targets.is_empty() =>
         {
@@ -15662,6 +16114,366 @@ mod tests {
         );
     }
 
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22647: a shared hit must discard the scalar window on rollback"
+    )]
+    fn shared_scalar_hit_rollback_retires_the_session() {
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::usages::common::{QueryMemoOwner, with_memo_fill_reason_for_test};
+        use crate::analyzer::usages::get_definition::DefinitionResolution;
+        use crate::analyzer::{MultiAnalyzer, QueryReadIncomplete};
+
+        let analyzer = MultiAnalyzer::default();
+        let file = ProjectFile::new(std::env::temp_dir(), "hit.rs");
+        let range = Range {
+            start_byte: 0,
+            end_byte: 1,
+            start_line: 1,
+            end_line: 1,
+        };
+        let outcome = CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+            DefinitionLookupOutcome {
+                selection_reason: None,
+                selected_sites: Vec::new(),
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                status: DefinitionLookupStatus::NotFound,
+                modeled_definitions: Vec::new(),
+                reference: None,
+                definitions: Vec::new(),
+                lexical_definition: None,
+                diagnostics: Vec::new(),
+            },
+        ));
+        let (shared, _) = test_shared_call_target_cache(16 * 1024 * 1024);
+        let mut fill =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        let (_, reads) = fill.capture_entry(&analyzer, |_| ());
+        fill.retain_scalar_target(&file, range, &outcome, reads.unwrap());
+        assert!(shared.get_site(&file, range).is_some());
+        let mut cache = CallBindingCache::default().with_shared_call_target_outcomes(Some(shared));
+        let mut session = CallTargetScalarSession::new(&analyzer);
+        let failure = QueryReadIncomplete::StoreFailure(crate::analyzer::store::StoreError::new(
+            "shared hit rollback",
+        ));
+        let (value, reads) = QueryReadReceipt::capture(&analyzer, || {
+            with_memo_fill_reason_for_test(QueryMemoOwner::CallBinding, failure, || {
+                cache.resolved_call_target_in_session(
+                    &analyzer,
+                    &file,
+                    range,
+                    None,
+                    Some(&mut session),
+                )
+            })
+        });
+        assert_eq!(
+            value.unwrap().outcome.status,
+            DefinitionLookupStatus::NotFound
+        );
+        assert!(!reads.incomplete_reasons().is_empty());
+        assert!(session.is_retired_for_test());
+        assert!(cache.call_targets.is_empty());
+        assert!(!cache.has_completed_call_target(&file, range));
+    }
+
+    #[test]
+    fn exact_shared_batch_in_session_adopts_singleton_and_reuses_window() {
+        use crate::analyzer::CodeUnitIndex;
+        use crate::analyzer::i_analyzer::QueryReadReceipt;
+        use crate::analyzer::usages::get_definition::{self, DefinitionResolution};
+        use crate::analyzer::usages::test_support::byte_range;
+        use std::collections::BTreeSet;
+
+        // This unit-test binary links the Rust grammar, but no Rust delegate.
+        // Supply one indexed file and use the ordinary query and receipt owner.
+        struct ScalarSource {
+            inner: crate::analyzer::MultiAnalyzer,
+            project: crate::analyzer::TestProject,
+            file: ProjectFile,
+            source: String,
+            refuse_source: bool,
+        }
+        impl CodeUnitIndex for ScalarSource {
+            crate::forward_tree_sitter_wrapper!(CodeUnitIndex {
+                all_declarations,
+                search_definitions,
+                enclosing_code_unit,
+                enclosing_code_unit_for_lines,
+                get_skeleton,
+                get_skeleton_header,
+                get_sources,
+            });
+            fn project(&self) -> &dyn crate::analyzer::Project {
+                &self.project
+            }
+            fn languages(&self) -> BTreeSet<Language> {
+                BTreeSet::from([Language::Rust])
+            }
+            fn indexed_source(&self, file: &ProjectFile) -> Option<String> {
+                if self.refuse_source {
+                    self.refuse_read_reuse();
+                }
+                (file == &self.file).then(|| self.source.clone())
+            }
+        }
+        impl IAnalyzer for ScalarSource {
+            crate::forward_query_read_ledger!();
+            crate::forward_tree_sitter_wrapper!(IAnalyzer {
+                begin_query,
+                end_query,
+                find_nearest_declaration,
+                is_access_expression,
+            });
+            fn update_with_listing(
+                &self,
+                _: &BTreeSet<ProjectFile>,
+                _: Option<&brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>,
+            ) -> Self {
+                unimplemented!()
+            }
+            fn update_all(&self) -> Self {
+                unimplemented!()
+            }
+        }
+        use crate::analyzer::store::{StoreError, StoreLanguageSupport};
+        use crate::analyzer::tree_sitter_analyzer::AnalyzerStoreContext;
+        use crate::analyzer::{AnalyzerConfig, BuildProgress, Project};
+
+        struct Support;
+        impl StoreLanguageSupport for Support {}
+        impl crate::analyzer::languages::LanguageSupport for Support {
+            fn build_analyzer(
+                &self,
+                _project: Arc<dyn Project>,
+                _config: AnalyzerConfig,
+                _store_context: AnalyzerStoreContext,
+                _progress: Option<BuildProgress>,
+            ) -> Result<crate::analyzer::multi_analyzer::AnalyzerDelegate, StoreError> {
+                unimplemented!()
+            }
+            fn forward_query_provider<'a>(
+                &self,
+                _analyzer: &'a dyn IAnalyzer,
+            ) -> Option<&'a dyn crate::analyzer::ForwardQueryProvider> {
+                None
+            }
+            fn declaration_ranges_limited(
+                &self,
+                _analyzer: &dyn IAnalyzer,
+                _unit: &CodeUnit,
+                _limit: usize,
+            ) -> Option<crate::analyzer::store::LimitedQueryRows<Range>> {
+                None
+            }
+            fn resolve_definition_dispatch<'a>(
+                &self,
+                _: &'a dyn IAnalyzer,
+                _: crate::analyzer::QueryToken<'_>,
+                _: &mut get_definition::DefinitionBatchContext<'a, '_>,
+                _: &DefinitionLookupRequest,
+                _: &Arc<str>,
+                _: &Option<tree_sitter::Tree>,
+                _: &get_definition::ResolvedReferenceSite,
+                _: Option<crate::navigation::NavigationOperation>,
+                _: Option<&CancellationToken>,
+                _: Option<&get_definition::ResolutionSession>,
+            ) -> std::ops::ControlFlow<DefinitionResolution, DefinitionResolution> {
+                // The fixture contains calls but no definitions.
+                std::ops::ControlFlow::Break(get_definition::candidates_outcome(Vec::new()).into())
+            }
+            fn knowledge(
+                &self,
+            ) -> &'static dyn brokk_bifrost_core::analyzer::language_knowledge::LanguageKnowledge
+            {
+                &brokk_bifrost_rust::RustKnowledge
+            }
+            fn ecosystem(&self) -> crate::analyzer::usages::workspace_graph::UsageEcosystem {
+                crate::analyzer::usages::workspace_graph::UsageEcosystem::Unknown
+            }
+            fn reference_usage_strategy(
+                &self,
+            ) -> &'static dyn crate::analyzer::usages::GraphUsageAnalyzer {
+                unimplemented!()
+            }
+            fn reference_graph_backend(&self) -> crate::analyzer::languages::LanguageGraphBackend {
+                unimplemented!()
+            }
+        }
+        let _rules = crate::analyzer::languages::neutral_fixture::language_rules_fixture(&Support);
+        let dir = tempfile::tempdir().unwrap();
+        let file = ProjectFile::new(dir.path(), "src/lib.rs");
+        let source = "fn f() { alpha(); beta(); gamma(); }\n";
+        let r_alpha = byte_range(source, "alpha");
+        let r_beta = byte_range(source, "beta");
+        let r_gamma = byte_range(source, "gamma");
+        let mut analyzer = ScalarSource {
+            inner: crate::analyzer::MultiAnalyzer::default(),
+            project: crate::analyzer::TestProject::new(dir.path(), Language::Rust),
+            file: file.clone(),
+            source: source.to_owned(),
+            refuse_source: false,
+        };
+        let (shared, _) = test_shared_call_target_cache(16 * 1024 * 1024);
+
+        // Pre-populate one exact singleton batch for `alpha` and one multi-site
+        // batch for `[beta, gamma]`.
+        let make_outcome = |status| {
+            CallTargetLookupOutcome::from_resolution(DefinitionResolution::from(
+                DefinitionLookupOutcome {
+                    selection_reason: None,
+                    selected_sites: Vec::new(),
+                    inventory_evidence: None,
+                    incomplete_evidence: None,
+                    status,
+                    modeled_definitions: Vec::new(),
+                    reference: None,
+                    definitions: Vec::new(),
+                    lexical_definition: None,
+                    diagnostics: Vec::new(),
+                },
+            ))
+        };
+        let mut seed =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        let (_, reads) = seed.capture_entry(&analyzer, |_| ());
+        let reads = reads.unwrap();
+        seed.retain_selected_batch(
+            &file,
+            &[r_alpha],
+            vec![make_outcome(DefinitionLookupStatus::NotFound)],
+            None,
+            Arc::clone(&reads),
+            None,
+        );
+        seed.publish_selected_batch(&file, &[r_alpha]);
+        seed.retain_selected_batch(
+            &file,
+            &[r_beta, r_gamma],
+            vec![
+                make_outcome(DefinitionLookupStatus::Ambiguous),
+                make_outcome(DefinitionLookupStatus::Ambiguous),
+            ],
+            None,
+            reads,
+            None,
+        );
+        seed.publish_selected_batch(&file, &[r_beta, r_gamma]);
+
+        let mut cache =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        let mut session = CallTargetScalarSession::new(&analyzer);
+        let _outer = AnalyzerQueryScope::new(&analyzer);
+        CallTargetScalarSession::take_window_reuses_for_test();
+
+        // Singleton batch hits without opening a file window.
+        let hit = cache.resolved_call_target_with_exact_shared_batch_in_session(
+            &analyzer,
+            &file,
+            r_alpha,
+            None,
+            Some(&mut session),
+        );
+        assert_eq!(
+            hit.unwrap().outcome.status,
+            DefinitionLookupStatus::NotFound
+        );
+        assert!(!session.has_active_window_for_test());
+
+        // Multi-site batch is not adopted; first miss opens the preparation
+        // window and publishes its independent site entry, and second miss
+        // reuses the prepared syntax while also publishing its own independent
+        // site entry.
+        let first = cache.resolved_call_target_with_exact_shared_batch_in_session(
+            &analyzer,
+            &file,
+            r_beta,
+            None,
+            Some(&mut session),
+        );
+        assert!(first.is_some());
+        assert_ne!(
+            first.unwrap().outcome.status,
+            DefinitionLookupStatus::Ambiguous
+        );
+        assert!(session.has_active_window_for_test());
+        assert!(shared.get_site(&file, r_beta).is_some());
+
+        let second = cache.resolved_call_target_with_exact_shared_batch_in_session(
+            &analyzer,
+            &file,
+            r_gamma,
+            None,
+            Some(&mut session),
+        );
+        assert!(second.is_some());
+        assert_eq!(CallTargetScalarSession::take_window_reuses_for_test(), 1);
+        assert!(shared.get_site(&file, r_gamma).is_some());
+        assert!(cache.has_completed_call_target(&file, r_gamma));
+
+        // A fresh cache in another capture reuses every published site from
+        // the shared cache with zero extra lookups and without opening a window.
+        let probe = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut warm =
+            CallBindingCache::default().with_shared_call_target_outcomes(Some(shared.clone()));
+        warm.set_target_lookup_probe_for_test(Some(Arc::clone(&probe)));
+        let mut warm_session = CallTargetScalarSession::new(&analyzer);
+        let (warm_gamma, _) = QueryReadReceipt::capture(&analyzer, || {
+            warm.resolved_call_target_with_exact_shared_batch_in_session(
+                &analyzer,
+                &file,
+                r_gamma,
+                None,
+                Some(&mut warm_session),
+            )
+        });
+        assert!(warm_gamma.is_some());
+        assert_eq!(probe.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!warm_session.has_active_window_for_test());
+        drop(warm_session);
+        drop(session);
+        drop(_outer);
+
+        // Refused source preparation keeps the window local-only: site 0 and
+        // reused site 1 both stay in call_targets and publish nothing shared.
+        analyzer.refuse_source = true;
+        let (refused_shared, _) = test_shared_call_target_cache(16 * 1024 * 1024);
+        let mut refused_cache = CallBindingCache::default()
+            .with_shared_call_target_outcomes(Some(refused_shared.clone()));
+        let mut refused_session = CallTargetScalarSession::new(&analyzer);
+        CallTargetScalarSession::take_window_reuses_for_test();
+        let _refused_outer = AnalyzerQueryScope::new(&analyzer);
+        assert!(
+            refused_cache
+                .resolved_call_target_with_exact_shared_batch_in_session(
+                    &analyzer,
+                    &file,
+                    r_beta,
+                    None,
+                    Some(&mut refused_session),
+                )
+                .is_some()
+        );
+        assert!(
+            refused_cache
+                .resolved_call_target_with_exact_shared_batch_in_session(
+                    &analyzer,
+                    &file,
+                    r_gamma,
+                    None,
+                    Some(&mut refused_session),
+                )
+                .is_some()
+        );
+        assert_eq!(CallTargetScalarSession::take_window_reuses_for_test(), 1);
+        assert!(refused_cache.has_completed_call_target(&file, r_beta));
+        assert!(refused_cache.has_completed_call_target(&file, r_gamma));
+        assert!(refused_shared.get_site(&file, r_beta).is_none());
+        assert!(refused_shared.get_site(&file, r_gamma).is_none());
+        assert_eq!(refused_shared.memory_budget.local_live_bytes(), 0);
+    }
+
     #[cfg(test)]
     #[test]
     fn incomplete_call_hits_preserve_proof_and_semantic_diagnostics() {
@@ -16577,4 +17389,268 @@ mod rust_entitlement_tests {
             RustBoundaryClass::External
         );
     }
+}
+
+#[cfg(test)]
+mod issue_22244_tests {
+    use super::super::get_definition::call_sites::CallInvocationRole;
+    use super::super::get_definition::{
+        ClaimSubjectRole, DefinitionLookupDiagnostic, UnindexedClaim,
+    };
+    use super::super::reference_site::ResolvedReferenceSite;
+    use super::*;
+    use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverBudgetLimit;
+    use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#22244: external type spellings and incomplete calls fabricated callable targets")]
+    fn external_callee_admission_respects_invocation_role_and_evidence() {
+        let reference = ResolvedReferenceSite {
+            path: "Caller.java".to_owned(),
+            text: "com.missing.Base".to_owned(),
+            range: Range {
+                start_byte: 0,
+                end_byte: 16,
+                start_line: 1,
+                end_line: 1,
+            },
+            focus_start_byte: 12,
+            focus_end_byte: 16,
+        };
+        for (status, role, claim) in [
+            (
+                DefinitionLookupStatus::NoDefinition,
+                CallInvocationRole::ExplicitCreation,
+                None,
+            ),
+            (
+                DefinitionLookupStatus::UnresolvableImportBoundary,
+                CallInvocationRole::ExplicitCreation,
+                Some(ClaimSubjectRole::Type),
+            ),
+            (
+                DefinitionLookupStatus::Incomplete,
+                CallInvocationRole::ExplicitCreation,
+                None,
+            ),
+            (
+                DefinitionLookupStatus::Unavailable,
+                CallInvocationRole::ExplicitCreation,
+                None,
+            ),
+            (
+                DefinitionLookupStatus::Cancelled,
+                CallInvocationRole::Ordinary,
+                None,
+            ),
+            (
+                DefinitionLookupStatus::ExceededBudget(ReceiverBudgetLimit::TotalWork),
+                CallInvocationRole::Ordinary,
+                None,
+            ),
+        ] {
+            let mut lookup = CallDispatchLookup::default();
+            let outcome = DefinitionLookupOutcome {
+                selection_reason: None,
+                selected_sites: vec![],
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                modeled_definitions: vec![],
+                status,
+                reference: Some(reference.clone()),
+                definitions: vec![],
+                lexical_definition: None,
+                diagnostics: claim
+                    .map(|role| {
+                        vec![DefinitionLookupDiagnostic {
+                            kind: "external".into(),
+                            message: "external type".into(),
+                            claim: Some(UnindexedClaim::external_boundary(
+                                "com.missing.Base",
+                                role,
+                            )),
+                        }]
+                    })
+                    .unwrap_or_default(),
+            };
+            apply_dispatch_outcome_with_flags(
+                &mut lookup,
+                outcome,
+                8,
+                Language::Java,
+                super::super::get_definition::DefinitionResolutionAuthority::Incumbent,
+                None,
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                role,
+                true,
+            );
+            assert_eq!(
+                lookup.boundaries,
+                vec![CallDispatchBoundaryKind::Unresolved(status)]
+            );
+        }
+    }
+
+    #[test]
+    #[hardwon("#22244: partial import gaps remain open on unproved constructor calls")]
+    fn creation_retains_partial_import_boundary() {
+        let outcome = DefinitionLookupOutcome {
+            selection_reason: None,
+            selected_sites: vec![],
+            inventory_evidence: None,
+            incomplete_evidence: None,
+            modeled_definitions: vec![],
+            status: DefinitionLookupStatus::Resolved,
+            reference: None,
+            definitions: vec![],
+            lexical_definition: None,
+            diagnostics: vec![DefinitionLookupDiagnostic {
+                kind: PARTIAL_IMPORT_BOUNDARY_DIAGNOSTIC.into(),
+                message: "partial import".into(),
+                claim: None,
+            }],
+        };
+        let mut lookup = CallDispatchLookup::default();
+        apply_dispatch_outcome_with_flags(
+            &mut lookup,
+            outcome,
+            8,
+            Language::Java,
+            super::super::get_definition::DefinitionResolutionAuthority::Incumbent,
+            None,
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            CallInvocationRole::ExplicitCreation,
+            true,
+        );
+        assert!(
+            lookup
+                .boundaries
+                .contains(&CallDispatchBoundaryKind::Unresolved(
+                    DefinitionLookupStatus::UnresolvableImportBoundary
+                )),
+            "{lookup:#?}"
+        );
+        assert!(
+            !lookup.boundaries.iter().any(|boundary| matches!(
+                boundary,
+                CallDispatchBoundaryKind::External { .. }
+                    | CallDispatchBoundaryKind::UnresolvedWithTarget { .. }
+            )),
+            "{lookup:#?}"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "#22244: callable constructor evidence and ordinary unresolved method identities must survive the type gate"
+    )]
+    fn callable_evidence_and_ordinary_methods_remain_available() {
+        for (text, status, role, claim, exact) in [
+            (
+                "com.example.Missing.run",
+                DefinitionLookupStatus::NoDefinition,
+                CallInvocationRole::Ordinary,
+                None,
+                None,
+            ),
+            (
+                "com.example.Type.<init>",
+                DefinitionLookupStatus::UnresolvableImportBoundary,
+                CallInvocationRole::ExplicitCreation,
+                Some(ClaimSubjectRole::Member),
+                None,
+            ),
+            (
+                "com.example.Type.<init>",
+                DefinitionLookupStatus::UnresolvableImportBoundary,
+                CallInvocationRole::ExplicitCreation,
+                None,
+                Some("com.example.Type.<init>"),
+            ),
+        ] {
+            let outcome = DefinitionLookupOutcome {
+                selection_reason: None,
+                selected_sites: vec![],
+                inventory_evidence: None,
+                incomplete_evidence: None,
+                modeled_definitions: vec![],
+                status,
+                reference: Some(ResolvedReferenceSite {
+                    path: "Caller.java".into(),
+                    text: text.into(),
+                    range: Range {
+                        start_byte: 0,
+                        end_byte: text.len(),
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    focus_start_byte: 0,
+                    focus_end_byte: text.len(),
+                }),
+                definitions: vec![],
+                lexical_definition: None,
+                diagnostics: claim
+                    .map(|role| {
+                        vec![DefinitionLookupDiagnostic {
+                            kind: "external".into(),
+                            message: "external member".into(),
+                            claim: Some(UnindexedClaim::external_boundary(text, role)),
+                        }]
+                    })
+                    .unwrap_or_default(),
+            };
+            let mut lookup = CallDispatchLookup::default();
+            apply_dispatch_outcome_with_flags(
+                &mut lookup,
+                outcome,
+                8,
+                Language::Java,
+                super::super::get_definition::DefinitionResolutionAuthority::Incumbent,
+                exact.map(Box::<str>::from),
+                None,
+                None,
+                false,
+                false,
+                false,
+                false,
+                None,
+                None,
+                role,
+                true,
+            );
+            assert!(
+                matches!(lookup.boundaries.as_slice(), [CallDispatchBoundaryKind::External { callee_text: Some(actual), .. }] if actual.as_ref() == text),
+                "{lookup:#?}"
+            );
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn dispatch_many_for_test(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    file: &ProjectFile,
+    spans: &[Range],
+    source: Arc<str>,
+    limits: CallRelationLimits,
+) -> Vec<CallDispatchLookup> {
+    CallRelationService::dispatch_many_at_bounded(
+        analyzer, token, file, spans, source, limits, None,
+    )
 }

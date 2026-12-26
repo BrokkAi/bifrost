@@ -5,6 +5,7 @@
 //! the exact immutable semantic artifact. This module owns that join.
 
 use crate::analyzer::common::same_byte_range;
+use crate::analyzer::i_analyzer::QueryReadReceipt;
 use crate::analyzer::semantic::workspace_oracle::{
     WorkspaceSemanticOracle, exact_source_for_procedure,
 };
@@ -58,6 +59,48 @@ fn footprint_inputs(
         },
         answer: footprint_digest(answer),
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn runtime_footprint_answer_for_test(
+    workspace: &crate::analyzer::WorkspaceAnalyzer,
+    file: &ProjectFile,
+) -> Option<crate::analyzer::semantic::StableDigest> {
+    runtime_footprint_answer(
+        workspace,
+        file,
+        crate::analyzer::semantic::SemanticBudget::default().limits(),
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn runtime_footprint_repeated_for_test(
+    workspace: &crate::analyzer::WorkspaceAnalyzer,
+    file: &ProjectFile,
+    mut before: impl FnMut(usize),
+) -> Vec<(
+    WorkspaceRuntimeWriteFootprint,
+    Arc<crate::analyzer::ReadLedger>,
+)> {
+    let oracle = WorkspaceSemanticOracle::new(workspace);
+    let mut budget = crate::analyzer::semantic::SemanticBudget::default();
+    let cancellation = crate::CancellationToken::default();
+    (0..3)
+        .map(|i| {
+            before(i);
+            crate::analyzer::capture_query_reads(workspace.analyzer(), || {
+                oracle
+                    .workspace_runtime_write_footprint(
+                        file,
+                        &mut SemanticRequest::new(&mut budget, &cancellation),
+                    )
+                    .unwrap()
+                    .0
+            })
+        })
+        .collect()
 }
 
 pub(crate) fn runtime_footprint_answer(
@@ -504,8 +547,15 @@ impl WorkspaceSemanticOracle<'_> {
                         ));
                     }
                 };
-                let (footprint, work) = self.scan_workspace_runtime_writes(current, request)?;
-                if footprint != WorkspaceRuntimeWriteFootprint::CoverageLimited {
+                let analyzer = self.workspace.analyzer();
+                let (result, receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+                    self.scan_workspace_runtime_writes(current, request)
+                });
+                let clean = receipt.reusable_closed_component();
+                receipt.replay(analyzer);
+                let (footprint, work) = result?;
+                // A cached closed answer must not erase the original failure on a later hit.
+                if clean && footprint != WorkspaceRuntimeWriteFootprint::CoverageLimited {
                     permit.publish_complete(footprint);
                 }
                 Ok((footprint, work))
@@ -524,11 +574,16 @@ impl WorkspaceSemanticOracle<'_> {
     ) -> Result<(WorkspaceRuntimeWriteFootprint, SemanticWork), SemanticProviderError> {
         let mut footprint = WorkspaceRuntimeWriteFootprint::Closed;
         let mut work = SemanticWork::default();
-        let project = self.workspace.analyzer().project();
-        let files = project
-            .all_files_shared()
-            .map_err(|error| SemanticProviderError::internal(error.to_string()))?;
-        for file in files.iter() {
+        let analyzer = self.workspace.analyzer();
+        // The inventory records its own certificate, or replays its reads
+        // when it cannot certify them, into this footprint's capture.
+        let Some(files) = crate::analyzer::i_analyzer::selected_generation_inventory(
+            analyzer,
+            &[current.language()],
+        ) else {
+            return Ok((WorkspaceRuntimeWriteFootprint::CoverageLimited, work));
+        };
+        for file in files.files.iter() {
             // Only a module of the same language can spell a write to this
             // runtime root: the exposure's binder is that language's own.
             if file == current || file.language() != current.language() {
@@ -541,11 +596,27 @@ impl WorkspaceSemanticOracle<'_> {
             // validation after its allowance has been consumed. The syntax cache
             // charges any new content before parsing or returning its facts.
             let max_bytes = request.budget.limits().source_bytes;
-            let snapshot = project
-                .read_source_snapshot_limited(file, max_bytes)
-                .map_err(|error| SemanticProviderError::internal(error.to_string()))?;
-            let Some(snapshot) = snapshot else {
-                return Ok((WorkspaceRuntimeWriteFootprint::CoverageLimited, work));
+            let snapshot = match analyzer.selected_generation_source(file, Some(max_bytes)) {
+                Ok(Some((_, snapshot))) => snapshot,
+                failed => {
+                    if matches!(
+                        failed,
+                        Err(
+                            crate::analyzer::tree_sitter_analyzer::PreparedSourceFailure::Exceeded(
+                                _
+                            )
+                        )
+                    ) {
+                        // This generic source limit is the request's source-byte
+                        // budget; preserve that more specific cause in the open capture.
+                        analyzer.join_reuse_verdict(
+                            crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                                crate::analyzer::reuse_verdict::ExecutionCause::BudgetRefusal,
+                            ),
+                        );
+                    }
+                    return Ok((WorkspaceRuntimeWriteFootprint::CoverageLimited, work));
+                }
             };
             let outcome = self.runtime_syntax_for_source(
                 LanguageDialect::for_path(file.language(), file.rel_path()),
@@ -628,12 +699,17 @@ impl WorkspaceSemanticOracle<'_> {
         }
         // Validate the current source before a hit as well as before a build.
         // An oracle may outlive an editor update; a retained artifact must not.
-        let source = exact_source_for_procedure(
-            self.workspace,
-            procedure,
-            request.budget.limits().source_bytes,
-        )
-        .and_then(|source| source.on_budget(request.budget));
+        let analyzer = self.workspace.analyzer();
+        let (source, source_receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+            exact_source_for_procedure(
+                self.workspace,
+                procedure,
+                request.budget.limits().source_bytes,
+            )
+            .and_then(|source| source.on_budget(request.budget))
+        });
+        let source_clean = source_receipt.reusable_closed_component();
+        source_receipt.replay(analyzer);
         let (file, source) = match source {
             Err(SemanticProviderError::InvalidIdentity(_)) => {
                 let mut result = RuntimeKeyedReadResult::default();
@@ -702,8 +778,17 @@ impl WorkspaceSemanticOracle<'_> {
                 });
             }
         };
-        let outcome = self.build_runtime_reads(procedure, &file, &source, request)?;
-        if let SemanticOutcome::Complete { value, .. } = &outcome {
+        let analyzer = self.workspace.analyzer();
+        let (result, receipt) = QueryReadReceipt::capture_deferred(analyzer, || {
+            self.build_runtime_reads(procedure, &file, &source, request)
+        });
+        let clean = receipt.reusable_closed_component();
+        receipt.replay(analyzer);
+        let outcome = result?;
+        if let SemanticOutcome::Complete { value, .. } = &outcome
+            && source_clean
+            && clean
+        {
             if procedure.artifact().allocation_charge().is_charged() {
                 permit.publish_complete(value.clone());
             } else {
@@ -1800,9 +1885,7 @@ mod syntax_memo_input_tests {
 #[cfg(test)]
 mod runtime_root_write_footprint {
     use super::*;
-    use crate::analyzer::read_verification::workspace_fact_test_support::{
-        source_workspace, verdict_without_field_slots,
-    };
+    use crate::analyzer::read_verification::workspace_fact_test_support::verdict_without_field_slots;
     use crate::analyzer::semantic::SemanticBudget;
     use crate::analyzer::{Language, WorkspaceAnalyzer, capture_query_reads};
     use crate::inline_project::InlineTestProject;
@@ -1836,12 +1919,69 @@ mod runtime_root_write_footprint {
     }
 
     #[test]
+    fn oversized_sibling_keeps_budget_refusal_on_limited_footprint() {
+        use crate::analyzer::reuse_verdict::ExecutionCause;
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file("app.js", "function read() { return process.env.PATH; }\n")
+            .file("sibling.js", "process.env.PATH = 'replacement';\n")
+            .build();
+        let (_rules, workspace) =
+            super::super::dispatch::generation_scan_test_support::workspace(&project);
+        let oracle = WorkspaceSemanticOracle::new(&workspace);
+        let mut limits = SemanticWork::default_limits();
+        limits.source_bytes = 8;
+        let mut budget = SemanticBudget::new(limits).unwrap();
+        let cancel = crate::CancellationToken::default();
+        let (answer, reads) = capture_query_reads(workspace.analyzer(), || {
+            oracle
+                .workspace_runtime_write_footprint(
+                    &project.file("app.js"),
+                    &mut SemanticRequest::new(&mut budget, &cancel),
+                )
+                .unwrap()
+                .0
+        });
+        assert_eq!(answer, WorkspaceRuntimeWriteFootprint::CoverageLimited);
+        // The sibling exceeds the request's source-byte limit: a larger budget
+        // could answer, so the limited answer must carry a budget refusal.
+        assert!(
+            reads
+                .channels()
+                .has_verdict_cause(ExecutionCause::BudgetRefusal),
+            "{:?}",
+            reads.channels()
+        );
+    }
+
+    #[test]
+    fn missing_generation_cannot_certify_runtime_footprint() {
+        let project = InlineTestProject::with_language(Language::JavaScript)
+            .file("app.js", "const marker = 0;")
+            .build();
+        let workspace =
+            crate::analyzer::read_verification::workspace_fact_test_support::source_workspace(
+                &project,
+            );
+        let oracle = WorkspaceSemanticOracle::new(&workspace);
+        let mut budget = SemanticBudget::default();
+        let cancel = crate::CancellationToken::default();
+        let (answer, _) = oracle
+            .workspace_runtime_write_footprint(
+                &project.file("app.js"),
+                &mut SemanticRequest::new(&mut budget, &cancel),
+            )
+            .unwrap();
+        assert_eq!(answer, WorkspaceRuntimeWriteFootprint::CoverageLimited);
+    }
+
+    #[test]
     fn unimported_runtime_write_rejects_without_field_slot_keys() {
         let project = InlineTestProject::with_language(Language::JavaScript)
             .file("app.js", "function read() { return process.env.PATH; }\n")
             .file("unimported.js", "const marker = 0;\n")
             .build();
-        let base = source_workspace(&project);
+        let (_base_rules, base) =
+            super::super::dispatch::generation_scan_test_support::workspace(&project);
         let (before, reads) = capture(&base, &project.file("app.js"));
         assert_eq!(before, WorkspaceRuntimeWriteFootprint::Closed);
         assert!(verdict_without_field_slots(&base, &base, &reads.keys()).is_unchanged());
@@ -1849,7 +1989,8 @@ mod runtime_root_write_footprint {
             .file("unimported.js")
             .write("process.env.PATH = 'replacement';\n")
             .unwrap();
-        let head = source_workspace(&project);
+        let (_head_rules, head) =
+            super::super::dispatch::generation_scan_test_support::workspace(&project);
         let (after, _) = capture(&head, &project.file("app.js"));
         assert_eq!(after, WorkspaceRuntimeWriteFootprint::RuntimeRootWrite);
         let verdict = verdict_without_field_slots(&base, &head, &reads.keys());
@@ -1862,7 +2003,8 @@ mod runtime_root_write_footprint {
             .file("app.py", "def read():\n    return 1\n")
             .file("unimported.py", "marker = 0\n")
             .build();
-        let workspace = source_workspace(&project);
+        let (_workspace_rules, workspace) =
+            super::super::dispatch::generation_scan_test_support::workspace(&project);
         let file = project.file("app.py");
         let oracle = WorkspaceSemanticOracle::new(&workspace);
         let mut budget = SemanticBudget::default();
@@ -1894,14 +2036,16 @@ mod runtime_root_write_footprint {
             .file("app.js", "function read() { return process.env.PATH; }\n")
             .file("unimported.js", "process.env.PATH = 'replacement';\n")
             .build();
-        let base = source_workspace(&project);
+        let (_base_rules, base) =
+            super::super::dispatch::generation_scan_test_support::workspace(&project);
         let (before, reads) = capture(&base, &project.file("app.js"));
         assert_eq!(before, WorkspaceRuntimeWriteFootprint::RuntimeRootWrite);
         project
             .file("unimported.js")
             .write("// comment above the first runtime write\nprocess.env.PATH = 'replacement';\n")
             .unwrap();
-        let head = source_workspace(&project);
+        let (_head_rules, head) =
+            super::super::dispatch::generation_scan_test_support::workspace(&project);
         let (after, changed_reads) = capture(&head, &project.file("app.js"));
         assert_eq!(before, after);
         assert_eq!(reads.digest(), changed_reads.digest());

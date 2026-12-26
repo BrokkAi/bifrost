@@ -48,6 +48,7 @@ mod jvm_extraction_tests {
     use brokk_bifrost_analysis::analyzer::resolution::model::SharedNameId;
 
     use brokk_bifrost_analysis::analyzer::resolution::model::TypeTransferRule;
+    use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
     use brokk_bifrost_analysis::analyzer::resolution::model::TypeTransferValueTransform;
 
@@ -172,7 +173,7 @@ mod jvm_extraction_tests {
                     TypeTransferRule::new(
                         type_object_rule,
                         output,
-                        1,
+                        LayerChange::push(TypeLayers::pointers(1)),
                         TypeTransferValueTransform::TypeObjectOnly,
                         incomplete,
                     ),
@@ -183,7 +184,7 @@ mod jvm_extraction_tests {
                     TypeTransferRule::new(
                         addressable_runtime_rule,
                         output,
-                        -1,
+                        LayerChange::strip(TypeLayers::pointers(1)),
                         TypeTransferValueTransform::AddressableRuntimeOnly,
                         ResolutionCompletion::Complete,
                     ),
@@ -624,7 +625,7 @@ mod jvm_extraction_tests {
         }]),
     )
     .with_result_type_parameter(Some(
-        brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallableResultBinding::new(1, 1, 1),
+        brokk_bifrost_analysis::analyzer::resolution::typed_fact_lowering::LoweredCallableResultBinding::new(1,LayerChange::push(TypeLayers::SHARED_REFERENCE)),
     ));
         let call = LoweredCallApplicabilityObligation::new(
             SemanticId::operation_local(109),
@@ -1088,7 +1089,7 @@ mod jvm_extraction_tests {
                 TypeTransferRule::new(
                     SemanticId::local(0, rule),
                     target,
-                    0,
+                    LayerChange::NONE,
                     TypeTransferValueTransform::Preserve,
                     ResolutionCompletion::Complete,
                 ),

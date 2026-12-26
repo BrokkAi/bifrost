@@ -321,6 +321,45 @@ pub fn ruby_required_files_checked(
     )
 }
 
+/// Resolve explicit relative loads without converting an unproven absence into
+/// a negative. Ordered bare loads keep their existing candidate selection: a
+/// candidate the project cannot show present counts as outside the project.
+/// A pinned view never proves exact absence, so applying the relative rule to
+/// every candidate would make each external bare require unavailable. A
+/// Git-ignored file at a bare candidate path is therefore not seen until the
+/// generation records candidate presence (#22573).
+pub(crate) fn ruby_required_file_candidates_checked(
+    ruby: &dyn RubySource,
+    _token: QueryToken<'_>,
+    file: &ProjectFile,
+) -> Option<Vec<crate::graph_support::RequiredFileCandidate>> {
+    use crate::graph_support::RequiredFileCandidate;
+    let facts = ruby.source_facts(file)?;
+    let mut candidates = Vec::new();
+    for load in &facts.loads {
+        if !load.generic || load.has_receiver {
+            continue;
+        }
+        if load.kind == RubyLoadKind::RequireRelative {
+            let Some(raw_path) = load.import.identifier.as_deref() else {
+                continue;
+            };
+            let base = file.rel_path().parent().unwrap_or_else(|| Path::new(""));
+            let Some(mut path) = normalize_relative(&base.join(raw_path)) else {
+                continue;
+            };
+            if path.extension().is_none() {
+                path.set_extension("rb");
+            }
+            let target = ProjectFile::new(file.root().to_path_buf(), path);
+            candidates.push(ruby.required_file_candidate(&target));
+        } else if let Some(target) = resolve_generic_load(ruby, file, load) {
+            candidates.push(RequiredFileCandidate::Indexed(target));
+        }
+    }
+    Some(candidates)
+}
+
 pub fn ruby_autoload_visible_files_for_constant(
     ruby: &dyn RubySource,
     constant: &str,

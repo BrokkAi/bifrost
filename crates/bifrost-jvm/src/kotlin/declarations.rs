@@ -34,6 +34,7 @@ use brokk_bifrost_core::analyzer::common::{
 use brokk_bifrost_core::analyzer::fq_name::{
     FqName, SegmentKind, joined_segments, segment_interner,
 };
+use brokk_bifrost_core::analyzer::model::ParseCompleteness;
 use brokk_bifrost_core::analyzer::model::{
     CallableArity, CodeUnitType, ParameterMetadata, SignatureMetadata, StructuredTypeIdentity,
     StructuredTypeIdentityBuilder, StructuredTypeName, child_fq_base,
@@ -43,6 +44,7 @@ use brokk_bifrost_core::analyzer::source_facts::{
     PrimarySourceFactCollector, SourceDeclarationId, SourceImportId,
 };
 use brokk_bifrost_core::analyzer::structural::collector::StructuralFactCollector;
+use brokk_bifrost_core::analyzer::structural::recovered_words::attach_recovered_words;
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
 use brokk_bifrost_core::analyzer::structural::spec::{CompiledKinds, StructuralSpec};
 use brokk_bifrost_core::analyzer::symbol_path::strip_backtick_quotes;
@@ -385,9 +387,16 @@ impl<'a> KotlinVisitor<'a> {
             python: None,
             source_bytes: self.source.len(),
             occurrences,
-            structural: structural
-                .finish(root)
-                .expect("complete Kotlin collection is unbounded"),
+            structural: attach_recovered_words(
+                structural
+                    .finish(root)
+                    .expect("complete Kotlin collection is unbounded"),
+                root,
+                self.source,
+                self.parsed.completeness == ParseCompleteness::Partial,
+                None,
+            )
+            .expect("an uncancellable word walk completes"),
             native_site_occurrences: native.site_occurrences,
             native_declaration_sources: native.declaration_sources,
             declaration_visibilities: None,

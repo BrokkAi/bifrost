@@ -149,14 +149,30 @@ pub(super) fn finish(
         Vec::new()
     };
     function_annotations.sort_unstable();
-    let mut function_ranges: Vec<(usize, usize, ResolutionScopeId, bool)> = Vec::new();
+    let mut function_ranges: Vec<(usize, usize, Option<ResolutionScopeId>, bool)> = Vec::new();
     for (start, end, route, unsupported) in function_annotations {
         if let Some(previous) = function_ranges.last_mut().filter(|previous| {
-            start <= previous.1 && route == previous.2 && unsupported == previous.3
+            start <= previous.1 && Some(route) == previous.2 && unsupported == previous.3
         }) {
             previous.1 = previous.1.max(end);
         } else {
-            function_ranges.push((start, end, route, unsupported));
+            function_ranges.push((start, end, Some(route), unsupported));
+        }
+    }
+    let function_range = |ranges: &[(usize, usize, _, _)], site: ResolutionSiteFact| {
+        ranges
+            .partition_point(|range| range.0 <= site.start_byte)
+            .checked_sub(1)
+            .filter(|&index| site.end_byte <= ranges[index].1)
+    };
+    // The route cannot see a name that the annotation itself binds, such as a
+    // lambda parameter or a comprehension target. Those annotations keep their
+    // own scopes, and all of their references stay unsupported.
+    for event in &p.facts.binding_events {
+        if let Some(index) = function_range(&function_ranges, p.facts.sites[event.target.index()])
+            && function_ranges[index].2 != Some(p.facts.sites[event.slot.index()].scope)
+        {
+            (function_ranges[index].2, function_ranges[index].3) = (None, true);
         }
     }
     let mut postponed = p
@@ -184,13 +200,8 @@ pub(super) fn finish(
         }
     }
     let function_route = |site: ResolutionSiteFact| {
-        function_ranges
-            .partition_point(|range| range.0 <= site.start_byte)
-            .checked_sub(1)
-            .and_then(|index| {
-                (site.end_byte <= function_ranges[index].1)
-                    .then_some((function_ranges[index].2, function_ranges[index].3))
-            })
+        function_range(&function_ranges, site)
+            .map(|index| (function_ranges[index].2, function_ranges[index].3))
     };
     // A lexical root and its qualified terminal form one route. The prefix
     // selects that route; intermediate qualified prefixes follow the same one.
@@ -212,7 +223,7 @@ pub(super) fn finish(
             .get(&identifier.site)
             .copied()
             .or_else(|| function_route(*site));
-        if let Some((route, _)) = function_annotation {
+        if let Some((Some(route), _)) = function_annotation {
             site.scope = route;
         }
         let site = *site;

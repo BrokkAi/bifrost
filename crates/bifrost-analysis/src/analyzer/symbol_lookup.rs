@@ -3,6 +3,7 @@ use crate::analyzer::common::{
     language_for_target as code_unit_language,
 };
 
+use crate::analyzer::name_coverage::NameLookup;
 use crate::analyzer::{CodeUnit, GO_MODULE_SCOPE_SEGMENT, IAnalyzer, Language};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -97,8 +98,14 @@ impl<'a> FuzzyResolveBudget<'a> {
 }
 
 #[doc(hidden)]
-pub fn resolve_codeunit_fuzzy(analyzer: &dyn IAnalyzer, input: &str) -> CodeUnitResolution {
-    resolve_codeunit_fuzzy_with(analyzer, input, |_| true)
+pub fn resolve_codeunit_fuzzy(
+    analyzer: &dyn IAnalyzer,
+    input: &str,
+) -> NameLookup<CodeUnitResolution> {
+    NameLookup::workspace(
+        resolve_codeunit_fuzzy_with(analyzer, input, |_| true),
+        input,
+    )
 }
 
 /// [`resolve_codeunit_fuzzy`] under a caller's cancellation and fan-out
@@ -108,8 +115,9 @@ pub fn resolve_codeunit_fuzzy_bounded(
     analyzer: &dyn IAnalyzer,
     input: &str,
     budget: FuzzyResolveBudget<'_>,
-) -> Result<CodeUnitResolution, FuzzyResolveStop> {
+) -> Result<NameLookup<CodeUnitResolution>, FuzzyResolveStop> {
     resolve_codeunit_fuzzy_bounded_with(analyzer, input, |_| true, budget)
+        .map(|resolution| NameLookup::workspace(resolution, input))
 }
 
 /// Resolve the deepest indexed symbol that encloses an unresolved descendant
@@ -193,7 +201,11 @@ pub fn resolve_enclosing_codeunits(analyzer: &dyn IAnalyzer, input: &str) -> Vec
 /// file-pattern resolution so canonical names containing `/` (e.g. Go import
 /// paths) are never misread as filesystem paths.
 #[doc(hidden)]
-pub fn resolve_codeunit_exact(analyzer: &dyn IAnalyzer, input: &str) -> Vec<CodeUnit> {
+pub fn resolve_codeunit_exact(analyzer: &dyn IAnalyzer, input: &str) -> NameLookup<Vec<CodeUnit>> {
+    NameLookup::workspace(exact_definitions(analyzer, input), input)
+}
+
+fn exact_definitions(analyzer: &dyn IAnalyzer, input: &str) -> Vec<CodeUnit> {
     let _scope = crate::profiling::scope(format!("resolve_codeunit_exact[{input}]"));
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -1099,6 +1111,13 @@ fn contains_boundary_delimited(haystack: &str, needle: &str) -> bool {
     false
 }
 
+/// The spellings the resolvers compare `code_unit` against: the seam the
+/// name-tool negative-proof test drives (#21856).
+#[doc(hidden)]
+pub fn lookup_spellings(code_unit: &CodeUnit) -> BTreeSet<Vec<String>> {
+    codeunit_lookup_aliases(code_unit)
+}
+
 fn codeunit_lookup_aliases(code_unit: &CodeUnit) -> BTreeSet<Vec<String>> {
     let mut paths = BTreeSet::new();
     let language = code_unit_language(code_unit);
@@ -1135,6 +1154,22 @@ fn codeunit_lookup_aliases(code_unit: &CodeUnit) -> BTreeSet<Vec<String>> {
 /// Only the resolution stages use this. [`symbol_selector_leaf`] and
 /// [`bare_query_leaf`] must keep answering with the *canonical* terminal of a
 /// qualified query, which is the split reading's leaf.
+/// The terminal segment of every reading the resolvers seek for `input`, with
+/// and without a trailing call suffix. Every identifier a resolver stage seeks
+/// (the raw reading, the `$`-joined nesting spellings, the companion forms)
+/// ends with one of these, so a declaration the query can name carries the
+/// last word run of one of them (#21856).
+pub(crate) fn query_terminals(language: Language, input: &str) -> BTreeSet<String> {
+    let trimmed = input.trim();
+    let stripped = strip_trailing_call_suffix(trimmed);
+    [trimmed, stripped.as_str()]
+        .into_iter()
+        .filter(|reading| !reading.is_empty())
+        .flat_map(|reading| resolution_query_interpretations(language, reading))
+        .filter_map(|path| path.into_iter().next_back())
+        .collect()
+}
+
 fn resolution_query_interpretations(language: Language, input: &str) -> BTreeSet<Vec<String>> {
     let mut paths = query_symbol_interpretations(language, input);
     let trimmed = input.trim();
@@ -1675,6 +1710,7 @@ mod tests {
                                     .cloned()
                                     .collect(),
                             ),
+                            complete: true,
                         }
                     })
                     .collect(),
@@ -1738,18 +1774,6 @@ mod tests {
             &self,
         ) -> &dyn crate::analyzer::semantic::ProgramSemanticsProvider {
             self
-        }
-        fn clone_with_project(
-            &self,
-            _: std::sync::Arc<dyn crate::Project>,
-        ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
-            unimplemented!()
-        }
-        fn clone_for_index_warm(
-            &self,
-            _: std::sync::Arc<dyn crate::Project>,
-        ) -> Box<dyn crate::analyzer::multi_analyzer::LanguageAnalyzer> {
-            unimplemented!()
         }
         fn import_analysis_provider(&self) -> Option<&dyn crate::analyzer::ImportAnalysisProvider> {
             None
@@ -1839,17 +1863,17 @@ mod tests {
         let mut index = SelectorIndex::new(temp.path(), units.to_vec());
         index.complete = false;
         assert_eq!(
-            resolved_set(resolve_codeunit_fuzzy(&index, "pkg.Foo$")),
+            resolved_set(resolve_codeunit_fuzzy(&index, "pkg.Foo$").probe()),
             BTreeSet::from([units[0].clone()])
         );
         for spelling in ["pkg.Foo", "pkg.FFoo"] {
             assert!(
-                resolved_set(resolve_codeunit_fuzzy(&index, spelling)).is_empty(),
+                resolved_set(resolve_codeunit_fuzzy(&index, spelling).probe()).is_empty(),
                 "{spelling}"
             );
         }
         assert_eq!(
-            resolved_set(resolve_codeunit_fuzzy(&index, "pkg.Outer.Inner")),
+            resolved_set(resolve_codeunit_fuzzy(&index, "pkg.Outer.Inner").probe()),
             BTreeSet::from([units[1].clone()])
         );
         assert!(
@@ -1885,7 +1909,7 @@ mod tests {
             let index = SelectorIndex::new(temp.path(), vec![unit.clone()]);
             for spelling in spellings {
                 assert_eq!(
-                    resolved_set(resolve_codeunit_fuzzy(&index, spelling)),
+                    resolved_set(resolve_codeunit_fuzzy(&index, spelling).probe()),
                     BTreeSet::from([unit.clone()]),
                     "{spelling}"
                 );
@@ -1950,11 +1974,11 @@ mod tests {
         for units in [units.clone(), units.into_iter().rev().collect()] {
             let index = SelectorIndex::new(temp.path(), units);
             assert!(matches!(
-                resolve_codeunit_fuzzy(&index, "Outer.Inner.Method"),
+                resolve_codeunit_fuzzy(&index, "Outer.Inner.Method").probe(),
                 CodeUnitResolution::Ambiguous(_)
             ));
             assert_eq!(
-                resolved_set(resolve_codeunit_fuzzy(&index, "Outer.Inner.Method")),
+                resolved_set(resolve_codeunit_fuzzy(&index, "Outer.Inner.Method").probe()),
                 expected
             );
         }
@@ -1983,7 +2007,7 @@ mod tests {
                 ("(*T)M .N", BTreeSet::new()),
             ] {
                 assert_eq!(
-                    resolved_set(resolve_codeunit_fuzzy(&index, selector)),
+                    resolved_set(resolve_codeunit_fuzzy(&index, selector).probe()),
                     expected,
                     "{selector}"
                 );
@@ -2183,6 +2207,7 @@ mod tests {
                     FuzzyResolveBudget::new(&keep_going, 6)
                 )
                 .unwrap()
+                .probe()
             ),
             units.into_iter().collect()
         );
@@ -2198,11 +2223,11 @@ mod tests {
         let index = SelectorIndex::new(temp.path(), units.clone());
         for unit in units {
             assert_eq!(
-                resolved_set(resolve_codeunit_fuzzy(&index, unit.identifier())),
+                resolved_set(resolve_codeunit_fuzzy(&index, unit.identifier()).probe()),
                 BTreeSet::from([unit.clone()])
             );
         }
-        assert!(resolved_set(resolve_codeunit_fuzzy(&index, "**")).is_empty());
+        assert!(resolved_set(resolve_codeunit_fuzzy(&index, "**").probe()).is_empty());
     }
 
     #[test]
@@ -2447,6 +2472,13 @@ mod tests {
         }
 
         impl IAnalyzer for SingleLanguageCppStub {
+            fn indexed_source_files_of(
+                &self,
+                language: Language,
+            ) -> crate::analyzer::QueryBatch<ProjectFile> {
+                self.inner.indexed_source_files_of(language)
+            }
+
             fn update_with_listing(
                 &self,
                 _changed_files: &BTreeSet<ProjectFile>,

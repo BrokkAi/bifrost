@@ -118,6 +118,16 @@ pub fn first_named_child<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
     node.named_child(0)
 }
 
+pub use crate::analyzer::tree_walk::first_non_extra_named_child;
+
+/// The `index`-th (0-based) named child of `node` that is not a grammar extra.
+pub fn nth_non_extra_named_child<'tree>(node: Node<'tree>, index: usize) -> Option<Node<'tree>> {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .filter(|child| !child.is_extra())
+        .nth(index)
+}
+
 /// The short-circuit boolean operator selected by a binary expression's
 /// `operator` field.
 pub fn short_circuit_operator(node: Node<'_>) -> Option<&'static str> {
@@ -301,7 +311,7 @@ pub fn attach_positional_argument_roles<'tree, F>(
 ) where
     F: Fn(Node<'tree>) -> Option<Node<'tree>> + Copy,
 {
-    for argument in named_children_iter(arguments) {
+    for argument in named_children_iter(arguments).filter(|child| !child.is_extra()) {
         if !sink.should_continue() {
             break;
         }

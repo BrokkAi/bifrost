@@ -98,7 +98,7 @@ impl TypeTermHooks for GoTypeTermHooks<'_, '_, '_> {
                     crate::analyzer::resolution::universe::identity_digest(entry),
                 )),
                 kind,
-                name.clone(),
+                entry.identity_spelling.to_owned(),
             )));
         }
         if !matches!(term, TypeRef::Named { .. } | TypeRef::Declared { .. }) {
@@ -333,6 +333,172 @@ impl SelectedResolutionTypedSource<'_, '_> {
         }
         Ok(Some((results, declaration.lowering_work)))
     }
+}
+
+use crate::analyzer::semantic_model::overlay::{ModelMemberDeclaration, SemanticModelSymbol};
+
+/// What the selected packs say about one name of a Go package.
+pub(in crate::analyzer::store) enum GoPackageDeclaration {
+    /// One exported type.
+    Type(Box<ModelMemberDeclaration>),
+    /// One exported function, with the module that owns it.
+    Function(Box<ModelMemberDeclaration>, Box<SemanticModelSymbol>),
+    /// Every selected pack was read, and none declares the name.
+    Undeclared,
+    /// The packs disagree about the name, declare it as something else, or
+    /// could not all be read.
+    Undecided,
+}
+
+impl SelectedResolutionTypedSource<'_, '_> {
+    /// The one exported type or function `name` of `package` in the selected
+    /// packs.
+    ///
+    /// Go has a single namespace per package, so any other declaration of the
+    /// name in any selected pack leaves the member undecided. A type's aliases
+    /// are names of that type. Packs own functions by the package module and
+    /// variables and constants by its module scope. A variable or constant only
+    /// competes here: no reader selects it inside a selector chain, so answering
+    /// with it would turn `pkg.Var.Method` into proven absence (#10184).
+    ///
+    /// `None` is a cancellation.
+    pub(in crate::analyzer::store) fn read_go_package_declaration(
+        &self,
+        package: &str,
+        name: &str,
+        selection: &ModelProviderSelection,
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<GoPackageDeclaration>> {
+        use crate::analyzer::semantic_model::overlay::{ModelProvider, ModelTypeOwnerUnknown};
+        let Some(authority) = self.model_authority.as_deref() else {
+            return Ok(Some(GoPackageDeclaration::Undecided));
+        };
+        let named = |name: String| TypeRef::Named {
+            name,
+            arguments: Vec::new(),
+            nullable: false,
+        };
+        // Keep the large model answers on separate frames. This lookup also
+        // runs deep in call-result resolution during policy composition.
+        let read_type = || -> StoreResult<Option<_>> {
+            let owner = authority.model_type_owner(
+                "go",
+                &named(format!("{package}.{name}")),
+                selection,
+                cancellation,
+            );
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let owner = owner
+                .map_err(|error| StoreError::new(format!("Go model type owner: {error:?}")))?;
+
+            Ok(Some(owner.map_declaration(Box::new)))
+        };
+        let read_members = |module_ref: &ModelSymbolRef| -> StoreResult<Option<_>> {
+            let declarations =
+                authority.model_member_declarations(module_ref, selection, cancellation);
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let declarations = declarations
+                .map_err(|error| StoreError::new(format!("Go model package members: {error:?}")))?;
+            let Some(ModelOwnerAnswer::Declared(declarations)) = declarations else {
+                return Ok(Some(None));
+            };
+            Ok(Some(Some(declarations.members)))
+        };
+        let Some(owner) = read_type()? else {
+            return Ok(None);
+        };
+        let mut modules = Vec::new();
+        let mut candidate = None;
+        for module_name in [
+            package.to_owned(),
+            format!(
+                "{package}.{}",
+                brokk_bifrost_core::analyzer::language_knowledge::GO_MODULE_SCOPE_SEGMENT
+            ),
+        ] {
+            let groups = authority.model_selected_groups(
+                "go",
+                &named(module_name.clone()),
+                selection,
+                cancellation,
+            );
+            if cancellation.is_cancelled() {
+                return Ok(None);
+            }
+            let groups =
+                groups.map_err(|error| StoreError::new(format!("Go model package: {error:?}")))?;
+            for module in groups.iter().flatten().filter(|symbol| {
+                symbol.kind == Kind::Module && symbol.qualified_name == module_name
+            }) {
+                let contributor = ModelSymbolRef {
+                    symbol_id: module.id.clone(),
+                    provider: ModelProvider::from(&module.provenance),
+                };
+                let mapping = authority.model_canonical_ref(&contributor, selection, cancellation);
+                if cancellation.is_cancelled() {
+                    return Ok(None);
+                }
+                let mapping = mapping.map_err(|error| {
+                    StoreError::new(format!("Go model package mapping: {error:?}"))
+                })?;
+                // A package whose members cannot be listed may hold a competing one.
+                let ModelRefMapping::Mapped(module_ref) = mapping else {
+                    return Ok(Some(GoPackageDeclaration::Undecided));
+                };
+                if modules.contains(&module_ref) {
+                    continue;
+                }
+                let Some(members) = read_members(&module_ref)? else {
+                    return Ok(None);
+                };
+                let Some(members) = members else {
+                    return Ok(Some(GoPackageDeclaration::Undecided));
+                };
+                for member in members
+                    .iter()
+                    .filter(|member| member.declaration.name == name)
+                {
+                    if candidate.is_some() {
+                        return Ok(Some(GoPackageDeclaration::Undecided));
+                    }
+                    candidate = Some((Box::new(member.clone()), Box::new(module.clone())));
+                }
+                modules.push(module_ref);
+            }
+        }
+        Ok(Some(match (owner, candidate) {
+            (ModelTypeOwnerAnswer::Unique { owner, declaration }, None) => {
+                assert!(declaration.kind.is_type_declaration());
+                GoPackageDeclaration::Type(Box::new(ModelMemberDeclaration {
+                    member: owner,
+                    declaration: *declaration,
+                }))
+            }
+            (
+                ModelTypeOwnerAnswer::Unknown {
+                    reason: ModelTypeOwnerUnknown::NoDeclaringProvider,
+                },
+                candidate,
+            ) => match candidate {
+                None => GoPackageDeclaration::Undeclared,
+                Some((member, module))
+                    if member.declaration.kind == Kind::Function
+                        && !member.declaration.composed_identity().ambiguous
+                        && member.declaration.visibility
+                            == crate::analyzer::semantic_model::Visibility::Public
+                        && !member.declaration.has_receiver() =>
+                {
+                    GoPackageDeclaration::Function(member, module)
+                }
+                Some(_) => GoPackageDeclaration::Undecided,
+            },
+            _ => GoPackageDeclaration::Undecided,
+        }))
+    }
 
     pub(super) fn read_unindexed_model_callable_result(
         &self,
@@ -378,77 +544,20 @@ impl SelectedResolutionTypedSource<'_, '_> {
             return Ok(Some(None));
         };
         let selection = models.model_provider_selection();
-        let groups = authority.model_selected_groups(
-            "go",
-            &TypeRef::Named {
-                name: frontier.provider_path.to_string(),
-                arguments: Vec::new(),
-                nullable: false,
-            },
+        let Some(declaration) = self.read_go_package_declaration(
+            &frontier.provider_path,
+            recipe.spelling(),
             &selection,
             cancellation,
-        );
-        if cancellation.is_cancelled() {
+        )?
+        else {
             return Ok(None);
-        }
-        let groups = groups.map_err(|error| {
-            StoreError::new(format!("model callable owner declaration: {error:?}"))
-        })?;
-        let [group] = groups.as_slice() else {
-            return Ok(Some(None));
         };
-        let modules = group
-            .iter()
-            .filter(|symbol| {
-                symbol.kind == Kind::Module
-                    && symbol.qualified_name == frontier.provider_path.as_ref()
-            })
-            .collect::<Vec<_>>();
-        let [module] = modules.as_slice() else {
-            return Ok(Some(None));
-        };
-        if module.provenance.ambiguous {
-            return Ok(Some(None));
-        }
-        let owner = ModelSymbolRef {
-            symbol_id: module.id.clone(),
-            provider: crate::analyzer::semantic_model::overlay::ModelProvider::from(
-                &module.provenance,
-            ),
-        };
-        let mapping = authority.model_canonical_ref(&owner, &selection, cancellation);
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let mapping = mapping
-            .map_err(|error| StoreError::new(format!("Go model owner mapping: {error:?}")))?;
-        let ModelRefMapping::Mapped(owner) = mapping else {
-            return Ok(Some(None));
-        };
-        let declarations = authority.model_member_declarations(&owner, &selection, cancellation);
-        if cancellation.is_cancelled() {
-            return Ok(None);
-        }
-        let declarations = declarations
-            .map_err(|error| StoreError::new(format!("model callable declarations: {error:?}")))?;
-        let Some(ModelOwnerAnswer::Declared(declarations)) = declarations else {
-            return Ok(Some(None));
-        };
-        let matching = declarations
-            .members
-            .iter()
-            .filter(|member| member.declaration.name == recipe.spelling())
-            .collect::<Vec<_>>();
-        let [member] = matching.as_slice() else {
+        let GoPackageDeclaration::Function(member, module) = declaration else {
             return Ok(Some(None));
         };
         let symbol = &member.declaration;
-        if symbol.kind != Kind::Function
-            || symbol.composed_identity().ambiguous
-            || symbol.visibility != crate::analyzer::semantic_model::Visibility::Public
-            || symbol.has_receiver()
-            || !symbol.is_static()
-        {
+        if !symbol.is_static() || module.qualified_name != *frontier.provider_path {
             return Ok(Some(None));
         }
         self.lower_model_callable_result(

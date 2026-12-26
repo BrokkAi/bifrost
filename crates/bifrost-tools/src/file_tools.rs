@@ -33,7 +33,7 @@ use brokk_bifrost_core::path_utils::normalize_pattern;
 
 use brokk_bifrost_core::path_utils::rel_path_string;
 
-use brokk_bifrost_core::analyzer::project_reads::WorkspacePathKind;
+use brokk_bifrost_core::analyzer::project_reads::{WorkspacePathKind, pinned_bytes_unavailable};
 use brokk_bifrost_core::contained_read;
 use rayon::prelude::*;
 use regex::{Regex, RegexBuilder};
@@ -693,9 +693,12 @@ pub fn find_files_containing(
                 let contents = match read_searchable(project, &file) {
                     SearchRead::Text(contents) => contents,
                     SearchRead::Skip => return (None, None),
-                    // A refused read leaves the answer incomplete; other read
-                    // failures keep their existing treatment.
-                    SearchRead::Unreadable(error) if contained_read::refusal(&error).is_some() => {
+                    // A refused read or unavailable pinned bytes leave the
+                    // answer incomplete (#22432).
+                    SearchRead::Unreadable(error)
+                        if contained_read::refusal(&error).is_some()
+                            || pinned_bytes_unavailable(&error) =>
+                    {
                         return (
                             None,
                             Some(format!("read_source {}: {error}", rel_path_string(&file))),
@@ -1028,6 +1031,74 @@ mod tests {
     use crate::file_tools::*;
 
     use brokk_bifrost_analysis::test_support::AnalyzerFixture as Fixture;
+
+    #[test]
+    fn pinned_bytes_unavailable_makes_content_search_incomplete() {
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::project::TestProject;
+        use brokk_bifrost_core::analyzer::project_reads::PinnedBytesUnavailable;
+        use brokk_bifrost_rust_analysis::RustAnalyzer;
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct UnavailableProject(TestProject, Arc<AtomicUsize>);
+        impl Project for UnavailableProject {
+            fn root(&self) -> &Path {
+                self.0.root()
+            }
+            fn analyzer_languages(&self) -> BTreeSet<Language> {
+                self.0.analyzer_languages()
+            }
+            fn analyzable_files(
+                &self,
+                _language: Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.all_files()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                Ok(BTreeSet::from([ProjectFile::new(self.root(), "a.rs")]))
+            }
+            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
+                (path == Path::new("a.rs")).then(|| ProjectFile::new(self.root(), path))
+            }
+            fn read_source_limited(
+                &self,
+                _file: &ProjectFile,
+                _max: usize,
+            ) -> std::io::Result<Option<String>> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::other(PinnedBytesUnavailable::new(
+                    "pinned source unavailable".into(),
+                    WorkspacePathKind::File,
+                )))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let analyzer = RustAnalyzer::from_project(UnavailableProject(
+            TestProject::new(dir.path().to_path_buf(), Language::Rust),
+            Arc::clone(&reads),
+        ));
+        let result = find_files_containing(
+            &analyzer,
+            FindFilesContainingParams {
+                patterns: vec!["needle".into()],
+                limit: 50,
+                case_insensitive: false,
+            },
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(result.files.is_empty());
+        assert!(
+            result
+                .incomplete_reasons
+                .iter()
+                .any(|reason| reason.contains("a.rs")
+                    && reason.contains("pinned source unavailable")),
+            "{result:?}"
+        );
+    }
 
     // A colon-named workspace file (`rev:a.rs`) exists only on Unix; on
     // Windows that spelling is always a revision selector.

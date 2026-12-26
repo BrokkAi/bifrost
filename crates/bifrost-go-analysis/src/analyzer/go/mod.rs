@@ -340,7 +340,9 @@ mod value_type_barriers;
 
 use crate::analyzer::go::semantic::GoCallableMaterialization;
 
+use brokk_bifrost_core::CancellationToken;
 use brokk_bifrost_core::analyzer::model::Range;
+use brokk_bifrost_core::analyzer::project::ConfigurationListingError;
 
 use crate::analyzer::go::source_storage::CanonicalGoSourceFacts;
 
@@ -1002,6 +1004,22 @@ impl brokk_bifrost_go::source_facts::GoSourceFactProvider for GoAnalyzer {
         self.inner
             .canonical_go_source_facts(file, &self.memo_caches.source_facts)
     }
+}
+
+/// A bounded absence evaluation observed cancellation and proves nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BoundedAbsenceCancelled;
+
+enum AbsenceContext {
+    Missing,
+    Transient,
+    Ready(Arc<cache::ListingAbsenceContext>),
+}
+
+enum AbsenceGate {
+    Deny,
+    Allow,
+    Bounded(Arc<cache::ListingAbsenceContext>),
 }
 
 impl GoAnalyzer {
@@ -1754,25 +1772,6 @@ impl GoAnalyzer {
         self
     }
 
-    #[doc(hidden)]
-    pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        Self {
-            inner: self.inner.clone_with_project(project),
-            summary_receipts: Arc::clone(&self.summary_receipts),
-            requires_full_summary_reconciliation: Arc::clone(
-                &self.requires_full_summary_reconciliation,
-            ),
-            memo_caches: GoMemoCaches::new(
-                self.inner.analyzer_store().retention_budget(),
-                self.memo_caches.budget_bytes(),
-            ),
-            active_base_profile: self.active_base_profile.clone(),
-            build_selection_error: self.build_selection_error.clone(),
-            toolchain_build: self.toolchain_build.clone(),
-            reconciled_context_receipts: Arc::clone(&self.reconciled_context_receipts),
-        }
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(project: Arc<dyn Project>) -> Self {
         Self::new_with_config(project, AnalyzerConfig::default())
@@ -1974,6 +1973,438 @@ impl GoAnalyzer {
         self.inner.workspace_package_inventory_complete()
     }
 
+    /// The token one Go operation observes: its explicit token and the ambient
+    /// query-scope token, either of which cancels the operation. The result
+    /// keeps the explicit token's phase and result observers. Combine once at
+    /// the operation root and hand the result down, so every session and
+    /// absence walk below it polls the same token.
+    pub(crate) fn effective_query_cancellation(
+        &self,
+        explicit: Option<&CancellationToken>,
+    ) -> Option<CancellationToken> {
+        match (explicit, self.inner.active_query_cancellation()) {
+            (Some(explicit), Some(ambient)) => {
+                Some(explicit.combined_with_observing_self(&ambient))
+            }
+            (Some(explicit), None) => Some(explicit.clone()),
+            (None, Some(ambient)) => Some(ambient),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the whole listing proves package absence for the workspace.
+    /// A bounded listing answers `false` and is read per import or per
+    /// directory instead. Cancellation is an error and records no absence fact.
+    #[cfg(test)]
+    pub(crate) fn workspace_package_absence_authority(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BoundedAbsenceCancelled> {
+        let mut facts = Vec::new();
+        let answer = self
+            .absence_gate(cancellation, &mut facts)
+            .map(|gate| matches!(gate, AbsenceGate::Allow));
+        self.finish_absence_authority(answer, facts, cancellation)
+    }
+
+    /// Record the buffered absence facts only after the whole evaluation
+    /// finished; a cancelled evaluation records `Cancelled` and no fact. A
+    /// cancellation that arrives after the last checkpoint still cancels, so a
+    /// positive authority is never recorded or returned past it.
+    fn finish_absence_authority<T>(
+        &self,
+        answer: Result<T, BoundedAbsenceCancelled>,
+        facts: Vec<(String, StableDigest)>,
+        cancellation: &CancellationToken,
+    ) -> Result<T, BoundedAbsenceCancelled> {
+        match answer {
+            Ok(value) if !cancellation.is_cancelled() => {
+                for (name, digest) in facts {
+                    self.record_absence_fact(name, digest);
+                }
+                Ok(value)
+            }
+            Ok(_) | Err(_) => {
+                self.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+                );
+                Err(BoundedAbsenceCancelled)
+            }
+        }
+    }
+
+    /// Evaluate the listing context once. It buffers the `listing-absence`
+    /// fact the evaluation observed and answers whether the whole listing
+    /// already proves absence (`Allow`), nothing can (`Deny`), or the bounded
+    /// listing is read per import or per directory (`Bounded`).
+    fn absence_gate(
+        &self,
+        cancellation: &CancellationToken,
+        facts: &mut Vec<(String, StableDigest)>,
+    ) -> Result<AbsenceGate, BoundedAbsenceCancelled> {
+        use brokk_bifrost_go::packages::BoundedGoListing;
+        if cancellation.is_cancelled() {
+            return Err(BoundedAbsenceCancelled);
+        }
+        if !self.absence_ready() {
+            return Ok(AbsenceGate::Deny);
+        }
+        let context = match self.absence_context(cancellation)? {
+            AbsenceContext::Missing => {
+                self.record_query_incomplete(brokk_bifrost_analysis::analyzer::QueryReadIncomplete::SemanticEvidenceUnavailable(
+                    brokk_bifrost_core::analyzer::query_read_incomplete::SemanticEvidenceUnavailableCause::GoPackageInventoryIncomplete,
+                ));
+                return Ok(AbsenceGate::Deny);
+            }
+            AbsenceContext::Transient => {
+                facts.push((
+                    workspace_facts::LISTING_ABSENCE_FACT_NAME.to_owned(),
+                    workspace_facts::listing_absence_fact_answer(
+                        workspace_facts::ListingAbsenceFactState::Unsafe,
+                    ),
+                ));
+                return Ok(AbsenceGate::Deny);
+            }
+            AbsenceContext::Ready(context) => context,
+        };
+        facts.push((
+            workspace_facts::LISTING_ABSENCE_FACT_NAME.to_owned(),
+            workspace_facts::listing_absence_fact_answer(self.fact_state_of(&context)),
+        ));
+        if !context.safe {
+            return Ok(AbsenceGate::Deny);
+        }
+        Ok(match context.bounded {
+            BoundedGoListing::NotBounded => AbsenceGate::Allow,
+            BoundedGoListing::Unprovable => AbsenceGate::Deny,
+            BoundedGoListing::Certified(..) => AbsenceGate::Bounded(context),
+        })
+    }
+
+    /// The listing context. Cancellation and resolver failures are errors and
+    /// are never retained, so neither poisons later queries.
+    fn listing_absence_context(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<Arc<cache::ListingAbsenceContext>>, ConfigurationListingError> {
+        use brokk_bifrost_go::packages::{BoundedGoListing, classify_bounded_go_listing};
+        let project = self.inner.project();
+        let membership =
+            brokk_bifrost_analysis::analyzer::IAnalyzer::generation_membership(&self.inner);
+        let Ok(listing) = membership.listing() else {
+            return Ok(None);
+        };
+        if cancellation.is_cancelled() {
+            return Err(ConfigurationListingError::Cancelled);
+        }
+        let cache = &self.memo_caches.listing_omissions_absence_safe;
+        let entry = cache.read(&memo_attribution(self), |region, capture| {
+            if let Some(hit) = brokk_bifrost_analysis::analyzer::common::BudgetedReplayingCache::get_entry(region, &()) {
+                return Ok::<_, ConfigurationListingError>(hit);
+            }
+            let entry = capture.try_build_weighted(|| {
+                let prerequisites = membership.configuration_omissions_complete()
+                    && membership.listing_covered_prefixes().is_none()
+                    && !project.is_live_sources_subset()
+                    && !listing.omissions().iter().any(|o| matches!(o.reason, brokk_bifrost_core::analyzer::project::WorkspaceFileOmissionReason::NotSelected))
+                    && brokk_bifrost_go::packages::classify_go_workspace_listing_omissions(project.root(), listing).opaque.is_empty();
+                let bounded = classify_bounded_go_listing(listing);
+                let roots = if prerequisites && matches!(bounded, BoundedGoListing::Certified(..)) {
+                    brokk_bifrost_go::packages::bounded_go_module_roots_from_listing(project, listing, cancellation)?
+                } else {
+                    None
+                };
+                let safe = prerequisites
+                    && match &bounded {
+                        BoundedGoListing::NotBounded => true,
+                        BoundedGoListing::Unprovable => false,
+                        BoundedGoListing::Certified(resolver) => {
+                            roots.is_some()
+                                && brokk_bifrost_go::packages::bounded_go_manifest_and_vendor_complete(
+                                    resolver.as_ref(),
+                                    cancellation,
+                                )?
+                        }
+                    };
+                let context = Arc::new(cache::ListingAbsenceContext { safe, bounded, roots });
+                let weight = context.retained_bytes();
+                Ok::<_, ConfigurationListingError>((context, weight))
+            })?;
+            if cancellation.is_cancelled() {
+                return Err(ConfigurationListingError::Cancelled);
+            }
+            Ok(cache.retain_entry(region, (), entry))
+        })?;
+        Ok(Some(Arc::clone(&entry)))
+    }
+
+    fn absence_context(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<AbsenceContext, BoundedAbsenceCancelled> {
+        match self.listing_absence_context(cancellation) {
+            Ok(Some(context)) => Ok(AbsenceContext::Ready(context)),
+            Ok(None) => Ok(AbsenceContext::Missing),
+            Err(ConfigurationListingError::Unknown(_)) => Ok(AbsenceContext::Transient),
+            Err(ConfigurationListingError::Cancelled) => Err(BoundedAbsenceCancelled),
+        }
+    }
+
+    fn fact_state_of(
+        &self,
+        context: &cache::ListingAbsenceContext,
+    ) -> workspace_facts::ListingAbsenceFactState {
+        use brokk_bifrost_go::packages::BoundedGoListing;
+        use workspace_facts::ListingAbsenceFactState;
+        if !context.safe || !self.absence_ready() {
+            return ListingAbsenceFactState::Unsafe;
+        }
+        match context.bounded {
+            BoundedGoListing::NotBounded => ListingAbsenceFactState::FullSafe,
+            BoundedGoListing::Certified(..) => ListingAbsenceFactState::BoundedManifestSafe,
+            BoundedGoListing::Unprovable => ListingAbsenceFactState::Unsafe,
+        }
+    }
+
+    fn absence_ready(&self) -> bool {
+        self.workspace_package_inventory_complete()
+            && !matches!(
+                self.inner.project().build_authority(),
+                brokk_bifrost_core::analyzer::project::ProjectBuildAuthority::MissingRevision
+            )
+    }
+
+    fn record_absence_fact(&self, name: String, answer: StableDigest) {
+        brokk_bifrost_analysis::analyzer::IAnalyzer::record_read(
+            self,
+            brokk_bifrost_analysis::analyzer::ReadKey::lookup(
+                brokk_bifrost_analysis::analyzer::LookupKind::WorkspaceFact,
+                brokk_bifrost_analysis::analyzer::LookupQuestion::WorkspaceFact {
+                    family: WorkspaceFactFamily::GoWorkspacePaths,
+                    language: Language::Go,
+                    subject: FactSubject::Named { name: name.into() },
+                },
+                answer,
+            ),
+        );
+    }
+
+    /// The listing state the recorded `listing-absence` fact names, or `None`
+    /// when no listing is available.
+    pub(crate) fn listing_absence_fact_state(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<workspace_facts::ListingAbsenceFactState>, BoundedAbsenceCancelled> {
+        Ok(match self.absence_context(cancellation)? {
+            AbsenceContext::Missing => None,
+            AbsenceContext::Transient => Some(workspace_facts::ListingAbsenceFactState::Unsafe),
+            AbsenceContext::Ready(context) => Some(self.fact_state_of(&context)),
+        })
+    }
+
+    /// Whether the whole listing proves package absence for the workspace.
+    /// A bounded listing answers `false` here and is read per import or per
+    /// directory; either way the recorded fact names which kind it was, so a
+    /// read set captured over a full listing cannot replay over a bounded one.
+    #[cfg(test)]
+    pub(crate) fn listing_absence_safe(
+        &self,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, BoundedAbsenceCancelled> {
+        let Some(state) = self.listing_absence_fact_state(cancellation)? else {
+            return Ok(None);
+        };
+        self.record_absence_fact(
+            workspace_facts::LISTING_ABSENCE_FACT_NAME.to_owned(),
+            workspace_facts::listing_absence_fact_answer(state),
+        );
+        Ok(Some(
+            state == workspace_facts::ListingAbsenceFactState::FullSafe,
+        ))
+    }
+
+    /// Whether `ctx` proves every candidate directory of `import_path` free of
+    /// omitted Go sources. A resolver failure is a deterministic `false` that
+    /// is not retained; cancellation is an error.
+    fn bounded_import_safe(
+        &self,
+        context: &cache::ListingAbsenceContext,
+        import_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BoundedAbsenceCancelled> {
+        use brokk_bifrost_go::packages::{
+            BoundedGoListing, bounded_go_candidate_package_directories,
+        };
+        let BoundedGoListing::Certified(resolver) = &context.bounded else {
+            return Ok(false);
+        };
+        let Some((roots, unnamed)) = context.roots.as_ref() else {
+            return Ok(false);
+        };
+        let Some(dirs) = bounded_go_candidate_package_directories(roots, unnamed, import_path)
+        else {
+            return Ok(false);
+        };
+        Self::dirs_without_omitted_go_files(resolver.as_ref(), &dirs, cancellation)
+    }
+
+    fn bounded_dir_safe(
+        context: &cache::ListingAbsenceContext,
+        dir: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BoundedAbsenceCancelled> {
+        let brokk_bifrost_go::packages::BoundedGoListing::Certified(resolver) = &context.bounded
+        else {
+            return Ok(false);
+        };
+        Self::dirs_without_omitted_go_files(resolver.as_ref(), &[dir.to_owned()], cancellation)
+    }
+
+    fn dirs_without_omitted_go_files(
+        resolver: &dyn brokk_bifrost_core::analyzer::project::BoundedListingResolver,
+        dirs: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BoundedAbsenceCancelled> {
+        match brokk_bifrost_go::packages::bounded_go_dirs_have_no_omitted_go_files(
+            resolver,
+            dirs,
+            cancellation,
+        ) {
+            Ok(safe) => Ok(safe),
+            Err(ConfigurationListingError::Unknown(_)) => Ok(false),
+            Err(ConfigurationListingError::Cancelled) => Err(BoundedAbsenceCancelled),
+        }
+    }
+
+    /// The per-import answer behind a recorded `bounded-import-absence` fact.
+    pub(crate) fn bounded_import_absence_safe(
+        &self,
+        import_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, BoundedAbsenceCancelled> {
+        use brokk_bifrost_go::packages::BoundedGoListing;
+        let context = match self.absence_context(cancellation)? {
+            AbsenceContext::Missing => return Ok(None),
+            AbsenceContext::Transient => return Ok(Some(false)),
+            AbsenceContext::Ready(context) => context,
+        };
+        if !context.safe || !self.absence_ready() {
+            return Ok(Some(false));
+        }
+        match &context.bounded {
+            BoundedGoListing::NotBounded => Ok(Some(true)),
+            BoundedGoListing::Unprovable => Ok(Some(false)),
+            BoundedGoListing::Certified(..) => self
+                .bounded_import_safe(&context, import_path, cancellation)
+                .map(Some),
+        }
+    }
+
+    /// The per-directory answer behind a recorded `bounded-dir-absence` fact.
+    pub(crate) fn bounded_dir_absence_safe(
+        &self,
+        dir: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<bool>, BoundedAbsenceCancelled> {
+        use brokk_bifrost_go::packages::BoundedGoListing;
+        let context = match self.absence_context(cancellation)? {
+            AbsenceContext::Missing => return Ok(None),
+            AbsenceContext::Transient => return Ok(Some(false)),
+            AbsenceContext::Ready(context) => context,
+        };
+        if !context.safe || !self.absence_ready() {
+            return Ok(Some(false));
+        }
+        match &context.bounded {
+            BoundedGoListing::NotBounded => Ok(Some(true)),
+            BoundedGoListing::Unprovable => Ok(Some(false)),
+            BoundedGoListing::Certified(..) => {
+                Self::bounded_dir_safe(&context, dir, cancellation).map(Some)
+            }
+        }
+    }
+
+    /// Whether the listing proves `import_path` has no workspace package.
+    pub(crate) fn workspace_package_absence_authority_for_import(
+        &self,
+        import_path: &str,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BoundedAbsenceCancelled> {
+        let mut facts = Vec::new();
+        let answer = (|| match self.absence_gate(cancellation, &mut facts)? {
+            AbsenceGate::Deny => Ok(false),
+            AbsenceGate::Allow => Ok(true),
+            AbsenceGate::Bounded(context) => {
+                let safe = self.bounded_import_safe(&context, import_path, cancellation)?;
+                facts.push((
+                    format!(
+                        "{}{import_path}",
+                        workspace_facts::BOUNDED_IMPORT_ABSENCE_FACT_PREFIX
+                    ),
+                    workspace_facts::listing_absence_answer(safe),
+                ));
+                Ok(safe)
+            }
+        })();
+        self.finish_absence_authority(answer, facts, cancellation)
+    }
+
+    /// Whether the listing proves the directory of `file` has no unlisted Go
+    /// source that could declare a package-scope name.
+    pub(crate) fn workspace_dir_absence_authority(
+        &self,
+        file: &ProjectFile,
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BoundedAbsenceCancelled> {
+        self.workspace_unqualified_call_absence_authority(file, &[], cancellation)
+    }
+
+    /// Whether the listing proves the directory of `file` and the packages of
+    /// every dot import free of unlisted Go sources. All facts are recorded
+    /// only after every check finished.
+    pub(crate) fn workspace_unqualified_call_absence_authority(
+        &self,
+        file: &ProjectFile,
+        dot_imports: &[String],
+        cancellation: &CancellationToken,
+    ) -> Result<bool, BoundedAbsenceCancelled> {
+        let mut facts = Vec::new();
+        let answer = (|| {
+            let context = match self.absence_gate(cancellation, &mut facts)? {
+                AbsenceGate::Deny => return Ok(false),
+                AbsenceGate::Allow => return Ok(true),
+                AbsenceGate::Bounded(context) => context,
+            };
+            let own_dir =
+                brokk_bifrost_core::path_utils::workspace_relative_slash_path(&file.parent());
+            let mut all = true;
+            let safe = Self::bounded_dir_safe(&context, &own_dir, cancellation)?;
+            facts.push((
+                format!(
+                    "{}{own_dir}",
+                    workspace_facts::BOUNDED_DIR_ABSENCE_FACT_PREFIX
+                ),
+                workspace_facts::listing_absence_answer(safe),
+            ));
+            all &= safe;
+            let imports =
+                std::collections::BTreeSet::from_iter(dot_imports.iter().map(String::as_str));
+            for import in imports {
+                let safe = self.bounded_import_safe(&context, import, cancellation)?;
+                facts.push((
+                    format!(
+                        "{}{import}",
+                        workspace_facts::BOUNDED_IMPORT_ABSENCE_FACT_PREFIX
+                    ),
+                    workspace_facts::listing_absence_answer(safe),
+                ));
+                all &= safe;
+            }
+            Ok(all)
+        })();
+        self.finish_absence_authority(answer, facts, cancellation)
+    }
+
     pub(crate) fn workspace_declaration_identities_authoritative(&self) -> bool {
         self.inner.workspace_declaration_identities_authoritative()
     }
@@ -2101,6 +2532,13 @@ impl GoAnalyzer {
     /// other files' edges unavailable. Hierarchy, dispatch and reverse imports
     /// keep [`Self::graph_inventory_complete`]: a refused source can hold an
     /// implementation or a reference they would otherwise claim is absent.
+    ///
+    /// Listing omissions that may hide Go inputs (`UnlistedInputs`) fail the
+    /// strict check (hierarchy, dispatch, member families, reverse imports) but
+    /// not this one: they leave the package identity of every listed file
+    /// ready. Native graph projection then runs, and propagates
+    /// `UnlistedInputs` into an incomplete projection with open inbound names
+    /// (`unresolved_names = None`).
     pub(crate) fn graph_inventory_complete_with_named_refusals(&self) -> bool {
         let Ok(exclusions) = self.inner.selected_graph_source_exclusions() else {
             return false;
@@ -2338,11 +2776,18 @@ impl TypeHierarchyProvider for GoAnalyzer {
             });
             return answer.expect("hierarchy query runs once");
         }
-        let edges = self
-            .hierarchy_index(&code_unit.fq_name())
-            .map(|index| index.direct_ancestors(code_unit))
-            .unwrap_or_default();
-        brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer::complete(edges)
+        match self.hierarchy_index(&code_unit.fq_name()) {
+            Ok(index) => brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer::complete(
+                index.direct_ancestors(code_unit),
+            ),
+            // Without the index no ancestor was looked for, so an empty list
+            // would claim the type has none.
+            Err(_) => brokk_bifrost_core::analyzer::capabilities::HierarchyAnswer::incomplete(
+                brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason::MemberFamily(
+                    brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::HierarchyTruncated,
+                ),
+            ),
+        }
     }
 
     fn get_direct_descendants(
@@ -2826,6 +3271,12 @@ impl CodeUnitIndex for GoAnalyzer {
 }
 
 impl IAnalyzer for GoAnalyzer {
+    delegate_inner_methods! {
+        fn indexed_source_files_of(&self, language: Language) -> brokk_bifrost_analysis::analyzer::QueryBatch<ProjectFile>;
+        fn selected_generation_ignore_rules(&self, language: Language) -> Option<[u8; 32]>;
+        fn selected_generation_source(&self, file: &ProjectFile, max_source_bytes: Option<usize>) -> Result<Option<(git2::Oid, brokk_bifrost_core::analyzer::project::ProjectSourceSnapshot)>, brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::PreparedSourceFailure>;
+    }
+
     fn ensure_resolution_for_tool(
         &self,
         build: &brokk_bifrost_core::CancellationToken,
@@ -3760,20 +4211,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for GoAn
         self
     }
 
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(GoAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(GoAnalyzer::clone_with_project(self, project))
-    }
-
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
         Some(self)
     }
@@ -3809,7 +4246,10 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for GoAn
         Box::new(GoAnalyzer::update_all_with_progress(self, progress))
     }
 
-    brokk_bifrost_analysis::delegate_generation_membership_updates!(GoAnalyzer);
+    brokk_bifrost_analysis::delegate_generation_membership_updates!(
+        GoAnalyzer,
+        |next: &mut GoAnalyzer| next.memo_caches.renew_listing_omission_authority()
+    );
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -4156,7 +4596,7 @@ import "example.com/resfs"
             .file("go.mod", "module example.com/lifecycle\n\ngo 1.22\n")
             .file("app.go", source)
             .build();
-        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let workspace = brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer::build_ephemeral_footgun(Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(project.project_dyn().root()).unwrap()), AnalyzerConfig::default()).unwrap();
         let token = brokk_bifrost_core::CancellationToken::new();
         let ready = workspace
             .ensure_resolution_for_languages(&[Language::Go], &token, &token)
@@ -4708,7 +5148,22 @@ impl brokk_bifrost_analysis::analyzer::usages::effects::PreparedCallResultUse
 }
 
 impl LanguageSupport for GoSupport {
-    // Keep directory-link coverage fail-closed: Go embed matching must consult listing omissions (#20912).
+    /// Every file the Go command reads by its own name or extension.
+    ///
+    /// This is complete without looking at `//go:embed`. Go refuses a pattern
+    /// that names a directory symlink or a path through one, and skips such a
+    /// link inside an embedded directory, even with `embedfollowsymlinks=1`. A
+    /// Go file behind the link could embed its neighbors, but that file is
+    /// itself covered here.
+    fn directory_link_entry_requires_coverage(&self, file: &ProjectFile) -> bool {
+        self.default_reads_directory_link_entry(file)
+            || dependency_discovery::is_staged_go_workspace_input(file.rel_path())
+            || matches!(
+                file.rel_path().extension().and_then(|ext| ext.to_str()),
+                // The remaining extensions `go/build` assigns to a package.
+                Some("m" | "mm" | "hxx" | "f" | "F" | "for" | "f90" | "sx" | "swig" | "swigcxx")
+            )
+    }
 
     fn identity_optional_child(
         &self,
@@ -5242,10 +5697,10 @@ impl LanguageSupport for GoSupport {
                 if ordinal == 0
                     && (signature
                         .result_owner_type_parameter()
-                        .is_some_and(|binding| binding.indirection_delta() <= 0)
+                        .is_some_and(|binding| binding.change().indirection_delta() <= 0)
                         || signature
                             .result_type_parameter()
-                            .is_some_and(|binding| binding.indirection_delta() <= 0))
+                            .is_some_and(|binding| binding.change().indirection_delta() <= 0))
                 {
                     return Ok(false);
                 }
@@ -6436,7 +6891,9 @@ impl LanguageSupport for GoSupport {
         let Some(go) = resolve_analyzer::<GoAnalyzer>(analyzer) else {
             return complete_none(Default::default());
         };
-        let cancellation = cancellation.cloned().unwrap_or_default();
+        let cancellation = go
+            .effective_query_cancellation(cancellation)
+            .unwrap_or_default();
         let opened = native_points::GoNativePointRequest::open_for_file(
             go,
             file,
@@ -8013,6 +8470,53 @@ mod hierarchy_tests {
     use tempfile::tempdir;
 
     #[test]
+    #[hardwon("#22395: a positive absence authority was recorded after the query was cancelled")]
+    fn terminal_cancellation_voids_a_positive_absence_authority() {
+        use brokk_bifrost_analysis::analyzer::{LookupQuestion, ReadKey, WorkspaceFactFamily};
+        let repo = tempdir().unwrap();
+        fs::write(repo.path().join("go.mod"), "module example.test/app\n").unwrap();
+        fs::write(repo.path().join("main.go"), "package app\n").unwrap();
+        let go = GoAnalyzer::new(std::sync::Arc::new(TestProject::new(
+            repo.path().to_path_buf(),
+            Language::Go,
+        )));
+        let recorded_facts = |token: &CancellationToken| {
+            let fact = vec![(
+                "listing-absence".to_owned(),
+                StableDigest::from_array([7; 32]),
+            )];
+            let (answer, reads) =
+                brokk_bifrost_analysis::analyzer::capture_query_reads(&go, || {
+                    go.finish_absence_authority(Ok(true), fact, token)
+                });
+            let facts = reads
+                .keys()
+                .iter()
+                .filter(|key| {
+                    matches!(
+                        key,
+                        ReadKey::Lookup {
+                            question: LookupQuestion::WorkspaceFact {
+                                family: WorkspaceFactFamily::GoWorkspacePaths,
+                                ..
+                            },
+                            ..
+                        }
+                    )
+                })
+                .count();
+            (answer, facts)
+        };
+        assert_eq!(recorded_facts(&CancellationToken::new()), (Ok(true), 1));
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            recorded_facts(&cancelled),
+            (Err(BoundedAbsenceCancelled), 0)
+        );
+    }
+
+    #[test]
     #[hardwon("#17042: unknown historical module boundaries leave virtual dispatch incomplete")]
     fn historical_dispatch_keeps_same_directory_target_and_reports_unknown_siblings() {
         use brokk_bifrost_analysis::analyzer::languages::LanguageSupport;
@@ -8038,6 +8542,18 @@ mod hierarchy_tests {
             }
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.0.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                // The wrapped file set stands for a complete historical listing.
+                Ok(
+                    brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                        std::sync::Arc::new(self.all_files()?),
+                        std::sync::Arc::default(),
+                    ),
+                )
             }
             fn analyzable_files(
                 &self,
@@ -8137,6 +8653,69 @@ mod hierarchy_tests {
     }
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21422: old Go resolution bundles must rebuild underlying-name lookups"
+    )]
+    fn underlying_name_lookup_rebuilds_after_persistent_epoch_rotation() {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
+        use brokk_bifrost_store::analyzer::store::AnalyzerStore;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("go.mod"), "module example.com/cache\n\ngo 1.24\n").unwrap();
+        std::fs::write(
+            root.join("main.go"),
+            "package main\ntype W struct{}\ntype D W\n",
+        )
+        .unwrap();
+        let db = temp.path().join("cache.db");
+        let project = Arc::new(TestProject::new(root, Language::Go));
+        let store = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let context = store_context_from_shared_store(project.as_ref(), store.clone(), false);
+        let go = GoAnalyzer::new_with_config_store_context(
+            project.clone(),
+            Default::default(),
+            context,
+            None,
+        )
+        .unwrap();
+        super::persist_analyzed_go_files_for_test(&go, "initial publication");
+        super::prepare_go_for_test(&go);
+        let count = store.conn.execute(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM resolution_typed_fact_lookups WHERE relation=46",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        });
+        assert!(count > 0, "initial lookup was not published");
+        store.conn.execute_fixture(|conn| {
+            conn.execute("UPDATE resolution_producer_epochs SET producer_epoch='21422-old' WHERE lang='go'", []).unwrap();
+            conn.execute("UPDATE resolution_fragment_interiors SET producer_epoch='21422-old' WHERE lang='go'", []).unwrap();
+            conn.execute("DELETE FROM resolution_typed_fact_lookups WHERE relation=46", []).unwrap();
+        });
+        drop(go);
+        drop(store);
+        let reopened = Arc::new(AnalyzerStore::open_persistent(&db).unwrap());
+        let context = store_context_from_shared_store(project.as_ref(), reopened.clone(), false);
+        let go =
+            GoAnalyzer::new_with_config_store_context(project, Default::default(), context, None)
+                .unwrap();
+        super::persist_analyzed_go_files_for_test(&go, "rotated publication");
+        super::prepare_go_for_test(&go);
+        let rebuilt = reopened.conn.execute(|conn| {
+            conn.query_row(
+                "SELECT count(*) FROM resolution_typed_fact_lookups WHERE relation=46",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+        });
+        assert_eq!(rebuilt, count);
+    }
+
+    #[test]
     fn shared_store_views_share_tree_cache_owner() {
         use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_shared_store;
         use brokk_bifrost_store::analyzer::store::AnalyzerStore;
@@ -8190,6 +8769,18 @@ mod hierarchy_tests {
             }
             fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
                 self.0.all_files()
+            }
+            fn all_files_with_omissions(
+                &self,
+            ) -> std::io::Result<brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing>
+            {
+                // The wrapped file set stands for a complete historical listing.
+                Ok(
+                    brokk_bifrost_core::analyzer::project::SharedWorkspaceFileListing::new(
+                        std::sync::Arc::new(self.all_files()?),
+                        std::sync::Arc::default(),
+                    ),
+                )
             }
             fn analyzable_files(
                 &self,
@@ -8438,10 +9029,15 @@ mod hierarchy_tests {
     }
 
     #[test]
+    #[hardwon("#22948: Go ancestors read Complete and empty when the hierarchy index failed")]
     fn graph_index_reports_a_missing_canonical_package_clause() {
         let project = InlineTestProject::with_language(Language::Go)
             .file("go.mod", "module example.com/app\n\ngo 1.24\n")
             .file("broken.go", "// no package clause\nfunc Broken() {}\n")
+            .file(
+                "good.go",
+                "package app\ntype Runner interface { Run() }\ntype Worker struct{}\nfunc (Worker) Run() {}\n",
+            )
             .build();
         let analyzer = GoAnalyzer::new(project.project_dyn());
         let error = match analyzer.usage_edge_index() {
@@ -8457,6 +9053,28 @@ mod hierarchy_tests {
                 analyzer.hierarchy_index("").is_err(),
                 "unavailable canonical input must not cache an empty hierarchy"
             );
+        }
+        let worker = analyzer
+            .declarations(&project.file("good.go"))
+            .into_iter()
+            .find(|unit| unit.identifier() == "Worker")
+            .expect("the valid sibling file declares Worker");
+        // Both reads go through the public provider: the failed build is
+        // retried, and neither read may claim Worker satisfies nothing.
+        for _ in 0..2 {
+            let answer = analyzer.get_direct_ancestors(&worker);
+            assert_eq!(
+                answer.open,
+                vec![
+                    brokk_bifrost_core::analyzer::capabilities::HierarchyOpenReason::MemberFamily(
+                        brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::HierarchyTruncated,
+                    )
+                ],
+                "{answer:?}"
+            );
+            assert!(!answer.is_complete(), "{answer:?}");
+            assert!(answer.stopped_short(), "{answer:?}");
+            assert!(answer.edges.is_empty(), "{answer:?}");
         }
     }
 
@@ -9007,6 +9625,13 @@ pub(crate) mod selector_calls {
             focus_start_byte: field.start_byte(),
             focus_end_byte: field.end_byte(),
         };
+        let effective_cancellation =
+            brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<
+                crate::analyzer::go::GoAnalyzer,
+            >(analyzer)
+            .and_then(|go| go.effective_query_cancellation(cancellation))
+            .or_else(|| cancellation.cloned());
+        let cancellation = effective_cancellation.as_ref();
         let query = brokk_bifrost_analysis::analyzer::languages::BoundedReceiverQuery {
             analyzer, file, source, tree: Some(tree), site: &site,
             budget: brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget::default(), cancellation,
@@ -9088,15 +9713,19 @@ pub(crate) mod selector_calls {
                 .as_ref()
                 .and_then(|proof| proof.dispatch_extensibility());
             lookup.exact_external_call = selected.proof;
-            lookup.boundaries.push(CallDispatchBoundaryKind::External {
-                from_import_boundary: false,
-                callee_text: selected
-                    .outcome
-                    .reference
-                    .map(|site| site.text.into_boxed_str()),
-                normalized_static_owner: None,
-                external_callee_identity: selected.identity,
-            });
+            // An open selection without a candidate does not say that the
+            // callee is external.
+            if lookup.boundary.is_some() || !selection.candidates.is_empty() {
+                lookup.boundaries.push(CallDispatchBoundaryKind::External {
+                    from_import_boundary: false,
+                    callee_text: selected
+                        .outcome
+                        .reference
+                        .map(|site| site.text.into_boxed_str()),
+                    normalized_static_owner: None,
+                    external_callee_identity: selected.identity,
+                });
+            }
             lookup.boundaries.extend(
                 selected.reasons.into_iter().map(|reason| {
                     CallDispatchBoundaryKind::UnresolvedReason(reason.into_boxed_str())
@@ -9336,5 +9965,42 @@ mod pending_publication_tests {
             "expected one before-observation and one after-observation per batch"
         );
         drop(budget);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#21069: a directory link holding Go sources left the workspace path index complete"
+    )]
+    fn directory_link_hiding_go_sources_leaves_graph_inventory_incomplete() {
+        use brokk_bifrost_core::analyzer::project::FilesystemProject;
+        let analyzer = |link_target_file: (&str, &str)| {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().to_path_buf();
+            let outside = root.join("real");
+            std::fs::create_dir(&outside).unwrap();
+            std::fs::write(root.join("go.mod"), "module example.com/app\n\ngo 1.22\n").unwrap();
+            std::fs::write(root.join("main.go"), "package app\n").unwrap();
+            std::fs::write(outside.join(link_target_file.0), link_target_file.1).unwrap();
+            std::os::unix::fs::symlink("real", root.join("linked")).unwrap();
+            let git = std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(&root)
+                .status()
+                .unwrap();
+            assert!(git.success());
+            let analyzer = GoAnalyzer::from_project(FilesystemProject::new(root).unwrap());
+            persist_live_go_sources_for_test(&analyzer);
+            (temp, analyzer)
+        };
+        let (_hiding_dir, hiding) = analyzer(("hidden.go", "package hidden\n"));
+        assert!(!hiding.workspace_path_index().is_complete());
+        assert!(!hiding.graph_inventory_complete());
+        assert!(hiding.graph_inventory_complete_with_named_refusals());
+
+        let (_docs_dir, docs_only) = analyzer(("README.md", "docs\n"));
+        assert!(docs_only.workspace_path_index().is_complete());
+        assert!(docs_only.graph_inventory_complete());
+        assert!(docs_only.graph_inventory_complete_with_named_refusals());
     }
 }

@@ -1,6 +1,7 @@
-use crate::analyzer::usages::java_graph::build_java_edges;
+use crate::analyzer::usages::java_graph::{LazyAnnotationOwners, build_java_edges};
 use crate::analyzer::usages::java_graph::{java_cache_omission, java_source_omission};
 use brokk_bifrost_analysis::analyzer::usages::inverted_edges::RootedUsageEdges;
+use brokk_bifrost_core::analyzer::usages::inverted_edges::DeclarationKinds;
 
 use crate::analyzer::usages::java_graph::build_java_file_cache_evidence;
 
@@ -540,18 +541,22 @@ impl<'a> JavaEdgeResolver<'a> {
         &self,
         analyzer: &dyn IAnalyzer,
         nodes: &HashSet<String>,
+        kinds: &DeclarationKinds,
+        units: &[&CodeUnit],
         keep_file: F,
     ) -> UsageEdges
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        self.build_closed_domain_edges(analyzer, nodes, keep_file)
+        self.build_closed_domain_edges(analyzer, nodes, kinds, units, keep_file)
     }
 
     fn build_closed_domain_edges<Output, F>(
         &self,
         analyzer: &dyn IAnalyzer,
         nodes: &HashSet<String>,
+        kinds: &DeclarationKinds,
+        units: &[&CodeUnit],
         keep_file: F,
     ) -> Output
     where
@@ -559,6 +564,7 @@ impl<'a> JavaEdgeResolver<'a> {
             brokk_bifrost_analysis::analyzer::usages::inverted_edges::UsageEdgeBuildOutput<String>,
         F: Fn(&ProjectFile) -> bool + Sync,
     {
+        let annotation_owners = LazyAnnotationOwners::new(nodes, kinds, units);
         let selected_files =
             brokk_bifrost_analysis::analyzer::usages::common::select_usage_graph_files(
                 &self.files,
@@ -573,6 +579,7 @@ impl<'a> JavaEdgeResolver<'a> {
             &self.files,
             &file_states,
             EdgeNodeDomain::Closed(nodes),
+            Some(&annotation_owners),
             keep_file,
         )
     }
@@ -600,6 +607,7 @@ impl<'a> JavaEdgeResolver<'a> {
             &self.files,
             &file_states,
             EdgeNodeDomain::Rooted(callers),
+            None,
             keep_file,
         )
     }
@@ -608,11 +616,13 @@ impl<'a> JavaEdgeResolver<'a> {
         &self,
         analyzer: &dyn IAnalyzer,
         nodes: &HashSet<String>,
+        kinds: &DeclarationKinds,
+        units: &[&CodeUnit],
         keep_file: F,
     ) -> UsageEdgeWeights
     where
         F: Fn(&ProjectFile) -> bool + Sync,
     {
-        self.build_closed_domain_edges(analyzer, nodes, keep_file)
+        self.build_closed_domain_edges(analyzer, nodes, kinds, units, keep_file)
     }
 }

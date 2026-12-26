@@ -3277,3 +3277,86 @@ fn csharp_scope_unseen_branches_match_scan_and_index() {
         assert_eq!(scan_gaps, index_gaps);
     }
 }
+
+#[test]
+#[hardwon("#22837: a ready index made a policy query skip the file whose gap it had to report")]
+fn eager_auto_answers_do_not_depend_on_a_ready_index() {
+    let project = InlineTestProject::with_language(Language::Python)
+        // The scan reports the comparison chain, but the postings skip the file
+        // because it has no call.
+        .file(
+            "chain.py",
+            "def in_range(low, value, high):\n    return low < value < high\n",
+        )
+        .file("noisy.py", "print(\"module output\")\n")
+        .build();
+    let query = CodeQuery::from_sexp(
+        r#"(language python (not-inside (if :test (comparison :left (name "__name__"))) (call)))"#,
+    )
+    .expect("guarded call query");
+    let chain = project.file("chain.py");
+
+    let answers = |workspace: &WorkspaceAnalyzer| {
+        let whole = execute_code_query_with_access_mode(
+            workspace.analyzer(),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            StructuralAccessMode::EagerAuto,
+            true,
+        )
+        .expect("whole-workspace policy query");
+        let access = &whole.execution_profile().expect("profile").access_path;
+        assert_eq!(access.selected, "scan_only");
+        let unit = execute_code_query_unit(
+            workspace.analyzer(),
+            &brokk_bifrost_flow::FlowWorkspaceState::default(),
+            None,
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::for_seed_files(
+                std::slice::from_ref(&chain),
+                std::slice::from_ref(&chain),
+            ),
+        );
+        (
+            whole.result.completion(),
+            format!("{:?}", whole.result.results),
+            format!("{:?}", whole.result.diagnostics),
+            format!("{:?}", unit.diagnostics),
+        )
+    };
+
+    let cold = answers(&project.workspace_analyzer(AnalyzerConfig::default()));
+
+    let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+    let built = execute_code_query_with_access_mode(
+        workspace.analyzer(),
+        &query,
+        CodeQueryExecutionLimits::default(),
+        StructuralAccessMode::IndexedRequired,
+        true,
+    )
+    .expect("indexed query");
+    assert_eq!(
+        built
+            .execution_profile()
+            .expect("profile")
+            .access_path
+            .index_builds,
+        1
+    );
+    let warm = answers(&workspace);
+
+    assert_eq!(cold, warm);
+    assert_eq!(
+        cold.0,
+        CodeQueryCompletion::Incomplete {
+            codes: vec![CodeQueryDiagnosticCode::UnsupportedStructuralFeature],
+        }
+    );
+    assert!(cold.1.contains("noisy.py"), "{}", cold.1);
+    for diagnostics in [&cold.2, &cold.3] {
+        assert!(diagnostics.contains("comparison chains"), "{diagnostics}");
+    }
+}

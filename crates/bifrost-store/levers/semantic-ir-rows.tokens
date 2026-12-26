@@ -64,3 +64,9 @@
 21672-shared-compatible-gap-merge
 21453-publication-exceeded-partial-flow-summary
 22039-go-per-procedure-builtins
+11292-guard-tested-binding
+22745-remove-panicked-semantic-ir-outcome
+22647-streamed-semantic-ir-decode-admission
+22647-completed-procedure-parts-settlement
+# #22792: a possible Rust field match changes the partial-flow overlap predicate for persisted rows.
+22792-rust-possible-field-match

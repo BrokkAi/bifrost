@@ -3388,6 +3388,7 @@ mod tests {
             GoAggregateSourceBinding::Incomplete(GoExternalFieldGap::BudgetExhausted)
         ));
         file.write(SOURCE.replace("Callback", "Different")).unwrap();
+        let workspace = workspace.update(&std::collections::BTreeSet::from([file.clone()]));
         let stale = bind_go_aggregate_operand_source(
             &workspace,
             &operand,

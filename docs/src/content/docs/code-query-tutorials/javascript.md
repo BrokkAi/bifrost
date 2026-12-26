@@ -216,6 +216,13 @@ Anonymous class expressions are queryable as `class`, but the assignment binding
       "language": "javascript",
       "message": "structural adapter for javascript does not support role(s): kwargs",
       "incompleteness": "content"
+    },
+    {
+      "code": "unsupported_structural_feature",
+      "impact": "incomplete",
+      "language": "javascript",
+      "message": "structural adapter for javascript does not support kind/role combination(s): call:kwargs",
+      "incompleteness": "content"
     }
   ]
 }

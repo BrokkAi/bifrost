@@ -414,13 +414,36 @@ fn main() -> ExitCode {
                 // policy lowering recurses once per query nesting level with large
                 // frames, and overflowed on Windows (#4573). Run with the Linux
                 // size so every platform has the same headroom.
-                std::thread::Builder::new()
+                let run = std::thread::Builder::new()
                     .name("bifrost-cli".into())
                     .stack_size(brokk_bifrost_runtime::POLICY_HOST_STACK_BYTES)
                     .spawn(move || run_selected(args, &retention_budget, &selection))
                     .expect("spawn the CLI thread")
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    .join();
+                match run {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        // The panic hook has already printed the panic and its
+                        // location. Say what that means for this run, and exit
+                        // with the status of a panicking Rust program, which
+                        // no reported outcome uses.
+                        let panic =
+                            brokk_bifrost::panic_report::AttributedPanic::from_payload(payload);
+                        let subject = match (&panic.file, &panic.policy_id) {
+                            (Some(file), _) => format!(" while analyzing {file}"),
+                            (None, Some(policy)) => format!(" while evaluating policy {policy}"),
+                            (None, None) => String::new(),
+                        };
+                        // An assertion failure has several lines; this report is one.
+                        let message = panic.message.lines().map(str::trim).collect::<Vec<_>>();
+                        let line = format!(
+                            "bifrost: internal error{subject}: {}. The run stopped and no report was written.",
+                            message.join("; ")
+                        );
+                        eprintln!("{}", escape_terminal_text(&line));
+                        return ExitCode::from(101);
+                    }
+                }
             }
         }
     };
@@ -2243,10 +2266,7 @@ fn run_inner(
 /// The subcommand is additive: the flag-based policy surface, which
 /// benchmark-controlled runs configure explicitly, is untouched.
 ///
-/// A build that ships no packs is reported honestly: the witness records an
-/// empty activated pack set, the run evaluates nothing, and the exit status
-/// is clean rather than an error, so the surface exists before the shipped
-/// content does.
+/// An empty catalog is unreliable unless the user disabled acquisition.
 fn run_scan(
     mut args: impl Iterator<Item = String>,
     retention_budget: &brokk_bifrost_analysis::retention_budget::RetentionBudget,
@@ -2396,49 +2416,14 @@ fn run_scan(
         return Err(format!("scan path is not a directory: {}", root.display()));
     }
 
-    acquire_open_packs_and_install_semantic_model_packs()?;
-    let catalog = built_in_policy_catalog().map_err(|error| error.to_string())?;
-    let document = catalog.document();
-    refuse_default_run_without_runnable_policies(document)?;
-    let selection = BuiltInPolicySelection {
-        packs: document.packs.iter().map(|pack| pack.id.clone()).collect(),
-        ..BuiltInPolicySelection::default()
-    };
-    let selected = catalog
-        .select(&selection)
-        .map_err(|error| error.to_string())?;
-    // The witness surface: which shipped packs this run activates, in the
-    // exact line shape `--version` prints, followed by one activation
-    // summary. It goes to stderr so stdout stays a single machine document.
-    for line in builtin_pack_witness_lines(document, catalog.digest()) {
-        eprintln!("{line}");
-    }
-    eprintln!("{}", scan_activation_summary(document, selected.len()));
-
-    if document.packs.is_empty() {
-        // No policy evaluation occurred. Keep that distinct from a clean
-        // evaluated report, including when a machine client requested JSON.
-        if matches!(format, PolicyOutputFormat::Json) {
-            let report = serde_json::json!({
-                "schema_version": 1,
-                "status": "not-evaluated",
-                "reason": "no-active-rule-packs",
-                "findings": [],
-            });
-            let mut stdout = report_stdout();
-            writeln!(stdout, "{report}")
-                .and_then(|()| stdout.flush())
-                .map_err(|error| format!("bifrost: policy report output failed: {error}"))?;
+    let rules = match resolve_scan_rules() {
+        Ok(rules) => rules,
+        Err(outcome) => {
+            return Ok(CliRunResult::PolicyStatus(
+                outcome.report(format, output.as_deref()),
+            ));
         }
-        return Ok(CliRunResult::PolicyStatus(POLICY_EXIT_CLEAN));
-    }
-
-    let builtin_selection = Some(BuiltInPolicySelectionRecord::new(catalog, &selected, &[]));
-    let builtin_pack_rejections = catalog.rejection_notices(&selection);
-    let policy_inputs = selected
-        .into_iter()
-        .map(PolicyEvaluationInput::selected_builtin)
-        .collect::<Vec<_>>();
+    };
     let host = approval_selection.build(retention_budget)?;
     eprintln!("{}", host_approval_witness(&host));
     let status = run_policy_mode(
@@ -2463,12 +2448,12 @@ fn run_scan(
             verbose,
             color,
             require_explicit_schema_versions: false,
-            builtin_selection,
-            builtin_pack_rejections,
+            builtin_selection: Some(rules.selection),
+            builtin_pack_rejections: rules.rejections,
             sources: Vec::new(),
             without_project_build: false,
         },
-        &policy_inputs,
+        &rules.inputs,
         retention_budget,
         &host,
     );
@@ -2542,19 +2527,146 @@ fn refuse_default_run_without_runnable_policies(
     Ok(())
 }
 
-/// One stderr summary of what a scan activated, honest about a build that
-/// ships nothing. `evaluated` is the size of the scan's own selection: opt-in
+struct ScanRules {
+    selection: BuiltInPolicySelectionRecord,
+    rejections: Vec<BuiltInRejectionNotice>,
+    inputs: Vec<PolicyEvaluationInput>,
+}
+
+fn resolve_scan_rules() -> Result<ScanRules, UnevaluatedScan> {
+    acquire_open_packs_and_install_semantic_model_packs().map_err(UnevaluatedScan::unavailable)?;
+    let catalog = built_in_policy_catalog().map_err(UnevaluatedScan::unavailable)?;
+    let document = catalog.document();
+    for line in builtin_pack_witness_lines(document, catalog.digest()) {
+        eprintln!("{line}");
+    }
+    refuse_default_run_without_runnable_policies(document).map_err(UnevaluatedScan::unavailable)?;
+    if document.packs.is_empty() {
+        return Err(UnevaluatedScan::empty_catalog());
+    }
+    let selection = BuiltInPolicySelection {
+        packs: document.packs.iter().map(|pack| pack.id.clone()).collect(),
+        ..BuiltInPolicySelection::default()
+    };
+    let selected = catalog
+        .select(&selection)
+        .map_err(|error| UnevaluatedScan::Unavailable {
+            reason: "no-default-policies".to_owned(),
+            detail: error.to_string(),
+        })?;
+    eprintln!("{}", scan_activation_summary(document, selected.len()));
+    Ok(ScanRules {
+        selection: BuiltInPolicySelectionRecord::new(catalog, &selected, &[]),
+        rejections: catalog.rejection_notices(&selection),
+        inputs: selected
+            .into_iter()
+            .map(PolicyEvaluationInput::selected_builtin)
+            .collect(),
+    })
+}
+
+enum UnevaluatedScan {
+    OptOut,
+    Unavailable { reason: String, detail: String },
+}
+
+impl UnevaluatedScan {
+    fn unavailable(error: impl ToString) -> Self {
+        Self::Unavailable {
+            reason: "unavailable".to_owned(),
+            detail: error.to_string(),
+        }
+    }
+
+    fn empty_catalog() -> Self {
+        use brokk_bifrost::open_packs::{acquisition_miss_detail, acquisition_report};
+        use brokk_bifrost_analysis::analyzer::semantic_model::OpenPackAcquisition;
+
+        // Disabling acquisition does not disable explicit policy roots.
+        let configured = brokk_bifrost_policy::policy_pack_roots_from_env()
+            .expect("the loaded catalog validated the policy root variables")
+            .is_some();
+        let empty_roots = "the configured policy roots supplied no rule packs";
+        let detail = match acquisition_report() {
+            _ if configured => empty_roots,
+            OpenPackAcquisition::Disabled => return Self::OptOut,
+            OpenPackAcquisition::ExplicitSemanticBundle => {
+                "an explicit semantic bundle replaced acquisition and no policy packs were supplied"
+            }
+            OpenPackAcquisition::PolicyRootsWithoutSemanticBundle => empty_roots,
+            OpenPackAcquisition::SelectedEmpty { reason } => {
+                if let Some(message) = acquisition_miss_detail() {
+                    eprintln!(
+                        "bifrost scan: Set BIFROST_POLICY_PACK_ROOT to a directory of rule packs."
+                    );
+                    return Self::Unavailable {
+                        reason,
+                        detail: message.to_owned(),
+                    };
+                }
+                "the selected release supplied no policy packs"
+            }
+            OpenPackAcquisition::Selected => "the selected release supplied no policy packs",
+            OpenPackAcquisition::NotReported => "the host did not report open-pack acquisition",
+            OpenPackAcquisition::Pending => {
+                return Self::Unavailable {
+                    reason: "pending".to_owned(),
+                    detail: "open-pack acquisition is still running".to_owned(),
+                };
+            }
+            OpenPackAcquisition::Failed { message } => return Self::unavailable(message),
+        };
+        Self::Unavailable {
+            reason: "no-active-rule-packs".to_owned(),
+            detail: detail.to_owned(),
+        }
+    }
+
+    fn report(self, format: PolicyOutputFormat, output: Option<&Path>) -> u8 {
+        let (reason, detail, mut status) = match &self {
+            Self::OptOut => (
+                "no-active-rule-packs",
+                "open-pack acquisition is disabled by BIFROST_OPEN_PACKS_DISABLE",
+                POLICY_EXIT_CLEAN,
+            ),
+            Self::Unavailable { reason, detail } => {
+                (reason.as_str(), detail.as_str(), POLICY_EXIT_UNRELIABLE)
+            }
+        };
+        if matches!(format, PolicyOutputFormat::Json) {
+            let mut report = serde_json::json!({
+                "schema_version": 1,
+                "status": "not-evaluated",
+                "reason": reason,
+                "findings": [],
+            });
+            if matches!(self, Self::Unavailable { .. }) {
+                report["detail"] = detail.into();
+            }
+            if let Err(error) = write_json_document(&report.to_string(), output, "report") {
+                eprintln!(
+                    "bifrost: policy report output failed: {}",
+                    escape_terminal_text(&error)
+                );
+                status = POLICY_EXIT_UNRELIABLE;
+            }
+        }
+        eprintln!(
+            "bifrost scan: no rules were evaluated ({reason}): {}",
+            escape_terminal_text(detail)
+        );
+        status
+    }
+}
+
+/// `evaluated` is the size of the scan's own selection: opt-in
 /// policies that only a `--policy-id` names are shipped but not evaluated.
 fn scan_activation_summary(document: &BuiltInPolicyCatalogManifest, evaluated: usize) -> String {
-    if document.packs.is_empty() {
-        "bifrost scan: no host-supplied rule packs are active; no rules were evaluated".to_string()
-    } else {
-        let shipped: usize = document.packs.iter().map(|pack| pack.policies.len()).sum();
-        format!(
-            "bifrost scan: activated {} built-in policy packs ({shipped} policies shipped, {evaluated} evaluated)",
-            document.packs.len(),
-        )
-    }
+    let shipped: usize = document.packs.iter().map(|pack| pack.policies.len()).sum();
+    format!(
+        "bifrost scan: activated {} built-in policy packs ({shipped} policies shipped, {evaluated} evaluated)",
+        document.packs.len(),
+    )
 }
 
 fn print_scan_help() {
@@ -2575,7 +2687,8 @@ USAGE:
     `bifrost --version` prints. Exit status follows the policy contract:
     0 clean, 1 findings at or above the --fail-on threshold, 2 unreliable.
     The core engine ships no rules. A host acquires verified rules from bifrost-packs.
-    Without a configured catalog, a scan reports that no rules were evaluated.
+    With no active rule packs, the scan exits 2. It exits 0 in this case only
+    if you set BIFROST_OPEN_PACKS_DISABLE=1 and supplied no policy pack roots.
 
 OPTIONS:
     --list-builtin-policies
@@ -2878,15 +2991,7 @@ fn policy_explanation_failure(operation: &str, error: impl std::fmt::Display) ->
 
 /// Emit one explanation or ranking document, to a file or to stdout.
 fn write_explanation_json(encoded: &str, output: Option<PathBuf>) -> u8 {
-    let written = match output.as_deref() {
-        Some(path) => write_explanation_output_file(path, encoded),
-        None => {
-            let mut stdout = report_stdout();
-            writeln!(stdout, "{encoded}")
-                .and_then(|()| stdout.flush())
-                .map_err(|error| error.to_string())
-        }
-    };
+    let written = write_json_document(encoded, output.as_deref(), "explanation");
     if let Err(error) = written {
         eprintln!(
             "bifrost: policy explanation output failed: {}",
@@ -2897,9 +3002,28 @@ fn write_explanation_json(encoded: &str, output: Option<PathBuf>) -> u8 {
     POLICY_EXIT_CLEAN
 }
 
-/// Atomically replace `destination` with one rendered explanation, following
-/// the same temporary-file discipline the report writer uses.
-fn write_explanation_output_file(destination: &Path, encoded: &str) -> Result<(), String> {
+fn write_json_document(
+    encoded: &str,
+    output: Option<&Path>,
+    description: &str,
+) -> Result<(), String> {
+    match output {
+        Some(path) => write_json_output_file(path, encoded, description),
+        None => {
+            let mut stdout = report_stdout();
+            writeln!(stdout, "{encoded}")
+                .and_then(|()| stdout.flush())
+                .map_err(|error| error.to_string())
+        }
+    }
+}
+
+/// Atomically replace the destination with one JSON document.
+fn write_json_output_file(
+    destination: &Path,
+    encoded: &str,
+    description: &str,
+) -> Result<(), String> {
     let parent = destination
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -2917,7 +3041,7 @@ fn write_explanation_output_file(destination: &Path, encoded: &str) -> Result<()
         .and_then(|()| temporary.as_file().sync_all())
         .map_err(|error| {
             format!(
-                "failed to write the temporary explanation for {}: {error}",
+                "failed to write the temporary {description} for {}: {error}",
                 destination.display()
             )
         })?;

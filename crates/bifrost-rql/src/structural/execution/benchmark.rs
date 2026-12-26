@@ -318,6 +318,10 @@ impl PersistentFileSetProject {
 }
 
 impl Project for PersistentFileSetProject {
+    fn parent_lookup_policy(&self) -> brokk_bifrost_core::contained_read::ParentLookupPolicy {
+        self.sources.parent_lookup_policy()
+    }
+
     fn retained_ignore_observation(
         &self,
     ) -> brokk_bifrost_core::analyzer::project::RetainedIgnoreObservation {

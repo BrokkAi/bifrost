@@ -332,12 +332,15 @@ pub fn symbol_source_candidate_files(
             DefinitionSelector::Name(_) => Some(analyzer),
         };
         let Some(target) = target else { continue };
+        // The candidate files only prefilter an answer the tool already gave.
         if let SelectableDefinitionResolution::Resolved(units) = resolve_selectable_definitions(
             target,
             token,
             selector,
             exact_then_fuzzy_codeunit_resolution,
-        ) {
+        )
+        .probe()
+        {
             extend_candidate_unit_files(&mut files, units, None);
         }
     }
@@ -392,7 +395,7 @@ pub fn symbol_source_candidate_files(
         } else if is_non_rust_selector_target(
             analyzer,
             symbol,
-            split_path_qualified_definition_selector(analyzer, symbol).as_ref(),
+            split_explicit_path_qualified_definition_selector(analyzer, symbol).as_ref(),
         ) {
             if let Some(multi) = (analyzer as &dyn std::any::Any)
                 .downcast_ref::<brokk_bifrost_analysis::analyzer::multi_analyzer::MultiAnalyzer>(
@@ -437,66 +440,64 @@ pub(crate) fn extend_candidate_unit_files(
     }));
 }
 
-fn resolve_file_anchored_symbol_sources(
+/// The outcome of a lookup scoped to `anchor`, given that lookup's resolution.
+/// The caller decides whether the lookup is the tool's answer (and records the
+/// coverage it owes) or a discarded guess.
+fn file_anchored_symbol_sources_outcome(
     analyzer: &dyn IAnalyzer,
     token: QueryToken<'_>,
     input: &str,
-    anchor: String,
-    lookup: &str,
+    (anchor, lookup): (String, &str),
     source_budget: &SourceByteBudget,
     budget: FuzzyResolveBudget<'_>,
+    resolution: CodeUnitResolution,
 ) -> SourceLookupOutcome {
-    let code_units =
-        match anchor_scoped_codeunit_resolution_bounded(analyzer, &anchor, lookup, budget) {
-            Err(stop) => return stopped_source_outcome(input, stop),
-            Ok(result) => match result {
-                CodeUnitResolution::Resolved(code_units)
-                | CodeUnitResolution::Ambiguous(code_units) => code_units,
-                CodeUnitResolution::NotFound => {
-                    // Nothing resolved in the anchor file. Check globally once for
-                    // diagnostics: candidates elsewhere mean the symbol exists but
-                    // not here (the anchor recovery note's case); nothing anywhere
-                    // falls through to the generated/unsupported/generic not-found
-                    // handling, as before.
-                    let (_, bare_lookup) = split_kind_qualified_lookup(lookup);
-                    let global = match analyzer_for_anchor(analyzer, &anchor) {
-                        Some(target) => match exact_then_fuzzy_codeunit_resolution_bounded(
-                            target,
-                            bare_lookup,
-                            budget,
-                        ) {
-                            Ok(result) => result,
-                            Err(stop) => return stopped_source_outcome(input, stop),
-                        },
-                        None => CodeUnitResolution::NotFound,
-                    };
-                    let global_candidates = match global {
-                        CodeUnitResolution::Resolved(units)
-                        | CodeUnitResolution::Ambiguous(units) => units,
-                        CodeUnitResolution::NotFound => Vec::new(),
-                    };
-                    if !global_candidates.is_empty() {
-                        return SourceLookupOutcome::NotFound(anchor_not_found_input(
-                            input, &anchor, lookup,
-                        ));
-                    }
-                    if let Some(outcome) = semantic_model_source_outcome_with_anchor(
-                        analyzer,
-                        token,
-                        lookup,
-                        Some(&anchor),
-                        source_budget,
-                    ) {
-                        return outcome;
-                    }
-                    if let Some(item) = unsupported_selector_shape_not_found_input(analyzer, input)
+    let code_units = match resolution {
+        CodeUnitResolution::Resolved(code_units) | CodeUnitResolution::Ambiguous(code_units) => {
+            code_units
+        }
+        CodeUnitResolution::NotFound => {
+            // Nothing resolved in the anchor file. Check globally once for
+            // diagnostics: candidates elsewhere mean the symbol exists but
+            // not here (the anchor recovery note's case); nothing anywhere
+            // falls through to the generated/unsupported/generic not-found
+            // handling, as before.
+            let (_, bare_lookup) = split_kind_qualified_lookup(lookup);
+            let global = match analyzer_for_anchor(analyzer, &anchor) {
+                Some(target) => {
+                    match exact_then_fuzzy_codeunit_resolution_bounded(target, bare_lookup, budget)
                     {
-                        return SourceLookupOutcome::NotFound(item);
+                        // Only the "defined elsewhere" note reads it.
+                        Ok(result) => result.probe(),
+                        Err(stop) => return stopped_source_outcome(input, stop),
                     }
-                    return SourceLookupOutcome::NotFound(symbol_not_found_input(input));
                 }
-            },
-        };
+                None => CodeUnitResolution::NotFound,
+            };
+            let global_candidates = match global {
+                CodeUnitResolution::Resolved(units) | CodeUnitResolution::Ambiguous(units) => units,
+                CodeUnitResolution::NotFound => Vec::new(),
+            };
+            if !global_candidates.is_empty() {
+                return SourceLookupOutcome::NotFound(anchor_not_found_input(
+                    input, &anchor, lookup,
+                ));
+            }
+            if let Some(outcome) = semantic_model_source_outcome_with_anchor(
+                analyzer,
+                token,
+                lookup,
+                Some(&anchor),
+                source_budget,
+            ) {
+                return outcome;
+            }
+            if let Some(item) = unsupported_selector_shape_not_found_input(analyzer, input) {
+                return SourceLookupOutcome::NotFound(item);
+            }
+            return SourceLookupOutcome::NotFound(symbol_not_found_input(input));
+        }
+    };
     let narrowed: Vec<_> = code_units
         .into_iter()
         .filter(|unit| rel_path_string(unit.source()) == anchor)
@@ -709,7 +710,6 @@ fn get_symbol_sources_once(
             };
         }
         let selector = split_workspace_definition_selector(analyzer, &symbol);
-        let path_selector = split_path_qualified_definition_selector(analyzer, &symbol);
         let file_anchored = matches!(selector, DefinitionSelector::FileAnchored { .. });
         let lookup_analyzer = match &selector {
             DefinitionSelector::FileAnchored { anchor, lookup } => {
@@ -748,8 +748,33 @@ fn get_symbol_sources_once(
                 exact_codeunit_resolution_bounded(analyzer, lookup, resolution_budget(&keep_going))
             },
         );
+        // A miss here is superseded by the file-pattern and fuzzy stages below.
         let exact = match exact {
-            Ok(resolution) => resolution,
+            Ok(resolution) if resolution.is(SelectableDefinitionResolution::is_found) => {
+                resolution.answer(analyzer)
+            }
+            Ok(resolution) => {
+                // An authored model hit stands in for the miss in the anchor
+                // file, so the anchor's coverage is owed with it.
+                if let DefinitionSelector::FileAnchored { anchor, lookup } =
+                    split_workspace_definition_selector(analyzer, &symbol)
+                    && let Some(outcome) = semantic_model_source_outcome_with_anchor(
+                        analyzer,
+                        token,
+                        lookup,
+                        Some(&anchor),
+                        source_budget,
+                    )
+                {
+                    resolution.answer(analyzer);
+                    return if keep_going() {
+                        outcome
+                    } else {
+                        cancelled_source_outcome(&symbol)
+                    };
+                }
+                resolution.probe()
+            }
             Err(stop) => return stopped_source_outcome(&symbol, stop),
         };
         match exact {
@@ -786,22 +811,6 @@ fn get_symbol_sources_once(
                 return SourceLookupOutcome::Ambiguous(item);
             }
             SelectableDefinitionResolution::NotFound(_) => {
-                if let DefinitionSelector::FileAnchored { anchor, lookup } =
-                    split_workspace_definition_selector(analyzer, &symbol)
-                    && let Some(outcome) = semantic_model_source_outcome_with_anchor(
-                        analyzer,
-                        token,
-                        lookup,
-                        Some(&anchor),
-                        source_budget,
-                    )
-                {
-                    return if keep_going() {
-                        outcome
-                    } else {
-                        cancelled_source_outcome(&symbol)
-                    };
-                }
                 if !keep_going() {
                     return cancelled_source_outcome(&symbol);
                 }
@@ -813,17 +822,26 @@ fn get_symbol_sources_once(
         let path_scope = brokk_bifrost_core::profiling::scope(format!(
             "get_symbol_sources.path_qualified[{symbol}]"
         ));
+        let path_selector = split_path_qualified_definition_selector(analyzer, &symbol);
         match path_selector {
             Some(PathQualifiedSelector::Resolved { anchor, lookup }) => {
-                let outcome = resolve_file_anchored_symbol_sources(
+                let outcome = match anchor_scoped_codeunit_resolution_bounded(
                     analyzer,
-                    token,
-                    &symbol,
-                    anchor,
+                    &anchor,
                     lookup,
-                    source_budget,
                     resolution_budget(&keep_going),
-                );
+                ) {
+                    Err(stop) => stopped_source_outcome(&symbol, stop),
+                    Ok(resolved) => file_anchored_symbol_sources_outcome(
+                        analyzer,
+                        token,
+                        &symbol,
+                        (anchor, lookup),
+                        source_budget,
+                        resolution_budget(&keep_going),
+                        resolved.answer(analyzer),
+                    ),
+                };
                 return if !keep_going() {
                     cancelled_source_outcome(&symbol)
                 } else {
@@ -837,15 +855,37 @@ fn get_symbol_sources_once(
                 // segment collides with a file's basename), so fall through
                 // to the fuzzy symbol stage instead of reporting anchor
                 // not-found (#2409).
-                match resolve_file_anchored_symbol_sources(
+                //
+                // A guess counts only on a usable hit, so a miss owes no
+                // coverage: the workspace lookup below is the answer (#21856).
+                let guess = match anchor_scoped_codeunit_resolution_bounded(
                     analyzer,
-                    token,
-                    &symbol,
-                    anchor,
+                    &anchor,
                     lookup,
-                    source_budget,
                     resolution_budget(&keep_going),
                 ) {
+                    Err(stop) => return stopped_source_outcome(&symbol, stop),
+                    Ok(guess) => guess,
+                };
+                // The guess is judged on the outcome it renders, not on the
+                // intermediate resolution: an authored model hit answers for
+                // the anchor file (its coverage is owed), a miss falls through.
+                let outcome = guess
+                    .map(|resolution| {
+                        file_anchored_symbol_sources_outcome(
+                            analyzer,
+                            token,
+                            &symbol,
+                            (anchor, lookup),
+                            source_budget,
+                            resolution_budget(&keep_going),
+                            resolution,
+                        )
+                    })
+                    .answer_if(analyzer, |outcome| {
+                        !matches!(outcome, SourceLookupOutcome::NotFound(_))
+                    });
+                match outcome {
                     SourceLookupOutcome::NotFound(_) if keep_going() => {}
                     SourceLookupOutcome::NotFound(_) => {
                         return cancelled_source_outcome(&symbol);
@@ -870,7 +910,9 @@ fn get_symbol_sources_once(
                 token,
                 &symbol,
                 exact_then_fuzzy_codeunit_resolution,
-            ) {
+            )
+            .answer_if(analyzer, SelectableDefinitionResolution::is_found)
+            {
                 SelectableDefinitionResolution::Resolved(code_units) => {
                     let sources = match source_blocks_for_resolved_units_with_budget(
                         analyzer,
@@ -948,7 +990,7 @@ fn get_symbol_sources_once(
             },
         );
         let fuzzy = match fuzzy {
-            Ok(resolution) => resolution,
+            Ok(resolution) => resolution.answer(analyzer),
             Err(stop) => return stopped_source_outcome(&symbol, stop),
         };
         match fuzzy {

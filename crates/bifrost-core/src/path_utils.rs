@@ -96,6 +96,35 @@ pub fn is_windows_alternate_data_stream_path(path: &Path) -> bool {
         })
 }
 
+/// Return the exact portable key for a normal, nonempty relative path.
+pub fn exact_rel_path_key(path: &Path) -> Option<String> {
+    let mut key = String::new();
+    for component in path.components() {
+        let Component::Normal(part) = component else {
+            return None;
+        };
+        let part = part.to_str()?;
+        if part.is_empty() || part.contains(['/', '\\', '\0']) {
+            return None;
+        }
+        if !key.is_empty() {
+            key.push('/');
+        }
+        key.push_str(part);
+    }
+    if key.is_empty() {
+        return None;
+    }
+    let native = path.to_str()?;
+    #[cfg(windows)]
+    let native = native.replace('\\', "/");
+    if native != key {
+        return None;
+    }
+    Some(key)
+}
+
+/// Render a legacy display key; non-UTF-8 and Unix backslashes are lossy.
 pub fn rel_path_string(file: &ProjectFile) -> String {
     file.rel_path().to_string_lossy().replace('\\', "/")
 }
@@ -1015,4 +1044,32 @@ pub fn may_execute(path: &Path) -> bool {
 #[cfg(not(unix))]
 pub fn may_execute(_path: &Path) -> bool {
     true
+}
+
+#[cfg(test)]
+mod exact_key_tests {
+    use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20816: live workspace paths require exact portable keys"
+    )]
+    fn exact_keys_reject_ambiguous_paths() {
+        assert_eq!(
+            exact_rel_path_key(Path::new("a/b.py")).as_deref(),
+            Some("a/b.py")
+        );
+        for path in ["", "../a", "/a", "a/./b", "a//b"] {
+            assert_eq!(exact_rel_path_key(Path::new(path)), None, "{path:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(exact_rel_path_key(Path::new("a\\b.py")), None);
+            assert_eq!(
+                exact_rel_path_key(Path::new(std::ffi::OsStr::from_bytes(b"a\xff"))),
+                None
+            );
+        }
+    }
 }

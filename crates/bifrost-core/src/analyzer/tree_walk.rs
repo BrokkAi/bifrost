@@ -271,6 +271,10 @@ pub struct SyntheticName {
     pub rank: usize,
 }
 
+/// The label of the segment that scopes a synthetic declaration to its
+/// enclosing callable: `owner$<declaration id>$<kind>$<rank>`.
+pub const OWNER_SCOPE_MARKER: &str = "owner";
+
 impl std::fmt::Display for SyntheticName {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "${}${}", self.kind, self.rank)

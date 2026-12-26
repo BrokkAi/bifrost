@@ -811,6 +811,7 @@ where
 {
     let language = tree_sitter_cpp::LANGUAGE.into();
     let dispatch = CppDispatch::new(analyzer, token);
+    let cancellation = analyzer.active_query_cancellation();
     prewarm_project_using_index(visibility);
     build_edge_output(files, keep_file, |file| {
         parse_and_collect_with_domain(
@@ -824,6 +825,7 @@ where
                     visibility,
                     file,
                     input,
+                    cancellation.as_ref(),
                 )
             },
         )

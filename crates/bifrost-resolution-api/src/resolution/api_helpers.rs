@@ -74,6 +74,26 @@ pub fn undecided_callable_receiver(answer: &FactResolutionAnswer) -> bool {
                 answer.binding().completion(),
             ))
 }
+/// Whether a value-member access is unbound because its receiver has no type.
+///
+/// This is the field counterpart of [`undecided_callable_receiver`]. The
+/// receiver origin separates an access from the field name of a record literal
+/// or pattern, which has the same site shape and no receiver. The receiver
+/// evidence is a declared type parameter or a qualifier slot with no type
+/// candidate. A receiver with any candidate type stays decided: Rust gives a
+/// variable one type, so one typed arm of a branch types the whole value.
+#[doc(hidden)]
+pub fn undecided_field_receiver(answer: &FactResolutionAnswer) -> bool {
+    use brokk_bifrost_core::analyzer::resolution_facts::{ResolutionNamespace, ResolutionSiteKind};
+
+    answer.binding().targets().is_empty()
+        && (answer.type_bound_receiver() || answer.untyped_receiver)
+        && answer.site_metadata().is_some_and(|metadata| {
+            metadata.site_kind() == ResolutionSiteKind::MemberReference
+                && metadata.namespace() == ResolutionNamespace::Value
+                && metadata.receiver_origin().is_some()
+        })
+}
 pub fn assert_fresh_metrics_sink<T>(sink: &T, message: &str)
 where
     T: std::fmt::Debug + PartialEq + Default,
@@ -220,13 +240,16 @@ pub fn go_universe_identity_digest(
 pub fn never_cancelled() -> bool {
     false
 }
-/// Ask the selected universe entry's language rule whether it is runtime-provided.
-/// Workspace and local declarations cannot share a universe identity.
-pub fn is_predeclared_universe_identity(
+/// The name of the runtime-provided declaration behind a selected universe
+/// entry, as its language rule spells it: `builtins.len` for Python's `len`.
+/// `None` inside means the identity is no such entry; workspace and local
+/// declarations cannot share a universe identity. `None` outside means the
+/// read was cancelled.
+pub fn predeclared_universe_identity(
     source: &impl BatchResolutionFragmentSource,
     identity: SemanticId,
     cancellation: &brokk_bifrost_core::CancellationToken,
-) -> brokk_bifrost_store_api::error::Result<Option<bool>> {
+) -> brokk_bifrost_store_api::error::Result<Option<Option<&'static str>>> {
     if cancellation.is_cancelled() {
         return Ok(None);
     }
@@ -234,11 +257,15 @@ pub fn is_predeclared_universe_identity(
     if cancellation.is_cancelled() {
         return Ok(None);
     }
-    Ok(Some(entry.is_some_and(|entry| {
-        entry.predeclared
-            && (entry.language != brokk_bifrost_core::analyzer::Language::Go
-                || source.supports_go_universe())
-    })))
+    Ok(Some(
+        entry
+            .filter(|entry| {
+                entry.predeclared
+                    && (entry.language != brokk_bifrost_core::analyzer::Language::Go
+                        || source.supports_go_universe())
+            })
+            .map(|entry| entry.identity_spelling),
+    ))
 }
 /// Identify a fixed language-universe rule from its selected scalar identity.
 /// No source spelling or parser-backed declaration is inferred.

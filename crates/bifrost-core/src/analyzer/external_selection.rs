@@ -36,7 +36,8 @@ use super::config::{JvmAnalyzerConfig, JvmDependencyDiscoveryMode};
 /// v9 is reserved by #12428/#19991; v10 (#21028/#20965) certifies descriptor-only multi-release JARs.
 /// v11 (#20964 PR A): binary-authoritative pair selection.
 /// v12 (#20912 PR 5): JVM manifest omission checks use ListingOmissionMatcher so certified directory symlinks with no JVM build inputs no longer fail discovery or selection.
-pub const JVM_SELECTION_CODE_DOMAIN: &[u8] = b"bifrost-jvm-external-selection-code:v12";
+/// v13 (#21927): non-JDK archives carry source identities for warm reuse.
+pub const JVM_SELECTION_CODE_DOMAIN: &[u8] = b"bifrost-jvm-external-selection-code:v13";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalSelectionQuestionKind {

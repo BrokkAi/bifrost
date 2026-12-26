@@ -660,4 +660,105 @@ pub mod tests {
             assert_eq!(codes, ["proof_live"]);
         });
     }
+
+    #[cfg(test)]
+    #[test]
+    #[hardwon("#22308: JVM unavailable configuration vanished from persisted package context")]
+    fn unavailable_jvm_configuration_persists_gaps_and_recovers() {
+        use brokk_bifrost_store::analyzer::store::{
+            UnavailableConfigurationCause, UnavailableConfigurationInput,
+        };
+
+        for language in ["java", "kotlin", "scala"] {
+            let directory = tempfile::tempdir().unwrap();
+            let database = directory.path().join("context.db");
+            let store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
+            let generation = store
+                .ensure_language_epoch_value(language, "jvm-context-test")
+                .unwrap();
+            let selected = store
+                .sync_workspace_inputs_with_unavailable_configuration(
+                    &WorkspaceId(
+                        "7878787878787878787878787878787878787878787878787878787878787878"
+                            .to_owned(),
+                    ),
+                    language,
+                    generation,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[WorkspaceConfigurationInput::new(
+                        "healthy/pom.xml".to_owned(),
+                        POM.as_bytes().to_vec().into_boxed_slice(),
+                    )],
+                    &[
+                        UnavailableConfigurationInput {
+                            rel_path: "bad/pom.xml".to_owned(),
+                            cause: UnavailableConfigurationCause::Refused,
+                        },
+                        UnavailableConfigurationInput {
+                            rel_path: "settings.gradle.kts".to_owned(),
+                            cause: UnavailableConfigurationCause::NonRegular,
+                        },
+                    ],
+                    &[],
+                    &[],
+                    &[],
+                    None,
+                )
+                .unwrap();
+            let context = store.reconcile_jvm_package_context(&selected).unwrap();
+            let codes = gap_codes(&store, context);
+            assert!(codes.contains(&"maven_configuration_unavailable".to_owned()));
+            assert!(codes.contains(&"gradle_topology_unsupported".to_owned()));
+            let null_identity: i64 = store
+                .conn
+                .execute(move |connection| {
+                    connection.query_row(
+                        concat!(
+                            "SELECT count(*) FROM jvm_selected_context_gaps ",
+                            "WHERE context_id=?1 AND input_file_version_id IS NOT NULL ",
+                            "AND code IN ('maven_configuration_unavailable',",
+                            "'gradle_topology_unsupported')"
+                        ),
+                        [context],
+                        |row| row.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(null_identity, 0);
+            drop(store);
+            let store = ConcreteAnalyzerStore::open_persistent(&database).unwrap();
+            let recovered = snapshot(
+                &store,
+                language,
+                &[],
+                &[
+                    ("bad/pom.xml", POM),
+                    ("settings.gradle.kts", "pluginManagement {}"),
+                ],
+            );
+            let recovered_context = store.reconcile_jvm_package_context(&recovered).unwrap();
+            let recovered_codes = gap_codes(&store, recovered_context);
+            assert!(!recovered_codes.contains(&"maven_configuration_unavailable".to_owned()));
+            let unavailable_gradle: i64 = store
+                .conn
+                .execute(move |connection| {
+                    connection.query_row(
+                        concat!(
+                            "SELECT count(*) FROM jvm_selected_context_gaps ",
+                            "WHERE context_id=?1 AND code='gradle_topology_unsupported' ",
+                            "AND evidence LIKE '%NonRegular%'"
+                        ),
+                        [recovered_context],
+                        |row| row.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(unavailable_gradle, 0);
+        }
+    }
 }

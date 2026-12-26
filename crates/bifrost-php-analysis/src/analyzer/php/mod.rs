@@ -297,10 +297,6 @@ impl PhpAnalyzer {
         })
     }
 
-    pub(crate) fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        Self::from_inner(self.inner.clone_with_project(project), self.memo_budget)
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(project: Arc<dyn Project>) -> Self {
         Self::new_with_config(project, AnalyzerConfig::default())
@@ -685,6 +681,9 @@ impl IAnalyzer for PhpAnalyzer {
         end_query,
         ensure_resolution_for_tool,
         find_nearest_declaration,
+        indexed_source_files_of,
+        selected_generation_ignore_rules,
+        selected_generation_source,
         generation_membership,
         import_statements,
         in_test_region,
@@ -1258,7 +1257,9 @@ impl DeadCodeBulkProof for PhpDeadCodeBulk {
             analyzer,
             Language::Php,
             candidates,
-            |analyzer, nodes, kinds| build_php_usage_edges(analyzer, nodes, kinds, |_| true),
+            |analyzer, nodes, kinds, _units| {
+                build_php_usage_edges(analyzer, nodes, kinds, |_| true)
+            },
         )
     }
 }
@@ -1392,20 +1393,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for PhpA
         &self,
     ) -> &dyn brokk_bifrost_analysis::analyzer::semantic::ProgramSemanticsProvider {
         self
-    }
-
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(PhpAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(PhpAnalyzer::clone_with_project(self, project))
     }
 
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
@@ -1764,13 +1751,10 @@ mod memo_read_tests {
         let analyzer = PhpAnalyzer::new(fixture.project_dyn());
         let original = analyzer.php_source_facts_while(&file, &|| true).unwrap();
         let changed_source = "<?php class Changed {}";
-        let view = analyzer.clone_with_project(revision_project(
+        let view = PhpAnalyzer::new(revision_project(
             fixture.root(),
             &[("main.php", changed_source)],
         ));
-        view.inner
-            .prepare_canonical_source_facts(&file, changed_source.to_owned())
-            .unwrap();
         let changed = view.php_source_facts_while(&file, &|| true).unwrap();
         assert!(
             original

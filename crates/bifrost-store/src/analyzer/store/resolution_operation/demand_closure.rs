@@ -348,8 +348,8 @@ impl Default for RouteEdgeTier {
 }
 
 /// Permanent frame-free route seam. Each caller supplies its request context
-/// through the rules value: demand uses its frame, half, selected contexts and
-/// prefix answers; eager traversal uses its requesting module and route.
+/// through the rules value: its frame, half, selected contexts and prefix
+/// answers.
 /// The shared walker never sees a RootFrame and owns step scheduling, tier
 /// selection and cursor deduplication. Rules read rows and classify evidence.
 #[doc(hidden)]
@@ -636,24 +636,6 @@ fn finish_lookup_route<T: Clone + Eq + std::hash::Hash>(
         Read::Cancelled(completion) => Ok(Read::Cancelled(completion)),
         Read::Unavailable { reason, completion } => Ok(Read::Unavailable { reason, completion }),
     }
-}
-
-pub(super) fn walk_container_route<T: Clone + Eq + std::hash::Hash>(
-    rules: &impl RouteRules<T>,
-    start: WalkCursor<T>,
-    route: &[ResolutionLookupSemanticRecipe],
-    completion: &mut ResolutionCompletion,
-    cancellation: &CancellationToken,
-) -> Result<Vec<(i64, String)>> {
-    Ok(
-        walk_residual_route(rules, start, route, completion, cancellation)?
-            .into_iter()
-            .map(|cursor| match cursor.location {
-                RouteLocation::Container { unit, container } => (unit, container),
-                RouteLocation::Owner { .. } => unreachable!("module route returns containers"),
-            })
-            .collect(),
-    )
 }
 
 #[doc(hidden)]

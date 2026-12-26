@@ -37,9 +37,11 @@ pub(super) fn copy_common(
         tx.execute(
             "INSERT INTO workspace_file_versions
              (workspace_id,lang,generation,rel_path,blob_oid,input_kind,projection_digest,
-              valid_from,valid_until,file_present,decision_digest,assignment_digest)
+              valid_from,valid_until,file_present,decision_digest,assignment_digest,
+              recovered_words_candidate)
              SELECT ?5,lang,generation,rel_path,blob_oid,input_kind,projection_digest,
-                    1,NULL,file_present,decision_digest,assignment_digest
+                    1,NULL,file_present,decision_digest,assignment_digest,
+                    recovered_words_candidate
              FROM workspace_file_versions
              WHERE workspace_id=?1 AND lang=?2 AND generation=?3
                AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)",
@@ -67,6 +69,17 @@ pub(super) fn copy_common(
                AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)",
             key,
         )?;
+        if super::super::workspace_inputs::tracks_unavailable_configuration(&snapshot.lang) {
+            tx.execute(
+                "INSERT INTO workspace_unavailable_configuration_inputs
+                 (workspace_id,lang,generation,rel_path,cause,valid_from,valid_until)
+                 SELECT ?5,lang,generation,rel_path,cause,1,NULL
+                 FROM workspace_unavailable_configuration_inputs
+                 WHERE workspace_id=?1 AND lang=?2 AND generation=?3
+                   AND valid_from<=?4 AND (valid_until IS NULL OR ?4<valid_until)",
+                key,
+            )?;
+        }
         tx.execute(
             "INSERT INTO workspace_resolution_content_roots(workspace_id,lang,generation,revision,blob_id)
              SELECT ?5,lang,generation,1,blob_id FROM workspace_resolution_content_roots

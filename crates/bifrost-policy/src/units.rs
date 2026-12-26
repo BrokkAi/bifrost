@@ -13,7 +13,7 @@
 //!
 //! [`verify_read_set`]: brokk_bifrost_analysis::analyzer::verify_read_set
 
-use brokk_bifrost_analysis::analyzer::store::cache_budget::{RetainedHeap, retained_read_key};
+use brokk_bifrost_analysis::analyzer::store::cache_budget::RetainedHeap;
 use brokk_bifrost_analysis::gitblob::ParseVariant;
 use brokk_bifrost_core::execution_memory_budget::{
     ExecutionMemoryBudget, MemoryPressureEvictor, MemoryReservation, RequestMemoryBudget,
@@ -240,6 +240,427 @@ pub struct PolicyUnitKey {
     pub epoch: StableDigest,
 }
 
+use brokk_bifrost_analysis::analyzer::store::policy_units::{
+    CompactJsonShape, normalize_exact_product_string, policy_unit_product_read_bytes,
+};
+
+struct CountingCompactFormatter<'a> {
+    containers: &'a std::cell::Cell<usize>,
+}
+impl serde_json::ser::Formatter for CountingCompactFormatter<'_> {
+    fn begin_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.containers.set(
+            self.containers
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("JSON container count overflow"))?,
+        );
+        serde_json::ser::Formatter::begin_array(&mut serde_json::ser::CompactFormatter, writer)
+    }
+    fn begin_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.containers.set(
+            self.containers
+                .get()
+                .checked_add(1)
+                .ok_or_else(|| std::io::Error::other("JSON container count overflow"))?,
+        );
+        serde_json::ser::Formatter::begin_object(&mut serde_json::ser::CompactFormatter, writer)
+    }
+}
+#[derive(Default)]
+struct CountingWriter {
+    bytes: usize,
+}
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self
+            .bytes
+            .checked_add(data.len())
+            .ok_or_else(|| std::io::Error::other("JSON size overflow"))?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+pub(crate) fn compact_json_shape<T: Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<CompactJsonShape> {
+    let count = std::cell::Cell::new(0);
+    let mut writer = CountingWriter::default();
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut writer,
+        CountingCompactFormatter { containers: &count },
+    ))?;
+    Ok(CompactJsonShape {
+        utf8_bytes: writer.bytes,
+        containers: count.get(),
+    })
+}
+pub(crate) fn serialize_compact_with_shape<T: Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<(String, CompactJsonShape)> {
+    let count = std::cell::Cell::new(0);
+    let mut data = Vec::new();
+    value.serialize(&mut serde_json::Serializer::with_formatter(
+        &mut data,
+        CountingCompactFormatter { containers: &count },
+    ))?;
+    let json = normalize_exact_product_string(
+        String::from_utf8(data).expect("JSON serializer produces UTF-8"),
+    );
+    let shape = CompactJsonShape {
+        utf8_bytes: json.len(),
+        containers: count.get(),
+    };
+    Ok((json, shape))
+}
+
+fn max_semantic_work_value() -> brokk_bifrost_analysis::analyzer::semantic::SemanticWork {
+    brokk_bifrost_analysis::analyzer::semantic::SemanticWork {
+        source_bytes: usize::MAX,
+        procedures: usize::MAX,
+        blocks: usize::MAX,
+        program_points: usize::MAX,
+        values: usize::MAX,
+        allocations: usize::MAX,
+        call_sites: usize::MAX,
+        memory_locations: usize::MAX,
+        captures: usize::MAX,
+        source_mappings: usize::MAX,
+        evidence: usize::MAX,
+        gaps: usize::MAX,
+        events: usize::MAX,
+        control_edges: usize::MAX,
+        nested_entries: usize::MAX,
+        owned_text_bytes: usize::MAX,
+    }
+}
+pub(crate) fn max_solver_work_value() -> SolverWork {
+    SolverWork {
+        interned_facts: usize::MAX,
+        reached_states: usize::MAX,
+        flow_evaluations: usize::MAX,
+        callback_rows: usize::MAX,
+        propagated_outputs: usize::MAX,
+        end_summaries: usize::MAX,
+        incoming_calls: usize::MAX,
+        provider_materializations: usize::MAX,
+        summary_applications: usize::MAX,
+        coverage_rows: usize::MAX,
+        witness_relations: usize::MAX,
+        ide_relations: usize::MAX,
+        edge_functions: usize::MAX,
+        edge_function_operations: usize::MAX,
+        ide_values: usize::MAX,
+        value_operations: usize::MAX,
+        ide_propagations: usize::MAX,
+    }
+}
+fn max_code_query_effect_work_value()
+-> brokk_bifrost_rql_api::structural::results::CodeQueryEffectWork {
+    brokk_bifrost_rql_api::structural::results::CodeQueryEffectWork {
+        acquisitions: u64::MAX,
+        source_acquisitions: u64::MAX,
+        source_bytes: u64::MAX,
+        request_hits: u64::MAX,
+        acquired_procedures: u64::MAX,
+        acquired_edges: u64::MAX,
+        scc_node_visits: u64::MAX,
+        scc_edge_visits: u64::MAX,
+        scc_components: u64::MAX,
+        propagation_rounds: u64::MAX,
+        propagation_node_visits: u64::MAX,
+        propagation_edge_visits: u64::MAX,
+        inherited_effect_candidates: u64::MAX,
+        coverage_rounds: u64::MAX,
+        coverage_edge_visits: u64::MAX,
+        projected_rows: u64::MAX,
+    }
+}
+fn max_code_query_typestate_work_value()
+-> brokk_bifrost_rql_api::structural::results::CodeQueryTypestateWork {
+    brokk_bifrost_rql_api::structural::results::CodeQueryTypestateWork {
+        solves: u64::MAX,
+        cache_hits: u64::MAX,
+        summary_hits: u64::MAX,
+        summary_misses: u64::MAX,
+        summary_rejections: u64::MAX,
+        summary_evictions: u64::MAX,
+        summary_recomputations: u64::MAX,
+        reached_rows: u64::MAX,
+        findings: u64::MAX,
+        omitted_findings: u64::MAX,
+        witnesses: u64::MAX,
+        omitted_witnesses: u64::MAX,
+        witness_steps: u64::MAX,
+        witness_bytes: u64::MAX,
+        fixed_point_solves: u64::MAX,
+        cancelled_solves: u64::MAX,
+        budget_exhausted_solves: u64::MAX,
+        failed_solves: u64::MAX,
+        finding_budget_exhausted: false,
+    }
+}
+fn max_code_query_value_flow_work_value()
+-> brokk_bifrost_rql_api::structural::results::CodeQueryValueFlowWork {
+    brokk_bifrost_rql_api::structural::results::CodeQueryValueFlowWork {
+        solves: u64::MAX,
+        cache_hits: u64::MAX,
+        reached_rows: u64::MAX,
+        meetings: u64::MAX,
+        sink_outcomes: u64::MAX,
+        omitted_endpoints: u64::MAX,
+        witnesses: u64::MAX,
+        omitted_witnesses: u64::MAX,
+        witness_expansions: u64::MAX,
+        witness_steps: u64::MAX,
+        witness_bytes: u64::MAX,
+        fixed_point_solves: u64::MAX,
+        cancelled_solves: u64::MAX,
+        budget_exhausted_solves: u64::MAX,
+        failed_solves: u64::MAX,
+        endpoint_truncated: false,
+        witness_truncated: false,
+    }
+}
+fn max_code_query_type_flow_work_value()
+-> brokk_bifrost_rql_api::structural::results::CodeQueryTypeFlowWork {
+    brokk_bifrost_rql_api::structural::results::CodeQueryTypeFlowWork {
+        root_memo_hits: u64::MAX,
+        root_memo_solver_work: max_solver_work_value(),
+        root_memo_semantic_work: brokk_bifrost_analysis::analyzer::semantic::SemanticWork::uniform(
+            usize::MAX,
+        ),
+        field_slot_builds: u64::MAX,
+        field_slot_memory_hits: u64::MAX,
+        field_slot_persistence_hits: u64::MAX,
+        field_slot_persistence_misses: u64::MAX,
+        field_slot_persistence_rejections: u64::MAX,
+        field_slot_publications: u64::MAX,
+        root_result_persistence_hits: u64::MAX,
+        root_result_persistence_misses: u64::MAX,
+        root_result_persistence_rejections: u64::MAX,
+        root_result_store_failures: u64::MAX,
+        root_result_publications: u64::MAX,
+        solves: u64::MAX,
+        cache_hits: u64::MAX,
+        snapshot_cache_hits: u64::MAX,
+        snapshot_cache_misses: u64::MAX,
+        dispatch_cache_hits: u64::MAX,
+        dispatch_cache_misses: u64::MAX,
+        binding_cache_hits: u64::MAX,
+        binding_cache_misses: u64::MAX,
+        summary_cache_hits: u64::MAX,
+        summary_cache_misses: u64::MAX,
+        root_summary_cache_hits: u64::MAX,
+        root_summary_observation_rejections: u64::MAX,
+        published_summaries: u64::MAX,
+        solver_attempts: u64::MAX,
+        summary_profile: max_type_flow_summary_profile_value(),
+        class_set_rows: u64::MAX,
+        finding_rows: u64::MAX,
+        witnesses: u64::MAX,
+        omitted_witnesses: u64::MAX,
+        witness_expansions: u64::MAX,
+        witness_steps: u64::MAX,
+        witness_bytes: u64::MAX,
+        witness_truncated: false,
+        incomplete_roots: u64::MAX,
+        failed_solves: u64::MAX,
+    }
+}
+fn max_code_query_semantic_work_value()
+-> brokk_bifrost_rql_api::structural::results::CodeQuerySemanticWork {
+    brokk_bifrost_rql_api::structural::results::CodeQuerySemanticWork {
+        materialization_attempts: u64::MAX,
+        unique_materialized_files: u64::MAX,
+        request_cache_hits: u64::MAX,
+        source_bytes: u64::MAX,
+        procedures: u64::MAX,
+        blocks: u64::MAX,
+        program_points: u64::MAX,
+        values: u64::MAX,
+        allocations: u64::MAX,
+        call_sites: u64::MAX,
+        memory_locations: u64::MAX,
+        captures: u64::MAX,
+        source_mappings: u64::MAX,
+        evidence: u64::MAX,
+        gaps: u64::MAX,
+        events: u64::MAX,
+        control_edges: u64::MAX,
+        nested_entries: u64::MAX,
+        retained_bytes: u64::MAX,
+        cumulative: max_semantic_work_value(),
+        resident_peaks: brokk_bifrost_analysis::analyzer::semantic::SemanticWork::uniform(
+            usize::MAX,
+        ),
+        root_work_peaks: brokk_bifrost_analysis::analyzer::semantic::SemanticWork::uniform(
+            usize::MAX,
+        ),
+        resident_nested_entries_peak: u64::MAX,
+        resident_retained_bytes_peak: u64::MAX,
+        traversal_steps: u64::MAX,
+        budget_exhausted: false,
+        typestate: max_code_query_typestate_work_value(),
+        value_flow: max_code_query_value_flow_work_value(),
+        type_flow: max_code_query_type_flow_work_value(),
+        effects: max_code_query_effect_work_value(),
+    }
+}
+fn max_code_query_execution_work_value()
+-> brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork {
+    brokk_bifrost_rql_api::structural::results::CodeQueryExecutionWork {
+        scanned_files: u64::MAX,
+        scanned_source_bytes: u64::MAX,
+        fact_nodes: u64::MAX,
+        pipeline_rows: u64::MAX,
+        examined_references: u64::MAX,
+        semantic: max_code_query_semantic_work_value(),
+    }
+}
+fn max_type_flow_summary_profile_value()
+-> brokk_bifrost_flow_api::type_flow::summary_profile::TypeFlowSummaryProfile {
+    brokk_bifrost_flow_api::type_flow::summary_profile::TypeFlowSummaryProfile {
+        preparation_call_contract: u64::MAX,
+        preparation_dependency: u64::MAX,
+        preparation_source_limit: u64::MAX,
+        preparation_recursive_dependency: u64::MAX,
+        preparation_repository_failure: u64::MAX,
+        preparation_surface: u64::MAX,
+        lookup_procedure: u64::MAX,
+        lookup_source_behavior: u64::MAX,
+        lookup_source_partition: u64::MAX,
+        lookup_entry: u64::MAX,
+        lookup_relation: u64::MAX,
+        lookup_validation: u64::MAX,
+        lookup_live_remap: u64::MAX,
+        publication_incomplete_result: u64::MAX,
+        publication_projection: u64::MAX,
+        publication_entry: u64::MAX,
+        publication_relation_shape: u64::MAX,
+        publication_dispatch_reads: u64::MAX,
+        publication_reused_conflict: u64::MAX,
+        publication_transfer: u64::MAX,
+        publication_dependency: u64::MAX,
+    }
+}
+pub(crate) fn max_semantic_budget_replay_value() -> SemanticBudgetReplay {
+    SemanticBudgetReplay {
+        cumulative: max_semantic_work_value(),
+        performed: max_semantic_work_value(),
+        root_work_peak: brokk_bifrost_analysis::analyzer::semantic::SemanticWork::uniform(
+            usize::MAX,
+        ),
+        retained: max_semantic_work_value(),
+        resident_peak: brokk_bifrost_analysis::analyzer::semantic::SemanticWork::uniform(
+            usize::MAX,
+        ),
+    }
+}
+fn max_root_work_value() -> RootWork {
+    RootWork {
+        reached_rows: u64::MAX,
+        subject_rows: u64::MAX,
+        terminal_rows: u64::MAX,
+        retained_analysis_findings: u64::MAX,
+        omitted_analysis_findings: u64::MAX,
+        finding_reached_rows: u64::MAX,
+        finding_candidates: u64::MAX,
+        finding_witness_expansions: u64::MAX,
+        finding_witness_bytes: u64::MAX,
+        solver: max_solver_work_value(),
+        semantic: max_semantic_budget_replay_value(),
+        materialized_files: u64::MAX,
+        traversal_steps: u64::MAX,
+        artifact_leases: u64::MAX,
+        artifact_lease_bytes: u64::MAX,
+    }
+}
+pub(crate) fn max_code_query_execution_work_shape() -> CompactJsonShape {
+    static SHAPE: OnceLock<CompactJsonShape> = OnceLock::new();
+    *SHAPE.get_or_init(|| {
+        compact_json_shape(&max_code_query_execution_work_value())
+            .expect("maximum work shape serializes")
+    })
+}
+pub(crate) fn max_semantic_budget_replay_shape() -> CompactJsonShape {
+    static SHAPE: OnceLock<CompactJsonShape> = OnceLock::new();
+    *SHAPE.get_or_init(|| {
+        compact_json_shape(&max_semantic_budget_replay_value())
+            .expect("maximum work shape serializes")
+    })
+}
+pub(crate) fn max_solver_work_shape() -> CompactJsonShape {
+    static SHAPE: OnceLock<CompactJsonShape> = OnceLock::new();
+    *SHAPE.get_or_init(|| {
+        compact_json_shape(&max_solver_work_value()).expect("maximum work shape serializes")
+    })
+}
+pub(crate) fn max_root_work_shape() -> CompactJsonShape {
+    static SHAPE: OnceLock<CompactJsonShape> = OnceLock::new();
+    *SHAPE.get_or_init(|| {
+        compact_json_shape(&max_root_work_value()).expect("maximum work shape serializes")
+    })
+}
+pub(crate) fn max_u64_shape() -> CompactJsonShape {
+    static SHAPE: OnceLock<CompactJsonShape> = OnceLock::new();
+    *SHAPE.get_or_init(|| compact_json_shape(&u64::MAX).expect("maximum work shape serializes"))
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct EncodedUnitProduct {
+    pub(crate) json: String,
+    pub(crate) product_read_bytes: usize,
+}
+impl EncodedUnitProduct {
+    pub(crate) fn from_parts(
+        json: String,
+        shape: CompactJsonShape,
+        actual: &[CompactJsonShape],
+        maximum: &[CompactJsonShape],
+    ) -> serde_json::Result<Self> {
+        let product_read_bytes = policy_unit_product_read_bytes(shape, actual, maximum)
+            .ok_or_else(|| {
+                <serde_json::Error as serde::ser::Error>::custom("invalid policy product shape")
+            })?;
+        Ok(Self {
+            json: normalize_exact_product_string(json),
+            product_read_bytes,
+        })
+    }
+    #[cfg(test)]
+    pub(crate) fn raw_for_test(json: String) -> Self {
+        let json = normalize_exact_product_string(json);
+        let value: serde_json::Value = serde_json::from_str(&json).expect("test product is JSON");
+        let shape = compact_json_shape(&value).expect("test JSON shape");
+        let shape = CompactJsonShape {
+            utf8_bytes: json.len(),
+            ..shape
+        };
+        Self {
+            product_read_bytes: policy_unit_product_read_bytes(shape, &[], &[])
+                .expect("test shape bound"),
+            json,
+        }
+    }
+}
+impl std::ops::Deref for EncodedUnitProduct {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.json
+    }
+}
+pub(crate) fn encode_with_shapes<T: Serialize + ?Sized>(
+    product: &T,
+    actual: &[CompactJsonShape],
+    maximum: &[CompactJsonShape],
+) -> serde_json::Result<EncodedUnitProduct> {
+    let (json, shape) = serialize_compact_with_shape(product)?;
+    EncodedUnitProduct::from_parts(json, shape, actual, maximum)
+}
+
 /// What one unit produced.
 ///
 /// A query unit's product is the projection of its rendered rows, their
@@ -252,8 +673,8 @@ pub(crate) enum PolicyUnitProduct {
     AssertFile(AssertFileProduct),
     Root(RootProduct),
     Selector(Box<SelectorProduct>),
-    Prefix(String, usize),
-    Output(String),
+    Prefix(EncodedUnitProduct, usize),
+    Output(EncodedUnitProduct),
 }
 
 impl PolicyUnitProduct {
@@ -1229,68 +1650,7 @@ impl PersistedPolicyUnitStore {
 }
 
 fn policy_unit_row_bytes(row: &PolicyUnitRow) -> usize {
-    let mut heap = RetainedHeap::allocated();
-    heap.add(size_of::<PolicyUnitRow>());
-    match &row.key.partition {
-        PolicyUnitPartitionRow::Whole | PolicyUnitPartitionRow::Operand { .. } => {}
-        PolicyUnitPartitionRow::Seed { rel_path, .. }
-        | PolicyUnitPartitionRow::Binding { rel_path, .. }
-        | PolicyUnitPartitionRow::AssertFile { rel_path, .. }
-        | PolicyUnitPartitionRow::Root { rel_path, .. }
-        | PolicyUnitPartitionRow::Selector { rel_path, .. }
-        | PolicyUnitPartitionRow::Prefix { rel_path, .. }
-        | PolicyUnitPartitionRow::Output { rel_path, .. } => {
-            heap.add_allocation(rel_path.capacity())
-        }
-    }
-    for text in [
-        &row.key.policy_semantic_hash,
-        &row.key.family,
-        &row.key.configuration_fingerprint,
-        &row.key.active_model_set_hash,
-        &row.key.engine_epoch,
-        &row.product_kind,
-        &row.product,
-    ] {
-        heap.add_allocation(text.capacity());
-    }
-    match &row.key.partition {
-        PolicyUnitPartitionRow::Binding { binding, .. } => heap.add_allocation(binding.capacity()),
-        PolicyUnitPartitionRow::AssertFile { subjects, .. } => {
-            heap.add_allocation(subjects.capacity())
-        }
-        PolicyUnitPartitionRow::Root {
-            locator,
-            compilation,
-            ..
-        } => {
-            heap.add_allocation(locator.capacity());
-            heap.add_allocation(compilation.capacity());
-        }
-        PolicyUnitPartitionRow::Selector { selector, .. } => {
-            heap.add_allocation(selector.capacity())
-        }
-        PolicyUnitPartitionRow::Prefix { cut, input, .. } => {
-            heap.add_allocation(cut.capacity());
-            heap.add_allocation(input.capacity());
-        }
-        PolicyUnitPartitionRow::Output {
-            anchor,
-            compilation,
-            ..
-        } => {
-            heap.add_allocation(anchor.capacity());
-            heap.add_allocation(compilation.capacity());
-        }
-        PolicyUnitPartitionRow::Operand { question } => heap.add_allocation(question.capacity()),
-        PolicyUnitPartitionRow::Whole | PolicyUnitPartitionRow::Seed { .. } => {}
-    }
-    heap.vec(&row.reads);
-    for read in &row.reads {
-        retained_read_key(&mut heap, read);
-    }
-    heap.vec(&row.snapshots);
-    heap.total()
+    brokk_bifrost_analysis::analyzer::store::policy_units::policy_unit_row_allocated_bytes(row, 0)
 }
 
 fn policy_unit_memory_bytes(key: &PolicyUnitKey, row: &PolicyUnitRow) -> usize {
@@ -1345,7 +1705,9 @@ impl PolicyUnitStore for PersistedPolicyUnitStore {
     ) -> Result<(), PolicyUnitStoreError> {
         let wanted = {
             let buffers = self.buffers.0.lock().expect("policy unit buffers poisoned");
+            let mut seen = HashSet::new();
             keys.iter()
+                .filter(|key| seen.insert(*key))
                 .filter(|key| {
                     !buffers.loaded.contains_key(*key) && !buffers.pending.contains_key(*key)
                 })
@@ -1711,7 +2073,9 @@ pub fn row_key(key: &PolicyUnitKey) -> PolicyUnitRowKey {
 
 // RQL deliberately omits internal origin provenance from its wire diagnostics.
 // Carry it alongside the row product at the policy store boundary.
-pub(crate) fn serialize_policy_unit_rows(rows: &UnitExecutionResult) -> serde_json::Result<String> {
+pub(crate) fn serialize_policy_unit_rows(
+    rows: &UnitExecutionResult,
+) -> serde_json::Result<EncodedUnitProduct> {
     assert!(
         rows.gap_receipt_is_consistent(),
         "an incomplete unit must carry a gap receipt"
@@ -1733,10 +2097,14 @@ pub(crate) fn serialize_policy_unit_rows(rows: &UnitExecutionResult) -> serde_js
             (*origin != DiagnosticOriginPaths::Global).then_some((index, origin))
         })
         .collect();
-    serde_json::to_string(&Product {
-        rows,
-        diagnostic_origins,
-    })
+    encode_with_shapes(
+        &Product {
+            rows,
+            diagnostic_origins,
+        },
+        &[compact_json_shape(&rows.work)?],
+        &[max_code_query_execution_work_shape()],
+    )
 }
 
 pub(crate) fn deserialize_policy_unit_rows(json: &str) -> serde_json::Result<UnitExecutionResult> {
@@ -1782,20 +2150,45 @@ fn unit_row(unit: &PolicyUnit) -> Result<PolicyUnitRow, PolicyUnitStoreError> {
         BudgetMode::Exhaustive,
         "only an exhaustive unit is publishable, and the schema says so too"
     );
-    let product = match &unit.product {
-        PolicyUnitProduct::Rows(rows) => serialize_policy_unit_rows(rows),
-        PolicyUnitProduct::AssertFile(product) => {
-            assert!(
-                product.gap_receipt_is_consistent(),
-                "an incomplete assertion unit must carry a gap receipt"
-            );
-            serde_json::to_string(product)
+    let product = (|| -> serde_json::Result<EncodedUnitProduct> {
+        match &unit.product {
+            PolicyUnitProduct::Rows(rows) => serialize_policy_unit_rows(rows),
+            PolicyUnitProduct::AssertFile(product) => {
+                assert!(
+                    product.gap_receipt_is_consistent(),
+                    "an incomplete assertion unit must carry a gap receipt"
+                );
+                encode_with_shapes(
+                    product,
+                    &[compact_json_shape(&product.work)?],
+                    &[max_code_query_execution_work_shape()],
+                )
+            }
+            PolicyUnitProduct::Root(product) => encode_with_shapes(
+                product,
+                &[compact_json_shape(&product.work)?],
+                &[max_root_work_shape()],
+            ),
+            PolicyUnitProduct::Selector(product) => encode_with_shapes(
+                product,
+                &[
+                    compact_json_shape(&product.rows.work)?,
+                    compact_json_shape(&product.semantic)?,
+                    compact_json_shape(&product.materialized_files)?,
+                    compact_json_shape(&product.traversal_steps)?,
+                ],
+                &[
+                    max_code_query_execution_work_shape(),
+                    max_semantic_budget_replay_shape(),
+                    max_u64_shape(),
+                    max_u64_shape(),
+                ],
+            ),
+            PolicyUnitProduct::Prefix(product, _) | PolicyUnitProduct::Output(product) => {
+                Ok(product.clone())
+            }
         }
-        PolicyUnitProduct::Root(product) => serde_json::to_string(product),
-        PolicyUnitProduct::Selector(product) => serde_json::to_string(product),
-        PolicyUnitProduct::Prefix(product, _) => Ok(product.clone()),
-        PolicyUnitProduct::Output(product) => Ok(product.clone()),
-    }
+    })()
     .map_err(|error| {
         PolicyUnitStoreError::new(format!("a unit product could not be serialized: {error}"))
     })?;
@@ -1807,7 +2200,8 @@ fn unit_row(unit: &PolicyUnit) -> Result<PolicyUnitRow, PolicyUnitStoreError> {
             .product
             .peak_tracked_bytes()
             .map(|peak| u64::try_from(peak).expect("usize fits u64")),
-        product,
+        product_read_bytes: product.product_read_bytes,
+        product: product.json,
         read_set_digest: *unit.read_digest.digest().as_bytes(),
         reads: unit.reads.clone(),
         snapshots: unit
@@ -1980,9 +2374,20 @@ fn product_of_row(
                 .ok_or_else(|| {
                     PolicyUnitStoreError::new("prefix has no valid replay peak".to_owned())
                 })?;
-            return Ok(PolicyUnitProduct::Prefix(row.product.clone(), peak));
+            return Ok(PolicyUnitProduct::Prefix(
+                EncodedUnitProduct {
+                    json: row.product.clone(),
+                    product_read_bytes: row.product_read_bytes,
+                },
+                peak,
+            ));
         }
-        "output" => return Ok(PolicyUnitProduct::Output(row.product.clone())),
+        "output" => {
+            return Ok(PolicyUnitProduct::Output(EncodedUnitProduct {
+                json: row.product.clone(),
+                product_read_bytes: row.product_read_bytes,
+            }));
+        }
         other => {
             return Err(PolicyUnitStoreError::new(format!(
                 "a published unit carries an unknown product kind `{other}`"
@@ -2866,7 +3271,7 @@ pub fn capture_and_store_policy_unit_for_test<T>(
             key,
             None,
             PolicyUnitProduct::Prefix(
-                serde_json::to_string(label).expect("JSON policy product"),
+                encode_with_shapes(&label, &[], &[]).expect("JSON policy product"),
                 0,
             ),
             reads,
@@ -2880,6 +3285,397 @@ pub fn capture_and_store_policy_unit_for_test<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[hardwon(
+        "#21670: real intersect and reachability prefixes must have stable telemetry envelopes"
+    )]
+    fn real_prefix_codecs_preserve_product_read_bounds() {
+        use brokk_bifrost_rql_api::query::CodeQuery;
+        use brokk_bifrost_rql_api::structural::results::CodeQueryExecutionLimits;
+        use brokk_bifrost_rql_api::structural::search::scope::CodeQueryExecutionScope;
+        use brokk_bifrost_rql_api::structural::search::{
+            execute_call_reachability_source, execute_intersect_prefix,
+        };
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "app.rs",
+                "fn entry() {}
+",
+            )
+            .build();
+        let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+        let files = workspace.analyzer().analyzed_files();
+        assert_eq!(files.len(), 1);
+        let flow = brokk_bifrost_flow_lib::engine::FlowWorkspaceState::default();
+        let query = CodeQuery::from_json(&serde_json::json!({"schema_version": 1, "intersect": [{"match": {"kind": "function"}}, {"match": {"kind": "function"}}], "limit": 500, "result_detail": "full"})).unwrap();
+        let mut prefix = execute_intersect_prefix(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::for_seed_files(&files, &files),
+        );
+        let encode_intersect =
+            |prefix: &brokk_bifrost_rql_api::structural::search::IntersectPrefixProduct| {
+                encode_with_shapes(
+                    &prefix.encode_product_json(&query.plan).unwrap(),
+                    &[compact_json_shape(&prefix.work).unwrap()],
+                    &[max_code_query_execution_work_shape()],
+                )
+                .unwrap()
+            };
+        prefix.work = Default::default();
+        let a = encode_intersect(&prefix);
+        prefix.work = max_code_query_execution_work_value();
+        let b = encode_intersect(&prefix);
+        assert_eq!(a.product_read_bytes, b.product_read_bytes);
+        for item in [a, b] {
+            assert_eq!(item.json.capacity(), item.json.len());
+            assert!(item.json.len() <= item.product_read_bytes);
+        }
+        let query = CodeQuery::from_sexp("(enclosing-decl (language rust (function)))").unwrap();
+        let mut source = execute_call_reachability_source(
+            workspace.analyzer(),
+            &flow,
+            Some(&workspace),
+            &query,
+            CodeQueryExecutionLimits::default(),
+            None,
+            CodeQueryExecutionScope::for_seed_files(&files, &files),
+        );
+        let encode_source =
+            |source: &brokk_bifrost_rql_api::structural::search::CallReachabilitySourceProduct| {
+                encode_with_shapes(
+                    &source.encode(&query.plan).unwrap(),
+                    &[compact_json_shape(&source.result.work).unwrap()],
+                    &[max_code_query_execution_work_shape()],
+                )
+                .unwrap()
+            };
+        source.result.work = Default::default();
+        let a = encode_source(&source);
+        source.result.work = max_code_query_execution_work_value();
+        let b = encode_source(&source);
+        assert_eq!(a.product_read_bytes, b.product_read_bytes);
+        for item in [a, b] {
+            assert_eq!(item.json.capacity(), item.json.len());
+            assert!(item.json.len() <= item.product_read_bytes);
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: physical work width changed read-through under shared request pressure")]
+    fn telemetry_width_preserves_read_through_under_shared_pressure() {
+        let fixture = crate::inline_project::InlineTestProject::with_language(Language::Python)
+            .file("lib.py", "pass")
+            .build();
+        let workspace = WorkspaceAnalyzer::build_persisted(
+            Arc::new(FilesystemProject::new(fixture.root()).unwrap()),
+            AnalyzerConfig::default(),
+        )
+        .unwrap();
+        let sqlite = Arc::clone(workspace.store().unwrap());
+        let digest = StableDigest::sha256("pressure-parity");
+        let blob = ChangedFacts::between(&workspace, &workspace)
+            .head_blob(Language::Python, "lib.py")
+            .unwrap();
+        let key = |name: &str| PolicyUnitKey {
+            policy: PolicySemanticHash::from_lower_hex(&format!("{:064x}", 1)).unwrap(),
+            family: PolicyAnalysisType::Match,
+            partition: UnitPartition::Seed {
+                language: Language::Python,
+                rel_path: format!("{name}.py").into(),
+                blob,
+            },
+            configuration: digest,
+            models: digest,
+            epoch: digest,
+        };
+        let keys = [key("cold"), key("warm")];
+        let mut populated = max_code_query_execution_work_value();
+        populated.semantic.source_bytes = 1_842_999;
+        let work = [CodeQueryExecutionWork::default(), populated];
+        let rows = work.map(|work| UnitExecutionResult {
+            gap_sites: Default::default(),
+            except_left_complete_empty: None,
+            rows: Vec::new(),
+            work,
+            budgeted_work: Default::default(),
+            completion: CodeQueryCompletion::Complete,
+            gap_receipt: brokk_bifrost_rql_api::GapReceipt::NoGap,
+            depth_bound_status: None,
+            depth_answers: Vec::new(),
+            diagnostics: Vec::new(),
+            truncated: false,
+            reuse: Default::default(),
+            memory_reservation: None,
+        });
+        let stored = std::array::from_fn::<_, 2, _>(|index| {
+            unit_row(&PolicyUnit::new(
+                keys[index].clone(),
+                Some(ParseVariant::Empty),
+                PolicyUnitProduct::Rows(rows[index].clone()),
+                Vec::new(),
+                BudgetMode::Exhaustive,
+                vec![digest],
+            ))
+            .unwrap()
+        });
+        assert_eq!(stored[0].product_read_bytes, stored[1].product_read_bytes);
+        sqlite.publish_policy_units(stored.to_vec()).unwrap();
+        let lengths =
+            brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(sqlite.as_ref())
+                .conn
+                .execute_fixture(
+                    |conn| -> brokk_bifrost_analysis::analyzer::store::Result<Vec<i64>> {
+                        let mut query = conn.prepare(
+                            "SELECT length(product) FROM policy_units ORDER BY length(product)",
+                        )?;
+                        Ok(query
+                            .query_map([], |row| row.get(0))?
+                            .collect::<Result<Vec<_>, _>>()?)
+                    },
+                )
+                .unwrap();
+        assert_eq!(lengths.len(), 2);
+        assert_ne!(lengths[0], lengths[1]);
+        let row_keys = keys.each_ref().map(row_key);
+        let min = |key: &PolicyUnitRowKey| {
+            let fits = |n| {
+                sqlite
+                    .policy_units_for_keys_with_limits(std::slice::from_ref(key), None, Some(n))
+                    .unwrap()
+                    .0[0]
+                    .is_some()
+            };
+            let (mut low, mut high) = (0, 1usize);
+            while !fits(high) {
+                high *= 2;
+            }
+            while low + 1 < high {
+                let mid = low + (high - low) / 2;
+                if fits(mid) {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            high
+        };
+        let minimum = min(&row_keys[0]);
+        assert_eq!(minimum, min(&row_keys[1]));
+        let midpoint = usize::try_from((lengths[0] + lengths[1]) / 2).unwrap();
+        for headroom in [minimum - 1, minimum, midpoint] {
+            let decide = |index: usize| {
+                let capacity = minimum * 4;
+                let request = RequestMemoryBudget::new(capacity);
+                let live = ExecutionMemoryBudget::new(capacity, Some(request.clone()));
+                let pressure = live.try_reserve(capacity - headroom).unwrap();
+                let mut reader = PersistedPolicyUnitStore::with_request_budget(
+                    Arc::clone(&sqlite),
+                    Some(request),
+                );
+                reader
+                    .prefetch(
+                        std::slice::from_ref(&keys[index]),
+                        &PolicyBudget::default(),
+                        None,
+                    )
+                    .unwrap();
+                let read_through = reader.buffers.0.lock().unwrap().read_through;
+                let during = reader
+                    .load(&keys[index], &PolicyBudget::default(), &live, None)
+                    .unwrap()
+                    .is_some();
+                let optional = live
+                    .try_reserve_optional(policy_unit_row_bytes(&stored[index]))
+                    .is_ok();
+                drop(pressure);
+                let after = reader
+                    .load(&keys[index], &PolicyBudget::default(), &live, None)
+                    .unwrap()
+                    .is_some();
+                reader
+                    .prefetch(
+                        std::slice::from_ref(&keys[index]),
+                        &PolicyBudget::default(),
+                        None,
+                    )
+                    .unwrap();
+                assert!(
+                    reader
+                        .buffers
+                        .0
+                        .lock()
+                        .unwrap()
+                        .loaded
+                        .contains_key(&keys[index])
+                );
+                let full_pressure = live.try_reserve(capacity).unwrap();
+                assert!(
+                    reader.buffers.0.lock().unwrap().loaded.is_empty(),
+                    "pressure must evict the buffered unit"
+                );
+                let evicted = reader
+                    .load(&keys[index], &PolicyBudget::default(), &live, None)
+                    .unwrap()
+                    .is_none();
+                drop(full_pressure);
+                let restored = reader
+                    .load(&keys[index], &PolicyBudget::default(), &live, None)
+                    .unwrap()
+                    .is_some();
+                (read_through, during, optional, after, evicted, restored)
+            };
+            let first = decide(0);
+            assert_eq!(first, decide(1), "headroom={headroom}");
+            assert!(
+                first.3,
+                "read-through must succeed after pressure is released"
+            );
+            assert!(
+                first.4 && first.5,
+                "evicted product must refuse under pressure and reload after release"
+            );
+            if headroom < minimum {
+                assert!(
+                    first.0 && !first.1,
+                    "prefetch must truncate and read-through must refuse: {first:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[hardwon("#21670: unit byte admission must not depend on physical telemetry")]
+    fn product_read_envelopes_are_invariant_across_work_shapes() {
+        let rows = |work| UnitExecutionResult {
+            gap_sites: Default::default(),
+            except_left_complete_empty: None,
+            rows: Vec::new(),
+            work,
+            budgeted_work: Default::default(),
+            completion: CodeQueryCompletion::Complete,
+            gap_receipt: brokk_bifrost_rql_api::GapReceipt::NoGap,
+            depth_bound_status: None,
+            depth_answers: Vec::new(),
+            diagnostics: Vec::new(),
+            truncated: false,
+            reuse: Default::default(),
+            memory_reservation: None,
+        };
+        let digest = StableDigest::sha256(b"product-envelope");
+        let key = PolicyUnitKey {
+            policy: PolicySemanticHash::from_lower_hex(&format!("{:064x}", 1)).unwrap(),
+            family: PolicyAnalysisType::Match,
+            partition: UnitPartition::Whole,
+            configuration: digest,
+            models: digest,
+            epoch: digest,
+        };
+        let make = |product| {
+            unit_row(&PolicyUnit::new(
+                key.clone(),
+                None,
+                product,
+                Vec::new(),
+                BudgetMode::Exhaustive,
+                vec![digest],
+            ))
+            .unwrap()
+        };
+        let work = max_code_query_execution_work_value();
+        let pairs = [
+            (
+                PolicyUnitProduct::Rows(rows(Default::default())),
+                PolicyUnitProduct::Rows(rows(work)),
+            ),
+            (
+                PolicyUnitProduct::AssertFile(AssertFileProduct {
+                    gap_sites: Default::default(),
+                    gap_receipt: brokk_bifrost_rql_api::GapReceipt::NoGap,
+                    memory_budget_refused: false,
+                    retention: AssertFileRetention::None,
+                    findings: Vec::new(),
+                    unconcluded: Vec::new(),
+                    row_completions: Vec::new(),
+                    diagnostics: Vec::new(),
+                    work: Default::default(),
+                }),
+                PolicyUnitProduct::AssertFile(AssertFileProduct {
+                    gap_sites: Default::default(),
+                    gap_receipt: brokk_bifrost_rql_api::GapReceipt::NoGap,
+                    memory_budget_refused: false,
+                    retention: AssertFileRetention::None,
+                    findings: Vec::new(),
+                    unconcluded: Vec::new(),
+                    row_completions: Vec::new(),
+                    diagnostics: Vec::new(),
+                    work,
+                }),
+            ),
+            (
+                PolicyUnitProduct::Root(RootProduct {
+                    gap_receipt: brokk_bifrost_rql_api::GapReceipt::NoGap,
+                    findings: Vec::new(),
+                    gaps: Vec::new(),
+                    work: Default::default(),
+                }),
+                PolicyUnitProduct::Root(RootProduct {
+                    gap_receipt: brokk_bifrost_rql_api::GapReceipt::NoGap,
+                    findings: Vec::new(),
+                    gaps: Vec::new(),
+                    work: max_root_work_value(),
+                }),
+            ),
+            (
+                PolicyUnitProduct::Selector(Box::new(SelectorProduct {
+                    rows: rows(Default::default()),
+                    sites: Vec::new(),
+                    semantic: Default::default(),
+                    materialized_files: 0,
+                    traversal_steps: 0,
+                })),
+                PolicyUnitProduct::Selector(Box::new(SelectorProduct {
+                    rows: rows(work),
+                    sites: Vec::new(),
+                    semantic: max_semantic_budget_replay_value(),
+                    materialized_files: u64::MAX,
+                    traversal_steps: u64::MAX,
+                })),
+            ),
+        ];
+        for (a, b) in pairs {
+            let a = make(a);
+            let b = make(b);
+            assert_eq!(a.product_read_bytes, b.product_read_bytes);
+            for row in [a, b] {
+                assert_eq!(row.product.capacity(), row.product.len());
+                assert!(row.product.len() <= row.product_read_bytes);
+            }
+        }
+        for work in [
+            CodeQueryExecutionWork::default(),
+            max_code_query_execution_work_value(),
+        ] {
+            let encoded = serialize_policy_unit_rows(&rows(work)).unwrap();
+            assert_eq!(
+                encoded.product_read_bytes,
+                serialize_policy_unit_rows(&rows(Default::default()))
+                    .unwrap()
+                    .product_read_bytes
+            );
+            assert_eq!(encoded.json.capacity(), encoded.json.len());
+        }
+        let mut oversized = String::with_capacity(4096);
+        oversized.push_str("{}");
+        let encoded = EncodedUnitProduct::raw_for_test(oversized);
+        assert_eq!(encoded.json.capacity(), encoded.json.len());
+        assert!(encoded.json.len() <= encoded.product_read_bytes);
+    }
 
     #[test]
     fn assertion_file_product_round_trips_gap_observations() {
@@ -2982,7 +3778,7 @@ mod tests {
         writer.publish(PolicyUnit::new(
             previous.clone(),
             None,
-            PolicyUnitProduct::Prefix("null".into(), 0),
+            PolicyUnitProduct::Prefix(EncodedUnitProduct::raw_for_test("null".into()), 0),
             Vec::new(),
             BudgetMode::Exhaustive,
             vec![digest],
@@ -3520,7 +4316,7 @@ mod tests {
             PolicyUnit::new(
                 key,
                 None,
-                PolicyUnitProduct::Prefix("{}".to_owned(), 0),
+                PolicyUnitProduct::Prefix(EncodedUnitProduct::raw_for_test("{}".to_owned()), 0),
                 Vec::new(),
                 BudgetMode::Exhaustive,
                 vec![digest],
@@ -3625,7 +4421,7 @@ mod tests {
         writer.publish(PolicyUnit::new(
             large_payload_key.clone(),
             None,
-            PolicyUnitProduct::Prefix(large_json, 0),
+            PolicyUnitProduct::Prefix(EncodedUnitProduct::raw_for_test(large_json), 0),
             Vec::new(),
             BudgetMode::Exhaustive,
             vec![digest],

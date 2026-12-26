@@ -2,6 +2,7 @@
 //! Rust type slots. The rows are syntax: whether a shape's trait head is the
 //! standard `Fn`, `FnMut` or `FnOnce` is decided by the consumer from the
 //! head slot's resolution, never from the written spelling.
+use super::super::resolution_prepare::typed_rows::{decode_layers, encode_layers};
 use super::rust_macro_types::catalog_slot_key;
 use super::*;
 use crate::analyzer::resolution::fact_source::{FormalFunctionShape, FormalFunctionShapeType};
@@ -24,26 +25,29 @@ pub fn publish(
         }
         let owner = slot_key(shape.owner)?;
         let result = match shape.result {
-            Some(result) => Some((slot_key(result.slot)?, result)),
+            Some(result) => Some((slot_key(result.slot)?, encode_layers(result.layers))),
             None => None,
         };
-        tx.prepare_cached("INSERT INTO resolution_function_shapes(blob_id,owner_slot,trait_slot,parameter_count,result_slot,result_indirection,result_reference_indirection) VALUES(?1,?2,?3,?4,?5,?6,?7)")?.execute(params![
+        tx.prepare_cached("INSERT INTO resolution_function_shapes(blob_id,owner_slot,trait_slot,parameter_count,result_slot,result_indirection,result_reference_indirection,result_mutable_references) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?.execute(params![
             blob,
             owner,
             slot_key(shape.trait_head)?,
             shape.parameters.len(),
             result.map(|(slot, _)| slot),
-            result.map(|(_, result)| result.indirection_delta),
-            result.map(|(_, result)| result.reference_indirection_delta),
+            result.map(|(_, layers)| layers.0),
+            result.map(|(_, layers)| layers.1),
+            result.and_then(|(_, layers)| layers.2),
         ])?;
         for (ordinal, parameter) in shape.parameters.iter().enumerate() {
-            tx.prepare_cached("INSERT INTO resolution_function_shape_parameters(blob_id,owner_slot,ordinal,parameter_slot,indirection,reference_indirection) VALUES(?1,?2,?3,?4,?5,?6)")?.execute(params![
+            let (depth, references, mutable) = encode_layers(parameter.layers);
+            tx.prepare_cached("INSERT INTO resolution_function_shape_parameters(blob_id,owner_slot,ordinal,parameter_slot,indirection,reference_indirection,mutable_references) VALUES(?1,?2,?3,?4,?5,?6,?7)")?.execute(params![
                 blob,
                 owner,
                 ordinal,
                 slot_key(parameter.slot)?,
-                parameter.indirection_delta,
-                parameter.reference_indirection_delta,
+                depth,
+                references,
+                mutable,
             ])?;
         }
     }
@@ -84,7 +88,7 @@ pub fn shapes(
             .prepare_cached(
                 "SELECT json_extract(request.value,'$[0]'), shape.owner_slot, shape.blob_id,
                     shape.trait_slot, shape.parameter_count, shape.result_slot,
-                    shape.result_indirection, shape.result_reference_indirection
+                    shape.result_indirection, shape.result_reference_indirection, shape.result_mutable_references
              FROM json_each(?1) request
              JOIN resolution_function_shapes shape
                ON shape.blob_id=json_extract(request.value,'$[2]')
@@ -99,7 +103,7 @@ pub fn shapes(
                     row.get::<_, usize>(4)?,
                     row.get::<_, Option<u32>>(5)?,
                     row.get::<_, Option<u8>>(6)?,
-                    row.get::<_, Option<u8>>(7)?,
+                    row.get::<_, Option<u8>>(7)?,row.get::<_, Option<i64>>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -112,27 +116,31 @@ pub fn shapes(
             result_slot,
             result_ind,
             result_ref,
+            result_mutable,
         ) in headers
         {
             if cancellation.is_cancelled() {
                 return Ok(Vec::new());
             }
-            let rows = conn.prepare_cached("SELECT ordinal, parameter_slot, indirection, reference_indirection FROM resolution_function_shape_parameters WHERE blob_id=?1 AND owner_slot=?2 ORDER BY ordinal")?.query_map(params![blob, key], |row| {
-                Ok((
-                    row.get::<_, usize>(0)?,
-                    FormalFunctionShapeType {
-                        slot: SemanticId::local(ordinal, row.get::<_, u32>(1)?),
-                        indirection: row.get::<_, u8>(2)?,
-                        reference_indirection: row.get::<_, u8>(3)?,
-                    },
-                ))
-            })?.collect::<rusqlite::Result<Vec<_>>>()?;
-            if rows.len() != parameter_count
-                || !rows
-                    .iter()
-                    .enumerate()
-                    .all(|(expected, (ordinal, _))| expected == *ordinal)
-            {
+            let mut statement = conn.prepare_cached("SELECT ordinal, parameter_slot, indirection, reference_indirection, mutable_references FROM resolution_function_shape_parameters WHERE blob_id=?1 AND owner_slot=?2 ORDER BY ordinal")?;
+            let mut rows = statement.query(params![blob, key])?;
+            let mut parameters = Vec::new();
+            while let Some(row) = rows.next()? {
+                if row.get::<_, usize>(0)? != parameters.len() {
+                    return Err(StoreError::corrupt(
+                        "function shape is missing parameter rows",
+                    ));
+                }
+                parameters.push(FormalFunctionShapeType {
+                    slot: SemanticId::local(ordinal, row.get::<_, u32>(1)?),
+                    layers: decode_layers(
+                        row.get::<_, u8>(2)?.into(),
+                        row.get::<_, u8>(3)?.into(),
+                        row.get(4)?,
+                    )?,
+                });
+            }
+            if parameters.len() != parameter_count {
                 return Err(StoreError::corrupt(
                     "function shape is missing parameter rows",
                 ));
@@ -141,18 +149,25 @@ pub fn shapes(
                 (Some(slot), Some(indirection), Some(reference_indirection)) => {
                     Some(FormalFunctionShapeType {
                         slot: SemanticId::local(ordinal, slot),
-                        indirection,
-                        reference_indirection,
+                        layers: decode_layers(
+                            indirection.into(),
+                            reference_indirection.into(),
+                            result_mutable,
+                        )?,
                     })
                 }
-                (None, None, None) => None,
+                (None, None, None) if result_mutable.is_none() => None,
                 // The table's CHECK constraints make the three columns agree.
-                _ => unreachable!("function shape result columns agree"),
+                _ => {
+                    return Err(StoreError::corrupt(
+                        "inconsistent function shape result columns",
+                    ));
+                }
             };
             result.push(FormalFunctionShape {
                 owner: SemanticId::local(ordinal, key),
                 trait_head: SemanticId::local(ordinal, trait_slot),
-                parameters: rows.into_iter().map(|(_, parameter)| parameter).collect(),
+                parameters,
                 result: result_type,
             });
         }

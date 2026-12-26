@@ -117,6 +117,8 @@ pub(super) enum PolicySelectorSessionError {
     },
     Unavailable(String),
     Provider(String),
+    /// One file has no semantic artifact. Every other file is unaffected.
+    FileNotLowered(String),
     /// The sliced compile cannot claim to have produced what a whole compile
     /// would have produced, and the caller must compile the policy again with
     /// no units. Not a failure: the reason says which step refused, and the
@@ -127,6 +129,9 @@ pub(super) enum PolicySelectorSessionError {
 pub(super) fn semantic_provider_session_error(
     error: SemanticProviderError,
 ) -> PolicySelectorSessionError {
+    if error.is_file_scoped() {
+        return PolicySelectorSessionError::FileNotLowered(error.to_string());
+    }
     if let Some(cause) = error.execution_cause() {
         let code = if cause
             == brokk_bifrost_core::analyzer::derivation_cause::DerivationExecutionCause::Budget
@@ -161,6 +166,7 @@ pub(super) fn optional_proof_error_is_budget(error: &PolicySelectorSessionError)
             ) || matches!(completion, CodeQueryCompletion::Incomplete { codes } if codes.iter().any(|code| matches!(code, CodeQueryDiagnosticCode::SemanticBudgetExhausted | CodeQueryDiagnosticCode::ExecutionBudgetExhausted)))
         }
         PolicySelectorSessionError::Unavailable(_)
+        | PolicySelectorSessionError::FileNotLowered(_)
         | PolicySelectorSessionError::Provider(_)
         | PolicySelectorSessionError::Widen(_) => false,
     }
@@ -170,7 +176,9 @@ impl CarriesReuseVerdict for PolicySelectorSessionError {
     fn reuse_verdict(&self) -> ReuseVerdict {
         match self {
             Self::Incomplete { reuse, .. } => *reuse,
-            Self::Unavailable(_) | Self::Provider(_) | Self::Widen(_) => ReuseVerdict::Content,
+            Self::Unavailable(_) | Self::FileNotLowered(_) | Self::Provider(_) | Self::Widen(_) => {
+                ReuseVerdict::Content
+            }
         }
     }
 }
@@ -180,6 +188,7 @@ impl fmt::Display for PolicySelectorSessionError {
         match self {
             Self::Incomplete { detail, .. }
             | Self::Unavailable(detail)
+            | Self::FileNotLowered(detail)
             | Self::Provider(detail) => formatter.write_str(detail),
             Self::Widen(reason) => write!(
                 formatter,
@@ -197,6 +206,9 @@ pub(super) struct PolicySelectedSite {
         Option<Box<[Arc<brokk_bifrost_flow_lib::value_flow::SelectedSourceEntryView>]>>,
     pub(super) file: ProjectFile,
     pub(super) span: ByteRange<usize>,
+    /// The call an operand row is written in; `None` when `span` is not an
+    /// operand's own span.
+    pub(super) call_span: Option<ByteRange<usize>>,
     pub(super) proof: ProofStatus,
     pub(super) completeness: EvidenceCompleteness,
     pub(super) result_contract: Option<PolicyResultContractSelection>,
@@ -243,6 +255,7 @@ impl PolicySelectedSite {
             selected_source_entries,
             file,
             span: _,
+            call_span: _,
             proof,
             completeness,
             result_contract,
@@ -324,6 +337,7 @@ impl PolicySelectedSite {
             selected_source_entries,
             file,
             span,
+            call_span,
             proof,
             completeness,
             result_contract,
@@ -384,6 +398,7 @@ impl PolicySelectedSite {
             && runtime_backing_equal
             && file == &other.file
             && span == &other.span
+            && call_span == &other.call_span
             && proof == &other.proof
             && completeness == &other.completeness
             && result_contract == &other.result_contract
@@ -2380,7 +2395,6 @@ pub(super) struct PolicySelectedCallBinding {
     pub(super) site_id: String,
     pub(super) site_ast_id: String,
     pub(super) argument_id: String,
-    pub(super) call_span: ByteRange<usize>,
     pub(super) actual_index: usize,
     pub(super) actual_name: Option<String>,
     pub(super) formal_index: usize,
@@ -2409,7 +2423,6 @@ impl PolicySelectedCallBinding {
             site_id,
             site_ast_id,
             argument_id,
-            call_span: _,
             actual_index: _,
             actual_name,
             formal_index: _,
@@ -2974,6 +2987,10 @@ pub(super) struct PolicySelectorSession<'a> {
     semantic_execution_budget: SemanticExecutionBudget,
     query_work: CodeQueryExecutionWork,
     artifacts: HashMap<ProjectFile, MaterializedArtifact>,
+    /// Files this session found to have no artifact, with the reads behind that
+    /// answer. Producers do not keep every such answer, so without this record
+    /// each selected row would lower the file again.
+    unlowered_files: HashMap<ProjectFile, (String, Arc<ReadLedger>)>,
     // A refusal in an earlier region must survive its budget counter reset.
     semantic_stop_seen: bool,
     budget_refusals: Vec<String>,
@@ -3147,6 +3164,7 @@ impl<'a> PolicySelectorSession<'a> {
             semantic_execution_budget: SemanticExecutionBudget::new(materialized_files_limit),
             query_work: CodeQueryExecutionWork::default(),
             artifacts: HashMap::new(),
+            unlowered_files: HashMap::new(),
             semantic_stop_seen: false,
             budget_refusals: Vec::new(),
             artifact_leases: SemanticArtifactLeaseSet::new_with_memory_budget(
@@ -4667,6 +4685,7 @@ impl<'a> PolicySelectorSession<'a> {
                         result_contract: None,
                         call_shape: None,
                         call_binding: None,
+                        call_span: None,
                         selected_model_record: None,
                         selected_summary_record: None,
                         modeled_member_id: None,
@@ -5071,6 +5090,7 @@ impl<'a> PolicySelectorSession<'a> {
                     result_contract: None,
                     call_shape,
                     call_binding: None,
+                    call_span: None,
                     selected_model_record: None,
                     selected_summary_record: None,
                     modeled_member_id: None,
@@ -5820,20 +5840,22 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                         selector.path
                     ))
                 })?;
-                let receiver_only_call = match &item.value {
-                    CodeQueryResultValue::CallBinding { value } => {
-                        value.argument_id.is_none() && value.binding_kind == Some("receiver")
-                    }
-                    _ => false,
+                // A receiver row has no written actual, so it names its call.
+                let receiver_only_call = matches!(
+                    &item.value,
+                    CodeQueryResultValue::CallBinding { value }
+                        if value.argument_id.is_none() && value.binding_kind == Some("receiver")
+                );
+                let owning_call = match &item.value {
+                    CodeQueryResultValue::CallBinding { value } => Some(&value.call_byte_range),
+                    CodeQueryResultValue::CallArgument { value } => Some(&value.call_byte_range),
+                    CodeQueryResultValue::ExpressionSite { value } => Some(&value.call_byte_range),
+                    _ => None,
                 };
-                let span = if receiver_only_call {
-                    match &item.value {
-                        CodeQueryResultValue::CallBinding { value } =>
-                            self.call_span_for_ast_id(&evidence.file, &value.site_ast_id)?,
-                        _ => unreachable!("receiver-only marker belongs to a call binding"),
-                    }
-                } else {
-                    evidence_span
+                let (span, call_span) = match owning_call {
+                    Some(call) if receiver_only_call => (call.clone(), None),
+                    Some(call) if *call != evidence_span => (evidence_span, Some(call.clone())),
+                    _ => (evidence_span, None),
                 };
                 let (proof, completeness) = if query_binding_proof.is_some()
                     && matches!(item.value, CodeQueryResultValue::CallBinding { .. })
@@ -5944,10 +5966,6 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                     CodeQueryResultValue::CallBinding { value } if value.terminal => None,
                     CodeQueryResultValue::CallBinding { .. } if receiver_only_call => None,
                     CodeQueryResultValue::CallBinding { value } => {
-                        let call_span = self.call_span_for_ast_id(
-                            &evidence.file,
-                            &value.site_ast_id,
-                        )?;
                         Some(PolicySelectedCallBinding {
                             row_id: value.id.clone(),
                             site_id: value.site_id.clone(),
@@ -5958,7 +5976,6 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                                     selector.path
                                 ))
                             })?,
-                            call_span,
                             actual_index: value.actual_index.ok_or_else(|| {
                                 PolicySelectorSessionError::Unavailable(format!(
                                     "selector `{}` selected a binding without an actual index",
@@ -6093,6 +6110,7 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                 Ok(Some(PolicySelectedSite {
                     file: evidence.file,
                     span,
+                    call_span,
                     proof,
                     completeness,
                     result_contract,
@@ -6118,42 +6136,6 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
             .collect();
         *discarded = dropped.get();
         Ok((selected, detailed.artifact_charge))
-    }
-
-    fn call_span_for_ast_id(
-        &self,
-        file: &ProjectFile,
-        expected_ast_id: &str,
-    ) -> Result<ByteRange<usize>, PolicySelectorSessionError> {
-        let facts = self
-            .workspace
-            .analyzer()
-            .structural_fact_providers()
-            .into_iter()
-            .find_map(|provider| provider.structural_facts(file))
-            .ok_or_else(|| {
-                PolicySelectorSessionError::Unavailable(format!(
-                    "call-binding site identity cannot be resolved for `{}`",
-                    file
-                ))
-            })?;
-        let mut matches = facts.nodes().iter().enumerate().filter(|(index, _)| {
-            brokk_bifrost_analysis::analyzer::structural::occurrence_rows::ast_id(
-                facts.source_identity(),
-                u32::try_from(*index).expect("facts arena node IDs fit u32"),
-            ) == expected_ast_id
-        });
-        let (_, node) = matches.next().ok_or_else(|| {
-            PolicySelectorSessionError::Unavailable(
-                "selected call-binding AST identity is absent from structural facts".to_owned(),
-            )
-        })?;
-        if matches.next().is_some() {
-            return Err(PolicySelectorSessionError::Unavailable(
-                "selected call-binding AST identity is ambiguous".to_owned(),
-            ));
-        }
-        Ok(node.range.start_byte..node.range.end_byte)
     }
 
     pub(super) fn workspace(&self) -> &'a WorkspaceAnalyzer {
@@ -6552,13 +6534,21 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
         &mut self,
         file: &ProjectFile,
     ) -> Result<Arc<SemanticArtifact>, PolicySelectorSessionError> {
+        if let Some(detail) = self.known_unlowered(file) {
+            return Err(PolicySelectorSessionError::FileNotLowered(detail));
+        }
         let workspace = self.workspace;
         let (continuation, reads) = capture_query_reads(workspace.analyzer(), || {
             self.continue_semantic(|request| workspace.materialize_program_semantics(file, request))
         });
-        let continuation = continuation?;
+        let continuation =
+            continuation.map_err(|error| self.remember_unlowered(file, &reads, error))?;
         self.require_uninterrupted(continuation.outcome(), "program semantics materialization")?;
         self.require_execution_budget("program semantics materialization")?;
+        let Some(artifact) = continuation.outcome().available_value().cloned() else {
+            let error = absent_semantic_artifact(file, &reads);
+            return Err(self.remember_unlowered(file, &reads, error));
+        };
         if !continuation.outcome().is_complete() {
             return Err(PolicySelectorSessionError::Incomplete {
                 incompleteness: None,
@@ -6572,11 +6562,6 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                 ),
             });
         }
-        let artifact = continuation
-            .outcome()
-            .available_value()
-            .cloned()
-            .ok_or_else(|| unavailable_semantic_artifact(file))?;
         let outcome = continuation.commit(self, "program semantics materialization")?;
         drop(outcome);
         assert!(
@@ -6618,6 +6603,31 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
         )
     }
 
+    /// Why `file` has no artifact, if this session already found that out. A
+    /// stopped session answers `None`, so that its caller reports the stop.
+    pub(super) fn known_unlowered(&self, file: &ProjectFile) -> Option<String> {
+        if self.cancellation.is_cancelled() || self.semantic_execution_budget.work().exhausted {
+            return None;
+        }
+        let (detail, reads) = self.unlowered_files.get(file)?;
+        replay_query_reads(self.workspace.analyzer(), reads);
+        Some(detail.clone())
+    }
+
+    /// Record `file` when `error` says that it has no artifact.
+    fn remember_unlowered(
+        &mut self,
+        file: &ProjectFile,
+        reads: &Arc<ReadLedger>,
+        error: PolicySelectorSessionError,
+    ) -> PolicySelectorSessionError {
+        if let PolicySelectorSessionError::FileNotLowered(detail) = &error {
+            self.unlowered_files
+                .insert(file.clone(), (detail.clone(), Arc::clone(reads)));
+        }
+        error
+    }
+
     pub(super) fn materialize(
         &mut self,
         file: &ProjectFile,
@@ -6628,6 +6638,9 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
             }
             return Ok(Arc::clone(&entry.artifact));
         }
+        if let Some(detail) = self.known_unlowered(file) {
+            return Err(PolicySelectorSessionError::FileNotLowered(detail));
+        }
         let workspace = self.workspace;
         let (outcome, reads) = capture_query_reads(workspace.analyzer(), || {
             let mut request = self.semantic_request();
@@ -6635,14 +6648,14 @@ use brokk_bifrost_rql_api::structural::results::Incompleteness;
                 .materialize_program_semantics(file, &mut request)
                 .map_err(semantic_provider_session_error)
         });
-        let outcome = outcome?;
+        let outcome = outcome.map_err(|error| self.remember_unlowered(file, &reads, error))?;
         self.require_uninterrupted(&outcome, "program semantics materialization")?;
         self.require_execution_budget("program semantics materialization")?;
         let complete = outcome.is_complete();
-        let artifact = outcome
-            .available_value()
-            .cloned()
-            .ok_or_else(|| unavailable_semantic_artifact(file))?;
+        let Some(artifact) = outcome.available_value().cloned() else {
+            let error = absent_semantic_artifact(file, &reads);
+            return Err(self.remember_unlowered(file, &reads, error));
+        };
         debug_assert!(
             artifact.candidate_evidence().is_none(),
             "materialization returns the file's base allocation"
@@ -7234,6 +7247,7 @@ fn selector_site_is_projectable(site: &PolicySelectedSite) -> bool {
     site.result_contract.is_none()
         && site.call_shape.is_none()
         && site.call_binding.is_none()
+        && site.call_span.is_none()
         && site.decorated_parameter.is_none()
         && !site.runtime_keyed_read_row
         && site.runtime_keyed_read.is_none()
@@ -7970,6 +7984,7 @@ impl<'a> SelectorUnits<'a> {
                     result_contract: None,
                     call_shape: None,
                     call_binding: None,
+                    call_span: None,
                     selected_model_record: None,
                     selected_summary_record: None,
                     modeled_member_id: None,
@@ -8085,8 +8100,25 @@ pub(super) fn find_resolved_selector<'a>(
 fn unavailable_semantic_artifact(file: &ProjectFile) -> PolicySelectorSessionError {
     PolicySelectorSessionError::Unavailable(format!(
         "program semantics are unavailable for {}",
-        file.abs_path().display()
+        rel_path_string(file)
     ))
+}
+
+/// Why materializing `file` gave no artifact.
+///
+/// A lowerer that has no artifact for the source and a stored publication that
+/// changed under the read look the same in the outcome. The second is an
+/// execution dependence, which the read ledger records. A refused reuse says
+/// only that the read cannot be replayed, so it does not decide this.
+fn absent_semantic_artifact(file: &ProjectFile, reads: &ReadLedger) -> PolicySelectorSessionError {
+    match unavailable_semantic_artifact(file) {
+        PolicySelectorSessionError::Unavailable(detail)
+            if artifact_reads_admitted(reads) && !reads.store_failed() =>
+        {
+            PolicySelectorSessionError::FileNotLowered(detail)
+        }
+        error => error,
+    }
 }
 
 pub(super) fn incomplete_code_query_completion(
@@ -9794,8 +9826,11 @@ pub(crate) mod tests {
                             )),
                             "narrow selector lost required headroom"
                         );
-                        narrow_peak =
-                            narrow_peak.max(executed.unit.budgeted_work.peak_tracked_bytes);
+                        // Calibrate physical eviction from the fresh narrow-first session.
+                        // The persisted replay peak is logical and can differ.
+                        if !tight && path == "narrow-first.rqlp" {
+                            narrow_peak = session.memory_budget.local_peak_bytes();
+                        }
                         assert!(
                             reads.is_some(),
                             "the narrowed selector must retain a read projection"
@@ -12382,7 +12417,7 @@ pub(crate) mod tests {
         })
         .unwrap();
 
-        for grant in [peak - 1, peak] {
+        for grant in [peak - 1, peak, peak + 1] {
             let mut session = PolicySelectorSession::new(
                 &workspace,
                 &flow,

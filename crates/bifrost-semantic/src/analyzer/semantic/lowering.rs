@@ -897,6 +897,65 @@ pub fn lower_shell_command_expression<'targets, H: ShellCommandHooks<'targets>>(
     hooks.schedule_parts(builder, entry, parts, ControlTarget::normal(terminal))
 }
 
+/// Language hooks for a value the language itself builds from operands, such
+/// as an interpolated string. The adapter picks the operands and records what
+/// is uncertain about combining them; [`Self::derive_from_operands`] owns the
+/// evaluation order and the flows.
+#[doc(hidden)]
+pub trait DerivedValueHooks<'tree, 'targets, Stack: ?Sized> {
+    type Error: From<ProcedureLoweringError>;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets>;
+    /// The value of `node`. `None` states that an operand contributes nothing
+    /// to the result, as an empty block does.
+    fn derived_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<Option<ValueId>, Self::Error>;
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_operands(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        operands: &[Node<'tree>],
+        next: ControlTarget,
+        scope: ScopeFrameId,
+        stack: &mut Stack,
+    ) -> Result<(), Self::Error>;
+
+    /// Evaluate `operands` in order from `entry`, then combine them into
+    /// `result` at `terminal`.
+    #[allow(clippy::too_many_arguments)]
+    fn derive_from_operands(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        result: ValueId,
+        operands: &[Node<'tree>],
+        entry: ProgramPointId,
+        terminal: ProgramPointId,
+        next: ControlTarget,
+        scope: ScopeFrameId,
+        stack: &mut Stack,
+    ) -> Result<(), Self::Error> {
+        let mut sources = Vec::with_capacity(operands.len());
+        for operand in operands {
+            sources.extend(self.derived_value(builder, *operand)?);
+        }
+        let session = self.session();
+        session.append_language_defined_value_flows(builder, terminal, sources, result)?;
+        session.add_target_edge(builder, terminal, next)?;
+        self.schedule_operands(
+            builder,
+            entry,
+            operands,
+            ControlTarget::normal(terminal),
+            scope,
+            stack,
+        )
+    }
+}
+
 /// Minimal adapter-owned view needed to relay lexical receiver demand through
 /// nested lambdas without coupling shared lowering to language syntax.
 #[doc(hidden)]
@@ -4255,6 +4314,55 @@ impl<'a> ProcedureLoweringSession<'a> {
         Ok(())
     }
 
+    /// [`Self::append_language_defined_value_flows`] for an operation that may
+    /// run user code instead, such as an overloadable operator on a value of
+    /// unknown class. The operands may reach `target`, but no consumer may
+    /// treat that as proven. The caller still records the dispatch gap.
+    #[doc(hidden)]
+    pub fn append_unproven_language_defined_value_flows(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        sources: impl IntoIterator<Item = ValueId>,
+        target: ValueId,
+        reason: &str,
+    ) -> Result<(), ProcedureLoweringError> {
+        let metadata = self.add_unproven_evidence(builder, point, reason)?;
+        for source in sources {
+            self.append_effect_with_metadata(
+                builder,
+                point,
+                metadata,
+                SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::LanguageDefined,
+                    source,
+                    target,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Evidence at `point`'s source that claims neither proof nor completeness.
+    fn add_unproven_evidence(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        reason: &str,
+    ) -> Result<PointMetadata, ProcedureLoweringError> {
+        let source = self.metadata(point)?.source;
+        let evidence = EvidenceId::try_from_index(self.next_evidence)
+            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
+        builder.add_evidence(Evidence {
+            id: evidence,
+            proof: ProofStatus::Unproven(reason.into()),
+            completeness: EvidenceCompleteness::Partial(reason.into()),
+            sources: Box::new([source]),
+        })?;
+        self.next_evidence += 1;
+        Ok(PointMetadata { source, evidence })
+    }
+
     /// Emit the shared read/compute/write shape. Adapters evaluate the old
     /// target and right operand before `operation` in the language's evaluation
     /// order (C#: left, right, then operation). For a Memory target the adapter
@@ -4862,16 +4970,8 @@ impl<'a> ProcedureLoweringSession<'a> {
         capability: SemanticCapability,
         reason: &str,
     ) -> Result<(), ProcedureLoweringError> {
-        let source = self.metadata(source_point)?.source;
-        let evidence = EvidenceId::try_from_index(self.next_evidence)
-            .map_err(|error| ProcedureLoweringError::IndexOverflow(error.id_type()))?;
-        builder.add_evidence(Evidence {
-            id: evidence,
-            proof: ProofStatus::Unproven(reason.into()),
-            completeness: EvidenceCompleteness::Partial(reason.into()),
-            sources: Box::new([source]),
-        })?;
-        self.next_evidence += 1;
+        let PointMetadata { source, evidence } =
+            self.add_unproven_evidence(builder, source_point, reason)?;
         builder.add_edge(ControlEdge {
             source_point,
             target_point,
@@ -5277,8 +5377,22 @@ where
         &CancellationToken,
     ) -> Result<(ProcedureSemanticsParts, SemanticWork), ProcedureLoweringError>,
 {
+    use brokk_bifrost_core::allocation_size::conservative_heap_bytes;
+
+    // Until success, any early return or unwind must abandon just this batch.
+    let mut batch = budget.construction_scope();
+    let held = || {
+        batch
+            .lowering
+            .lock()
+            .expect("lowering memory poisoned")
+            .held_parts_bytes()
+    };
+    let header = size_of::<ProcedureSemanticsParts>();
     let iterator = items.into_iter();
-    let mut procedures = Vec::with_capacity(iterator.size_hint().0);
+    let initial = iterator.size_hint().0;
+    let mut backing = budget.construction_reservation();
+    let mut procedures = Vec::new();
     let mut observed = initial_admission.conservative_add(prepass_work);
     let mut traversal = prepass_work;
 
@@ -5300,6 +5414,17 @@ where
                 work: observed,
             });
         }
+        // The iterator need not have an exact size hint. On growth keep the
+        // old allocation charged until the replacement is in place.
+        if procedures.len() == procedures.capacity() {
+            let capacity = initial.max(procedures.len().saturating_mul(2)).max(1);
+            let mut next = budget.construction_reservation();
+            next.reserve(conservative_heap_bytes(header.saturating_mul(capacity)))
+                .map_err(SemanticProviderError::Memory)?;
+            procedures.reserve_exact(capacity - procedures.len());
+            backing = next;
+        }
+        let item_baseline = held();
         match lower(item, &staged_budget, cancellation) {
             Ok((parts, work)) => {
                 let census = crate::analyzer::semantic::ir::measure_procedure_work(&parts);
@@ -5313,6 +5438,21 @@ where
                     });
                 }
                 observed = candidate;
+                // Hold the builder's estimate and weighing scratch until
+                // settlement finishes so any shortfall growth overlaps scratch.
+                // Only live nested allocations survive alongside the vector;
+                // freeze-only CFG indexes are reserved separately at freeze.
+                {
+                    let mut scratch = budget.construction_reservation();
+                    let bytes = super::service::procedure_parts_weighing_scratch_bytes(&parts);
+                    scratch
+                        .reserve(usize::try_from(bytes).unwrap_or(usize::MAX))
+                        .map_err(SemanticProviderError::Memory)?;
+                    let weight = super::service::procedure_parts_live_nested_bytes(&parts);
+                    budget
+                        .settle_procedure_parts(item_baseline, weight)
+                        .map_err(SemanticProviderError::Memory)?;
+                }
                 procedures.push(parts);
             }
             Err(ProcedureLoweringError::Cancelled(work)) => {
@@ -5343,16 +5483,19 @@ where
                 return Err(failure.into());
             }
             Err(ProcedureLoweringError::Invalid(detail)) => {
-                return Err(SemanticProviderError::internal(detail).into());
+                return Err(SemanticProviderError::lowering(detail).into());
             }
             Err(ProcedureLoweringError::UnsupportedCallableShape(detail)) => {
                 return Err(super::service::LoweringFailure::deterministic(
-                    SemanticProviderError::internal(detail),
+                    SemanticProviderError::lowering(detail),
                 ));
             }
         }
     }
 
+    backing.hand_over(budget);
+    // The caller now owns the completed batch through validation and freeze.
+    batch.baseline = held();
     Ok(SemanticOutcome::Complete {
         value: procedures,
         work: observed,
@@ -5569,6 +5712,198 @@ mod compatible_gap_merge_tests {
         let error = validation_error(parts, SemanticCapability::NormalControlFlow);
         assert_eq!(error.kind(), SemanticIrErrorKind::GapContract);
         assert!(error.detail().contains("duplicates gap"), "{error}");
+    }
+}
+
+#[cfg(test)]
+mod procedure_settlement_tests {
+    use super::*;
+    use crate::analyzer::semantic::service;
+    use crate::analyzer::semantic::{
+        DeclarationLocator, DeclarationSegment, DeclarationSegmentKind, ProcedureKind,
+        SemanticLanguage, WorkspaceMountId, WorkspaceRelativePath,
+    };
+    use brokk_bifrost_core::allocation_size::conservative_heap_bytes;
+    use brokk_bifrost_core::analyzer::model::Language;
+    use brokk_bifrost_core::execution_memory_budget::ExecutionMemoryBudget;
+    use brokk_bifrost_test_macros::hardwon;
+
+    fn lower_one(
+        id: u32,
+        budget: &SemanticBudget,
+        cancel: &CancellationToken,
+    ) -> Result<(ProcedureSemanticsParts, SemanticWork), ProcedureLoweringError> {
+        let span =
+            SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(1, 0, 1)).unwrap();
+        let anchor = SourceAnchor::new(span, 0);
+        let segment =
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "f", anchor, id).unwrap();
+        let locator = SemanticLocator::new(
+            WorkspaceMountId::hash_bytes(b"settlement"),
+            WorkspaceRelativePath::new("fixture.rs").unwrap(),
+            SemanticLanguage::Standard(Language::Rust),
+            DeclarationLocator::new(vec![segment]).unwrap(),
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let parts = ProcedureSemanticsParts::new(
+            ProcedureId::new(id),
+            locator,
+            ProcedureKind::Function,
+            SourceMappingId::new(0),
+            EvidenceId::new(0),
+            ProcedureSemanticsParts::may_replace_properties(),
+        );
+        let start = ProcedureLoweringSession::start(parts, budget, cancel).unwrap();
+        Ok(start.builder.finish_with_work(cancel).unwrap())
+    }
+
+    #[test]
+    #[hardwon("#22647: completed procedures kept their builder census for the whole file")]
+    fn completed_parts_keep_only_the_retained_prefix() {
+        let cancel = CancellationToken::default();
+        let probe = SemanticBudget::producer();
+        let (part, _) = lower_one(0, &probe, &cancel).unwrap();
+        let tracker = probe.lowering_memory().unwrap().lock().unwrap();
+        let census = tracker.held_parts_bytes();
+        let scratch = service::procedure_parts_weighing_scratch_bytes(&part) as usize;
+        let active = tracker.peak().max(census + scratch);
+        drop(tracker);
+        let header = size_of::<ProcedureSemanticsParts>();
+        let nested = service::procedure_parts_live_nested_bytes(&part);
+        let frozen_diff = service::procedure_parts_retained_bytes(&part) - (nested + header);
+        let expected_frozen_cfg =
+            crate::analyzer::semantic::retained_weight::ProcedureRows::frozen_cfg_index_bytes(
+                part.points.len(),
+                part.control_edges.len(),
+            ) as usize;
+        assert_eq!(frozen_diff, expected_frozen_cfg);
+        assert!(frozen_diff > 0);
+        let count = 16;
+        let parent = 73;
+        let backing = conservative_heap_bytes(header * count);
+        let expected = parent + backing + (count - 1) * nested + active;
+        assert!(expected < count * census);
+        for _ in 0..2 {
+            let memory = ExecutionMemoryBudget::new(expected, None);
+            let budget = SemanticBudget::producer().with_execution_memory(memory.clone());
+            let mut earlier = budget.construction_reservation();
+            earlier.reserve(parent).unwrap();
+            earlier.hand_over(&budget);
+            {
+                let _scope = budget.construction_scope();
+                let result = lower_procedure_batch(
+                    0..count as u32,
+                    SemanticWork::default(),
+                    &budget,
+                    &cancel,
+                    lower_one,
+                )
+                .unwrap();
+                assert!(result.is_complete());
+                let tracker = budget.lowering_memory().unwrap().lock().unwrap();
+                assert_eq!(tracker.peak(), expected);
+                assert_eq!(
+                    tracker.held_parts_bytes(),
+                    parent + backing + count * nested
+                );
+            }
+            assert_eq!(memory.local_live_bytes(), parent);
+        }
+    }
+
+    #[test]
+    #[hardwon("#22647: a weighing refusal must unwind previously completed procedures")]
+    fn weighing_refusal_releases_the_batch() {
+        let cancel = CancellationToken::default();
+        let probe = SemanticBudget::producer();
+        let (part, work) = lower_one(0, &probe, &cancel).unwrap();
+        let tracker = probe.lowering_memory().unwrap().lock().unwrap();
+        let census = tracker.held_parts_bytes();
+        let scratch = service::procedure_parts_weighing_scratch_bytes(&part) as usize;
+        let active = tracker.peak().max(census + scratch);
+        drop(tracker);
+        let nested = service::procedure_parts_live_nested_bytes(&part);
+        assert!(active >= nested && scratch > 0 && nested > 0);
+        let backing_one = conservative_heap_bytes(size_of::<ProcedureSemanticsParts>());
+        let backing_two = conservative_heap_bytes(2 * size_of::<ProcedureSemanticsParts>());
+
+        // Shortfall growth overlaps the weighing scratch reservation and
+        // unwinds cleanly if the combined peak exceeds the execution budget.
+        let single = part.clone();
+        let single_nested = service::procedure_parts_live_nested_bytes(&single);
+        let single_scratch = service::procedure_parts_weighing_scratch_bytes(&single) as usize;
+        assert!(single_nested > 0 && single_scratch > 0);
+        let overlap_budget =
+            ExecutionMemoryBudget::new(backing_one + single_nested + single_scratch - 1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(overlap_budget.clone());
+        let mut calls = 0;
+        let result = lower_procedure_batch(
+            [single],
+            SemanticWork::default(),
+            &budget,
+            &cancel,
+            |item, _, _| {
+                calls += 1;
+                Ok((item, work))
+            },
+        );
+        assert_eq!(calls, 1);
+        match result {
+            Err(SemanticProviderError::Memory(e)) => assert_eq!(e.attempted_bytes, single_nested),
+            other => panic!("expected settlement memory refusal, got {other:?}"),
+        }
+        assert_eq!(overlap_budget.local_live_bytes(), 0);
+        assert_eq!(
+            budget
+                .lowering_memory()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .held_parts_bytes(),
+            0
+        );
+
+        // Second item's weighing scratch refusal must release the first
+        // settled procedure, second item's builder charge, and vector backing.
+        let second_scratch = service::procedure_parts_weighing_scratch_bytes(&part) as usize;
+        let mut second = Some(part);
+        let second_budget =
+            ExecutionMemoryBudget::new(backing_two + active + second_scratch - 1, None);
+        let budget = SemanticBudget::producer().with_execution_memory(second_budget.clone());
+        let mut calls = 0;
+        let result = lower_procedure_batch(
+            0..2,
+            SemanticWork::default(),
+            &budget,
+            &cancel,
+            |i, staged, cancel| {
+                calls += 1;
+                if i == 0 {
+                    lower_one(0, staged, cancel)
+                } else {
+                    let mut hold = staged.construction_reservation();
+                    hold.reserve(active - nested).unwrap();
+                    hold.hand_over(staged);
+                    Ok((second.take().unwrap(), work))
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        match result {
+            Err(SemanticProviderError::Memory(e)) => assert_eq!(e.attempted_bytes, second_scratch),
+            other => panic!("expected weighing scratch memory refusal, got {other:?}"),
+        }
+        assert_eq!(second_budget.local_live_bytes(), 0);
+        assert_eq!(
+            budget
+                .lowering_memory()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .held_parts_bytes(),
+            0
+        );
     }
 }
 

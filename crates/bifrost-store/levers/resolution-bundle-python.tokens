@@ -33,3 +33,13 @@
 21684-python-alias-binder-panic
 21925-python-direct-del-member-operation
 21936-python-language-class-receiver-roles
+21881-pr2b-typed-declarations
+12618-python-paren-receivers
+12533-python-cross-module-cell-writes
+22705-python-annotation-only-member-role
+22737-python-receiver-field-joins
+21554-python-unrecorded-writes
+# #22796: member roles and field values treat the class hooks' first parameter as a class.
+22796-python-implicit-class-receivers
+# #22981: calls through renamed imports of getattr, setattr, delattr and patch add member operations.
+22981-python-aliased-member-ops

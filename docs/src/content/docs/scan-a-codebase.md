@@ -241,6 +241,12 @@ inconclusive, so its result is not a complete analysis.
 
 ## Exit Codes Are the Gate
 
+If the rule packs are unavailable and no rules run, the scan exits 2. Read
+the last stderr line for the reason. For an offline cache miss, run once
+online to populate the cache or supply local packs with
+`BIFROST_POLICY_PACK_ROOT`. With no active rule packs, the scan exits 0
+only if you set `BIFROST_OPEN_PACKS_DISABLE=1` and supply no policy pack roots.
+
 The scan is designed for scripts. `echo $?` after a run gives one of three
 statuses:
 

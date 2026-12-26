@@ -623,6 +623,7 @@ pub fn provider_error_kind(error: &SemanticProviderError) -> ProviderErrorKind {
         }
         SemanticProviderError::InvalidIdentity(_) => ProviderErrorKind::InvalidIdentity,
         SemanticProviderError::InvalidArtifact(_) => ProviderErrorKind::InvalidArtifact,
+        SemanticProviderError::Lowering(_) => ProviderErrorKind::Internal,
         SemanticProviderError::Internal(_) => ProviderErrorKind::Internal,
     }
 }

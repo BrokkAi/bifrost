@@ -291,6 +291,20 @@ pub fn after_definition_availability_for_blob_for_test(blob: i64, hook: impl FnO
     });
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn run_definition_availability_hook_for_test(blob: i64) {
+    AFTER_DEFINITION_AVAILABILITY_FOR_TEST.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot
+            .as_ref()
+            .is_some_and(|(target, _)| target.is_none_or(|expected| expected == blob))
+            && let Some((_, hook)) = slot.take()
+        {
+            hook();
+        }
+    });
+}
+
 /// Executions and VM steps of the unit hydration statements only, excluding
 /// request-table writes and subsequent candidate metadata hydration.
 #[cfg(any(test, feature = "test-support"))]
@@ -610,16 +624,7 @@ impl SelectedResolutionMountInventory<'_> {
                     return Ok(None);
                 }
                 #[cfg(any(test, feature = "test-support"))]
-                AFTER_DEFINITION_AVAILABILITY_FOR_TEST.with(|slot| {
-                    let mut slot = slot.borrow_mut();
-                    if slot
-                        .as_ref()
-                        .is_some_and(|(target, _)| target.is_none_or(|expected| expected == blob))
-                        && let Some((_, hook)) = slot.take()
-                    {
-                        hook();
-                    }
-                });
+                run_definition_availability_hook_for_test(blob);
                 let mut statement = conn.prepare_cached(sql)?;
                 let rows = statement
                     .query_map([blob], |row| {

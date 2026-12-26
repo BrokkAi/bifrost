@@ -1590,7 +1590,7 @@ fn row_family_state(session: &mut CodeQueryRowFamilySession) -> &mut RowFamilySe
 pub use effects::{
     cancelled_modeled_call_coverages_for_test, with_effect_dispatch_count_for_test,
     with_effect_dispatch_provider_failure_for_test, with_effect_model_census_count_for_test,
-    with_effect_model_census_open_for_test,
+    with_effect_model_census_open_for_test, with_effect_unknown_dispatch_for_test,
 };
 
 use brokk_bifrost_rql_api::structural::results::{
@@ -8316,6 +8316,140 @@ pub fn execute_code_query_detailed_eager_index_workspace(
     )
 }
 
+/// Execute call reachability from an exact materialized procedure identity.
+/// Returns `None` if the origin cannot be certified as a structural callable.
+#[doc(hidden)]
+pub fn execute_exact_call_reachability_workspace(
+    workspace: &WorkspaceAnalyzer,
+    flow_state: impl Into<SemanticFlowResources> + Clone,
+    file: &ProjectFile,
+    procedure: &crate::analyzer::semantic::ProcedureHandle,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+) -> Option<DetailedCodeQueryResult> {
+    if !matches!(query.plan.source, CodeQueryPlanSource::CallReachability(_))
+        || !query.plan.steps.is_empty()
+    {
+        return None;
+    }
+    let execution_scope = CodeQueryExecutionScope::whole_workspace();
+    let build = execution_scope
+        .semantic_ir_build_cancellation()
+        .cloned()
+        .unwrap_or_default();
+    let wait = cancellation.cloned().unwrap_or_default();
+    crate::analyzer::i_analyzer::run_with_rust_placement_retry(
+        workspace.analyzer(),
+        cancellation,
+        || {
+            let scope = cancellation_query_scope(workspace.analyzer(), cancellation);
+            let certification_scope =
+                brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::for_advisory_read(
+                    workspace.analyzer(),
+                );
+            let root = match call_reachability::certify_exact_root(
+                workspace.analyzer(),
+                file,
+                procedure,
+                limits,
+                cancellation,
+                &certification_scope,
+            ) {
+                call_reachability::ExactRootCertification::Certified(root) => root,
+                call_reachability::ExactRootCertification::Unsupported => return None,
+                call_reachability::ExactRootCertification::Cancelled => {
+                    return Some(finish_unexecuted_query(
+                        PresentQueryRows,
+                        cancelled_query_result(session_subset(workspace.analyzer())),
+                        query,
+                        &execution_scope,
+                    ));
+                }
+                call_reachability::ExactRootCertification::BudgetExceeded { budget } => {
+                    let mut diagnostics = Vec::new();
+                    push_spent_budget_diagnostic(&mut diagnostics, &budget, limits, 2);
+                    let result = CodeQueryResult {
+                        results: Vec::new(),
+                        truncated: true,
+                        depth_bound_status: None,
+                        session_subset: session_subset(workspace.analyzer()),
+                        diagnostics: normalize_query_diagnostics(diagnostics).into(),
+                    };
+                    let mut detailed =
+                        finish_unexecuted_query(PresentQueryRows, result, query, &execution_scope);
+                    // dual-write: reuse; the budget diagnostic marked the ambient channel.
+                    detailed.reuse = ReuseVerdict::ExecutionDependent(ExecutionCause::Other);
+                    return Some(detailed);
+                }
+                call_reachability::ExactRootCertification::Unavailable { cause, detail } => {
+                    let result = CodeQueryResult {
+                        results: Vec::new(),
+                        truncated: false,
+                        depth_bound_status: None,
+                        session_subset: session_subset(workspace.analyzer()),
+                        diagnostics: normalize_query_diagnostics(vec![incomplete_diagnostic(
+                            CodeQueryDiagnosticCode::SemanticProviderFailed,
+                            Incompleteness::Operational(cause),
+                            crate::analyzer::common::language_for_file(file).config_label(),
+                            brokk_bifrost_core::bounded_output::BoundedProse::fixed(detail),
+                            Vec::new(),
+                        )])
+                        .into(),
+                    };
+                    return Some(finish_unexecuted_query(
+                        PresentQueryRows,
+                        result,
+                        query,
+                        &execution_scope,
+                    ));
+                }
+            };
+            drop(certification_scope);
+            Some(execute_query_rows_with_exact_root_finalizer(
+                workspace.analyzer(),
+                scope.token(),
+                None,
+                Some(workspace),
+                Some(flow_state.clone().into()),
+                None,
+                0,
+                query,
+                limits,
+                cancellation,
+                None,
+                false,
+                UnionExecutionStrategy::Auto,
+                CODE_QUERY_SCHEDULER_WORKERS,
+                eager_structural_access_mode(),
+                OccurrenceDerivationOptions::IDENTITY_ONLY,
+                None,
+                None,
+                None,
+                execution_scope.clone(),
+                None,
+                None,
+                EdgeTraversalCache::default(),
+                OwnerProofEligibility::QueryResult,
+                Some(&root),
+                PresentQueryRows,
+            ))
+        },
+        || workspace.ensure_resolution_for_languages(&[Language::Rust], &build, &wait),
+        |outcome, _| {
+            (
+                Some(finish_unexecuted_query(
+                    PresentQueryRows,
+                    rust_placement_unready_result(workspace.analyzer(), outcome),
+                    query,
+                    &execution_scope,
+                )),
+                false,
+            )
+        },
+    )
+}
+
 /// Eager workspace-backed structural execution over an explicit query
 /// execution scope.
 pub(crate) fn execute_code_query_detailed_eager_index_workspace_in_scope_backend(
@@ -9397,6 +9531,65 @@ fn execute_query_rows_with_finalizer<F: QueryRowsFinalizer>(
     owner_proof_eligibility: OwnerProofEligibility,
     finalizer: F,
 ) -> F::Output {
+    execute_query_rows_with_exact_root_finalizer(
+        analyzer,
+        token,
+        read_scope,
+        workspace,
+        semantic_flow_resources,
+        analysis_context,
+        workspace_generation,
+        query,
+        limits,
+        cancellation,
+        receiver_budget_override,
+        capture_profile,
+        union_strategy,
+        scheduler_workers,
+        access_mode,
+        occurrence_options,
+        row_family_stores,
+        semantic_continuation,
+        access_failure_out,
+        scope,
+        row_keys_out,
+        native_rows_out,
+        edge_cache,
+        owner_proof_eligibility,
+        None,
+        finalizer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_query_rows_with_exact_root_finalizer<F: QueryRowsFinalizer>(
+    analyzer: &dyn IAnalyzer,
+    token: QueryToken<'_>,
+    read_scope: Option<&AnalyzerQueryScope<'_>>,
+    workspace: Option<&WorkspaceAnalyzer>,
+    semantic_flow_resources: Option<SemanticFlowResources>,
+    analysis_context: Option<&QueryAnalysisContext>,
+    workspace_generation: u64,
+    query: &CodeQuery,
+    limits: CodeQueryExecutionLimits,
+    cancellation: Option<&CancellationToken>,
+    receiver_budget_override: Option<ReceiverAnalysisBudget>,
+    capture_profile: bool,
+    union_strategy: UnionExecutionStrategy,
+    scheduler_workers: usize,
+    access_mode: StructuralAccessMode,
+    occurrence_options: OccurrenceDerivationOptions,
+    row_family_stores: Option<SharedRowFamilyStores>,
+    semantic_continuation: Option<SemanticQueryContinuation>,
+    access_failure_out: Option<&mut Option<String>>,
+    scope: CodeQueryExecutionScope<'_>,
+    row_keys_out: Option<&mut Vec<UnitRowKey>>,
+    native_rows_out: Option<&mut PlanExecution>,
+    edge_cache: EdgeTraversalCache,
+    owner_proof_eligibility: OwnerProofEligibility,
+    exact_call_root: Option<&call_reachability::ExactCallPathRoot>,
+    finalizer: F,
+) -> F::Output {
     let effective_query = query.with_intrinsic_language_scopes();
     let query = effective_query.as_ref();
     // These seed-rooted pipelines run synchronously on this worker. Other
@@ -9896,7 +10089,10 @@ fn execute_query_rows_with_finalizer<F: QueryRowsFinalizer>(
             step_outputs: vec![0; physical_plan.node_count()],
             candidate_sites: HashSet::default(),
             receiver_budget_override,
-            budget: CodeQueryExecutionBudget::default(),
+            budget: CodeQueryExecutionBudget {
+                fact_nodes: exact_call_root.map_or(0, |root| root.certification_fact_nodes),
+                ..CodeQueryExecutionBudget::default()
+            },
             memory_budget,
             memory_peak,
             depth_bound_status: (scope.computes_depth_bound_status()
@@ -10002,16 +10198,31 @@ fn execute_query_rows_with_finalizer<F: QueryRowsFinalizer>(
     }
     let mut profile_branch = state.profile.as_ref().map(|_| Vec::new());
     let execution_started = capture_profile.then(Instant::now);
-    let mut execution = execute_plan(
-        &physical_plan,
-        token,
-        physical_plan.root(),
-        &mut state,
-        limits,
-        None,
-        &mut diagnostics,
-        &mut profile_branch,
-    );
+    let mut execution = if let Some(root) = exact_call_root {
+        let CodeQueryPlanSource::CallReachability(reachability) = &query.plan.source else {
+            unreachable!("exact root requires call reachability")
+        };
+        call_reachability::execute_exact_root(
+            token,
+            root,
+            &reachability.sinks,
+            reachability.depth,
+            &mut state,
+            limits,
+            &mut diagnostics,
+        )
+    } else {
+        execute_plan(
+            &physical_plan,
+            token,
+            physical_plan.root(),
+            &mut state,
+            limits,
+            None,
+            &mut diagnostics,
+            &mut profile_branch,
+        )
+    };
     let owner_reuse = gap_capture.identical_body_owner_reuse();
     if !owner_reuse.is_content() {
         state.reuse.join_in(owner_reuse);
@@ -10850,6 +11061,12 @@ fn project_unit_only_rows(
     }
     if detailed.gap_receipt.affected_branch_owners().is_some() {
         GapCapture::transfer_identical_body_reservation(&mut output_reservation);
+    }
+    if memory_peak.replay_unproven() {
+        let refusal = ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused);
+        detailed.reuse.join_in(refusal);
+        analyzer.refuse_read_reuse();
+        analyzer.join_reuse_verdict(refusal);
     }
     detailed.budgeted_work.peak_tracked_bytes = memory_peak.additional_bytes();
     UnitExecutionResult {
@@ -12052,6 +12269,12 @@ fn finalize_consumed_rows_inner<I>(
     let total_work = execution_work_snapshot(state.budget, semantic_work);
     let work = public_execution_work(total_work);
     let candidate_site_set = std::mem::take(&mut state.candidate_sites);
+    if state.memory_peak.replay_unproven() {
+        let refusal = ReuseVerdict::ExecutionDependent(ExecutionCause::ReuseRefused);
+        state.reuse.join_in(refusal);
+        analyzer.refuse_read_reuse();
+        analyzer.join_reuse_verdict(refusal);
+    }
     let budgeted_work = budgeted_execution_work(
         state.budget,
         Some(std::mem::take(&mut state.step_outputs)),

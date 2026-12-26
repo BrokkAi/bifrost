@@ -274,18 +274,65 @@ impl FactReadSession<'_> {
 }
 
 impl FactEvaluation<'_, '_> {
-    fn mark_go_model_receiver(&mut self, reference: SemanticId, owner: SemanticId) {
+    /// Name the owner of a member selected on a type that no pack declares. The
+    /// type must be the only one the receiver can have, and the missing provider
+    /// its only gap: an unknown embedded type, for example, may promote another
+    /// field over the one that was found.
+    pub(super) fn record_undeclared_go_owner(
+        &mut self,
+        reference: SemanticId,
+        receiver: ResolutionSlotValue,
+        qualifier: &TypedFrontierState,
+    ) {
+        use crate::resolution::named_reasons::{
+            GO_EXTERNAL_MEMBER_UNPROVIDED, GO_IMPORT_INCOMPLETE,
+        };
+        let root = receiver.ty().identity();
+        let Some(selection) = self
+            .receiver_target_evidence
+            .get_mut(&(reference, root))
+            .and_then(|evidence| evidence.model_member_selection.as_mut())
+        else {
+            return;
+        };
+        let identities = self
+            .session
+            .context_identities
+            .as_ref()
+            .expect("model owner has selected identities");
+        let settled = qualifier.possible_values().len() == 1
+            && match qualifier.completion() {
+                ResolutionCompletion::Complete => true,
+                ResolutionCompletion::Incomplete(reasons) => reasons.iter().all(|reason| {
+                    matches!(reason, ResolutionIncompleteReason::UnsupportedSemantic(id)
+                    if identities.named_reason(*id).is_some_and(|(name, _)| {
+                        name == GO_EXTERNAL_MEMBER_UNPROVIDED || name == GO_IMPORT_INCOMPLETE
+                    }))
+                }),
+            };
+        selection.undeclared_owner = settled
+            .then(|| identities.external_owner_identity(root))
+            .flatten()
+            .filter(|owner| !owner.is_provider_declared());
+    }
+
+    fn go_model_selection_mut(
+        &mut self,
+        reference: SemanticId,
+        target: SemanticId,
+    ) -> &mut super::super::FactModelMemberSelection {
         self.receiver_target_evidence
-            .entry((reference, owner))
+            .entry((reference, target))
             .or_default()
             .model_member_selection
             .get_or_insert_with(|| {
                 Box::new(super::super::FactModelMemberSelection {
                     native_target_count: 0,
+                    undeclared_owner: None,
                     candidates: Vec::new(),
                     completion: ResolutionCompletion::Complete,
                 })
-            });
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -390,18 +437,7 @@ impl FactEvaluation<'_, '_> {
             completion: completion.clone(),
             rejected,
         };
-        let output = self
-            .receiver_target_evidence
-            .entry((reference, target))
-            .or_default()
-            .model_member_selection
-            .get_or_insert_with(|| {
-                Box::new(super::super::FactModelMemberSelection {
-                    native_target_count: 0,
-                    candidates: Vec::new(),
-                    completion: ResolutionCompletion::Complete,
-                })
-            });
+        let output = self.go_model_selection_mut(reference, target);
         output.completion = output.completion.combine(completion);
         if !output.candidates.contains(&candidate) {
             output.candidates.push(candidate);
@@ -628,7 +664,73 @@ struct GoInterfaceMethodOrigin {
 
 struct GoReceiverInterfaceCheck {
     outcome: GoMethodSatisfaction,
-    selections: Vec<(SemanticId, SemanticId)>,
+    selections: Vec<GoReceiverMethodSelection>,
+    /// Interface methods this receiver definitely fails on their own.
+    rejected_methods: Vec<SemanticId>,
+}
+#[derive(Clone, Copy)]
+struct GoReceiverMethodSelection {
+    lookup: SemanticId,
+    required_method: SemanticId,
+    selected_method: SemanticId,
+}
+
+#[derive(Debug)]
+pub enum GoMethodSatisfactionBoundedOutcome {
+    Ready {
+        rows: Vec<GoInterfaceSatisfaction>,
+        payload_weight: usize,
+    },
+    BudgetExhausted,
+}
+struct GoSolverPayloadBudget {
+    used: usize,
+    limit: usize,
+    exhausted: bool,
+}
+impl GoSolverPayloadBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            used: 0,
+            limit,
+            exhausted: false,
+        }
+    }
+    fn reserve(&mut self, count: usize) -> StoreResult<()> {
+        let Some(next) = self.used.checked_add(count).filter(|n| *n <= self.limit) else {
+            self.exhausted = true;
+            return Err(StoreError::resource_bound(
+                "Go method satisfaction proof weight budget exhausted",
+            ));
+        };
+        self.used = next;
+        Ok(())
+    }
+}
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static GO_WITNESSES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn reset_go_witnesses_built_for_test() {
+    GO_WITNESSES_BUILT.with(|v| v.set(0));
+}
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn go_witnesses_built_for_test() -> usize {
+    GO_WITNESSES_BUILT.with(|v| v.get())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! { static GO_RECEIVER_CHECKS_AFTER_SUCCESS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn reset_go_receiver_checks_after_success_for_test() {
+    GO_RECEIVER_CHECKS_AFTER_SUCCESS.with(|v| v.set(0));
+}
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn go_receiver_checks_after_success_for_test() -> usize {
+    GO_RECEIVER_CHECKS_AFTER_SUCCESS.with(|v| v.get())
 }
 
 struct GoInterfaceOwnerPaths {
@@ -1020,6 +1122,22 @@ impl FactEvaluation<'_, '_> {
         states: &StateMap,
         provider: Option<&dyn DemandRootProvider>,
     ) -> StoreResult<GoMemberSearchPreparation> {
+        self.go_receiver_members_for_package(
+            reference, lookup, receiver, rows, states, provider, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn go_receiver_members_for_package(
+        &mut self,
+        reference: SemanticId,
+        lookup: SemanticId,
+        receiver: ResolutionSlotValue,
+        rows: &[LoweredDeferredMemberOwner],
+        states: &StateMap,
+        provider: Option<&dyn DemandRootProvider>,
+        required_package: Option<i64>,
+    ) -> StoreResult<GoMemberSearchPreparation> {
         let root = receiver.ty().identity();
         let mut receiver_is_interface = false;
         if !self.session.ensure_go_member_declarations(&[root])? {
@@ -1033,6 +1151,12 @@ impl FactEvaluation<'_, '_> {
             .is_some_and(Option::is_none)
         {
             let completion = self.go_model_owner_completion(root)?;
+            // A value of this type, or one pointer to it, may have the member.
+            if matches!(receiver, ResolutionSlotValue::Runtime { .. })
+                && receiver.ty().indirection() <= 1
+            {
+                self.go_model_selection_mut(reference, root).completion = completion.clone();
+            }
             return Ok(GoMemberSearchPreparation::Ready(GoMemberSearch {
                 members: Vec::new(),
                 rejected: Vec::new(),
@@ -1080,7 +1204,7 @@ impl FactEvaluation<'_, '_> {
             }
             for &owner in &owners {
                 if self.session.go_model_owners.contains_key(&owner) {
-                    self.mark_go_model_receiver(reference, owner);
+                    self.go_model_selection_mut(reference, owner);
                 }
             }
             // The promotion walk already owns this depth's declarations. Close
@@ -1160,7 +1284,7 @@ impl FactEvaluation<'_, '_> {
                                 ));
                             }
                             if methods.model_receiver {
-                                self.mark_go_model_receiver(reference, surface);
+                                self.go_model_selection_mut(reference, surface);
                             }
                             unavailable |= !methods.owner_inventory_complete;
                             completion = completion.combine(&methods.absence);
@@ -1318,6 +1442,7 @@ impl FactEvaluation<'_, '_> {
                 } else {
                     let owner_requests = rows
                         .iter()
+                        .filter(|_| owner.ordinal().is_some())
                         .filter(|row| row.kind() == ResolutionMemberKind::Method)
                         .take(1)
                         .map(|_| owner)
@@ -1330,6 +1455,20 @@ impl FactEvaluation<'_, '_> {
                     };
                     assert_eq!(packages.len(), owner_requests.len());
                     let owner_sources = packages.pop().flatten();
+                    if !owner_requests.is_empty() && owner_sources.is_none() {
+                        use crate::resolution::go_external_authority::GoDeclaringPackage;
+                        let Some(authority) = self
+                            .session
+                            .typed_source
+                            .go_declaring_packages(&[owner], self.session.cancellation)?
+                        else {
+                            self.cancellation_observed = true;
+                            return Ok(GoMemberSearchPreparation::Missing);
+                        };
+                        if !matches!(authority.as_slice(), [GoDeclaringPackage::Unsupported]) {
+                            return Ok(GoMemberSearchPreparation::Missing);
+                        }
+                    }
                     let method_rows = rows
                         .iter()
                         .filter(|row| {
@@ -1485,6 +1624,33 @@ impl FactEvaluation<'_, '_> {
                     }
                 }
                 expansions.push((path, fields));
+            }
+            if let Some(required_package) = required_package {
+                use crate::resolution::go_external_authority::GoDeclaringPackage;
+                let definitions = selected
+                    .iter()
+                    .map(|member| member.target)
+                    .collect::<Vec<_>>();
+                let Some(packages) = self
+                    .session
+                    .typed_source
+                    .go_declaring_packages(&definitions, self.session.cancellation)?
+                else {
+                    self.cancellation_observed = true;
+                    return Ok(GoMemberSearchPreparation::Missing);
+                };
+                assert_eq!(packages.len(), selected.len());
+                let mut packages = packages.into_iter();
+                selected.retain(|_| match packages.next().expect("one package per member") {
+                    GoDeclaringPackage::Selected(package) => package == required_package,
+                    GoDeclaringPackage::Excluded => false,
+                    GoDeclaringPackage::Indeterminate
+                    | GoDeclaringPackage::UnattestedTestWorld
+                    | GoDeclaringPackage::Unsupported => {
+                        unavailable = true;
+                        false
+                    }
+                });
             }
             if unavailable {
                 completion = completion.combine(&ResolutionCompletion::incomplete([
@@ -2048,12 +2214,38 @@ impl FactResolutionOperation<'_> {
         Ok(result)
     }
 
+    // A method-set verdict requires the subject to belong to an attested
+    // build world, even when all of its method names are exported.
+    fn go_world_subject_available(&self, subject: SemanticId) -> StoreResult<bool> {
+        use crate::resolution::go_external_authority::GoDeclaringPackage;
+        if subject.ordinal().is_none() {
+            return Ok(true);
+        }
+        let Some(packages) = self
+            .session
+            .typed_source
+            .go_declaring_packages(&[subject], self.session.cancellation)?
+        else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            packages.as_slice(),
+            [GoDeclaringPackage::Selected(_) | GoDeclaringPackage::Unsupported]
+        ))
+    }
+
     pub fn go_type_satisfaction(
         &mut self,
         receiver: ResolutionTypeRef,
         interface: SemanticId,
         mut method_identity: impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
     ) -> StoreResult<GoTypeSatisfaction> {
+        if !self.go_world_subject_available(receiver.identity())? {
+            return Ok(GoTypeSatisfaction {
+                outcome: GoMethodSatisfaction::Inconclusive("Go build world is unavailable"),
+                selections: Vec::new(),
+            });
+        }
         let mut provider = self
             .demand_provider
             .take()
@@ -2105,8 +2297,12 @@ impl FactResolutionOperation<'_> {
                     provider.borrow_mut().as_mut(),
                 )? {
                     outcome = GoTypeSatisfaction {
-                        outcome: check.outcome,
-                        selections: check.selections,
+                        outcome: check.outcome.clone(),
+                        selections: check
+                            .selections
+                            .into_iter()
+                            .map(|s| (s.lookup, s.selected_method))
+                            .collect(),
                     };
                 }
                 Ok(())
@@ -2222,8 +2418,153 @@ impl FactResolutionOperation<'_> {
         target: SemanticId,
         lookup: SemanticId,
         interfaces: &[SemanticId],
-        mut method_identity: impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
+        method_identity: impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
     ) -> StoreResult<Vec<GoInterfaceSatisfaction>> {
+        match self.go_method_satisfaction_inner(
+            target,
+            lookup,
+            interfaces,
+            None,
+            method_identity,
+        )? {
+            GoMethodSatisfactionBoundedOutcome::Ready { rows, .. } => Ok(rows),
+            GoMethodSatisfactionBoundedOutcome::BudgetExhausted => unreachable!("unbounded proof"),
+        }
+    }
+
+    pub fn go_method_satisfaction_bounded(
+        &mut self,
+        target: SemanticId,
+        lookup: SemanticId,
+        interfaces: &[SemanticId],
+        max_payload_weight: usize,
+        method_identity: impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
+    ) -> StoreResult<GoMethodSatisfactionBoundedOutcome> {
+        self.go_method_satisfaction_inner(
+            target,
+            lookup,
+            interfaces,
+            Some(max_payload_weight),
+            method_identity,
+        )
+    }
+
+    /// Prove that `receivers`, forms of one type that can promote `target`,
+    /// satisfy each interface by selecting `target` for `lookup`.
+    pub fn go_method_satisfaction_for_receivers_bounded(
+        &mut self,
+        target: SemanticId,
+        lookup: SemanticId,
+        receivers: &[ResolutionTypeRef],
+        interfaces: &[SemanticId],
+        max_payload_weight: usize,
+        mut method_identity: impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
+    ) -> StoreResult<GoMethodSatisfactionBoundedOutcome> {
+        let root = receivers
+            .first()
+            .expect("an explicit receiver proof has a receiver form")
+            .identity();
+        assert!(
+            receivers.iter().all(|receiver| receiver.identity() == root),
+            "explicit receiver forms share one type: {receivers:?}"
+        );
+        let receivers = receivers
+            .iter()
+            .copied()
+            .map(ResolutionSlotValue::type_object)
+            .collect::<Vec<_>>();
+        self.go_satisfaction_rounds(
+            root,
+            interfaces,
+            Some(max_payload_weight),
+            |evaluation, interfaces, states, provider, budget| {
+                evaluation.go_check_receivers_against_interfaces(
+                    target,
+                    lookup,
+                    &receivers,
+                    interfaces,
+                    states,
+                    &mut method_identity,
+                    provider,
+                    budget,
+                )
+            },
+        )
+    }
+
+    fn go_method_satisfaction_inner(
+        &mut self,
+        target: SemanticId,
+        lookup: SemanticId,
+        interfaces: &[SemanticId],
+        max_payload_weight: Option<usize>,
+        mut method_identity: impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
+    ) -> StoreResult<GoMethodSatisfactionBoundedOutcome> {
+        self.go_satisfaction_rounds(
+            target,
+            interfaces,
+            max_payload_weight,
+            |evaluation, interfaces, states, provider, budget| {
+                evaluation.go_check_method_interfaces(
+                    target,
+                    lookup,
+                    interfaces,
+                    states,
+                    &mut method_identity,
+                    provider,
+                    budget,
+                )
+            },
+        )
+    }
+
+    /// Close every interface endpoint, then run `check` on each stable round
+    /// of the fixed point seeded with the declaration `root`.
+    fn go_satisfaction_rounds(
+        &mut self,
+        root: SemanticId,
+        interfaces: &[SemanticId],
+        max_payload_weight: Option<usize>,
+        mut check: impl FnMut(
+            &mut FactEvaluation<'_, '_>,
+            &[(SemanticId, bool)],
+            &StateMap,
+            &mut dyn DemandRootProvider,
+            Option<&mut GoSolverPayloadBudget>,
+        ) -> StoreResult<Vec<GoInterfaceSatisfaction>>,
+    ) -> StoreResult<GoMethodSatisfactionBoundedOutcome> {
+        if max_payload_weight.is_some()
+            && (self.session.cancellation.is_cancelled() || self.session.resolution_stopped())
+        {
+            return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+        }
+        if !self.go_world_subject_available(root)? {
+            if max_payload_weight.is_some()
+                && (self.session.cancellation.is_cancelled() || self.session.resolution_stopped())
+            {
+                return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+            }
+            if max_payload_weight.is_some_and(|limit| interfaces.len() > limit) {
+                return Ok(GoMethodSatisfactionBoundedOutcome::BudgetExhausted);
+            }
+            return Ok(GoMethodSatisfactionBoundedOutcome::Ready {
+                payload_weight: interfaces.len(),
+                rows: interfaces
+                    .iter()
+                    .map(|&owner| GoInterfaceSatisfaction {
+                        owner,
+                        methods: Vec::new(),
+                        candidate_receivers: Vec::new(),
+                        selection_witnesses: Vec::new(),
+                        outcome: GoMethodSatisfaction::Inconclusive(
+                            "Go build world is unavailable",
+                        ),
+                        target_rejected: false,
+                        interface_open: false,
+                    })
+                    .collect(),
+            });
+        }
         let mut provider = self
             .demand_provider
             .take()
@@ -2233,13 +2574,14 @@ impl FactResolutionOperation<'_> {
         let mut evaluation = FactEvaluation::from_lexical_answer(
             &mut self.session,
             &mut self.hierarchy,
-            target,
-            ResolutionAnswer::new([target], [], ResolutionCompletion::Complete),
+            root,
+            ResolutionAnswer::new([root], [], ResolutionCompletion::Complete),
         )
         .with_candidate_paths(&mut self.candidate_paths);
         evaluation.forward_candidate_artifacts = Some(&mut self.forward_candidate_artifacts);
         let mut closed_interfaces = Vec::new();
         let mut unclosed_interfaces = Vec::new();
+        let mut unclosed_weight = 0usize;
         for &owner in interfaces {
             match evaluation.close_hierarchy_owner_roots_accepting_published(
                 &BTreeSet::from([owner]),
@@ -2248,18 +2590,40 @@ impl FactResolutionOperation<'_> {
                 HierarchyOwnerClosure::Complete => closed_interfaces.push((owner, true)),
                 HierarchyOwnerClosure::PublishedOpen => closed_interfaces.push((owner, false)),
                 HierarchyOwnerClosure::Unavailable => {
+                    if max_payload_weight.is_some()
+                        && (evaluation.cancellation_observed
+                            || evaluation.cancellation.is_cancelled()
+                            || evaluation.session.resolution_stopped())
+                    {
+                        self.demand_provider = Some(provider);
+                        return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+                    }
+                    let Some(next) = unclosed_weight.checked_add(1) else {
+                        self.demand_provider = Some(provider);
+                        return Ok(GoMethodSatisfactionBoundedOutcome::BudgetExhausted);
+                    };
+                    if max_payload_weight.is_some_and(|limit| next > limit) {
+                        self.demand_provider = Some(provider);
+                        return Ok(GoMethodSatisfactionBoundedOutcome::BudgetExhausted);
+                    }
+                    unclosed_weight = next;
                     unclosed_interfaces.push(GoInterfaceSatisfaction {
                         owner,
                         methods: Vec::new(),
                         candidate_receivers: Vec::new(),
+                        selection_witnesses: Vec::new(),
                         outcome: GoMethodSatisfaction::Inconclusive(
                             "interface method-set endpoint closure is incomplete or cancelled",
                         ),
+                        target_rejected: false,
+                        interface_open: true,
                     });
                 }
             }
         }
         let mut result = Vec::new();
+        let mut budget_exhausted = false;
+        let mut last_round_weight = 0usize;
         // Inventory discovery adds roots; each subsequent round closes their
         // endpoints through the same demand provider used by reverse confirmation.
         // Only a stable, closed round is inspected for signature comparison.
@@ -2273,41 +2637,83 @@ impl FactResolutionOperation<'_> {
                 )
             },
             |evaluation, states| {
-                result = evaluation.go_check_method_interfaces(
-                    target,
-                    lookup,
+                if max_payload_weight.is_some()
+                    && (evaluation.cancellation_observed
+                        || evaluation.cancellation.is_cancelled()
+                        || evaluation.session.resolution_stopped())
+                {
+                    return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+                }
+                result.clear();
+                result.shrink_to_fit();
+                let mut round_budget = max_payload_weight
+                    .map(|limit| GoSolverPayloadBudget::new(limit.saturating_sub(unclosed_weight)));
+                let computed = check(
+                    evaluation,
                     &closed_interfaces,
                     states,
-                    &mut method_identity,
                     provider.borrow_mut().as_mut(),
-                )?;
+                    round_budget.as_mut(),
+                );
+                if let Some(budget) = &round_budget {
+                    budget_exhausted = budget.exhausted;
+                    last_round_weight = budget.used;
+                }
+                result = computed?;
                 Ok(())
             },
         );
         self.demand_provider = Some(provider.into_inner());
-        answer?;
+        if max_payload_weight.is_some()
+            && (evaluation.cancellation_observed
+                || evaluation.cancellation.is_cancelled()
+                || evaluation.session.resolution_stopped())
+        {
+            return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+        }
+        if budget_exhausted {
+            match answer {
+                Err(error) if error.is_resource_bound() => {
+                    return Ok(GoMethodSatisfactionBoundedOutcome::BudgetExhausted);
+                }
+                other => {
+                    other?;
+                }
+            }
+        } else {
+            answer?;
+        }
         if evaluation.cancellation_observed
             || evaluation.cancellation.is_cancelled()
             || evaluation.session.resolution_stopped()
         {
-            return Ok(interfaces
-                .iter()
-                .map(|&owner| GoInterfaceSatisfaction {
-                    owner,
-                    methods: result
-                        .iter()
-                        .find(|interface| interface.owner == owner)
-                        .map(|interface| interface.methods.clone())
-                        .unwrap_or_default(),
-                    candidate_receivers: Vec::new(),
-                    outcome: GoMethodSatisfaction::Inconclusive(
-                        "method-family endpoint closure was cancelled or exhausted its budget",
-                    ),
-                })
-                .collect());
+            return Ok(GoMethodSatisfactionBoundedOutcome::Ready {
+                payload_weight: 0,
+                rows: interfaces
+                    .iter()
+                    .map(|&owner| GoInterfaceSatisfaction {
+                        owner,
+                        methods: result
+                            .iter()
+                            .find(|interface| interface.owner == owner)
+                            .map(|interface| interface.methods.clone())
+                            .unwrap_or_default(),
+                        candidate_receivers: Vec::new(),
+                        selection_witnesses: Vec::new(),
+                        outcome: GoMethodSatisfaction::Inconclusive(
+                            "method-family endpoint closure was cancelled or exhausted its budget",
+                        ),
+                        target_rejected: false,
+                        interface_open: false,
+                    })
+                    .collect(),
+            });
         }
         result.extend(unclosed_interfaces);
-        Ok(result)
+        Ok(GoMethodSatisfactionBoundedOutcome::Ready {
+            rows: result,
+            payload_weight: unclosed_weight.saturating_add(last_round_weight),
+        })
     }
 }
 
@@ -2636,22 +3042,52 @@ impl FactEvaluation<'_, '_> {
         &mut self,
         candidate: SemanticId,
         required: SemanticId,
+        required_name: &str,
         states: &StateMap,
         method_identity: &mut impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
         provider: Option<&dyn DemandRootProvider>,
     ) -> StoreResult<GoMethodSatisfaction> {
         use GoMethodSatisfaction::*;
-        let Some((required_name, required_package)) = method_identity(required)? else {
-            return Ok(Inconclusive("required method identity is unavailable"));
-        };
-        let Some((candidate_name, candidate_package)) = method_identity(candidate)? else {
-            return Ok(Inconclusive("candidate method identity is unavailable"));
-        };
-        if candidate_name != required_name
-            || (!brokk_bifrost_go::declarations::go_identifier_is_exported(&required_name)
-                && required_package != candidate_package)
-        {
-            return Ok(DoesNotSatisfy);
+        if !brokk_bifrost_go::declarations::go_identifier_is_exported(required_name) {
+            use crate::resolution::go_external_authority::GoDeclaringPackage;
+            let Some(packages) = self
+                .session
+                .typed_source
+                .go_declaring_packages(&[required, candidate], self.session.cancellation)?
+            else {
+                return Ok(Inconclusive("declaring package lookup was cancelled"));
+            };
+            let [required_authority, candidate_authority] = packages.as_slice() else {
+                return Ok(Inconclusive("declaring package lookup was incomplete"));
+            };
+            let required_package = match required_authority {
+                GoDeclaringPackage::Selected(package) => *package,
+                GoDeclaringPackage::Unsupported => match method_identity(required)? {
+                    Some((name, package)) if name == required_name => package,
+                    _ => return Ok(Inconclusive("required method identity is unavailable")),
+                },
+                GoDeclaringPackage::Indeterminate
+                | GoDeclaringPackage::UnattestedTestWorld
+                | GoDeclaringPackage::Excluded => {
+                    return Ok(Inconclusive("required declaring package is unavailable"));
+                }
+            };
+            let candidate_package = match candidate_authority {
+                GoDeclaringPackage::Selected(package) => *package,
+                GoDeclaringPackage::Unsupported => match method_identity(candidate)? {
+                    Some((name, package)) if name == required_name => package,
+                    Some(_) => return Ok(DoesNotSatisfy),
+                    None => return Ok(Inconclusive("candidate method identity is unavailable")),
+                },
+                GoDeclaringPackage::Indeterminate
+                | GoDeclaringPackage::UnattestedTestWorld
+                | GoDeclaringPackage::Excluded => {
+                    return Ok(Inconclusive("candidate declaring package is unavailable"));
+                }
+            };
+            if required_package != candidate_package {
+                return Ok(DoesNotSatisfy);
+            }
         }
         let read = self
             .session
@@ -2879,8 +3315,7 @@ impl FactEvaluation<'_, '_> {
                             (row.kind() == ResolutionTypeTransferKind::DeclaredType
                                 && row.rule().target_slot() == node.slot()
                                 && row.rule().completion() == &ResolutionCompletion::Complete
-                                && row.rule().reference_indirection_delta() == 0
-                                && row.rule().indirection_delta() == 0
+                                && row.rule().change().is_empty()
                                 && row.rule().value_transform()
                                     != TypeTransferValueTransform::ToNoValue)
                                 .then_some(row.source_slot())
@@ -3024,6 +3459,7 @@ impl FactEvaluation<'_, '_> {
             (!complete).then_some("interface method-set inventory is incomplete");
         let mut mismatch = false;
         let mut selections = Vec::new();
+        let mut rejected_methods = Vec::new();
         for origin in required_methods {
             let required_method = &origin.method;
             let Some(required) = required_method.definition else {
@@ -3048,14 +3484,54 @@ impl FactEvaluation<'_, '_> {
             if !self.session.ensure_go_member_declarations(&definitions)? {
                 return Ok(None);
             }
+            // The selected interface owner facts carry the method spelling even
+            // when the production-only identity callback cannot name a test method.
+            let read = self.session.member_owners_for_definitions(&[required])?;
+            let Some(owner_rows) = self.accept_session_read(read) else {
+                return Ok(None);
+            };
+            let names = owner_rows
+                .into_iter()
+                .map(|row| row.get(self.session).row().member_name().to_owned())
+                .collect::<BTreeSet<_>>();
+            let required_name = match names.iter().next() {
+                Some(name) if names.len() == 1 => Some(name.clone()),
+                _ => method_identity(required)?.map(|(name, _)| name),
+            };
+            let Some(required_name) = required_name else {
+                unknown = true;
+                continue;
+            };
+            let required_package =
+                if brokk_bifrost_go::declarations::go_identifier_is_exported(&required_name) {
+                    None
+                } else {
+                    use crate::resolution::go_external_authority::GoDeclaringPackage;
+                    let Some(packages) = self
+                        .session
+                        .typed_source
+                        .go_declaring_packages(&[required], self.session.cancellation)?
+                    else {
+                        return Ok(None);
+                    };
+                    match packages.as_slice() {
+                        [GoDeclaringPackage::Selected(package)] => Some(*package),
+                        [GoDeclaringPackage::Unsupported] => None,
+                        _ => {
+                            unknown = true;
+                            continue;
+                        }
+                    }
+                };
             let search = loop {
-                match self.go_receiver_members(
+                match self.go_receiver_members_for_package(
                     self.root,
                     required_method.callable_lookup,
                     receiver,
                     &rows,
                     states,
                     Some(&*provider),
+                    required_package,
                 )? {
                     GoMemberSearchPreparation::Ready(search) => break Some(search),
                     GoMemberSearchPreparation::Missing | GoMemberSearchPreparation::Pending => {
@@ -3076,6 +3552,7 @@ impl FactEvaluation<'_, '_> {
                 GoSatisfactionMember::Method(member) => member,
                 GoSatisfactionMember::Excluded => {
                     mismatch = true;
+                    rejected_methods.push(required);
                     continue;
                 }
                 GoSatisfactionMember::Open(reason) => {
@@ -3084,15 +3561,23 @@ impl FactEvaluation<'_, '_> {
                     continue;
                 }
             };
-            selections.push((required_method.callable_lookup, member.target));
+            selections.push(GoReceiverMethodSelection {
+                lookup: required_method.callable_lookup,
+                required_method: required,
+                selected_method: member.target,
+            });
             match self.go_signature_satisfaction(
                 member.target,
                 required,
+                &required_name,
                 states,
                 method_identity,
                 Some(&*provider),
             )? {
-                DoesNotSatisfy => mismatch = true,
+                DoesNotSatisfy => {
+                    mismatch = true;
+                    rejected_methods.push(required);
+                }
                 Inconclusive(reason) => {
                     unknown = true;
                     unknown_reason = Some(reason);
@@ -3115,9 +3600,14 @@ impl FactEvaluation<'_, '_> {
                 Satisfies
             },
             selections,
+            rejected_methods,
         }))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared bounded and hierarchy satisfaction"
+    )]
     fn go_check_method_interfaces(
         &mut self,
         target: SemanticId,
@@ -3126,8 +3616,8 @@ impl FactEvaluation<'_, '_> {
         states: &StateMap,
         method_identity: &mut impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
         provider: &mut dyn DemandRootProvider,
+        mut payload_budget: Option<&mut GoSolverPayloadBudget>,
     ) -> StoreResult<Vec<GoInterfaceSatisfaction>> {
-        use GoMethodSatisfaction::*;
         let read = self
             .session
             .deferred_member_owners_for_definitions(&[target])?;
@@ -3145,21 +3635,32 @@ impl FactEvaluation<'_, '_> {
             let Some(rows) = self.accept_session_read(read) else {
                 return Ok(Vec::new());
             };
-            return Ok(rows
-                .into_iter()
-                .filter_map(|row| {
-                    let owner = row.get(self.session).row().owner_definition();
-                    interfaces
-                        .iter()
-                        .any(|&(interface, _)| interface == owner)
-                        .then_some(GoInterfaceSatisfaction {
-                            owner,
-                            methods: vec![target],
-                            outcome: Satisfies,
-                            candidate_receivers: Vec::new(),
-                        })
-                })
-                .collect());
+            let mut result = Vec::new();
+            for row in rows {
+                let owner = row.get(self.session).row().owner_definition();
+                if interfaces.iter().any(|&(interface, _)| interface == owner) {
+                    if payload_budget.is_some()
+                        && (self.cancellation_observed
+                            || self.cancellation.is_cancelled()
+                            || self.session.resolution_stopped())
+                    {
+                        return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+                    }
+                    if let Some(budget) = payload_budget.as_deref_mut() {
+                        budget.reserve(2)?;
+                    }
+                    result.push(GoInterfaceSatisfaction {
+                        owner,
+                        methods: vec![target],
+                        outcome: GoMethodSatisfaction::Satisfies,
+                        candidate_receivers: Vec::new(),
+                        selection_witnesses: Vec::new(),
+                        target_rejected: false,
+                        interface_open: false,
+                    });
+                }
+            }
+            return Ok(result);
         }
         let receivers = self
             .go_deferred_method_receivers(&rows, states)
@@ -3167,8 +3668,62 @@ impl FactEvaluation<'_, '_> {
             .into_iter()
             .map(ResolutionSlotValue::type_object)
             .collect::<Vec<_>>();
+        self.go_check_receivers_against_interfaces(
+            target,
+            lookup,
+            &receivers,
+            interfaces,
+            states,
+            method_identity,
+            provider,
+            payload_budget,
+        )
+    }
+
+    /// Whether one of these receiver types declares type parameters.
+    fn go_receivers_are_generic(
+        &mut self,
+        receivers: &[ResolutionSlotValue],
+    ) -> StoreResult<Option<bool>> {
+        let owners = receivers
+            .iter()
+            .map(|receiver| receiver.ty().identity())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let read = self.session.generic_formals_for_owners(&owners)?;
+        Ok(self
+            .accept_session_read(read)
+            .map(|formals| !formals.is_empty()))
+    }
+
+    /// Check known receivers against each interface. A receiver satisfies an
+    /// interface here only when it selects `target` for `lookup`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared by declared and embedding receivers"
+    )]
+    fn go_check_receivers_against_interfaces(
+        &mut self,
+        target: SemanticId,
+        lookup: SemanticId,
+        receivers: &[ResolutionSlotValue],
+        interfaces: &[(SemanticId, bool)],
+        states: &StateMap,
+        method_identity: &mut impl FnMut(SemanticId) -> StoreResult<Option<(String, i64)>>,
+        provider: &mut dyn DemandRootProvider,
+        mut payload_budget: Option<&mut GoSolverPayloadBudget>,
+    ) -> StoreResult<Vec<GoInterfaceSatisfaction>> {
+        use GoMethodSatisfaction::*;
         let mut result = Vec::new();
         for &(owner, closure_complete) in interfaces {
+            if payload_budget.is_some()
+                && (self.cancellation_observed
+                    || self.cancellation.is_cancelled()
+                    || self.session.resolution_stopped())
+            {
+                return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+            }
             if !self.close_hierarchy_owner_roots(&BTreeSet::from([owner]), provider)? {
                 return Ok(result);
             }
@@ -3182,16 +3737,25 @@ impl FactEvaluation<'_, '_> {
             // enumerated. A receiver that already mismatches a known method
             // still disproves satisfaction in `go_check_receiver_interface`.
             let complete = complete && closure_complete;
-            let matches = required_methods
+            let match_count = required_methods
                 .iter()
-                .filter(|origin| origin.method.callable_lookup == lookup)
-                .filter_map(|origin| origin.method.definition)
-                .collect::<Vec<_>>();
-            if matches.is_empty() && complete {
+                .filter(|origin| {
+                    origin.method.callable_lookup == lookup && origin.method.definition.is_some()
+                })
+                .count();
+            if match_count == 0 && complete {
                 continue;
             }
             let mut outcome = Inconclusive("receiver or interface method set is unavailable");
-            for receiver in &receivers {
+            let mut selection_witnesses = Vec::new();
+            // Unexported methods of different packages share a lookup, so the
+            // target fails only when it fails all of a complete list.
+            let mut target_rejected = complete && !receivers.is_empty();
+            for receiver in receivers {
+                #[cfg(any(test, feature = "test-support"))]
+                if outcome == Satisfies {
+                    GO_RECEIVER_CHECKS_AFTER_SUCCESS.with(|v| v.set(v.get().saturating_add(1)));
+                }
                 let Some(check) = self.go_check_receiver_interface(
                     *receiver,
                     &required_methods,
@@ -3203,10 +3767,18 @@ impl FactEvaluation<'_, '_> {
                 else {
                     return Ok(result);
                 };
-                let selects_target = check
-                    .selections
+                target_rejected &= required_methods
                     .iter()
-                    .any(|&(name, selected)| name == lookup && selected == target);
+                    .filter(|origin| origin.method.callable_lookup == lookup)
+                    .all(|origin| {
+                        origin
+                            .method
+                            .definition
+                            .is_some_and(|method| check.rejected_methods.contains(&method))
+                    });
+                let selects_target = check.selections.iter().any(|selection| {
+                    selection.lookup == lookup && selection.selected_method == target
+                });
                 let checked = if check.outcome == Satisfies && !selects_target {
                     DoesNotSatisfy
                 } else {
@@ -3214,23 +3786,91 @@ impl FactEvaluation<'_, '_> {
                 };
                 if checked == Satisfies {
                     outcome = checked;
-                    break;
+                    let Some(budget) = payload_budget.as_deref_mut() else {
+                        break;
+                    };
+                    for selection in check
+                        .selections
+                        .iter()
+                        .filter(|selection| selection.lookup == lookup)
+                    {
+                        if self.cancellation_observed
+                            || self.cancellation.is_cancelled()
+                            || self.session.resolution_stopped()
+                        {
+                            return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+                        }
+                        budget.reserve(1)?;
+                        #[cfg(any(test, feature = "test-support"))]
+                        GO_WITNESSES_BUILT.with(|v| v.set(v.get().saturating_add(1)));
+                        selection_witnesses.push(GoMethodSelectionWitness {
+                            contract: owner,
+                            required_method: selection.required_method,
+                            selected_method: selection.selected_method,
+                            receiver: receiver.ty(),
+                        });
+                    }
+                    continue;
                 }
-                if outcome == DoesNotSatisfy
-                    || matches!(checked, Inconclusive(_))
-                    || matches!(
-                        outcome,
-                        Inconclusive("receiver or interface method set is unavailable")
-                    )
+                if outcome != Satisfies
+                    && (outcome == DoesNotSatisfy
+                        || matches!(checked, Inconclusive(_))
+                        || matches!(
+                            outcome,
+                            Inconclusive("receiver or interface method set is unavailable")
+                        ))
                 {
                     outcome = checked;
                 }
             }
+            if payload_budget.is_some()
+                && (self.cancellation_observed
+                    || self.cancellation.is_cancelled()
+                    || self.session.resolution_stopped())
+            {
+                return Err(StoreError::cancelled("Go method satisfaction cancelled"));
+            }
+            if target_rejected {
+                // Instantiating a type parameter can change the signature.
+                let Some(generic) = self.go_receivers_are_generic(receivers)? else {
+                    return Ok(result);
+                };
+                target_rejected = !generic;
+            }
+            let methods = if payload_budget.is_some() && outcome == DoesNotSatisfy {
+                payload_budget.as_deref_mut().unwrap().reserve(1)?;
+                Vec::new()
+            } else {
+                if let Some(budget) = payload_budget.as_deref_mut() {
+                    let Some(weight) = 1usize.checked_add(match_count) else {
+                        budget.exhausted = true;
+                        return Err(StoreError::resource_bound(
+                            "Go method satisfaction proof weight budget exhausted",
+                        ));
+                    };
+                    budget.reserve(weight)?;
+                }
+                let mut matches = Vec::with_capacity(match_count);
+                matches.extend(
+                    required_methods
+                        .iter()
+                        .filter(|origin| origin.method.callable_lookup == lookup)
+                        .filter_map(|origin| origin.method.definition),
+                );
+                matches
+            };
             result.push(GoInterfaceSatisfaction {
                 owner,
-                methods: matches,
+                methods,
                 outcome,
-                candidate_receivers: receivers.iter().map(|receiver| receiver.ty()).collect(),
+                candidate_receivers: if payload_budget.is_none() {
+                    receivers.iter().map(|receiver| receiver.ty()).collect()
+                } else {
+                    Vec::new()
+                },
+                selection_witnesses,
+                target_rejected,
+                interface_open: !complete,
             });
         }
         Ok(result)

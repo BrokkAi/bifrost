@@ -18,6 +18,219 @@ pub(super) mod tests {
     include!("rust_cancelled_inventory_tests.rs");
     include!("rust_incremental_root_route_tests.rs");
 
+    fn other_list_fixture() -> InlineTestProject {
+        InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='digest_upgrade'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file(
+                "src/lib.rs",
+                "#[cfg(any())] mod inactive;\nmod part;\npub fn root() { part::part(); }\n",
+            )
+            .file("src/part.rs", "pub fn part() {}\n")
+            .file("src/inactive.rs", "pub struct Inactive;\n")
+            // A detached root settles in the barrier, without a worker summary.
+            .file(
+                "scripts/tool.rs",
+                "#[cfg(any())] mod idle;\npub fn tool() {}\n",
+            )
+            .file("scripts/idle.rs", "pub struct Idle;\n")
+    }
+
+    /// Reopen a store, prepare Rust and return the outcome with one answer.
+    fn reopen_and_resolve(root: &std::path::Path, db: &std::path::Path) -> (String, String) {
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::store_context_from_store;
+        let project: std::sync::Arc<dyn brokk_bifrost_core::analyzer::project::Project> =
+            std::sync::Arc::new(
+                brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap(),
+            );
+        let store = ConcreteAnalyzerStore::open_persistent(db).unwrap();
+        let context = store_context_from_store(project.as_ref(), std::sync::Arc::new(store), false);
+        let workspace = WorkspaceAnalyzer::build_with_store_context_for_test(
+            project,
+            AnalyzerConfig::default(),
+            context,
+        )
+        .unwrap();
+        let token = brokk_bifrost_core::CancellationToken::new();
+        let outcome = workspace.ensure_resolution_for_languages(
+            &[brokk_bifrost_core::analyzer::Language::Rust],
+            &token,
+            &token,
+        );
+        let line = std::fs::read_to_string(root.join("src/lib.rs"))
+            .unwrap()
+            .lines()
+            .position(|line| line.contains("part::part()"))
+            .unwrap()
+            + 1;
+        let answer = crate::searchtools::get_definitions_by_location(
+            workspace.analyzer(),
+            serde_json::from_value(serde_json::json!({
+                "references": [{"path": "src/lib.rs", "line": line, "column": 24}]
+            }))
+            .unwrap(),
+        );
+        (format!("{outcome:?}"), format!("{:?}", answer.results))
+    }
+
+    /// The recorded inactive inputs of every live Rust summary.
+    fn live_inactive_inputs(conn: &rusqlite::Connection) -> Vec<(String, String, Vec<u8>)> {
+        conn.prepare(
+            "SELECT file.rel_path, file.input_value_kind, file.input_value
+             FROM resolution_unit_summary_versions version
+             JOIN resolution_unit_summary_input_files file USING(summary_id)
+             WHERE version.lang='rust' AND version.valid_until IS NULL
+               AND file.source_role='inactive_source' ORDER BY 1",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    #[test]
+    #[hardwon(
+        "#16067: a worker published an inactive module's missing surface set inside its pinned transaction"
+    )]
+    fn inactive_module_without_this_binarys_surface_list_is_published_by_the_writer() {
+        for edit in [false, true] {
+            let old = other_list_fixture().build();
+            let new = other_list_fixture().build();
+            let directory = tempfile::tempdir().unwrap();
+            let db = directory.path().join("cache.db");
+            let (outcome, answer) = reopen_and_resolve(old.root(), &db);
+            assert!(outcome.contains("Ready"), "{outcome}");
+            assert!(answer.contains("status: \"resolved\""), "{answer}");
+            let scratch = {
+                let conn = rusqlite::Connection::open(&db).unwrap();
+                let recorded = live_inactive_inputs(&conn);
+                // Another binary's list: admitted facts, no set for this list.
+                let moved = conn
+                    .execute("UPDATE surface_sets SET list_digest=zeroblob(32)", [])
+                    .unwrap();
+                assert_eq!(moved, 5, "every source had this binary's list");
+                recorded
+            };
+            let kinds: Vec<_> = scratch
+                .iter()
+                .map(|(path, kind, _)| (path.as_str(), kind.as_str()))
+                .collect();
+            assert_eq!(
+                kinds,
+                [
+                    ("scripts/idle.rs", "fingerprint"),
+                    ("src/inactive.rs", "fingerprint")
+                ]
+            );
+            let root = if edit { old.root() } else { new.root() };
+            if edit {
+                let lib = root.join("src/lib.rs");
+                let text = std::fs::read_to_string(&lib).unwrap();
+                std::fs::write(&lib, format!("{text}pub fn added() {{}}\n")).unwrap();
+            }
+            let (outcome, answer) = reopen_and_resolve(root, &db);
+            assert!(outcome.contains("Ready"), "edit={edit}: {outcome}");
+            assert!(
+                answer.contains("status: \"resolved\""),
+                "edit={edit}: {answer}"
+            );
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            let mut recorded = live_inactive_inputs(&conn);
+            let roots = if edit { 1 } else { 2 };
+            assert_eq!(recorded.len(), 2 * roots, "edit={edit}: {recorded:?}");
+            recorded.dedup();
+            assert_eq!(
+                recorded, scratch,
+                "edit={edit}: same values as from scratch"
+            );
+            // The edited crate and a new root both walk the inactive file. Its
+            // other list stays for the binary that wrote it.
+            let lists: (i64, i64) = conn
+                .query_row(
+                    "SELECT count(DISTINCT sets.set_id) FILTER (WHERE sets.list_digest=zeroblob(32)),
+                            count(DISTINCT sets.set_id) FILTER (WHERE sets.fingerprint=?1
+                                                      AND sets.list_digest<>zeroblob(32))
+                     FROM workspace_file_versions file
+                     JOIN blobs USING(blob_oid, lang, generation)
+                     JOIN surface_sets sets ON sets.blob_id=blobs.id
+                     WHERE file.rel_path='src/inactive.rs'",
+                    [&scratch[1].2],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(lists, (1, 1), "edit={edit}: both binaries keep a list");
+        }
+    }
+
+    #[test]
+    #[hardwon(
+        "#16067: a refused inactive surface failed the whole Rust wave with a nested transaction"
+    )]
+    fn refused_inactive_surface_withholds_only_the_crates_that_read_the_file() {
+        let fixture = || {
+            other_list_fixture()
+                .file(
+                    "healthy/Cargo.toml",
+                    "[package]\nname='healthy'\nversion='0.1.0'\nedition='2021'\n",
+                )
+                .file("healthy/src/lib.rs", "pub fn healthy() {}\n")
+                .build()
+        };
+        let old = fixture();
+        let new = fixture();
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("cache.db");
+        reopen_and_resolve(old.root(), &db);
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.create_scalar_function(
+                "bifrost_seal_validates",
+                1,
+                rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+                |_| Ok(false),
+            )
+            .unwrap();
+            // An include edge without its invocation refuses the surface.
+            conn.execute(
+                "INSERT INTO rust_include_edges(blob_id,lang,ordinal,relative_path,file_name,include_start,invocation_occurrence_id)
+                 SELECT DISTINCT blobs.id,'rust',0,'unknown.rs','unknown.rs',0,NULL
+                 FROM workspace_file_versions file JOIN blobs USING(blob_oid, lang, generation)
+                 WHERE file.rel_path='src/inactive.rs'",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE surface_sets SET list_digest=zeroblob(32)", [])
+                .unwrap();
+        }
+        let (outcome, answer) = reopen_and_resolve(new.root(), &db);
+        assert!(outcome.contains("NotPrepared"), "{outcome}");
+        assert!(answer.contains("status: \"incomplete\""), "{answer}");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let names: Vec<String> = conn
+            .prepare(
+                "SELECT context.crate_name
+                 FROM resolution_unit_summary_versions version
+                 JOIN rust_resolution_unit_summary_contexts context USING(summary_id)
+                 WHERE version.lang='rust' AND version.valid_until IS NULL
+                   AND context.crate_name NOT LIKE 'scripts/%'
+                 ORDER BY context.crate_name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        // Both roots' live summaries.
+        assert_eq!(
+            names,
+            ["digest_upgrade", "healthy", "healthy", "src/inactive.rs"],
+            "only the crates that read the refused file have no summary under the new root"
+        );
+    }
+
     #[test]
     #[hardwon("#15657: include activation governs enum claims")]
     #[expect(
@@ -2561,27 +2774,31 @@ pub(super) mod tests {
         );
         drop(control);
 
-        let damaged = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
-        super::super::ensure_test_analyzer_resolution(damaged.analyzer());
-        let changed = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(damaged.store().unwrap().as_ref()).conn.execute(|conn| {
-            conn.execute_batch("DROP TRIGGER resolution_identity_recipe_update_guard").unwrap();
-            conn.execute(
-                "UPDATE resolution_identities SET semantic_language=NULL, namespace=NULL, spelling=NULL
-                 WHERE spelling='call'", [],
-            ).unwrap()
-        });
-        assert!(
-            changed > 0,
-            "the fixture must lose a producer-registered route recipe"
-        );
-        let result = lookup(&damaged);
-        assert!(
-            result
-                .diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.code == CallRelationDiagnosticCode::AnalysisFailed),
-            "a missing required recipe must report analysis failure: {result:#?}"
-        );
+        // The call needs each of these recipes: its own name, the re-export's
+        // module and the re-exported name.
+        for spelling in ["exported", "hidden", "target"] {
+            let damaged = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+            super::super::ensure_test_analyzer_resolution(damaged.analyzer());
+            let changed = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(damaged.store().unwrap().as_ref()).conn.execute(move |conn| {
+                conn.execute_batch("DROP TRIGGER resolution_identity_recipe_update_guard").unwrap();
+                conn.execute(
+                    "UPDATE resolution_identities SET semantic_language=NULL, namespace=NULL, spelling=NULL
+                     WHERE spelling=?1", [spelling],
+                ).unwrap()
+            });
+            assert!(
+                changed > 0,
+                "the fixture must lose the producer-registered `{spelling}` recipe"
+            );
+            let result = lookup(&damaged);
+            assert!(
+                result
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == CallRelationDiagnosticCode::AnalysisFailed),
+                "a missing `{spelling}` recipe must report analysis failure: {result:#?}"
+            );
+        }
     }
 
     #[test]
@@ -4393,6 +4610,102 @@ CREATE TEMP VIEW IF NOT EXISTS test_export_endpoints AS SELECT e.*, a.blob_id AS
         .unwrap();
         super::super::ensure_test_analyzer_resolution(workspace.analyzer());
         workspace
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#5320: every impl target of a file mounted in two modules was joined to every mount, which broke the endpoint key"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "#12820: non-answer (writer, schema, GC or diagnostics); must not produce answers"
+    )]
+    fn impl_endpoints_of_a_file_mounted_twice_keep_their_own_module() {
+        // `a` and `b` include one file. `c` and `d` mount another with `#[path]`.
+        // Each impl names what its own mount sees: `Local` differs per mount,
+        // `Inner` is one declaration placed twice, and `Here` is a workspace
+        // trait in only one mount of each pair.
+        let mount = |here: &str| {
+            format!("pub struct Local;\n{here}\n#[path = \"../mounted.rs\"]\npub mod mounted;\n")
+        };
+        let fixture = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname = \"twice\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+            )
+            .file(
+                "src/lib.rs",
+                "pub trait Marker {}\n\
+                 pub mod a { pub struct Local; pub trait Here {} include!(\"included.rs\"); }\n\
+                 pub mod b { pub struct Local; pub use std::marker::Unpin as Here; include!(\"included.rs\"); }\n\
+                 pub mod c;\n\
+                 pub mod d;\n",
+            )
+            .file(
+                "src/included.rs",
+                "pub struct Inner;\n\
+                 impl crate::Marker for Local {}\n\
+                 impl crate::Marker for Inner {}\n\
+                 impl Here for Local {}\n",
+            )
+            .file("src/c/mod.rs", mount("pub trait Here {}"))
+            .file("src/d/mod.rs", mount("pub use std::marker::Unpin as Here;"))
+            .file(
+                "src/mounted.rs",
+                "use super::{Here, Local};\n\
+                 pub struct Inner;\n\
+                 impl crate::Marker for Local {}\n\
+                 impl crate::Marker for Inner {}\n\
+                 impl Here for Local {}\n",
+            )
+            .build();
+        let workspace = workspace_with_impl_row_oracle(&fixture);
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            workspace.store().unwrap().as_ref(),
+        );
+        let conn = store.read_conn().unwrap();
+        let rows: Vec<String> = conn
+            .prepare(
+                "SELECT owner_module_path || ' ' || endpoint_role || ' ' ||
+                        CASE endpoint_state WHEN 'resolved' THEN target_module_path
+                             ELSE endpoint_state END
+                 FROM rust_resolution_unit_summary_trait_endpoints_surface
+                 ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                "crate::a subject crate::a",
+                "crate::a subject crate::a",
+                "crate::a subject crate::a",
+                "crate::a trait crate",
+                "crate::a trait crate",
+                "crate::a trait crate::a",
+                "crate::b subject crate::b",
+                "crate::b subject crate::b",
+                "crate::b subject crate::b",
+                "crate::b trait crate",
+                "crate::b trait crate",
+                "crate::b trait unresolved",
+                "crate::c::mounted subject crate::c",
+                "crate::c::mounted subject crate::c",
+                "crate::c::mounted subject crate::c::mounted",
+                "crate::c::mounted trait crate",
+                "crate::c::mounted trait crate",
+                "crate::c::mounted trait crate::c",
+                "crate::d::mounted subject crate::d",
+                "crate::d::mounted subject crate::d",
+                "crate::d::mounted subject crate::d::mounted",
+                "crate::d::mounted trait crate",
+                "crate::d::mounted trait crate",
+                "crate::d::mounted trait unresolved",
+            ]
+        );
     }
 
     #[test]
@@ -6296,7 +6609,7 @@ replay! { mod replayed; }
             readiness_fixture()
                 .with_git()
                 .file("src/data.txt", "data\n")
-                .file("shared/data.txt", "shared\n"),
+                .file("shared/real.rs", "pub fn real() {}\n"),
             |fixture| {
                 std::os::unix::fs::symlink("../shared", fixture.root().join("src/bin")).unwrap();
                 BTreeSet::from([fixture.file("src/bin")])
@@ -6315,7 +6628,7 @@ replay! { mod replayed; }
                 ".cargo/flags.toml",
                 "[build]\nrustflags=['--cfg', 'first']\n",
             )
-            .file("shared/data.txt", "shared\n")
+            .file("shared/real.rs", "pub fn real() {}\n")
             .build();
         let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
         super::super::ensure_test_analyzer_resolution(workspace.analyzer());
@@ -13262,7 +13575,7 @@ mod sibling;
             let conn = store.read_conn_for_workspace(snapshots.as_ref()).unwrap();
             let bits = |sql: &str| {
                 conn.query_row(sql, [rust_unit_summary_derivation_identity()], |row| {
-                    (0..8)
+                    (0..7)
                         .map(|column| row.get::<_, bool>(column))
                         .collect::<rusqlite::Result<Vec<_>>>()
                 })
@@ -13289,10 +13602,24 @@ mod sibling;
             .file("open/Cargo.toml", manifest("open"))
             .file("open/src/lib.rs", "pub struct O;\nmod missing;\n")
             .build();
-        let mut seen = BTreeSet::new();
+        // One complete crate and one whose library root escapes its package.
+        let unavailable = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[workspace]\nmembers = [\"good\", \"escaped\"]\nresolver = \"2\"\n",
+            )
+            .file("good/Cargo.toml", manifest("good"))
+            .file("good/src/lib.rs", "pub struct G;\n")
+            .file(
+                "escaped/Cargo.toml",
+                format!("{}[lib]\npath = \"../shared.rs\"\n", manifest("escaped")),
+            )
+            .file("shared.rs", "pub fn shared() {}\n")
+            .build();
         for (label, project, damage) in [
             ("complete", &complete, None),
             ("unplaced module", &mixed, None),
+            ("unavailable target", &unavailable, None),
             // A unit whose generic publication row is gone is not selected:
             // its files lose membership in both projections.
             (
@@ -13308,21 +13635,17 @@ mod sibling;
             }
             let bits = readiness(&workspace);
             match label {
-                "complete" => assert!(bits[5] && bits[7], "{label}: {bits:?}"),
-                "unplaced module" => assert!(!bits[7], "{label}: {bits:?}"),
+                "complete" => assert!(bits.iter().all(|ready| *ready), "{label}: {bits:?}"),
+                "unplaced module" => {
+                    assert!(bits[4] && !bits[5] && bits[6], "{label}: {bits:?}")
+                }
+                "unavailable target" => {
+                    assert!(bits[4] && bits[5] && !bits[6], "{label}: {bits:?}")
+                }
                 "missing crosswalk" => assert!(!bits[3], "{label}: {bits:?}"),
                 _ => unreachable!(),
             }
-            seen.insert((label, bits));
         }
-        // The cases exercise the moved bits in both states.
-        let bits = seen
-            .iter()
-            .map(|(_, bits)| bits.clone())
-            .collect::<Vec<_>>();
-        assert!(bits.iter().any(|bits| !bits[7]), "{seen:?}");
-        assert!(bits.iter().any(|bits| bits[7] && bits[5]), "{seen:?}");
-        assert!(bits.iter().any(|bits| !bits[3]), "{seen:?}");
     }
 
     #[test]

@@ -104,7 +104,7 @@ impl<'source> GoSourcePropertyCollector<'source> {
             let ty = self.type_ids[&node.id()];
             self.add_type_declaration(
                 declaration,
-                &crate::declarations::go_synthetic_name(node),
+                &crate::declarations::go_synthetic_name(node).to_string(),
                 ty,
                 false,
             );

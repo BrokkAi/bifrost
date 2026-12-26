@@ -131,6 +131,23 @@ pub struct GoVendorModule {
     pub packages: Vec<BuildFileAtom>,
 }
 
+impl GoVendorModule {
+    /// The version of `module` whose source this listing vendors: the listed
+    /// version, or the replacement's when a `replace` names another version
+    /// of the same module. A fork or a local directory is no version of it.
+    pub fn compiled_version(&self) -> Option<&BuildFileAtom> {
+        match &self.replacement {
+            None => self.version.as_ref(),
+            Some(replacement)
+                if !replacement.local && replacement.source.value == self.module.value =>
+            {
+                replacement.version.as_ref()
+            }
+            Some(_) => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoVendorDocument {
     pub modules: Vec<GoVendorModule>,

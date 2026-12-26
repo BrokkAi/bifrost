@@ -54,6 +54,67 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use tree_sitter::{Node, Tree};
 
+mod object_macro_environment {
+    use super::{HashMap, HashSet, ObjectMacroReplacement, RefCell};
+
+    /// Every table operation records its exact key. Changes to the names looked
+    /// up by the visitor must move structural-facts-cpp.tokens (#22279).
+    #[derive(Clone)]
+    pub(super) struct ObjectMacroEnvironment<'a> {
+        fields: HashMap<String, ObjectMacroReplacement>,
+        ambiguous: HashSet<String>,
+        probes: &'a RefCell<HashSet<String>>,
+    }
+
+    impl<'a> ObjectMacroEnvironment<'a> {
+        pub(super) fn new(
+            fields: HashMap<String, ObjectMacroReplacement>,
+            probes: &'a RefCell<HashSet<String>>,
+        ) -> Self {
+            Self {
+                fields,
+                ambiguous: HashSet::default(),
+                probes,
+            }
+        }
+        fn record(&self, key: &str) {
+            let mut probes = self.probes.borrow_mut();
+            if !probes.contains(key) {
+                probes.insert(key.to_owned());
+            }
+        }
+        pub(super) fn get(&self, key: &str) -> Option<&ObjectMacroReplacement> {
+            self.record(key);
+            self.fields.get(key)
+        }
+        pub(super) fn contains_key(&self, key: &str) -> bool {
+            self.record(key);
+            self.fields.contains_key(key)
+        }
+        pub(super) fn insert(&mut self, key: String, value: ObjectMacroReplacement) {
+            self.record(&key);
+            self.fields.insert(key, value);
+        }
+        pub(super) fn remove(&mut self, key: &str) {
+            self.record(key);
+            self.fields.remove(key);
+        }
+        pub(super) fn contains_ambiguous(&self, key: &str) -> bool {
+            self.record(key);
+            self.ambiguous.contains(key)
+        }
+        pub(super) fn insert_ambiguous(&mut self, key: String) {
+            self.record(&key);
+            self.ambiguous.insert(key);
+        }
+        pub(super) fn remove_ambiguous(&mut self, key: &str) {
+            self.record(key);
+            self.ambiguous.remove(key);
+        }
+    }
+}
+use object_macro_environment::ObjectMacroEnvironment;
+
 /// Strip a tag keyword from the type spelling returned by C++ tooling.
 pub(crate) fn strip_tag_type_prefix(value: &str) -> &str {
     let value = value.trim_start_matches("const ");
@@ -4765,10 +4826,15 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
         .iter()
         .map(|_| ParsedFile::new(String::new()))
         .collect();
+    let probes: Vec<_> = dialects
+        .iter()
+        .map(|_| RefCell::new(HashSet::default()))
+        .collect();
     let mut visitors: Vec<_> = readings
         .iter_mut()
         .zip(dialects)
-        .map(|(parsed, dialect)| CppVisitor {
+        .zip(&probes)
+        .map(|((parsed, dialect), probes)| CppVisitor {
             file,
             source,
             parsed,
@@ -4781,6 +4847,7 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
             source_links: HashMap::default(),
             source_declarations: HashSet::default(),
             preprocessor_context_cache: Default::default(),
+            primary_family_cache: Default::default(),
             c_tag_semantics: *dialect == LanguageDialect::CppC,
             c_tag_scope_witness: false,
             recovered_class_sibling_scopes: HashMap::default(),
@@ -4790,8 +4857,10 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
             namespace_forward_scans: HashMap::default(),
             recovery_captures: Vec::new(),
             active_source_context: None,
-            object_macro_fields: object_macro_fields.clone(),
-            ambiguous_object_macro_fields: HashSet::default(),
+            object_macro_environment: ObjectMacroEnvironment::new(
+                object_macro_fields.clone(),
+                probes,
+            ),
         })
         .collect();
     let mut declaration_stacks: Vec<_> = dialects
@@ -5000,6 +5069,7 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
             namespace_aliases,
             expressions,
             statement_facts,
+            object_macro_probes: None,
         }),
         go: None,
         java: None,
@@ -5024,7 +5094,9 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
         generic_imports,
         rust_import_contexts: Vec::new(),
     };
-    for (parsed, declarations) in readings.iter_mut().zip(dialect_declarations) {
+    for ((parsed, declarations), probes) in
+        readings.iter_mut().zip(dialect_declarations).zip(probes)
+    {
         parsed.finalize_deferred_replacements();
         let links = std::mem::take(&mut parsed.source_declaration_units);
         parsed.source_declaration_units = links
@@ -5044,6 +5116,16 @@ pub(crate) fn parse_cpp_readings_observed<'tree>(
             &mut parsed.source_declaration_units,
             &mut parsed.source_declaration_metadata,
         ));
+        let mut names: Vec<_> = probes.into_inner().into_iter().collect();
+        names.sort_unstable();
+        parsed
+            .source_facts
+            .as_mut()
+            .unwrap()
+            .cpp
+            .as_mut()
+            .unwrap()
+            .object_macro_probes = Some(names);
     }
     if let Some(outermost) = cpp_unclosed_construct_openers(root).first() {
         // The recovery runs to the end of the file, which is how a reader of
@@ -5142,6 +5224,7 @@ pub struct CppVisitor<'a, 'source> {
     source_links: HashMap<CodeUnit, Vec<SourceDeclarationId>>,
     source_declarations: HashSet<SourceDeclarationId>,
     preprocessor_context_cache: crate::graph::resolver::PreprocessorContextCache,
+    primary_family_cache: crate::graph::resolver::PreprocessorContextCache,
     /// Whether this translation unit is compiled as C -- the `CppC` dialect of
     /// `LanguageDialect`, i.e. an exact lowercase `.c` extension.
     ///
@@ -5184,13 +5267,7 @@ pub struct CppVisitor<'a, 'source> {
     /// reparse, which is almost always (#2787).
     pub recovery_captures: Vec<CppRecoveryCapture>,
     active_source_context: Option<CppActiveSourceContext>,
-    /// Object-like field-list macros defined earlier in this source. Their
-    /// replacements are parsed structurally and materialized under each
-    /// invoking aggregate; no source-text expansion is used.
-    pub object_macro_fields: HashMap<String, ObjectMacroReplacement>,
-    /// Names whose active replacement is not a unique structured field list.
-    /// A later `#undef` resets the ambiguity; another `#define` does not.
-    pub ambiguous_object_macro_fields: HashSet<String>,
+    object_macro_environment: ObjectMacroEnvironment<'a>,
 }
 
 /// One source-order event from an object-like field-list macro environment.
@@ -5263,6 +5340,27 @@ fn is_cpp_undef_directive(node: Node<'_>, source: &str) -> bool {
         && node
             .child_by_field_name("directive")
             .is_some_and(|directive| node_text(directive, source).trim() == "#undef")
+}
+
+/// The preprocessor conditional family of `node`. Every declaration under a
+/// damaged conditional repeats the same displaced-terminator walk, so nodes of
+/// the primary tree share one memo for the whole parse (#22305). Nodes of
+/// recovery reparse trees stay uncached: their ids identify a node only while
+/// that short-lived tree is alive, so they must not become memo keys.
+fn conditional_family_node<'tree>(
+    node: Node<'tree>,
+    primary_root_id: usize,
+    primary_ancestry: &ParentIndex<'_>,
+    primary_family_cache: &mut crate::graph::resolver::PreprocessorContextCache,
+) -> Option<Node<'tree>> {
+    if node.id() == primary_root_id || primary_ancestry.contains(node) {
+        crate::graph::resolver::preprocessor_conditional_family_node_with_cache(
+            node,
+            primary_family_cache,
+        )
+    } else {
+        crate::graph::resolver::preprocessor_conditional_family_node(node)
+    }
 }
 
 impl<'a, 'source> CppVisitor<'a, 'source> {
@@ -5373,17 +5471,21 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
                 }
             });
             let declaration = collector.declare(occurrence, name);
-            let family =
-                crate::graph::resolver::preprocessor_conditional_family_node(node).map(|family| {
-                    if family.id() == self.primary_root_id || self.primary_ancestry.contains(family)
-                    {
-                        collector.intern_node(family)
-                    } else {
-                        collector.intern_embedded(
-                            brokk_bifrost_core::analyzer::tree_walk::node_range(family),
-                        )
-                    }
-                });
+            let family = conditional_family_node(
+                node,
+                self.primary_root_id,
+                self.primary_ancestry,
+                &mut self.primary_family_cache,
+            )
+            .map(|family| {
+                if family.id() == self.primary_root_id || self.primary_ancestry.contains(family) {
+                    collector.intern_node(family)
+                } else {
+                    collector.intern_embedded(brokk_bifrost_core::analyzer::tree_walk::node_range(
+                        family,
+                    ))
+                }
+            });
             (declaration, family)
         };
         self.source_declarations.insert(declaration);
@@ -5521,7 +5623,13 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
     ) {
         let family = evidence.and_then(|(_, node)| {
             let mut collector = self.source_collector.borrow_mut();
-            crate::graph::resolver::preprocessor_conditional_family_node(node).map(|family| {
+            conditional_family_node(
+                node,
+                self.primary_root_id,
+                self.primary_ancestry,
+                &mut self.primary_family_cache,
+            )
+            .map(|family| {
                 if family.id() == self.primary_root_id || self.primary_ancestry.contains(family) {
                     collector.intern_node(family)
                 } else {
@@ -6610,7 +6718,7 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
         use crate::graph::resolver::{
             enclosing_namespace_context, merge_preprocessor_guards,
             preprocessor_conditional_family_for_declaration_with_cache,
-            preprocessor_conditional_family_node, preprocessor_guard_environment_with_cache,
+            preprocessor_guard_environment_with_cache,
         };
         let previous = self.active_source_context.take();
         let primary = node.id() == self.primary_root_id || self.primary_ancestry.contains(node);
@@ -6690,9 +6798,14 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
                     .intern_embedded(brokk_bifrost_core::analyzer::tree_walk::node_range(family))
             }
         };
-        let family = preprocessor_conditional_family_node(preprocessor_anchor)
-            .map(intern)
-            .or_else(|| inherited.and_then(|outer| outer.family));
+        let family = conditional_family_node(
+            preprocessor_anchor,
+            self.primary_root_id,
+            self.primary_ancestry,
+            &mut self.primary_family_cache,
+        )
+        .map(intern)
+        .or_else(|| inherited.and_then(|outer| outer.family));
         let exhaustive_family = preprocessor_conditional_family_for_declaration_with_cache(
             preprocessor_anchor,
             &mut self.preprocessor_context_cache,
@@ -7029,7 +7142,7 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
                     && node.children(&mut node.walk()).all(|child| {
                         child.kind() == "identifier"
                             && self
-                                .object_macro_fields
+                                .object_macro_environment
                                 .contains_key(node_text(child, self.source))
                     })
                     && self.visit_bare_object_macro_fields(node, scope)
@@ -10980,12 +11093,11 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
             update_object_macro_field_environment(
                 node,
                 self.source,
-                &mut self.object_macro_fields,
-                &mut self.ambiguous_object_macro_fields,
+                &mut self.object_macro_environment,
             );
         } else {
-            self.object_macro_fields.remove(&name);
-            self.ambiguous_object_macro_fields.remove(&name);
+            self.object_macro_environment.remove(&name);
+            self.object_macro_environment.remove_ambiguous(&name);
         }
     }
 
@@ -11008,10 +11120,10 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
             return false;
         }
         let macro_nodes =
-            object_macro_identifier_nodes(node, self.source, &self.object_macro_fields);
+            object_macro_identifier_nodes(node, self.source, &self.object_macro_environment);
         for macro_node in &macro_nodes {
             let name = node_text(*macro_node, self.source).trim();
-            let fields = object_macro_field_closure(&self.object_macro_fields, name);
+            let fields = object_macro_field_closure(&self.object_macro_environment, name);
             self.materialize_object_macro_fields(
                 fields,
                 cpp_declaration_range(*macro_node),
@@ -11081,8 +11193,13 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
                 collector.intern_embedded(brokk_bifrost_core::analyzer::tree_walk::node_range(node))
             }
         };
-        fact.conditional_family =
-            crate::graph::resolver::preprocessor_conditional_family_node(context).map(intern);
+        fact.conditional_family = conditional_family_node(
+            context,
+            self.primary_root_id,
+            self.primary_ancestry,
+            &mut self.primary_family_cache,
+        )
+        .map(intern);
         fact.exhaustive_conditional_family = captured.exhaustive_conditional_family.map(intern);
         fact.displaced_namespace_closing_brace =
             captured.displaced_namespace_closing_brace.map(intern);
@@ -11184,18 +11301,13 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
         let mut cursor = node.walk();
         let children = node.children(&mut cursor).collect::<Vec<_>>();
         let mut recovered = Vec::<(CodeUnit, usize, usize, Vec<CppCollapsedMember<'_>>)>::new();
-        let mut object_macro_fields = self.object_macro_fields.clone();
-        let mut ambiguous_object_macro_fields = self.ambiguous_object_macro_fields.clone();
+        let mut object_macro_fields = self.object_macro_environment.clone();
         let mut open = Vec::<usize>::new();
         let mut index = 0;
         while index < children.len() {
             let keyword = children[index];
-            if update_object_macro_field_environment(
-                keyword,
-                self.source,
-                &mut object_macro_fields,
-                &mut ambiguous_object_macro_fields,
-            ) {
+            if update_object_macro_field_environment(keyword, self.source, &mut object_macro_fields)
+            {
                 index += 1;
                 continue;
             }
@@ -11230,7 +11342,6 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
                                 children[index],
                                 self.source,
                                 &mut object_macro_fields,
-                                &mut ambiguous_object_macro_fields,
                             );
                             let (preceding, inner): (Vec<_>, Vec<_>) = macro_nodes
                                 .iter()
@@ -11282,7 +11393,6 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
                     field,
                     self.source,
                     &mut object_macro_fields,
-                    &mut ambiguous_object_macro_fields,
                 );
                 recovered[class_index]
                     .3
@@ -11429,13 +11539,13 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
             return false;
         }
         let macro_nodes =
-            object_macro_identifier_nodes(node, self.source, &self.object_macro_fields);
+            object_macro_identifier_nodes(node, self.source, &self.object_macro_environment);
         let (preceding, inner): (Vec<_>, Vec<_>) = macro_nodes
             .iter()
             .partition(|macro_node| macro_node.start_byte() < head.key.start_byte());
         for macro_node in preceding {
             let fields = object_macro_field_closure(
-                &self.object_macro_fields,
+                &self.object_macro_environment,
                 &normalize_cpp_whitespace(node_text(macro_node, self.source)),
             );
             self.materialize_object_macro_fields(
@@ -11453,7 +11563,7 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
             head.opening.end_byte()..cpp_collapsed_aggregate_closing_brace(members),
             head.opening.end_position().row + 1,
             self.source,
-            &self.object_macro_fields,
+            &self.object_macro_environment,
         );
         self.declare_collapsed_aggregate(
             owner,
@@ -11536,8 +11646,7 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
             update_object_macro_field_environment(
                 node,
                 self.source,
-                &mut self.object_macro_fields,
-                &mut self.ambiguous_object_macro_fields,
+                &mut self.object_macro_environment,
             );
         }
     }
@@ -11551,7 +11660,7 @@ impl<'a, 'source> CppVisitor<'a, 'source> {
 /// invocation sees. The traversal is iterative and visits each name once, so a
 /// self-composing or mutually composing pair terminates.
 fn object_macro_field_closure(
-    environment: &HashMap<String, ObjectMacroReplacement>,
+    environment: &ObjectMacroEnvironment<'_>,
     name: &str,
 ) -> Vec<MacroReplacementField> {
     let mut fields = Vec::new();
@@ -11589,8 +11698,7 @@ fn object_macro_replacement_of(node: Node<'_>, source: &str) -> ObjectMacroRepla
 fn update_object_macro_field_environment(
     node: Node<'_>,
     source: &str,
-    fields: &mut HashMap<String, ObjectMacroReplacement>,
-    ambiguous: &mut HashSet<String>,
+    fields: &mut ObjectMacroEnvironment<'_>,
 ) -> bool {
     match node.kind() {
         "preproc_def" => {
@@ -11598,13 +11706,13 @@ fn update_object_macro_field_environment(
                 return false;
             };
             let replacement = object_macro_replacement_of(node, source);
-            if replacement.is_empty() || ambiguous.contains(&name) {
+            if replacement.is_empty() || fields.contains_ambiguous(&name) {
                 fields.remove(&name);
-                ambiguous.insert(name);
+                fields.insert_ambiguous(name);
             } else if let Some(previous) = fields.get(&name) {
                 if previous != &replacement {
                     fields.remove(&name);
-                    ambiguous.insert(name);
+                    fields.insert_ambiguous(name);
                 }
             } else {
                 fields.insert(name, replacement);
@@ -11616,9 +11724,9 @@ fn update_object_macro_field_environment(
                 let name = node_text(argument, source).trim();
                 fields.remove(name);
                 if inside_preprocessor_conditional(node) {
-                    ambiguous.insert(name.to_string());
+                    fields.insert_ambiguous(name.to_string());
                 } else {
-                    ambiguous.remove(name);
+                    fields.remove_ambiguous(name);
                 }
             }
             true
@@ -11630,7 +11738,7 @@ fn update_object_macro_field_environment(
 fn object_macro_identifier_nodes<'tree>(
     node: Node<'tree>,
     source: &str,
-    fields: &HashMap<String, ObjectMacroReplacement>,
+    fields: &ObjectMacroEnvironment<'_>,
 ) -> Vec<Node<'tree>> {
     walk_object_macro_identifier_nodes(node, |current, result| {
         if matches!(
@@ -11669,11 +11777,10 @@ fn walk_object_macro_identifier_nodes<'tree>(
 fn object_macro_identifier_nodes_with_environment<'tree>(
     node: Node<'tree>,
     source: &str,
-    fields: &mut HashMap<String, ObjectMacroReplacement>,
-    ambiguous: &mut HashSet<String>,
+    fields: &mut ObjectMacroEnvironment<'_>,
 ) -> Vec<Node<'tree>> {
     walk_object_macro_identifier_nodes(node, |current, result| {
-        if update_object_macro_field_environment(current, source, fields, ambiguous) {
+        if update_object_macro_field_environment(current, source, fields) {
             return true;
         }
         if matches!(
@@ -11825,7 +11932,7 @@ fn cpp_collapsed_aggregate_members<'tree>(
     region: std::ops::Range<usize>,
     region_start_line: usize,
     source: &str,
-    environment: &HashMap<String, ObjectMacroReplacement>,
+    environment: &ObjectMacroEnvironment<'_>,
 ) -> Vec<CppCollapsedMember<'tree>> {
     let mut members = macro_nodes
         .iter()
@@ -12368,6 +12475,9 @@ fn extract_function_info_from_name(
             None => (owner, name, package_name),
         }
     };
+    if name.is_empty() {
+        return None;
+    }
     let suffix = cpp_declarator_identity_suffix(declarator, parameters_node, source);
     let mut signature = if suffix.is_empty() {
         parameters_text
@@ -23751,6 +23861,7 @@ namespace internal {
         let dependencies =
             RefCell::new(crate::source_dependencies::DeclarationDependencies::default());
         let ancestry = ParentIndex::new(tree.root_node());
+        let probes = RefCell::new(HashSet::default());
         let mut visitor = CppVisitor {
             file: &file,
             source,
@@ -23764,6 +23875,7 @@ namespace internal {
             source_links: HashMap::default(),
             source_declarations: HashSet::default(),
             preprocessor_context_cache: Default::default(),
+            primary_family_cache: Default::default(),
             active_source_context: None,
             c_tag_semantics: false,
             c_tag_scope_witness: false,
@@ -23773,8 +23885,7 @@ namespace internal {
             partitioned_regions: Vec::new(),
             namespace_forward_scans: HashMap::default(),
             recovery_captures: Vec::new(),
-            object_macro_fields: HashMap::default(),
-            ambiguous_object_macro_fields: HashSet::default(),
+            object_macro_environment: ObjectMacroEnvironment::new(HashMap::default(), &probes),
         };
         let recovered = visitor
             .recovered_namespace_scope(tail_node, &scope)
@@ -23890,6 +24001,7 @@ namespace internal {
         let dependencies =
             RefCell::new(crate::source_dependencies::DeclarationDependencies::default());
         let ancestry = ParentIndex::new(tree.root_node());
+        let probes = RefCell::new(HashSet::default());
         let mut visitor = CppVisitor {
             file: &file,
             source,
@@ -23903,6 +24015,7 @@ namespace internal {
             source_links: HashMap::default(),
             source_declarations: HashSet::default(),
             preprocessor_context_cache: Default::default(),
+            primary_family_cache: Default::default(),
             active_source_context: None,
             c_tag_semantics: false,
             c_tag_scope_witness: false,
@@ -23912,8 +24025,7 @@ namespace internal {
             partitioned_regions: Vec::new(),
             namespace_forward_scans: HashMap::default(),
             recovery_captures: Vec::new(),
-            object_macro_fields: HashMap::default(),
-            ambiguous_object_macro_fields: HashSet::default(),
+            object_macro_environment: ObjectMacroEnvironment::new(HashMap::default(), &probes),
         };
         // The surviving `namespace_definition` takes the ordinary namespace
         // visit, which declares each level with its own name token.

@@ -55,6 +55,8 @@ pub enum ContainedReadRefusalCause {
     Containment,
     /// The requested lexical path contains a Windows reserved device name.
     WindowsReservedPath,
+    /// The path cannot be represented by an exact portable workspace key.
+    NonExactWorkspacePath,
     /// The path names an entry that an open which never follows links
     /// refused, wherever it points: a symbolic link, or on Windows any
     /// reparse point (a symbolic link, junction or volume mount point).
@@ -82,6 +84,10 @@ impl fmt::Display for ContainedReadRefusal {
             ContainedReadRefusalCause::WindowsReservedPath => write!(
                 formatter,
                 "{path} contains a reserved Windows device name; the read was refused"
+            ),
+            ContainedReadRefusalCause::NonExactWorkspacePath => write!(
+                formatter,
+                "{path} cannot be represented as an exact portable workspace key; the read was refused"
             ),
             #[cfg(not(windows))]
             ContainedReadRefusalCause::UnfollowedLink => write!(
@@ -1074,6 +1080,11 @@ fn classify(error: io::Error, rel_path: &Path) -> io::Error {
 
 pub(crate) fn refuse(rel_path: &Path) -> io::Error {
     refuse_with(rel_path, ContainedReadRefusalCause::Containment)
+}
+
+/// Refuse a path that cannot be represented as an exact portable key.
+pub fn refuse_non_exact_path(rel_path: &Path) -> io::Error {
+    refuse_with(rel_path, ContainedReadRefusalCause::NonExactWorkspacePath)
 }
 
 fn refuse_with(rel_path: &Path, cause: ContainedReadRefusalCause) -> io::Error {

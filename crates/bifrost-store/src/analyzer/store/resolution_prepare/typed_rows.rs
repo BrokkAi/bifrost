@@ -45,6 +45,7 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
 use brokk_bifrost_core::analyzer::structural::resolution::{
     ALL_BOUNDARY_STATUSES, ALL_RESOLUTION_COMPLETION_REASON_KINDS,
 };
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
 use crate::analyzer::resolution::{
     BindingFragmentId, BindingNodeId, LoweredBindingProjection, LoweredCallApplicabilityObligation,
@@ -84,18 +85,18 @@ pub(crate) const TYPE_FRONTIERS_BY_REFERENCE_SQL: &str = "SELECT slot, role, ide
      WHERE blob_id = ?1 AND identity_reference IN (SELECT value FROM json_each(?2))";
 
 pub(crate) const TYPE_TRANSFERS_BY_SOURCE_SQL: &str = "SELECT source_slot, rule, target_slot, kind, indirection_delta, \
-            reference_indirection_delta, value_transform, json(completion) \
+            reference_indirection_delta, mutable_references, value_transform, json(completion) \
      FROM resolution_type_transfers \
      WHERE blob_id = ?1 AND source_slot IN (SELECT value FROM json_each(?2)) \
      ORDER BY source_slot, rule";
 
 pub(crate) const TYPE_TRANSFERS_BY_TARGET_SQL: &str = "SELECT source_slot, rule, target_slot, kind, indirection_delta, \
-            reference_indirection_delta, value_transform, json(completion) \
+            reference_indirection_delta, mutable_references, value_transform, json(completion) \
      FROM resolution_type_transfers INDEXED BY resolution_type_transfers_target \
      WHERE blob_id = ?1 AND target_slot IN (SELECT value FROM json_each(?2)) \
      ORDER BY target_slot, source_slot, rule";
 
-pub(crate) const BINARY_OPERATIONS_BY_OUTPUT_SQL: &str = "SELECT output_slot, left_slot, right_slot, operator, right_reference FROM resolution_binary_operations WHERE blob_id = ?1 AND output_slot IN (SELECT value FROM json_each(?2)) ORDER BY output_slot";
+pub(crate) const BINARY_OPERATIONS_BY_OUTPUT_SQL: &str = "SELECT output_slot, left_slot, right_slot, operator FROM resolution_binary_operations WHERE blob_id = ?1 AND output_slot IN (SELECT value FROM json_each(?2)) ORDER BY output_slot";
 pub(crate) const TYPE_PRODUCTIONS_BY_OUTPUT_SQL: &str = "SELECT output_slot, constructor, length_token, element_slot FROM resolution_type_productions WHERE blob_id = ?1 AND output_slot IN (SELECT value FROM json_each(?2)) ORDER BY output_slot";
 
 pub(crate) const TYPE_COMPONENTS_BY_CONTAINER_SQL: &str = "SELECT container_slot, constructor, kind, component_slot \
@@ -109,12 +110,12 @@ pub(crate) const DECLARED_TYPE_ARGUMENTS_BY_OWNER_SQL: &str = "SELECT owner_slot
      ORDER BY owner_slot, ordinal";
 
 pub(crate) const TYPE_ARGUMENTS_BY_APPLICATION_SQL: &str = "SELECT application_slot, ordinal, argument_slot, \
-     indirection_delta, reference_indirection_delta FROM resolution_type_arguments \
+     indirection_delta, reference_indirection_delta, mutable_references FROM resolution_type_arguments \
      WHERE blob_id = ?1 AND application_slot IN (SELECT value FROM json_each(?2)) \
      ORDER BY application_slot, ordinal";
 
 pub(crate) const GENERIC_TYPE_ALIAS_PARAMETERS_BY_ALIAS_SQL: &str = "SELECT alias_definition, ordinal, \
-     parameter_definition, target_slot, indirection_delta, reference_indirection_delta \
+     parameter_definition, target_slot, indirection_delta, reference_indirection_delta, mutable_references \
      FROM resolution_generic_type_alias_parameters \
      WHERE blob_id = ?1 AND alias_definition IN (SELECT value FROM json_each(?2)) \
      ORDER BY alias_definition, ordinal";
@@ -352,8 +353,7 @@ pub(crate) struct PreparedTypeTransferRow {
     pub(crate) rule: i64,
     pub(crate) target_slot: i64,
     pub(crate) kind: i64,
-    pub(crate) indirection_delta: i64,
-    pub(crate) reference_indirection_delta: i64,
+    pub(crate) change: LayerChange,
     pub(crate) value_transform: i64,
     pub(crate) completion: Option<PreparedBody>,
 }
@@ -372,7 +372,6 @@ pub(crate) struct PreparedBinaryOperationRow {
     pub(crate) left_slot: i64,
     pub(crate) right_slot: i64,
     pub(crate) operator: i64,
-    pub(crate) right_reference: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -395,8 +394,7 @@ pub(crate) struct PreparedTypeArgumentRow {
     pub(crate) application_slot: i64,
     pub(crate) ordinal: i64,
     pub(crate) argument_slot: i64,
-    pub(crate) indirection_delta: i64,
-    pub(crate) reference_indirection_delta: i64,
+    pub(crate) layers: TypeLayers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -405,8 +403,7 @@ pub(crate) struct PreparedGenericTypeAliasParameterRow {
     pub(crate) ordinal: i64,
     pub(crate) parameter_definition: i64,
     pub(crate) target_slot: i64,
-    pub(crate) indirection_delta: i64,
-    pub(crate) reference_indirection_delta: i64,
+    pub(crate) layers: TypeLayers,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -664,7 +661,7 @@ fn completion_body(
     Some(out)
 }
 
-/// `[[category, identity, indirection, reference_indirection, addressable], ...]`:
+/// `[[category, identity, indirection, reference_indirection, addressable, mutable_references?], ...]`:
 /// category 0 a type object, 1 a runtime value; `addressable` is 0 or 1 and is
 /// 0 for a type object, which has none.
 fn slot_values_body(
@@ -675,24 +672,10 @@ fn slot_values_body(
 ) -> PreparedBody {
     let mut out = vec![PathBodyToken::Open];
     for value in values {
-        assert!(
-            value.obligation().is_none(),
-            "query-local value obligations cannot be persisted"
-        );
-        let ty: ResolutionTypeRef = value.ty();
-        assert_eq!(
-            ty.unwrap_indirection(),
-            0,
-            "query-local unwrap indirection cannot be persisted"
-        );
         out.push(PathBodyToken::Open);
         out.push(PathBodyToken::Int(i64::from(value.addressable().is_some())));
-        out.push(signed(names, keys, identities, ty.identity()));
-        out.push(PathBodyToken::Int(i64::from(ty.indirection())));
-        out.push(PathBodyToken::Int(i64::from(ty.reference_indirection())));
-        out.push(PathBodyToken::Int(i64::from(
-            value.addressable().unwrap_or(false),
-        )));
+        out.push(signed(names, keys, identities, value.ty().identity()));
+        out.extend(encode_slot_layers(*value).map(PathBodyToken::Int));
         out.push(PathBodyToken::Close);
     }
     out.push(PathBodyToken::Close);
@@ -749,8 +732,7 @@ pub(super) fn prepare_typed_rows(
                 "type transfer target slot",
             ),
             kind: code(ALL_RESOLUTION_TYPE_TRANSFER_KINDS, transfer.kind()),
-            indirection_delta: rule.indirection_delta(),
-            reference_indirection_delta: rule.reference_indirection_delta(),
+            change: rule.change(),
             value_transform: value_transform_code(rule.value_transform()),
             completion: completion_body(&mut names, keys, identities, rule.completion()),
         });
@@ -761,10 +743,6 @@ pub(super) fn prepare_typed_rows(
             output_slot: local_catalog(keys, identities, operation.output, "binary output"),
             left_slot: local_catalog(keys, identities, operation.left, "binary left operand"),
             right_slot: local_catalog(keys, identities, operation.right, "binary right operand"),
-            right_reference: code(
-                brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_REFERENCES,
-                operation.right_reference,
-            ),
             operator: code(
                 brokk_bifrost_core::analyzer::resolution_facts::ALL_RESOLUTION_BINARY_OPERATORS,
                 operation.operator,
@@ -848,8 +826,7 @@ pub(super) fn prepare_typed_rows(
                 argument.argument(),
                 "generic type argument slot",
             ),
-            indirection_delta: i64::from(argument.indirection_delta()),
-            reference_indirection_delta: i64::from(argument.reference_indirection_delta()),
+            layers: argument.layers(),
         });
     }
 
@@ -887,8 +864,7 @@ pub(super) fn prepare_typed_rows(
                     parameter.target(),
                     "generic type alias target slot",
                 ),
-                indirection_delta: i64::from(parameter.indirection_delta()),
-                reference_indirection_delta: i64::from(parameter.reference_indirection_delta()),
+                layers: parameter.layers(),
             });
     }
 
@@ -1312,9 +1288,7 @@ pub(super) fn prepare_typed_rows(
         body.push(PathBodyToken::Open);
         for binding in signature.result_bindings() {
             body.push(PathBodyToken::Open);
-            body.push(PathBodyToken::Int(i64::from(binding.ordinal())));
-            body.push(PathBodyToken::Int(binding.indirection_delta()));
-            body.push(PathBodyToken::Int(binding.reference_indirection_delta()));
+            body.extend(encode_binding(*binding).map(PathBodyToken::Int));
             body.push(PathBodyToken::Close);
         }
         body.push(PathBodyToken::Close);
@@ -1329,9 +1303,7 @@ pub(super) fn prepare_typed_rows(
             match parameter {
                 Some(parameter) => {
                     body.push(PathBodyToken::Open);
-                    body.push(PathBodyToken::Int(i64::from(parameter.ordinal())));
-                    body.push(PathBodyToken::Int(parameter.indirection_delta()));
-                    body.push(PathBodyToken::Int(parameter.reference_indirection_delta()));
+                    body.extend(encode_binding(parameter).map(PathBodyToken::Int));
                     body.push(PathBodyToken::Close);
                 }
                 None => body.push(PathBodyToken::Null),
@@ -1647,6 +1619,145 @@ pub(crate) fn decode_type_frontier(
     })
 }
 
+pub(crate) fn encode_change(change: LayerChange) -> (i64, i64, Option<i64>) {
+    assert_eq!(
+        change.stripped().references(),
+        0,
+        "stored transfers never strip references"
+    );
+    let (_, references, mutable) = encode_layers(change.pushed());
+    (change.indirection_delta(), references, mutable)
+}
+
+pub(crate) fn encode_layers(layers: TypeLayers) -> (i64, i64, Option<i64>) {
+    (
+        layers.indirection().into(),
+        layers.references().into(),
+        (layers.references() > 0).then(|| i64::from(layers.mutable_references())),
+    )
+}
+
+/// The fields following a slot value's category and semantic identity.
+pub(crate) fn encode_slot_layers(value: ResolutionSlotValue) -> impl Iterator<Item = i64> {
+    assert!(
+        value.obligation().is_none(),
+        "query-local value obligations cannot be persisted"
+    );
+    assert_eq!(
+        value.ty().unwrap_indirection(),
+        0,
+        "query-local unwrap indirection cannot be persisted"
+    );
+    let (depth, references, mutable) = encode_layers(value.ty().layers());
+    [
+        depth,
+        references,
+        i64::from(value.addressable().unwrap_or(false)),
+    ]
+    .into_iter()
+    .chain(mutable)
+}
+
+pub(crate) fn encode_binding(binding: LoweredCallableResultBinding) -> impl Iterator<Item = i64> {
+    let change = binding.change();
+    let strip = change.stripped();
+    let push = change.pushed();
+    let sides = (strip.references() != 0 || push.references() != 0).then_some([
+        i64::from(strip.references()),
+        i64::from(strip.mutable_references()),
+        i64::from(push.references()),
+        i64::from(push.mutable_references()),
+    ]);
+    [
+        i64::from(binding.ordinal()),
+        change.indirection_delta(),
+        change.reference_delta(),
+    ]
+    .into_iter()
+    .chain(sides.into_iter().flatten())
+}
+
+fn decode_binding(value: &Element) -> super::super::Result<LoweredCallableResultBinding> {
+    let invalid = || StoreError::corrupt("invalid callable result binding layers");
+    let [ordinal, depth, references, sides @ ..] = array(value, "result binding")? else {
+        return Err(invalid());
+    };
+    let depth = number(depth, "indirection")?;
+    let references = number(references, "reference indirection")?;
+    let change = match sides {
+        [] if references == 0 => LayerChange::pointers(depth),
+        [strip, strip_bits, push, push_bits] => {
+            let layers = |count, bits| {
+                let count = unsigned(count, "binding reference count")?;
+                TypeLayers::from_counts(count, count, unsigned(bits, "binding mutable references")?)
+                    .ok_or_else(invalid)
+            };
+            let strip = layers(strip, strip_bits)?;
+            let push = layers(push, push_bits)?;
+            let change = LayerChange::strip(strip)
+                .then(LayerChange::push(push))
+                .ok_or_else(invalid)?;
+            if change.is_empty() || change.reference_delta() != references {
+                return Err(invalid());
+            }
+            let pointers = depth
+                .checked_sub(references)
+                .and_then(LayerChange::pointers)
+                .ok_or_else(invalid)?;
+            change.then(pointers)
+        }
+        _ => None,
+    }
+    .ok_or_else(invalid)?;
+    Ok(LoweredCallableResultBinding::new(
+        unsigned(ordinal, "binding ordinal")?,
+        change,
+    ))
+}
+
+fn decode_change(
+    depth: i64,
+    references: i64,
+    mutable: Option<i64>,
+) -> super::super::Result<LayerChange> {
+    let invalid = || StoreError::corrupt("invalid type layer change");
+    let references = u32::try_from(references).map_err(|_| invalid())?;
+    let layers = decode_layers(references, references, mutable)?;
+    depth
+        .checked_sub(i64::from(references))
+        .and_then(LayerChange::pointers)
+        .and_then(|pointers| pointers.then(LayerChange::push(layers)))
+        .ok_or_else(invalid)
+}
+
+pub(crate) fn decode_layers(
+    depth: u32,
+    references: u32,
+    mutable: Option<i64>,
+) -> super::super::Result<TypeLayers> {
+    let invalid = || StoreError::corrupt("invalid type layers");
+    let bits = match (references, mutable) {
+        (0, None) => 0,
+        (0, Some(_)) | (_, None) => return Err(invalid()),
+        (_, Some(bits)) => u32::try_from(bits).map_err(|_| invalid())?,
+    };
+    TypeLayers::from_counts(depth, references, bits).ok_or_else(invalid)
+}
+
+pub(crate) fn decode_argument_layers(
+    depth: i64,
+    references: i64,
+    mutable: Option<i64>,
+) -> super::super::Result<TypeLayers> {
+    let count = |n| {
+        i8::try_from(n)
+            .ok()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(|| StoreError::corrupt("type argument depth outside 0..=127"))
+    };
+    decode_layers(count(depth)?, count(references)?, mutable)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_type_transfer(
     context: impl TypedBodyDecoder,
@@ -1656,6 +1767,7 @@ pub(crate) fn decode_type_transfer(
     kind: i64,
     indirection_delta: i64,
     reference_indirection_delta: i64,
+    mutable: Option<i64>,
     value_transform: i64,
     completion: Option<&str>,
 ) -> super::super::Result<LoweredTypeTransfer> {
@@ -1666,6 +1778,7 @@ pub(crate) fn decode_type_transfer(
         kind,
         indirection_delta,
         reference_indirection_delta,
+        mutable,
         value_transform,
         context.completion(completion)?,
     )
@@ -1679,6 +1792,7 @@ pub(crate) fn decode_type_transfer_fields(
     kind: i64,
     indirection_delta: i64,
     reference_indirection_delta: i64,
+    mutable: Option<i64>,
     value_transform: i64,
     completion: ResolutionCompletion,
 ) -> super::super::Result<LoweredTypeTransfer> {
@@ -1689,11 +1803,10 @@ pub(crate) fn decode_type_transfer_fields(
             kind,
             "type transfer kind",
         )?,
-        TypeTransferRule::new_with_reference_indirection(
+        TypeTransferRule::new(
             rule,
             target_slot,
-            indirection_delta,
-            reference_indirection_delta,
+            decode_change(indirection_delta, reference_indirection_delta, mutable)?,
             value_transform_from_code(value_transform)?,
             completion,
         ),
@@ -1739,16 +1852,17 @@ pub(crate) fn decode_type_argument(
     argument: i64,
     indirection_delta: i64,
     reference_indirection_delta: i64,
-) -> LoweredTypeArgument {
-    LoweredTypeArgument::new(
+    mutable: Option<i64>,
+) -> super::super::Result<LoweredTypeArgument> {
+    Ok(LoweredTypeArgument::new(
         context.semantic(application),
         u32::try_from(ordinal).expect("stored type argument ordinal fits u32"),
         context.semantic(argument),
-        i8::try_from(indirection_delta).expect("stored type argument indirection fits i8"),
-        i8::try_from(reference_indirection_delta).expect("stored reference indirection fits i8"),
-    )
+        decode_argument_layers(indirection_delta, reference_indirection_delta, mutable)?,
+    ))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_generic_type_alias_parameter(
     context: TypedRowContext,
     alias: i64,
@@ -1757,16 +1871,15 @@ pub(crate) fn decode_generic_type_alias_parameter(
     target: i64,
     indirection_delta: i64,
     reference_indirection_delta: i64,
-) -> LoweredGenericTypeAliasParameter {
-    LoweredGenericTypeAliasParameter::new(
+    mutable: Option<i64>,
+) -> super::super::Result<LoweredGenericTypeAliasParameter> {
+    Ok(LoweredGenericTypeAliasParameter::new(
         context.semantic(alias),
         u32::try_from(ordinal).expect("stored generic alias parameter ordinal fits u32"),
         context.semantic(parameter),
         context.semantic(target),
-        i8::try_from(indirection_delta).expect("stored alias indirection fits i8"),
-        i8::try_from(reference_indirection_delta)
-            .expect("stored alias reference indirection fits i8"),
-    )
+        decode_argument_layers(indirection_delta, reference_indirection_delta, mutable)?,
+    ))
 }
 
 pub(crate) fn decode_underlying_type(
@@ -1842,11 +1955,20 @@ pub(crate) fn decode_intrinsic_values(
     array(&parsed, "intrinsic values")?
         .iter()
         .map(|value| {
-            let cells = arity(value, "intrinsic value", 5)?;
-            let ty = ResolutionTypeRef::new_with_reference_indirection(
+            let cells = array(value, "intrinsic value")?;
+            if !matches!(cells.len(), 5 | 6) {
+                return Err(StoreError::corrupt("invalid intrinsic value arity"));
+            }
+            let ty = ResolutionTypeRef::with_layers(
                 context.checked_signed_semantic(number(&cells[1], "intrinsic identity")?)?,
-                unsigned(&cells[2], "indirection")?,
-                unsigned(&cells[3], "reference indirection")?,
+                decode_layers(
+                    unsigned(&cells[2], "indirection")?,
+                    unsigned(&cells[3], "reference indirection")?,
+                    cells
+                        .get(5)
+                        .map(|bits| number(bits, "mutable references"))
+                        .transpose()?,
+                )?,
             );
             let addressable = boolean(&cells[4], "addressability")?;
             match number(&cells[0], "intrinsic category")? {
@@ -2365,24 +2487,17 @@ pub(crate) fn decode_callable_signature_body(
     } else {
         context.completion(Some(&cells[2].to_string()))?
     };
-    let binding = |v: &Element| -> super::super::Result<LoweredCallableResultBinding> {
-        let v = arity(v, "result binding", 3)?;
-        Ok(LoweredCallableResultBinding::new(
-            unsigned(&v[0], "binding ordinal")?,
-            number(&v[1], "indirection")?,
-            number(&v[2], "reference indirection")?,
-        ))
-    };
+
     let bindings = array(&cells[3], "result bindings")?
         .iter()
-        .map(binding)
+        .map(decode_binding)
         .collect::<super::super::Result<Vec<_>>>()?;
     let optional_binding =
         |v: &Element| -> super::super::Result<Option<LoweredCallableResultBinding>> {
             if v.is_null() {
                 Ok(None)
             } else {
-                Ok(Some(binding(v)?))
+                Ok(Some(decode_binding(v)?))
             }
         };
     let receiver = if cells[4].is_null() {

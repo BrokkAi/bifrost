@@ -80,12 +80,14 @@ impl AnalyzerStoreCsharpApi for AnalyzerStore {
         workspace_id: &WorkspaceId,
         generation: GenerationId,
         captured: &[CSharpCapturedConfigurationInput<'_>],
+        unavailable: &[crate::analyzer::store::UnavailableConfigurationInput],
     ) -> Result<Option<CSharpCompilationSetRef>> {
         AnalyzerStore::derive_csharp_compilation_set_from_inputs(
             self,
             workspace_id,
             generation,
             captured,
+            unavailable,
         )
     }
     fn selected_csharp_compilations_api(

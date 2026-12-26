@@ -11,7 +11,7 @@ use super::member_names::{
     CandidateNames, NameIndex, ReferenceRole, structural_property_spellings,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) enum Trigger {
     Conversion(String),
     SourceFallback {
@@ -27,6 +27,28 @@ pub(super) enum Trigger {
         possible_constructor: bool,
         role: ReferenceRole,
     },
+}
+
+impl brokk_bifrost_core::retention_budget::RetainedBytes for Trigger {
+    fn retained_bytes(&self) -> usize {
+        use brokk_bifrost_core::allocation_size::allocation_size;
+
+        let (location, name, jvm_name) = match self {
+            Self::Conversion(location) | Self::SourceFallback { location, .. } => {
+                (location, None, None)
+            }
+            Self::Reference {
+                location,
+                name,
+                jvm_name,
+                ..
+            } => (location, name.as_ref(), jvm_name.as_ref()),
+        };
+        size_of::<Self>()
+            + allocation_size(location.capacity())
+            + name.map_or(0, |s| allocation_size(s.capacity()))
+            + jvm_name.map_or(0, |s| allocation_size(s.capacity()))
+    }
 }
 
 fn kotlin_reference(location: String, name: Option<String>, possible_constructor: bool) -> Trigger {
@@ -313,7 +335,9 @@ pub(super) fn reason(
     if index.triggers.is_empty() || (!candidate.is_function() && !field) {
         return None;
     }
-    let abstract_candidate = candidate.is_function() && facts.possibly_abstract.unwrap_or(true);
+    let abstract_candidate = candidate.is_function()
+        && !facts.java_annotation_element
+        && facts.possibly_abstract.unwrap_or(true);
     let owner = abstract_candidate
         .then(|| analyzer.parent_of(candidate))
         .flatten()

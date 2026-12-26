@@ -311,6 +311,9 @@ impl OutputReportRow {
                         .transpose()?,
                 });
             }
+            // The evidence is ordered by typed keys, whose kinds do not sort
+            // like their labels.
+            origins.sort_by(|left, right| left.event.cmp(&right.event));
             findings.push(OutputFindingRow {
                 model_receipt: (!finding.model_receipt().is_empty())
                     .then(|| finding.model_receipt().clone()),

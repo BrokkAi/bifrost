@@ -68,8 +68,10 @@ pub struct RustDependencyPackAdapter;
 /// #12734 records each item's rustdoc stability.
 /// #14450 records inherent impl self arguments, header trait bounds, and negative Sized impls.
 /// #17789 retains concrete (non-generic, unconditional) auto-trait impls.
+/// #13396 and #13408 resolve every generic in its scope: a signature generic the
+/// owner cannot name is Unknown, and a hierarchy argument keeps its parameter.
 pub(crate) const RUST_PACK_PRODUCER_VERSION: &str =
-    concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-18");
+    concat!(env!("CARGO_PKG_VERSION"), "+rust-pack-21");
 
 /// Minimum `+rust-pack-<N>` producer revision whose `implemented_traits_complete`
 /// inventory retains synthetic `impl !Sized` on nongeneric structs (#14450).

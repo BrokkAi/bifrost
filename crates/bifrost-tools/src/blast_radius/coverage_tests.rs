@@ -46,7 +46,6 @@ fn scope_defaults_and_limits_preserve_reached_file_count() {
     assert!(error.contains("1") && error.contains("1000"), "{error}");
     let result = blast_radius_at_root(
         root,
-        None,
         BlastRadiusParams {
             target: Some(target.to_string()),
             ..BlastRadiusParams::default()
@@ -60,7 +59,6 @@ fn scope_defaults_and_limits_preserve_reached_file_count() {
     assert!(result.test_scopes.len() <= 100, "{result:#?}");
     let one_scope = blast_radius_at_root(
         root,
-        None,
         BlastRadiusParams {
             target: Some(target.to_string()),
             max_scopes: 1,
@@ -111,7 +109,6 @@ fn changed_and_missing_functions_render_distinct_outcomes() {
     let target = commit_all(&repo, "target");
     let blast = blast_radius_at_root(
         root,
-        None,
         BlastRadiusParams {
             target: Some(target.to_string()),
             ..BlastRadiusParams::default()
@@ -137,7 +134,6 @@ fn changed_and_missing_functions_render_distinct_outcomes() {
     );
     let missing = missing_tests_at_root(
         root,
-        None,
         MissingTestsParams {
             base: None,
             target: Some(target.to_string()),
@@ -190,7 +186,6 @@ fn external_test_and_production_caller_reach_changed_function() {
     let target = commit_all(&repo, "target");
     let result = missing_tests_at_root(
         root,
-        None,
         MissingTestsParams {
             base: None,
             target: Some(target.to_string()),
@@ -224,10 +219,15 @@ fn incomplete_blast_radius_text_names_the_reason() {
     let workspace = WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default())
         .expect("workspace analyzer");
     let cancellation = CancellationToken::default();
-    cancellation.cancel();
-    let result = blast_radius_at_root(
+    let graph_cancellation = cancellation.clone();
+    let cancellation = cancellation.with_phase_sink(move |phase| {
+        if phase == "building the target file dependency graph" {
+            graph_cancellation.cancel();
+        }
+    });
+    let result = blast_radius_worktree(
         root,
-        Some(workspace.analyzer()),
+        workspace.analyzer(),
         BlastRadiusParams::default(),
         &DiffAnalysisOptions::default(),
         &cancellation,
@@ -276,7 +276,6 @@ fn same_file_test_call_reaches_changed_function() {
     let target = commit_all(&repo, "target");
     let result = missing_tests_at_root(
         root,
-        None,
         MissingTestsParams {
             base: None,
             target: Some(target.to_string()),
@@ -326,7 +325,6 @@ fn renamed_dependency_combines_old_and_new_test_distances() {
     let target = commit_all(&repo, "target");
     let result = blast_radius_at_root(
         root,
-        None,
         BlastRadiusParams {
             target: Some(target.to_string()),
             ..BlastRadiusParams::default()
@@ -362,7 +360,6 @@ fn deleted_rust_dependency_keeps_old_side_test_recovery_when_python_is_added() {
     let target = commit_all(&repo, "target");
     let result = blast_radius_at_root(
         root,
-        None,
         BlastRadiusParams {
             target: Some(target.to_string()),
             ..BlastRadiusParams::default()
@@ -403,7 +400,6 @@ fn nested_directory_scope_collapse_counts_each_reached_test_once() {
     let target = commit_all(&repo, "target");
     let result = blast_radius_at_root(
         root,
-        None,
         BlastRadiusParams {
             target: Some(target.to_string()),
             max_scopes: 1,
@@ -463,7 +459,6 @@ fn usable_incomplete_graph_keeps_proven_test_reachability_and_reasons() {
     let target = commit_all(&repo, "target");
     let result = missing_tests_at_root(
         root,
-        None,
         MissingTestsParams {
             base: None,
             target: Some(target.to_string()),
@@ -516,7 +511,6 @@ fn changed_outer_function_resolves_when_nested_function_shares_its_end_line() {
     let target = commit_all(&repo, "target");
     let result = missing_tests_at_root(
         root,
-        None,
         MissingTestsParams {
             base: None,
             target: Some(target.to_string()),

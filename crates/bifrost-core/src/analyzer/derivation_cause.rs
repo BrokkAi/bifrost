@@ -83,7 +83,6 @@ pub mod reason {
         RUST_COPY_MATCHING_TRAIT_IMPL = "rust_copy.matching_trait_impl" => None,
         RUST_COPY_PUBLICATION_INCOMPLETE = "rust_copy.publication_incomplete" => None,
         RUST_COPY_TARGET_UNAVAILABLE = "rust_copy.target_unavailable" => Some(DerivationExecutionCause::Provider),
-        RUST_STD_PATH_FRONTIER_NO_VERDICT = "rust_std_path_frontier.no_verdict" => None,
         JVM_INDEX_CAPPED_ENTRIES = "jvm.index.capped_entries" => None,
         ARTIFACT_MEMBERS_LIMIT = "limit.artifact_members" => None,
         KOTLIN_CLASSIFICATION_CAPPED = "kotlin.classification_capped" => None,

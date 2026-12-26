@@ -9,7 +9,6 @@
 )]
 fn rust_reason_indexed_fixture_survives_shifted_blob_allocations() {
     use brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason;
-    use brokk_bifrost_analysis::analyzer::store::resolution_operation::rust_crate_context::crate_gap_reason;
     use brokk_bifrost_analysis::analyzer::store::resolution_operation::native_units::public_completion_details;
     const SOURCE: &str = "use engine::target as alias; fn caller() { alias(); }";
     // The undecided macro invocation sits in the provider crate root, which the
@@ -145,34 +144,14 @@ fn rust_reason_indexed_fixture_survives_shifted_blob_allocations() {
                    persisted_facts: &FileResolutionFacts| {
         let mut operation = fixture.open_ready(&cancellation);
         operation.ready.context_identities = identities.clone();
-        // The crate context mints its own reason for each persisted crate gap
-        // and discharges it onto descriptors, so it is observed by minting it
-        // from the real indexed rows, in the one shared identity arena.
-        let gaps = {
-            let mut statement = operation.ready.inventory.connection().prepare(
-                "SELECT gap.gap_kind, gap.subject, json(gap.detail) FROM rust_resolution_unit_summary_gaps gap WHERE gap.gap_kind='open_export_inventory' AND json_extract(gap.detail,'$.evidence[0].reason')='UnsupportedMacroGeneratedModule' AND EXISTS (SELECT 1 FROM json_tree(gap.detail) item WHERE item.key='member_blob' AND item.atom=?1) ORDER BY gap.subject"
-            ).unwrap();
-            statement.query_map([target_blob], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))
-                .unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap()
-        };
+        // The reasons on the answers below are minted from these rows.
+        let blob_bearing_gap = operation.ready.inventory.connection().prepare(
+                "SELECT 1 FROM rust_resolution_unit_summary_gaps gap WHERE gap.gap_kind='open_export_inventory' AND json_extract(gap.detail,'$.evidence[0].reason')='UnsupportedMacroGeneratedModule' AND EXISTS (SELECT 1 FROM json_tree(gap.detail) item WHERE item.key='member_blob' AND item.atom=?1)"
+            ).unwrap().exists([target_blob]).unwrap();
         assert!(
-            !gaps.is_empty(),
+            blob_bearing_gap,
             "macro fixture must publish a blob-bearing crate gap that the context hashes"
         );
-        let crate_gap_reasons = gaps
-            .iter()
-            .map(|(kind, subject, detail)| {
-                crate_gap_reason(
-                    operation.ready.inventory.connection(),
-                    &identities,
-                    &[7; 32],
-                    kind,
-                    subject,
-                    detail,
-                )
-                .unwrap()
-            })
-            .collect::<Vec<_>>();
         let clean_answer = resolve("persisted", fixture, operation, persisted_facts);
         let clean = clean_answer.resolution.completion().clone();
         let (state, facts) = parsed_operation_source_state(
@@ -215,27 +194,21 @@ fn rust_reason_indexed_fixture_survives_shifted_blob_allocations() {
             clean_answer.named_reasons.into_iter().collect::<Vec<_>>(),
             clean_answer.inventory_details,
         );
-        (crate_gap_reasons, clean, dirty, rendered)
+        (clean, dirty, rendered)
     };
     let left = observe(&fresh, fresh_blob, &fresh_facts);
     let right = observe(&warm, warm_blob, &warm_facts);
     let mut mismatches = Vec::new();
-    if left.3 != right.3 {
+    if left.2 != right.2 {
         mismatches.push(format!(
             "rendered indexed point: fresh={:?}, warm={:?}",
-            left.3, right.3
+            left.2, right.2
         ));
     }
-    if left.0 != right.0 {
-        mismatches.push(format!(
-            "crate-gap-reason: fresh={:?}, warm={:?}",
-            left.0, right.0
-        ));
-    }
-    if left.1 != right.1 || left.2 != right.2 {
+    if left.0 != right.0 || left.1 != right.1 {
         mismatches.push(format!(
             "reasons on the point answers (persisted/overlay-import-divergence): fresh={:?}/{:?}, warm={:?}/{:?}",
-            left.1, left.2, right.1, right.2
+            left.0, left.1, right.0, right.1
         ));
     }
     assert!(

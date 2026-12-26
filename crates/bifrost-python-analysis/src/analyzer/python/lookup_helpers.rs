@@ -6,12 +6,9 @@ use brokk_bifrost_analysis::analyzer::common::language_for_file;
 use brokk_bifrost_analysis::analyzer::usages::get_definition::{self as definition, *};
 use brokk_bifrost_analysis::analyzer::{CodeUnit, IAnalyzer, Language, resolve_analyzer};
 use brokk_bifrost_core::analyzer::BoundedDefinitionLookup;
-use brokk_bifrost_core::analyzer::CodeUnitIndex;
 use brokk_bifrost_core::analyzer::definition_lookup::sort_units;
 use brokk_bifrost_core::analyzer::usages::reference_site::ResolvedReferenceSite;
 use brokk_bifrost_core::hash::{HashMap, HashSet};
-use brokk_bifrost_core::path_utils::rel_path_string;
-use brokk_bifrost_python::declarations::python_module_name;
 use brokk_bifrost_python::source_support::PythonSource;
 use definition::trace;
 
@@ -352,7 +349,7 @@ pub(crate) fn python_workspace_module_exists(
         return false;
     }
     python_workspace_declares_module(support, module)
-        || !python_source_root_spellings(py, module).is_empty()
+        || !py.module_spellings().suffix_candidates(module).is_empty()
 }
 
 pub(crate) fn python_workspace_declares_module(
@@ -362,47 +359,4 @@ pub(crate) fn python_workspace_declares_module(
     !module.is_empty()
         && (support.package_exists_in_any_language(module)
             || !support.fqn_in_any_language(module).is_empty())
-}
-
-/// The names and paths this workspace indexes `module` under when `module` is
-/// written against a source root below the project root.
-///
-/// This is diagnostic evidence, not a binding decision. A tail match says the
-/// file would be the module *if* its implied root were on the importing
-/// program's path, and only the workspace's own structure -- a packaging
-/// manifest declaring that root, or a complete package chain from it -- makes
-/// that true; a candidate that fails that test is still the spelling the
-/// workspace indexes the file under, which the gap has to name (#3506).
-///
-/// Empty for every module the index spells exactly and for every genuinely
-/// external one, so it is only ever consulted after the exact lookups fail.
-fn python_source_root_spellings(py: &PythonAnalyzer, module: &str) -> Vec<String> {
-    python_source_root_spellings_excluding_installed_roots(py, module, &[])
-}
-
-pub(crate) fn python_source_root_spellings_excluding_installed_roots(
-    py: &PythonAnalyzer,
-    module: &str,
-    installed_roots: &[std::path::PathBuf],
-) -> Vec<String> {
-    let mut names = py
-        .module_spellings()
-        .suffix_candidates(module)
-        .into_iter()
-        .filter(|candidate| {
-            !installed_roots
-                .iter()
-                .any(|root| candidate.file.abs_path().starts_with(root))
-        })
-        .map(|candidate| {
-            format!(
-                "{} ({})",
-                python_module_name(py.project(), &candidate.file),
-                rel_path_string(&candidate.file)
-            )
-        })
-        .collect::<Vec<_>>();
-    names.sort();
-    names.dedup();
-    names
 }

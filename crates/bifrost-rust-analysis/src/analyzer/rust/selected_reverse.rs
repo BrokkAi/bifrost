@@ -598,10 +598,14 @@ fn store_error_outcome<T>(
     error: &StoreError,
     cancellation: &CancellationToken,
 ) -> RustSelectedReverseOutcome<T> {
-    if error.is_cancelled() || cancellation.is_cancelled() {
-        RustSelectedReverseOutcome::Cancelled
-    } else {
-        RustSelectedReverseOutcome::StoreError(error.to_string())
+    use brokk_bifrost_analysis::analyzer::structural::selected_inverse::{
+        SelectedReverseStoreFailure, record_selected_reverse_store_error,
+    };
+    match record_selected_reverse_store_error(error, cancellation) {
+        SelectedReverseStoreFailure::Cancelled => RustSelectedReverseOutcome::Cancelled,
+        SelectedReverseStoreFailure::StoreError(detail) => {
+            RustSelectedReverseOutcome::StoreError(detail)
+        }
     }
 }
 
@@ -714,10 +718,7 @@ fn run_rust_reverse_in_operation<'r, T>(
         Ok(SelectedResolutionOperationOutcome::Cancelled(_)) => {
             RustSelectedReverseOutcome::Cancelled
         }
-        Err(error) if error.is_cancelled() || cancellation.is_cancelled() => {
-            RustSelectedReverseOutcome::Cancelled
-        }
-        Err(error) => RustSelectedReverseOutcome::StoreError(error.to_string()),
+        Err(error) => store_error_outcome(&error, cancellation),
     }
 }
 
@@ -750,6 +751,46 @@ mod tests {
     use crate::inline_project::InlineTestProject;
     use brokk_bifrost_resolution::resolution::fact_resolution::selected_fact_operation_construction_count_for_test;
     use brokk_bifrost_test_macros::hardwon;
+
+    #[test]
+    #[hardwon("#22903: a raw reverse query error left the enclosing ledger reusable")]
+    fn raw_reverse_store_failure_refuses_reuse() {
+        use brokk_bifrost_analysis::analyzer::{AnalyzerQueryScope, ReadLedger};
+        use brokk_bifrost_core::analyzer::config::AnalyzerConfig;
+        use std::sync::Arc;
+
+        let fixture = InlineTestProject::with_language(Language::Rust)
+            .file(
+                "Cargo.toml",
+                "[package]\nname='probe'\nversion='0.1.0'\nedition='2024'\n",
+            )
+            .file("src/lib.rs", "pub fn target() {}")
+            .build();
+        let analyzer = fixture.workspace_analyzer(AnalyzerConfig::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&analyzer);
+        let rust =
+            brokk_bifrost_analysis::analyzer::multi_analyzer::resolve_analyzer::<RustAnalyzer>(
+                analyzer.analyzer(),
+            )
+            .unwrap();
+        let ledger = Arc::new(ReadLedger::new());
+        let scope = AnalyzerQueryScope::with_read_ledger(rust, Arc::clone(&ledger));
+        let error = StoreError::new("raw reverse failure #22903");
+        let mut opened = false;
+        let outcome =
+            with_rust_selected_reverse_queries::<()>(rust, &CancellationToken::new(), |_| {
+                opened = true;
+                Err(error.clone())
+            });
+        assert!(opened);
+        assert!(
+            matches!(outcome, RustSelectedReverseOutcome::StoreError(s) if s == error.to_string())
+        );
+        assert_eq!(scope.store_error(), Some(error));
+        assert!(ledger.store_failed());
+        assert!(ledger.reuse_refused());
+        assert!(ledger.publishable_keys().is_none());
+    }
 
     #[test]
     fn reverse_domain_keeps_shared_root_authorities_without_candidate_hits() {

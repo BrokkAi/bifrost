@@ -683,6 +683,11 @@ pub trait ExecutionAttribution:
         false
     }
 
+    /// Whether this frame records reads into an evaluation's selection set.
+    fn records_evaluation_selection_reads(&self) -> bool {
+        true
+    }
+
     /// An execution dependence caused by a refused budget charge. A recipient
     /// that does not tell the causes apart records an ordinary dependence.
     fn mark_budget_refusal(&self) -> bool {
@@ -716,6 +721,19 @@ pub fn refuse_read_reuse() -> bool {
     // An explicitly empty/suppressed frame handles attribution too: it must
     // not fall through to another request or an attached analyzer registry.
     true
+}
+
+/// Whether the innermost read-attribution frame records evaluation selection
+/// reads. An absent or explicitly empty frame records them.
+pub fn records_evaluation_selection_reads() -> bool {
+    CONTEXT.with(|stack| {
+        stack
+            .borrow()
+            .last()
+            .and_then(|slot| slot.frame.as_ref())
+            .and_then(|frame| frame.execution.as_ref())
+            .is_none_or(|attribution| attribution.records_evaluation_selection_reads())
+    })
 }
 
 /// Mark the observing thread's current capture, including transported work.
@@ -823,6 +841,7 @@ thread_local! {
     static RUST_PRODUCER_METER: RefCell<Vec<Option<Arc<RustProducerMeter>>>> = const { RefCell::new(Vec::new()) };
     static REQUEST_LISTINGS: RefCell<Vec<Option<RequestListings>>> = const { RefCell::new(Vec::new()) };
     static QUIET_VERIFICATION_LISTINGS: RefCell<Vec<Option<RequestListings>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_SCAN_INPUTS: RefCell<Vec<Option<Arc<ActiveScanInputs>>>> = const { RefCell::new(Vec::new()) };
     static FILE_USAGE_GRAPH_PREFETCH: RefCell<Vec<Option<Arc<FileUsageGraphPrefetchPins>>>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1040,6 +1059,7 @@ pub struct CarriedContext {
     request_listings: Option<RequestListings>,
     quiet_verification_listings: Option<RequestListings>,
     file_usage_graph_prefetch: Option<Arc<FileUsageGraphPrefetchPins>>,
+    active_scan_inputs: Option<Arc<ActiveScanInputs>>,
     project_reads_suppressed: bool,
     #[cfg(any(test, feature = "test-support"))]
     workspace_walk_measurement: Option<u64>,
@@ -1072,6 +1092,8 @@ impl CarriedContext {
                 .with(|stack| stack.borrow().last().cloned().flatten()),
             file_usage_graph_prefetch: FILE_USAGE_GRAPH_PREFETCH
                 .with(|stack| stack.borrow().last().cloned().flatten()),
+            active_scan_inputs: ACTIVE_SCAN_INPUTS
+                .with(|stack| stack.borrow().last().cloned().flatten()),
             project_reads_suppressed,
             #[cfg(any(test, feature = "test-support"))]
             workspace_walk_measurement: super::project_reads::current_workspace_walk_measurement(),
@@ -1098,6 +1120,8 @@ impl CarriedContext {
                 push_quiet_verification_listings(self.quiet_verification_listings.clone());
             let _file_usage_graph_prefetch =
                 push_file_usage_graph_prefetch(self.file_usage_graph_prefetch.clone());
+            let _active_scan_inputs =
+                push_active_scan_inputs(self.active_scan_inputs.clone(), false);
             let _meter = push_rust_producer_meter(self.rust_producer_meter.clone());
             #[cfg(any(debug_assertions, feature = "test-support"))]
             let _models = ModelReadsForbidden::install(self.model_reads_forbidden);
@@ -1520,6 +1544,92 @@ pub fn quiet_verification_listings() -> RequestListingsHandle {
     RequestListingsHandle(
         QUIET_VERIFICATION_LISTINGS.with(|stack| stack.borrow().last().cloned().flatten()),
     )
+}
+
+#[derive(Default)]
+struct ActiveScanInputsState {
+    closed: bool,
+    bundles: crate::hash::HashMap<(u64, std::any::TypeId), Arc<dyn Any + Send + Sync>>,
+}
+
+#[derive(Default)]
+struct ActiveScanInputs {
+    state: Mutex<ActiveScanInputsState>,
+}
+
+/// Owns the request's prepared scan inputs and releases them on exit.
+pub struct ActiveScanInputsGuard {
+    depth: usize,
+    inputs: Option<Arc<ActiveScanInputs>>,
+    owns: bool,
+    _thread: std::marker::PhantomData<std::sync::MutexGuard<'static, ()>>,
+}
+
+fn push_active_scan_inputs(
+    inputs: Option<Arc<ActiveScanInputs>>,
+    owns: bool,
+) -> ActiveScanInputsGuard {
+    let depth = ACTIVE_SCAN_INPUTS.with(|stack| {
+        let mut stack = stack.borrow_mut();
+        stack.push(inputs.clone());
+        stack.len()
+    });
+    ActiveScanInputsGuard {
+        depth,
+        inputs,
+        owns,
+        _thread: std::marker::PhantomData,
+    }
+}
+
+impl ActiveScanInputsGuard {
+    pub fn enter() -> Self {
+        let existing = ACTIVE_SCAN_INPUTS
+            .with(|stack| stack.borrow().last().cloned().flatten())
+            .filter(|inputs| !inputs.state.lock().expect("scan inputs poisoned").closed);
+        let owns = existing.is_none();
+        push_active_scan_inputs(Some(existing.unwrap_or_default()), owns)
+    }
+}
+
+impl Drop for ActiveScanInputsGuard {
+    fn drop(&mut self) {
+        ACTIVE_SCAN_INPUTS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            assert_eq!(
+                stack.len(),
+                self.depth,
+                "scan input scopes must close in stack order"
+            );
+            stack.pop().expect("scan input scope underflow");
+        });
+        if self.owns {
+            let inputs = self.inputs.as_ref().expect("owned scan inputs");
+            let bundles = {
+                let mut state = inputs.state.lock().expect("scan inputs poisoned");
+                state.closed = true;
+                std::mem::take(&mut state.bundles)
+            };
+            drop(bundles);
+        }
+    }
+}
+
+/// Get the owner's fixed-slot bundle during an active scan.
+pub fn active_scan_input_bundle<B: Default + Send + Sync + 'static>(
+    owner_id: u64,
+) -> Option<Arc<B>> {
+    let inputs = ACTIVE_SCAN_INPUTS.with(|stack| stack.borrow().last().cloned().flatten())?;
+    let mut state = inputs.state.lock().expect("scan inputs poisoned");
+    if state.closed {
+        return None;
+    }
+    let value = state
+        .bundles
+        .entry((owner_id, std::any::TypeId::of::<B>()))
+        .or_insert_with(|| Arc::new(B::default()))
+        .clone();
+    Arc::downcast::<B>(value).ok()
 }
 
 struct FileUsageGraphPrefetchGuard(usize);
@@ -2254,5 +2364,83 @@ mod tests {
             "{:?}",
             bound.ignore_observation
         );
+    }
+}
+
+#[cfg(test)]
+mod active_scan_input_tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct DropProbe {
+        inputs: std::sync::OnceLock<std::sync::Weak<ActiveScanInputs>>,
+    }
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            let inputs = self.inputs.get().unwrap().upgrade().unwrap();
+            assert!(
+                inputs.state.try_lock().is_ok(),
+                "bundles must drop outside state lock"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: scan input scopes release bundles outside locks on unwind"
+    )]
+    fn scan_scope_drains_outside_mutex_even_on_unwind() {
+        let result = std::panic::catch_unwind(|| {
+            let guard = ActiveScanInputsGuard::enter();
+            let probe = active_scan_input_bundle::<DropProbe>(1).unwrap();
+            probe
+                .inputs
+                .set(Arc::downgrade(guard.inputs.as_ref().unwrap()))
+                .unwrap();
+            drop(probe);
+            panic!("exercise unwind");
+        });
+        assert!(result.is_err());
+        assert!(active_scan_input_bundle::<DropProbe>(1).is_none());
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22182: scan input ownership must not escape the outer scan"
+    )]
+    fn active_scan_context_propagates_and_closes() {
+        let guard = ActiveScanInputsGuard::enter();
+        let first = active_scan_input_bundle::<Vec<u8>>(5).unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &active_scan_input_bundle::<Vec<u8>>(5).unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &active_scan_input_bundle::<Vec<u8>>(6).unwrap()
+        ));
+        assert!(active_scan_input_bundle::<String>(5).is_some());
+        let context = CarriedContext::current();
+        std::thread::scope(|scope| {
+            let context = context.clone();
+            let expected = first.clone();
+            scope.spawn(move || {
+                context.run(|| {
+                    assert!(Arc::ptr_eq(
+                        &expected,
+                        &active_scan_input_bundle::<Vec<u8>>(5).unwrap()
+                    ))
+                })
+            });
+        });
+        {
+            let _nested = ActiveScanInputsGuard::enter();
+            assert!(Arc::ptr_eq(
+                &first,
+                &active_scan_input_bundle::<Vec<u8>>(5).unwrap()
+            ));
+        }
+        drop(guard);
+        context.run(|| assert!(active_scan_input_bundle::<Vec<u8>>(5).is_none()));
     }
 }

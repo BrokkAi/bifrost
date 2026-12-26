@@ -562,6 +562,53 @@ impl ListingRetention {
     }
 }
 
+/// Retained include demand for the installed analyzer generation.
+/// Missing or incomplete claimant evidence is never a negative proof.
+pub struct InstalledClaimDemand<'a> {
+    claimants: Vec<Option<InstalledClaimant<'a>>>,
+}
+
+struct InstalledClaimant<'a> {
+    index: &'a dyn WorkspaceFactIndex,
+    paths: std::sync::Arc<HashSet<Box<str>>>,
+}
+
+impl<'a> InstalledClaimDemand<'a> {
+    pub fn new(analyzer: &'a dyn IAnalyzer) -> Self {
+        let indexes = analyzer.workspace_fact_indexes();
+        let claimants = crate::analyzer::languages::claim_inferring_languages()
+            .iter()
+            .filter(|language| analyzer.languages().contains(language))
+            .map(|language| {
+                indexes
+                    .iter()
+                    .copied()
+                    .find(|index| index.fact_index_language() == *language)
+                    .filter(|index| index.claim_derivation_complete())
+                    .map(|index| InstalledClaimant {
+                        index,
+                        paths: index.demanded_claimable_paths(),
+                    })
+            })
+            .collect();
+        Self { claimants }
+    }
+
+    /// `None` is unknown. `Some(None)` proves no demand; otherwise the
+    /// boolean says whether every demanding claimant retained this presence.
+    pub fn candidate_matches(&self, rel: &str, present: bool) -> Option<Option<bool>> {
+        let mut matches = None;
+        for claimant in &self.claimants {
+            let claimant = claimant.as_ref()?;
+            if claimant.index.claim_demanded(rel) {
+                let equal = claimant.paths.contains(rel) == present;
+                matches = Some(matches.unwrap_or(true) && equal);
+            }
+        }
+        Some(matches)
+    }
+}
+
 pub trait WorkspaceFactIndex: Send + Sync {
     /// The language whose analyzed content this index describes.
     fn fact_index_language(&self) -> Language;
@@ -3581,7 +3628,6 @@ pub fn replay_lookup(
         LookupKind::RustBoundTraitImplInventory
         | LookupKind::RustTraitsImplementedByInventory
         | LookupKind::RustAliasBlobInventory
-        | LookupKind::RustMacroExpansionInventory
         | LookupKind::RustUnresolvedTraitImplInventory
         | LookupKind::RustModuleImportCandidateInventory
         | LookupKind::RustIdentifierOccurrenceInventory
@@ -3982,7 +4028,9 @@ fn answer_workspace_fact(
             super::languages::selected_source_membership_support(language)?
                 .replay(analyzer, rel_path)
         }
-        WorkspaceFactFamily::SelectedDependencyEvidence => {
+        WorkspaceFactFamily::SelectedDependencyEvidence
+            if matches!(subject, FactSubject::Whole) =>
+        {
             let snapshots = analyzer.request_workspace_snapshots_for_reads()?;
             selected_dependency_evidence_digest(
                 head.store()?.as_ref(),
@@ -4162,7 +4210,11 @@ fn answer_workspace_fact(
             // This authority scans project source snapshots, not declaration
             // indexes. The current module must still belong to that source set.
             if file.language() != language
-                || !analyzer.project().all_files_shared().ok()?.contains(&file)
+                || !crate::analyzer::i_analyzer::selected_language_inventory_for_verification(
+                    analyzer, language,
+                )?
+                .0
+                .contains(&file)
             {
                 return None;
             }
@@ -5338,7 +5390,6 @@ pub fn verify_read_key(
             | LookupKind::RustBoundTraitImplInventory
             | LookupKind::RustTraitsImplementedByInventory
             | LookupKind::RustAliasBlobInventory
-            | LookupKind::RustMacroExpansionInventory
             | LookupKind::RustUnresolvedTraitImplInventory
             | LookupKind::RustModuleImportCandidateInventory
             | LookupKind::RustIdentifierOccurrenceInventory
@@ -6071,37 +6122,49 @@ mod tests {
 
     #[test]
     fn selected_language_inventory_verifies_content_edits_and_membership() {
-        let (root, head) = workspace_fixture("first = 1\n");
+        let _rules = crate::analyzer::test_support::pinned_view_fixture::install();
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Ruby)
+            .file("app.rb", "first = 1\n")
+            .build();
+        let head = project.certified_workspace_analyzer(Default::default());
         let answer = super::super::workspace_authority::selected_language_file_inventory_answer(
             head.analyzer(),
-            Language::Python,
+            Language::Ruby,
         )
         .unwrap();
         let question = LookupQuestion::WorkspaceFact {
             family: WorkspaceFactFamily::SelectedLanguageFileInventory,
-            language: Language::Python,
+            language: Language::Ruby,
             subject: FactSubject::Whole,
         };
-        let verify = || {
+        let verify = |workspace: &WorkspaceAnalyzer| {
             answer_workspace_fact(
-                &head,
+                workspace,
                 &NoSummaryAnswers,
                 WorkspaceFactFamily::SelectedLanguageFileInventory,
-                Language::Python,
+                Language::Ruby,
                 &FactSubject::Whole,
                 LookupReplayLimits::default(),
             )
         };
-        assert_eq!(verify(), Some(answer));
-        std::fs::write(root.path().join("app.py"), "first = 2\n").unwrap();
-        assert_eq!(verify(), Some(answer));
-        std::fs::write(root.path().join("added.py"), "second = 1\n").unwrap();
-        assert_ne!(verify(), Some(answer));
+        assert_eq!(verify(&head), Some(answer));
+        let app = project.file("app.rb");
+        let added = project.file("added.rb");
+        app.write("first = 2\n").unwrap();
+        added.write("second = 1\n").unwrap();
+        assert_eq!(verify(&head), Some(answer));
+        let updated = head.update(&std::collections::BTreeSet::from([app.clone(), added]));
+        let updated_answer = verify(&updated).unwrap();
+        assert_ne!(updated_answer, answer);
+        app.write("first = 3\n").unwrap();
+        assert_eq!(verify(&updated), Some(updated_answer));
+        let edited = updated.update(&std::collections::BTreeSet::from([app]));
+        assert_eq!(verify(&edited), Some(updated_answer));
         let key = ReadKey::lookup(LookupKind::WorkspaceFact, question, answer);
         assert!(
             !verify_read_set(
-                &head,
-                &ChangedFacts::between(&head, &head),
+                &edited,
+                &ChangedFacts::between(&head, &edited),
                 &inputs(),
                 &[key],
                 LookupReplayLimits::default(),
@@ -7209,6 +7272,7 @@ mod tests {
                 product_kind: "rows".into(),
                 peak_tracked_bytes: None,
                 product: "{\"rows\":[]}".into(),
+                product_read_bytes: 64,
                 read_set_digest: *read_set_digest(&reads).digest().as_bytes(),
                 reads: reads.clone(),
                 snapshots: vec![[1; 32]],

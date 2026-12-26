@@ -12,7 +12,8 @@ use brokk_bifrost_core::analyzer::java_facts::{
 };
 use brokk_bifrost_core::analyzer::model::StructuredTypeName;
 use brokk_bifrost_core::analyzer::source_facts::{
-    PrimarySourceFactCollector, SourceDeclarationId, SourceOccurrenceId, SourceOccurrenceSink,
+    PrimarySourceFactCollector, SourceDeclarationId, SourceOccurrenceId,
+    SourceOccurrenceProvenance, SourceOccurrenceSink,
 };
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -254,6 +255,35 @@ impl JavaSourceTypeCollector {
             node.child_by_field_name("type")
         }
         .map(|type_node| self.record_type(type_node, source, sink));
+        let trailing_dimensions = node.child_by_field_name("dimensions");
+        let return_type = match (return_type, trailing_dimensions) {
+            (Some(element), Some(dimensions)) => {
+                let mut cursor = dimensions.walk();
+                let count = dimensions
+                    .children(&mut cursor)
+                    .filter(|child| child.kind() == "[")
+                    .count();
+                assert!(count > 0, "Java dimensions contain at least one bracket");
+                // The type and trailing brackets are disjoint AST children.
+                // Their covering source span excludes the default value.
+                let type_node = node
+                    .child_by_field_name("type")
+                    .expect("captured return type");
+                let occurrence = sink.intern_subspan_bytes(
+                    type_node.start_byte(),
+                    dimensions.end_byte(),
+                    SourceOccurrenceProvenance::ExplicitSubspan,
+                );
+                Some(self.push_java_type(
+                    occurrence,
+                    JavaTypeSyntaxShape::Array {
+                        element,
+                        dimensions: u32::try_from(count).expect("Java array dimensions fit u32"),
+                    },
+                ))
+            }
+            (ty, _) => ty,
+        };
         if self.callable_rows.insert(callable) {
             self.facts.callable_returns.push(JavaCallableReturnFact {
                 callable,

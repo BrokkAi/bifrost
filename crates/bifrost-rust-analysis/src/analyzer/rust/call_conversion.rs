@@ -750,6 +750,30 @@ fn formal_may_hold_reference(
     false
 }
 
+/// The type a literal's own token fixes. Byte and C literals share node kinds
+/// with `char` and `str` literals and stay unsupported.
+fn literal_conversion_type(
+    literal: Node<'_>,
+    source: &str,
+) -> Result<RustConversionType, ConversionUnknown> {
+    let Some(brokk_bifrost_rust::syntax::RustLiteralType::Exact {
+        primitive,
+        reference_layers,
+    }) = brokk_bifrost_rust::syntax::rust_literal_type(literal, source)
+    else {
+        return Err(ConversionUnknown::UnsupportedExpression);
+    };
+    let primitive = primitive_for_spelling(primitive).expect("Rust literal primitive vocabulary");
+    Ok(
+        (0..reference_layers).fold(RustConversionType::Primitive(primitive), |referent, _| {
+            RustConversionType::Reference {
+                mutable: false,
+                referent: Box::new(referent),
+            }
+        }),
+    )
+}
+
 /// Share structured actual-type evidence with modeled generic impl selection.
 pub(crate) fn expression_conversion_type(
     analyzer: &dyn IAnalyzer,
@@ -758,10 +782,7 @@ pub(crate) fn expression_conversion_type(
     node: Node<'_>,
 ) -> Result<RustConversionType, ConversionUnknown> {
     if matches!(node.kind(), "string_literal" | "raw_string_literal") {
-        return Ok(RustConversionType::Reference {
-            mutable: false,
-            referent: Box::new(RustConversionType::Primitive(RustPrimitive::Str)),
-        });
+        return literal_conversion_type(node, source);
     }
     // modeled_members::select uses external_calls::call_path_for_site on the primary root.
     let cache = CallConversionCache::default();
@@ -2627,16 +2648,13 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
                 "struct_item" | "enum_item" | "union_item" => {
                     // Compare nominal identity only after proving declaration
                     // kind. Aliases can denote a nominal or a reference type.
-                    let mut nominal_actual = actual;
-                    while let RustConversionType::Reference { referent, .. } = nominal_actual {
-                        nominal_actual = referent;
-                    }
-                    match nominal_actual {
+                    // A proven struct, enum or union is never any other shape.
+                    match actual {
                         RustConversionType::Declaration(unit)
                         | RustConversionType::AppliedDeclaration {
                             declaration: unit, ..
                         } => head.identity == unit.declaration_id(),
-                        _ => true,
+                        _ => false,
                     }
                 }
                 _ => true,
@@ -2682,9 +2700,7 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
         trait_name: &str,
         depth: usize,
     ) -> Result<RustConversionType, ConversionUnknown> {
-        self.workspace_operator_outputs(left, std::slice::from_ref(right), trait_name, depth)?
-            .pop()
-            .expect("one requested RHS")
+        self.workspace_operator_outputs(left, right, trait_name, depth)?
             .ok_or(ConversionUnknown::UnsupportedExpression)
     }
 
@@ -2693,9 +2709,7 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
         left: &RustConversionType,
         right: &RustConversionType,
         operator: &str,
-        right_mutability: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference,
     ) -> Result<RustConversionType, ConversionUnknown> {
-        use brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference;
         let unknown = ConversionUnknown::UnsupportedExpression;
         if matches!(
             (left, right),
@@ -2705,12 +2719,6 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
             )
         ) {
             return self.binary_result_type(left, right, operator, 0);
-        }
-        // The native type head erases reference mutability. Direct RHS AST
-        // evidence can recover it; unknown RHS evidence must prove every case.
-        // Left-reference and modeled ByRef dispatch remain unsupported.
-        if matches!(left, RustConversionType::Reference { .. }) {
-            return Err(unknown);
         }
         let trait_name = match operator {
             "+" => "Add",
@@ -2725,56 +2733,22 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
             ">>" => "Shr",
             _ => return Err(unknown),
         };
-        let alternatives = if let RustConversionType::Reference { referent, .. } = right {
-            if matches!(&**referent, RustConversionType::Reference { .. })
-                || matches!(left, RustConversionType::Model { .. })
-            {
-                // Model ByRef cannot prove formal mutability.
-                return Err(unknown);
-            }
-            let choices: &[bool] = match right_mutability {
-                ResolutionBinaryReference::Shared => &[false],
-                ResolutionBinaryReference::Mutable => &[true],
-                ResolutionBinaryReference::Unknown => &[false, true],
-            };
-            choices
-                .iter()
-                .map(|mutable| RustConversionType::Reference {
-                    mutable: *mutable,
-                    referent: referent.clone(),
-                })
-                .collect::<Vec<_>>()
-        } else {
-            vec![right.clone()]
-        };
-        let selected = self.workspace_operator_outputs(left, &alternatives, trait_name, 0)?;
-        let mut outputs = if alternatives.len() > 1 {
-            let Some(first) = selected[0].as_ref() else {
-                return Err(unknown);
-            };
-            if !selected.iter().all(|output| {
-                output
-                    .as_ref()
-                    .is_some_and(|output| same_type(output, first))
-            }) {
-                return Err(unknown);
-            }
-            vec![first.clone()]
-        } else {
-            selected.into_iter().flatten().collect::<Vec<_>>()
-        };
+        let workspace = self.workspace_operator_outputs(left, right, trait_name, 0)?;
         if matches!(left, RustConversionType::Model { .. }) {
+            // A pack's ByRef formal does not prove mutability.
+            if matches!(right, RustConversionType::Reference { .. }) {
+                return Err(unknown);
+            }
             let modeled = super::std_types::RustTypeProof::new(self.analyzer)
                 .and_then(|proof| proof.modeled_operator_outputs(left, right, trait_name))
                 .ok_or(unknown)?;
-            for output in modeled {
-                outputs.push(self.modeled_return_conversion(&output, 0)?);
-            }
+            return match (workspace, modeled.as_slice()) {
+                (None, [output]) => self.modeled_return_conversion(output, 0),
+                (Some(output), []) => Ok(output),
+                _ => Err(unknown),
+            };
         }
-        match outputs.as_slice() {
-            [output] => Ok(output.clone()),
-            _ => Err(unknown),
-        }
+        workspace.ok_or(unknown)
     }
 
     fn operator_headers(
@@ -2796,13 +2770,13 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
     fn workspace_operator_outputs(
         &self,
         left: &RustConversionType,
-        requested_rights: &[RustConversionType],
+        right: &RustConversionType,
         trait_name: &str,
         depth: usize,
-    ) -> Result<Vec<Option<RustConversionType>>, ConversionUnknown> {
+    ) -> Result<Option<RustConversionType>, ConversionUnknown> {
         let unknown = ConversionUnknown::UnsupportedExpression;
         let headers = self.operator_headers(trait_name)?;
-        let mut selected = vec![None; requested_rights.len()];
+        let mut selected = None;
         for (file, range) in &headers {
             let parsed = self.sources.source(self.analyzer, file).ok_or(unknown)?;
             let context = RustTypeContext {
@@ -2829,6 +2803,19 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
             }
             if !context.operator_trait_matches(trait_node, trait_name)? {
                 continue;
+            }
+            // Skip an unrelated written right operand type the same way. A
+            // malformed argument list falls through and fails closed below.
+            if let Some(arguments) = trait_node.child_by_field_name("type_arguments") {
+                let args = arguments
+                    .named_children(&mut arguments.walk())
+                    .filter(|argument| argument.kind() != "lifetime")
+                    .collect::<Vec<_>>();
+                if let [rhs] = args.as_slice()
+                    && !context.impl_target_may_denote(*rhs, right)
+                {
+                    continue;
+                }
             }
             let generic_target = target.kind() == "generic_type";
             if generic_target {
@@ -2889,15 +2876,10 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
             } else {
                 owner.clone()
             };
-            let matching = requested_rights
-                .iter()
-                .enumerate()
-                .filter_map(|(index, requested)| same_type(&rhs, requested).then_some(index))
-                .collect::<Vec<_>>();
-            if matching.is_empty() {
+            if !same_type(&rhs, right) {
                 continue;
             }
-            if matching.iter().any(|&index| selected[index].is_some()) {
+            if selected.is_some() {
                 return Err(ConversionUnknown::AmbiguousBinding);
             }
             let ty = output.child_by_field_name("type").ok_or(unknown)?;
@@ -2909,9 +2891,7 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
             } else {
                 context.type_from_node(ty, depth + 1)?
             };
-            for index in matching {
-                selected[index] = Some(result.clone());
-            }
+            selected = Some(result);
         }
         Ok(selected)
     }
@@ -4707,21 +4687,8 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
             return Err(ConversionUnknown::UnsupportedExpression);
         }
         match node.kind() {
-            "boolean_literal" | "char_literal" | "integer_literal" | "float_literal" => {
-                match brokk_bifrost_rust::syntax::rust_literal_type(node, self.source) {
-                    Some(brokk_bifrost_rust::syntax::RustLiteralType::Exact {
-                        primitive,
-                        reference_layers,
-                    }) => {
-                        assert_eq!(reference_layers, 0, "scalar literals are not references");
-                        Ok(RustConversionType::Primitive(
-                            primitive_for_spelling(primitive)
-                                .expect("Rust literal primitive vocabulary"),
-                        ))
-                    }
-                    _ => Err(ConversionUnknown::UnsupportedExpression),
-                }
-            }
+            "boolean_literal" | "char_literal" | "integer_literal" | "float_literal"
+            | "string_literal" | "raw_string_literal" => literal_conversion_type(node, self.source),
 
             "struct_expression" => self.nominal_type(
                 node.child_by_field_name("name")
@@ -4776,16 +4743,6 @@ impl<'a, 'tree> RustTypeContext<'a, 'tree> {
                     }
                     _ => Err(ConversionUnknown::UnresolvedSourceType),
                 }
-            }
-            // A string literal is `&'static str`; a byte-string literal
-            // (`b"..."`, `br"..."`) is a byte-array reference instead.
-            "string_literal" | "raw_string_literal"
-                if !rust_node_text(node, self.source).starts_with('b') =>
-            {
-                Ok(RustConversionType::Reference {
-                    mutable: false,
-                    referent: Box::new(RustConversionType::Primitive(RustPrimitive::Str)),
-                })
             }
             "field_expression" => {
                 let base = node
@@ -5812,8 +5769,7 @@ impl RustBinaryOperationTypeProvider<'_> {
                 else {
                     return Ok(None);
                 };
-                // #12237: an erased generic application or mutable-reference
-                // requirement cannot be reconstructed by this head-only bridge.
+                // A type head cannot reconstruct erased generic arguments.
                 if !declaration.type_parameters.is_empty() {
                     return Ok(None);
                 }
@@ -5826,9 +5782,12 @@ impl RustBinaryOperationTypeProvider<'_> {
             }
             _ => return Ok(None),
         };
-        for _ in 0..ty.reference_indirection() {
+        if !ty.layers().is_empty() && matches!(converted, RustConversionType::Model { .. }) {
+            return Ok(None);
+        }
+        for mutable in ty.layers().reference_mutability() {
             converted = RustConversionType::Reference {
-                mutable: false,
+                mutable,
                 referent: Box::new(converted),
             };
         }
@@ -5929,7 +5888,6 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
         output: brokk_bifrost_resolution::resolution::SemanticId,
         left: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
         right: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
-        _right_reference: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         Vec<brokk_bifrost_resolution::resolution::SemanticId>,
@@ -6122,7 +6080,6 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
         output: brokk_bifrost_resolution::resolution::SemanticId,
         left: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
         right: brokk_bifrost_resolution::resolution::ResolutionSlotValue,
-        right_reference: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference,
         cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationTypeProof,
@@ -6191,12 +6148,7 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
                     source: &parsed.source,
                     root: parsed.tree.root_node(),
                 }
-                .native_binary_result_type(
-                    &left_type,
-                    &right_type,
-                    spelling,
-                    right_reference,
-                )
+                .native_binary_result_type(&left_type, &right_type, spelling)
             },
         );
         let Ok(result) = result else {
@@ -6210,13 +6162,18 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
             Some(ResolutionSlotValue::runtime(right.ty(), false))
         } else {
             let mut result = &result;
-            let mut layers = 0;
-            while let RustConversionType::Reference {
-                mutable: false,
-                referent,
-            } = result
-            {
-                layers += 1;
+            use brokk_bifrost_core::analyzer::type_layers::TypeLayers;
+            let mut layers = TypeLayers::NONE;
+            while let RustConversionType::Reference { mutable, referent } = result {
+                let layer = if *mutable {
+                    TypeLayers::MUTABLE_REFERENCE
+                } else {
+                    TypeLayers::SHARED_REFERENCE
+                };
+                let Some(next) = layers.around(layer) else {
+                    return Ok(incomplete());
+                };
+                layers = next;
                 result = referent;
             }
             let owner = match result {
@@ -6240,7 +6197,7 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
             match owner {
                 Some(owner) => source.intern_owner(&owner, cancellation)?.map(|identity| {
                     ResolutionSlotValue::runtime(
-                        ResolutionTypeRef::new_with_reference_indirection(identity, layers, layers),
+                        ResolutionTypeRef::with_layers(identity, layers),
                         false,
                     )
                 }),
@@ -6260,6 +6217,60 @@ impl brokk_bifrost_analysis::analyzer::store::language_support::BinaryOperationT
 #[cfg(test)]
 mod tests {
     use brokk_bifrost_analysis::analyzer::semantic::SemanticIrVersionCurrent;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22898: byte and C string literals converted as &str")]
+    fn prefixed_literals_have_no_str_or_char_conversion_type() {
+        let literals = [
+            ("\"a\"", true),
+            ("r\"a\"", true),
+            ("'a'", true),
+            ("b\"a\"", false),
+            ("br\"a\"", false),
+            ("c\"a\"", false),
+            ("cr#\"a\"#", false),
+            ("b'a'", false),
+        ];
+        // Parentheses reach the shared walk past the public shortcut.
+        let source = literals
+            .iter()
+            .map(|(literal, _)| {
+                format!("fn probe() {{ let _ = {literal}; let _ = ({literal}); }}\n")
+            })
+            .collect::<String>();
+        let fixture = brokk_bifrost_analysis::test_support::AnalyzerFixture::new_for_language(
+            brokk_bifrost_core::analyzer::Language::Rust,
+            &[("lib.rs", &source)],
+        );
+        let file = ProjectFile::new(fixture.project_root(), "lib.rs");
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .unwrap();
+        let tree = parser.parse(&source, None).unwrap();
+        let mut wrong = Vec::new();
+        let mut pending = vec![tree.root_node()];
+        let mut seen = 0;
+        while let Some(node) = pending.pop() {
+            if node.kind() == "let_declaration" {
+                let value = node.child_by_field_name("value").unwrap();
+                let expected = literals[node.start_position().row].1;
+                let ty = super::expression_conversion_type(
+                    fixture.analyzer.analyzer(),
+                    &file,
+                    &source,
+                    value,
+                );
+                if ty.is_ok() != expected {
+                    wrong.push(format!("{}: {ty:?}", &source[value.byte_range()]));
+                }
+                seen += 1;
+            }
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+        assert_eq!(seen, literals.len() * 2);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

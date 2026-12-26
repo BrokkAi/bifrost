@@ -5,6 +5,8 @@
 //! descriptors needed to mount the same content under another fragment. This
 //! module performs that translation without reading source facts again.
 
+#[cfg(test)]
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 use std::collections::BTreeSet;
 
 use brokk_bifrost_core::CancellationToken;
@@ -635,8 +637,7 @@ fn remount_typed(
                 translation.semantic(argument.application()),
                 argument.ordinal(),
                 translation.semantic(argument.argument()),
-                argument.indirection_delta(),
-                argument.reference_indirection_delta(),
+                argument.layers(),
             )
         })
         .collect();
@@ -659,8 +660,7 @@ fn remount_typed(
                 parameter.ordinal(),
                 translation.semantic(parameter.parameter()),
                 translation.semantic(parameter.target()),
-                parameter.indirection_delta(),
-                parameter.reference_indirection_delta(),
+                parameter.layers(),
             )
         })
         .collect();
@@ -846,7 +846,6 @@ fn remount_typed(
                     left: translation.semantic(row.left),
                     right: translation.semantic(row.right),
                     operator: row.operator,
-                    right_reference: row.right_reference,
                 })
                 .collect(),
         )
@@ -941,10 +940,9 @@ pub(super) fn remount_slot_value(
     translation: &impl ResolutionIdentityTranslation,
 ) -> ResolutionSlotValue {
     let remount_type = |ty: ResolutionTypeRef| {
-        ResolutionTypeRef::new_with_indirections(
+        ResolutionTypeRef::with_layers_and_unwrap(
             translation.semantic(ty.identity()),
-            ty.indirection(),
-            ty.reference_indirection(),
+            ty.layers(),
             ty.unwrap_indirection(),
         )
     };
@@ -1563,11 +1561,10 @@ pub(super) fn remount_type_transfer_rule(
     translation: &impl ResolutionIdentityTranslation,
     cancellation: &CancellationToken,
 ) -> Option<TypeTransferRule> {
-    Some(TypeTransferRule::new_with_reference_indirection(
+    Some(TypeTransferRule::new(
         translation.semantic(rule.semantic()),
         translation.semantic(rule.target_slot()),
-        rule.indirection_delta(),
-        rule.reference_indirection_delta(),
+        rule.change(),
         rule.value_transform(),
         remount_completion(rule.completion(), translation, cancellation)?,
     ))
@@ -1603,7 +1600,11 @@ mod tests {
             .expect("uncancelled catalog remount must finish");
 
         let value = ResolutionSlotValue::runtime(
-            ResolutionTypeRef::new_with_indirections(type_identity, 4, 2, 1),
+            ResolutionTypeRef::with_layers_and_unwrap(
+                type_identity,
+                TypeLayers::from_counts(4, 2, 0).unwrap(),
+                1,
+            ),
             true,
         );
         let remounted_value = remount_slot_value(value, &translation);
@@ -1640,11 +1641,10 @@ mod tests {
         let transfer = LoweredTypeTransfer::new(
             source_slot,
             ResolutionTypeTransferKind::Assignment,
-            TypeTransferRule::new_with_reference_indirection(
+            TypeTransferRule::new(
                 rule_semantic,
                 target_slot,
-                2,
-                1,
+                LayerChange::push(TypeLayers::from_counts(2, 1, 0).unwrap()),
                 super::super::model::TypeTransferValueTransform::Preserve,
                 ResolutionCompletion::incomplete([
                     ResolutionIncompleteReason::UnsupportedSemantic(rule_semantic),
@@ -1654,8 +1654,8 @@ mod tests {
         let remounted_transfer =
             remount_transfer(&transfer, &translation, &CancellationToken::default())
                 .expect("uncancelled transfer remount must finish");
-        assert_eq!(remounted_transfer.rule().indirection_delta(), 2);
-        assert_eq!(remounted_transfer.rule().reference_indirection_delta(), 1);
+        assert_eq!(remounted_transfer.rule().change().indirection_delta(), 2);
+        assert_eq!(remounted_transfer.rule().change().reference_delta(), 1);
         assert_eq!(
             remounted_transfer.rule().semantic(),
             SemanticId::local(final_fragment.ordinal(), 2)

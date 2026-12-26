@@ -50,7 +50,7 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     SemanticModelActivationPersistence, SemanticModelActivationRequest,
     SemanticModelActivationStatus, SemanticModelRuntimeOutcome, SemanticPackCatalog,
     StandardLibraryPackExpectation, StandardLibraryPackSelection, TypeKind,
-    WORKSPACE_SEMANTIC_MODEL_DIRECTORY, workspace_semantic_models_not_active,
+    WORKSPACE_SEMANTIC_MODEL_DIRECTORY, failed_reasons, workspace_semantic_models_not_active,
 };
 use brokk_bifrost_analysis::analyzer::store::policy_units::{
     PolicyEvaluationPolicyRow, PolicyEvaluationRow, PolicyEvaluationRowKey, PolicyReplayEvidence,
@@ -2995,19 +2995,25 @@ fn workspace_activation_diagnostic(
 fn nonready_activation_diagnostic(
     activation: &WorkspacePacksActivation,
 ) -> Result<Option<PolicyReportDiagnostic>, PolicyCoordinatorError> {
-    let message = match activation.outcome.runtime.as_ref() {
+    let (kind, report) = match activation.outcome.runtime.as_ref() {
         Some(SemanticModelRuntimeOutcome::Ready { .. }) => return Ok(None),
         Some(SemanticModelRuntimeOutcome::Incomplete { report, .. }) => {
-            format!("semantic-model runtime was incomplete: {report:?}")
+            ("incomplete", Some(report))
         }
-        Some(SemanticModelRuntimeOutcome::Cancelled(report)) => {
-            format!("semantic-model runtime was cancelled: {report:?}")
-        }
-        Some(SemanticModelRuntimeOutcome::Unavailable(report)) => {
-            format!("semantic-model runtime was unavailable: {report:?}")
-        }
-        None => "semantic-model runtime was not attempted".to_owned(),
+        Some(SemanticModelRuntimeOutcome::Cancelled(report)) => ("cancelled", Some(report)),
+        Some(SemanticModelRuntimeOutcome::Unavailable(report)) => ("unavailable", Some(report)),
+        None => ("not attempted", None),
     };
+    let mut message = format!("semantic-model runtime was {kind}");
+    if let Some(report) = report {
+        // Report text is cut at a fixed length and the report lists every
+        // shard, so the reasons for the failure come first.
+        for reason in failed_reasons(report) {
+            message.push_str("; ");
+            message.push_str(reason);
+        }
+        message.push_str(&format!(": {report:?}"));
+    }
     let source = (!activation.outcome.ecosystems.is_empty())
         .then(|| PolicySourceIdentity::new(WORKSPACE_PACKS_DOCUMENT_PATH));
     report_diagnostic(
@@ -4201,8 +4207,9 @@ impl ResidentSelectionBatch {
             } else {
                 classify_resident_selected_roots_eligibility(policy)
             };
-            // The whole census includes unindexed templates and refused
-            // sources. A lossy native path cannot authorize file attribution.
+            // The whole census includes unindexed templates, refused sources,
+            // and selected path evidence denials. A lossy native path cannot
+            // authorize file attribution.
             if is_relational && eligibility == ResidentSelectedRootsEligibility::Eligible {
                 let nonportable =
                     workspace_has_nonportable_native_path.get_or_insert_with(|| {
@@ -4252,6 +4259,14 @@ impl ResidentSelectionBatch {
                                     ..
                                 }
                             ) && WorkspaceRelativePath::try_from_path(source.path()).is_err()
+                        }) || workspace.is_some_and(|workspace| {
+                            workspace
+                                .analyzer()
+                                .selected_path_evidence_denials()
+                                .iter()
+                                .any(|(_, file)| {
+                                    WorkspaceRelativePath::try_from_path(file.rel_path()).is_err()
+                                })
                         })
                     });
                 if *nonportable {
@@ -5061,20 +5076,8 @@ fn record_peak_tracked_bytes(
 }
 
 fn attribute_policy_panic<T>(policy_id: &str, work: impl FnOnce() -> T) -> T {
-    // The payload is re-raised at once; nothing observes state after the catch.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
-        Ok(value) => value,
-        Err(payload) => {
-            if payload.is::<brokk_bifrost_core::panic_report::PolicyPanic>() {
-                std::panic::resume_unwind(payload);
-            }
-            let message = brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref());
-            std::panic::resume_unwind(Box::new(brokk_bifrost_core::panic_report::PolicyPanic {
-                policy_id: policy_id.to_owned(),
-                message,
-            }))
-        }
-    }
+    use brokk_bifrost_core::panic_report::{PanicSubject, attribute_panics};
+    attribute_panics(PanicSubject::Policy(policy_id), work)
 }
 
 /// Evaluate exactly one runnable policy.
@@ -7758,13 +7761,13 @@ fn evaluate_prepared_policy_inputs(
                         }
                     )
                 })
-                .map(|(_, refused)| rel_path_string(&ProjectFile::new(root, refused.path())))
+                .map(|(_, refused)| ProjectFile::new(root, refused.path()))
                 .chain(
                     workspace
                         .analyzer()
                         .selected_path_evidence_denials()
                         .into_iter()
-                        .map(|(_, file)| rel_path_string(&file)),
+                        .map(|(_, file)| file),
                 )
                 // A known omitted path is refused evidence a scope document can
                 // exclude, exactly like an admission refusal. An omission that
@@ -7789,8 +7792,9 @@ fn evaluate_prepared_policy_inputs(
                                     &present_languages,
                                 )
                         })
-                        .map(|entry| rel_path_string(&ProjectFile::new(root, &entry.omission.path))),
+                        .map(|entry| ProjectFile::new(root, &entry.omission.path)),
                 )
+                .map(|file| brokk_bifrost_analysis::analyzer::selected_source_gaps::refused_source_scope_path(&file))
                 .collect::<Vec<_>>();
             refused_sources.sort();
             refused_sources.dedup();
@@ -8694,6 +8698,11 @@ fn evaluate_prepared_policy_inputs(
                 selected_executions.insert(evaluated.policy_id.clone());
             }
             runs.insert(evaluated.policy_id, evaluated.run);
+        }
+        if let Some(workspace) = workspace {
+            brokk_bifrost_analysis::analyzer::workspace_authority::record_cargo_environment(
+                workspace.analyzer(),
+            );
         }
         if check_go_stdlib
             && workspace
@@ -9785,7 +9794,12 @@ pub(crate) fn base_evaluation_key_under_icfg_domains(
     // #16461: v16 retires base evaluations missing C# unseen-branch scope gaps.
     // #20280: v17 retires base evaluations whose typestate selector stop reported an
     // `unknown` execution cause instead of the stop's structured incompleteness.
-    let mut engine = b"bifrost-policy-evaluation-key:engine:v17".to_vec();
+    // #22943: v18 retires base diagnostics that reported a failed overlay read as a
+    // cancellation, or cut the reason for a failed activation off the end.
+    // #14930: v18 retires base evaluations that recorded no read of the Cargo
+    // configuration acquired outside the tree.
+    // Both sides retired v18, so the final merge rotates to v19.
+    let mut engine = b"bifrost-policy-evaluation-key:engine:v19".to_vec();
     for part in [
         inputs.epoch().as_bytes().as_slice(),
         icfg_domains.0,
@@ -12953,9 +12967,9 @@ mod tests {
         })
         .expect_err("panic must propagate");
         let policy = payload
-            .downcast_ref::<brokk_bifrost_core::panic_report::PolicyPanic>()
+            .downcast_ref::<brokk_bifrost_core::panic_report::AttributedPanic>()
             .unwrap();
-        assert_eq!(policy.policy_id, "inner");
+        assert_eq!(policy.policy_id.as_deref(), Some("inner"));
         assert_eq!(policy.message, "deep evaluator panic");
         assert_eq!(
             brokk_bifrost_core::panic_report::panic_payload_message(payload.as_ref()),
@@ -17673,6 +17687,67 @@ pub fn run() {
                 .any(|diagnostic| diagnostic.severity() == PolicyDiagnosticSeverity::Error)
         );
         assert_eq!(outcome.exit_status(), POLICY_EXIT_UNRELIABLE);
+    }
+
+    #[test]
+    #[hardwon(
+        "#22943: the cause of a failed activation sat behind the shard list and was cut from the report text"
+    )]
+    fn nonready_activation_diagnostic_keeps_the_reason_behind_a_long_shard_list() {
+        let explanation = |status, reason: String| SemanticModelActivationExplanation {
+            manifest_digest: String::new(),
+            pack_id: None,
+            shard_id: String::new(),
+            source_kind: CatalogPackSourceKind::Embedded,
+            source_id: String::new(),
+            status,
+            reason,
+        };
+        let mut explanations = (0..100)
+            .map(|index| {
+                explanation(
+                    SemanticModelActivationStatus::Active,
+                    format!("selected shard {index}"),
+                )
+            })
+            .collect::<Vec<_>>();
+        explanations.push(explanation(
+            SemanticModelActivationStatus::Unavailable,
+            "JVM catalog stale".to_owned(),
+        ));
+        let report = SemanticModelActivationReport {
+            explanations,
+            ..SemanticModelActivationReport::default()
+        };
+        let activation = WorkspacePacksActivation {
+            release_bundle_witness: None,
+            activation_read: SemanticModelActivationRead::for_test(
+                None,
+                SemanticModelOverlayStatus::Unavailable {
+                    reason: "JVM catalog stale".to_owned(),
+                    budget: None,
+                },
+            ),
+            ecosystems: Vec::new(),
+            workspace_models: Vec::new(),
+            registration_evidence: Vec::new(),
+            release_selection: Default::default(),
+            outcome: DependencyPackActivationOutcome {
+                ecosystems: Vec::new(),
+                runtime: Some(SemanticModelRuntimeOutcome::Unavailable(report)),
+                diagnostic_refresh_required: true,
+            },
+        };
+        let diagnostic = nonready_activation_diagnostic(&activation)
+            .unwrap()
+            .unwrap();
+        assert!(
+            diagnostic
+                .message()
+                .starts_with("semantic-model runtime was unavailable; JVM catalog stale: "),
+            "{}",
+            diagnostic.message()
+        );
     }
 
     #[test]

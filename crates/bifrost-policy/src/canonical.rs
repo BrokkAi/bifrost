@@ -2285,8 +2285,12 @@ pub(crate) fn guard_barrier_to_json(guard: &TaintGuardBarrierSpec) -> Value {
             })
         }
     };
-    json!({"id": guard.id.as_str(), "predicate": predicate, "clean_when": guard.clean_when,
-        "removes": id_set(guard.removes.iter().map(TaintLabel::as_str))})
+    let mut value = json!({"id": guard.id.as_str(), "predicate": predicate, "clean_when": guard.clean_when,
+        "removes": id_set(guard.removes.iter().map(TaintLabel::as_str))});
+    if let Some(assumption) = guard.assume_operand {
+        value["assume_operand"] = json!(assumption.label());
+    }
+    value
 }
 
 fn taint_barrier_to_json(barrier: &TaintBarrierSpec) -> Value {

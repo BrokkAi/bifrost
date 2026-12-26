@@ -674,8 +674,7 @@ impl SpliceMount for super::fact_source::FormalFunctionShapeType {
     fn splice<T: ResolutionIdentityTranslation>(&self, translation: &T) -> Self {
         Self {
             slot: translation.semantic(self.slot),
-            indirection: self.indirection,
-            reference_indirection: self.reference_indirection,
+            layers: self.layers,
         }
     }
 }
@@ -818,6 +817,7 @@ impl SpliceMount for super::fact_source::ImplicitBaseInputs {
             }),
             authority: authority(&self.authority),
             completion: self.completion.splice(translation),
+            decorators: self.decorators.splice(translation),
         }
     }
 }
@@ -1347,7 +1347,6 @@ impl SpliceMount for LoweredBinaryOperation {
             left: translation.semantic(self.left),
             right: translation.semantic(self.right),
             operator: self.operator,
-            right_reference: self.right_reference,
         }
     }
 }
@@ -1388,8 +1387,7 @@ impl SpliceMount for LoweredTypeArgument {
             translation.semantic(self.application()),
             self.ordinal(),
             translation.semantic(self.argument()),
-            self.indirection_delta(),
-            self.reference_indirection_delta(),
+            self.layers(),
         )
     }
 }
@@ -1421,8 +1419,7 @@ impl SpliceMount for LoweredGenericTypeAliasParameter {
             self.ordinal(),
             translation.semantic(self.parameter()),
             translation.semantic(self.target()),
-            self.indirection_delta(),
-            self.reference_indirection_delta(),
+            self.layers(),
         )
     }
 }
@@ -2935,6 +2932,15 @@ where
             }))
     }
 
+    fn go_declaring_packages(
+        &self,
+        definitions: &[SemanticId],
+        cancellation: &CancellationToken,
+    ) -> StoreResult<Option<Vec<super::go_external_authority::GoDeclaringPackage>>> {
+        self.inner
+            .go_declaring_packages(&self.arguments(definitions), cancellation)
+    }
+
     fn go_source_placement_proofs(
         &self,
         sources: &[SemanticId],
@@ -3822,7 +3828,7 @@ mod tests {
         // binder and function shape readers; #13601 adds the unseeded Rust root
         // classification; #16663 replaces the generated-items capability with
         // the generated-item scope rule and its discharge read.
-        assert_eq!(typed.len(), 137, "SelectedTypedFactSource: {typed:?}");
+        assert_eq!(typed.len(), 138, "SelectedTypedFactSource: {typed:?}");
         // selected_jvm_declaration_owner; #5658 adds two Python readers;
         // #11325 adds rust_builtin_derive_member; #5658 2b.1 adds five
         // hierarchy readers; #12241 adds the operator provider, selected type
@@ -3884,6 +3890,9 @@ mod implicit_base_remount_tests {
             completion: ResolutionCompletion::incomplete([
                 ResolutionIncompleteReason::UnsupportedSemantic(occurrence),
             ]),
+            decorators: ResolutionCompletion::incomplete([
+                ResolutionIncompleteReason::UnsupportedSemantic(root),
+            ]),
         };
         let mount = SelectedResolutionMountOrdinal::new(19);
         let mounted = out_of_interior(&inputs, mount);
@@ -3909,6 +3918,12 @@ mod implicit_base_remount_tests {
             mounted.completion,
             ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
                 root.occurrence
+            )])
+        );
+        assert_eq!(
+            mounted.decorators,
+            ResolutionCompletion::incomplete([ResolutionIncompleteReason::UnsupportedSemantic(
+                root.identity
             )])
         );
         assert_eq!(into_interior(&mounted, mount), inputs);

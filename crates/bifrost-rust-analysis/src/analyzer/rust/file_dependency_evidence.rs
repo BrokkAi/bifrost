@@ -114,7 +114,8 @@ pub(super) fn acquire_cargo_discovery_rows_with_configuration(
 // Activation must see the complete candidate inventory, independently of the
 // artifact preparation budget and the file-evidence row budget. The input
 // selection and configuration retain the caller's original limits.
-pub(super) fn acquire_cargo_activation_rows_with_configuration(
+#[cfg(test)]
+fn acquire_cargo_activation_rows_with_configuration(
     project: &dyn Project,
     limits: &DependencyPackLimits,
     cancellation: Option<&CancellationToken>,
@@ -125,16 +126,48 @@ pub(super) fn acquire_cargo_activation_rows_with_configuration(
     Vec<(ProjectFile, ProjectSourceSnapshot)>,
     RustCargoConfiguration,
 ) {
+    let (outcome, bytes, selected, config, _) =
+        acquire_cargo_activation_rows_with_configuration_and_barriers(
+            project,
+            limits,
+            cancellation,
+            recorded,
+            None,
+        );
+    (outcome, bytes, selected, config)
+}
+
+#[derive(Default)]
+pub(super) struct CargoActivationBarriersOutcome {
+    pub(super) cargo_barrier_triggered: bool,
+    pub(super) selection_incomplete: bool,
+    pub(super) suppressed_barrier_errors: usize,
+}
+
+pub(super) fn acquire_cargo_activation_rows_with_configuration_and_barriers(
+    project: &dyn Project,
+    limits: &DependencyPackLimits,
+    cancellation: Option<&CancellationToken>,
+    recorded: Option<&RustCargoConfiguration>,
+    barriers: Option<&super::dependency_discovery::SelectedRustActivationBarriers>,
+) -> (
+    DependencyDiscoveryOutcome,
+    usize,
+    Vec<(ProjectFile, ProjectSourceSnapshot)>,
+    RustCargoConfiguration,
+    CargoActivationBarriersOutcome,
+) {
     let projection_limits = DependencyPackLimits {
         max_dependencies: limits.max_activation_inventory_rows,
         ..*limits
     };
-    acquire_cargo_rows_with_projection_limits(
+    acquire_cargo_rows_with_projection_limits_and_barriers(
         project,
         limits,
         &projection_limits,
         cancellation,
         recorded,
+        barriers,
     )
 }
 
@@ -150,23 +183,182 @@ fn acquire_cargo_rows_with_projection_limits(
     Vec<(ProjectFile, ProjectSourceSnapshot)>,
     RustCargoConfiguration,
 ) {
+    let (outcome, bytes, selected, config, _) =
+        acquire_cargo_rows_with_projection_limits_and_barriers(
+            project,
+            limits,
+            projection_limits,
+            cancellation,
+            recorded,
+            None,
+        );
+    (outcome, bytes, selected, config)
+}
+
+fn acquire_cargo_rows_with_projection_limits_and_barriers(
+    project: &dyn Project,
+    limits: &DependencyPackLimits,
+    projection_limits: &DependencyPackLimits,
+    cancellation: Option<&CancellationToken>,
+    recorded: Option<&RustCargoConfiguration>,
+    barriers: Option<&super::dependency_discovery::SelectedRustActivationBarriers>,
+) -> (
+    DependencyDiscoveryOutcome,
+    usize,
+    Vec<(ProjectFile, ProjectSourceSnapshot)>,
+    RustCargoConfiguration,
+    CargoActivationBarriersOutcome,
+) {
+    use brokk_bifrost_analysis::analyzer::dependency_support as input_support;
+    use brokk_bifrost_analysis::analyzer::dependency_support::refuse_external_discovery_reads;
+    use brokk_bifrost_analysis::analyzer::semantic_model::DependencyResolver;
+    if barriers.is_some()
+        && (cancellation.is_some_and(CancellationToken::is_cancelled)
+            || barriers.is_some_and(|b| b.is_cancelled()))
+    {
+        refuse_external_discovery_reads();
+        let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
+        outcome.complete = false;
+        outcome.cancelled = true;
+        return (
+            outcome,
+            0,
+            Vec::new(),
+            recorded.cloned().unwrap_or_default(),
+            CargoActivationBarriersOutcome::default(),
+        );
+    }
     let mut diagnostics = BoundedDependencyDiagnostics::new(limits);
-    let (selected, bytes, cancelled) = select_dependency_input_snapshots(
-        project,
-        "Cargo",
-        "rust",
-        |_| true,
-        |path| {
-            brokk_bifrost_analysis::analyzer::semantic_model::DependencyResolver::is_discovery_candidate(
-                &crate::analyzer::rust::dependency_packs::CargoDependencyResolver,
-                path,
-            )
-        },
-        limits,
-        cancellation,
-        &mut diagnostics,
-    );
+    let mut barrier_unavailable_count = 0_usize;
+    let mut cargo_barrier_triggered = false;
+    let mut cargo_config_or_manifest_barrier =
+        barriers.is_some_and(|b| b.has_cargo_config_or_manifest_unavailable());
+    let mut barrier_suppressed_during_selection = 0_usize;
+    let is_input = |path: &Path| {
+        DependencyResolver::is_discovery_candidate(
+            &crate::analyzer::rust::dependency_packs::CargoDependencyResolver,
+            path,
+        )
+    };
+    let blocked = barriers.is_some_and(|b| b.has_cargo_unavailable());
+    let (mut selected, bytes, cancelled) = if blocked {
+        (Vec::new(), 0, false)
+    } else if barriers.is_none() {
+        select_dependency_input_snapshots(
+            project,
+            "Cargo",
+            "rust",
+            |_| true,
+            is_input,
+            limits,
+            cancellation,
+            &mut diagnostics,
+        )
+    } else {
+        input_support::select_dependency_input_snapshots_with_path_limits(
+            project,
+            "Cargo",
+            "rust",
+            |_| true,
+            cargo_input,
+            limits,
+            cancellation,
+            &mut diagnostics,
+            |path| barriers.and_then(|b| b.input_max_bytes(path)),
+            |file, diagnostics| {
+                refuse_external_discovery_reads();
+                barrier_unavailable_count += 1;
+                cargo_barrier_triggered = true;
+                cargo_config_or_manifest_barrier |=
+                    file.rel_path().file_name() != Some(std::ffi::OsStr::new("Cargo.lock"));
+                let before = diagnostics.suppressed.errors;
+                diagnostics.push(diagnostic(
+                    "rust.cargo.unavailable",
+                    Some(&project.root().join(file.rel_path())),
+                    "Cargo input exceeds capture byte limit",
+                ));
+                barrier_suppressed_during_selection +=
+                    diagnostics.suppressed.errors.saturating_sub(before);
+            },
+        )
+    };
+    if barriers.is_some()
+        && (cancelled || cancellation.is_some_and(CancellationToken::is_cancelled))
+    {
+        refuse_external_discovery_reads();
+        let mut outcome = DependencyDiscoveryOutcome::complete(Vec::new());
+        outcome.complete = false;
+        outcome.cancelled = true;
+        return (
+            outcome,
+            0,
+            Vec::new(),
+            recorded.cloned().unwrap_or_default(),
+            CargoActivationBarriersOutcome::default(),
+        );
+    }
+    if barriers.is_some() {
+        selected.retain(|(file, _)| {
+            if cargo_input(file.rel_path())
+                && brokk_bifrost_core::path_utils::exact_rel_path_key(file.rel_path()).is_none()
+            {
+                refuse_external_discovery_reads();
+                cargo_barrier_triggered = true;
+                cargo_config_or_manifest_barrier |=
+                    file.rel_path().file_name() != Some(std::ffi::OsStr::new("Cargo.lock"));
+                barrier_unavailable_count += 1;
+                let before = diagnostics.suppressed.errors;
+                diagnostics.push(diagnostic(
+                    "rust.cargo.unavailable",
+                    Some(&project.root().join(file.rel_path())),
+                    "Cargo input path cannot be represented exactly",
+                ));
+                barrier_suppressed_during_selection +=
+                    diagnostics.suppressed.errors.saturating_sub(before);
+                false
+            } else {
+                true
+            }
+        });
+    }
+    let suppressed_selection_errors = diagnostics
+        .suppressed
+        .errors
+        .saturating_sub(barrier_suppressed_during_selection);
+    if let Some(barriers) = barriers {
+        if barriers.is_store_unavailable() {
+            cargo_barrier_triggered = true;
+            cargo_config_or_manifest_barrier = true;
+            refuse_external_discovery_reads();
+            barrier_unavailable_count += 1;
+            diagnostics.push(diagnostic(
+                "rust.cargo.unavailable",
+                None,
+                "selected Rust configuration state could not be read",
+            ));
+        }
+        for (path, cause) in barriers.unavailable().into_iter().flatten() {
+            if cargo_input(Path::new(path)) {
+                cargo_barrier_triggered = true;
+                cargo_config_or_manifest_barrier |=
+                    Path::new(path).file_name() != Some(std::ffi::OsStr::new("Cargo.lock"));
+                refuse_external_discovery_reads();
+                barrier_unavailable_count += 1;
+                diagnostics.push(diagnostic(
+                    "rust.cargo.unavailable",
+                    Some(&project.root().join(path)),
+                    format!("Cargo input is unavailable ({cause:?})"),
+                ));
+            }
+        }
+    }
     let (selection_diagnostics, selection_suppressed) = diagnostics.finish();
+    let selection_incomplete_other = cancelled
+        || selection_diagnostics
+            .iter()
+            .any(|d| d.code != "rust.cargo.unavailable")
+        || suppressed_selection_errors > 0
+        || selection_suppressed.warnings > 0;
     let incomplete_selection = cancelled
         || !selection_diagnostics.is_empty()
         || selection_suppressed.errors > 0
@@ -176,8 +368,18 @@ fn acquire_cargo_rows_with_projection_limits(
         diagnostics.push(diagnostic);
     }
     let mut configuration = recorded.cloned().unwrap_or_else(|| {
-        super::cargo_configuration_acquisition::acquire(project, &selected, limits).configuration
+        if barriers.is_some() {
+            RustCargoConfiguration::unknown_acquired()
+        } else {
+            super::cargo_configuration_acquisition::acquire(project, &selected, limits)
+                .configuration
+        }
     });
+    if cargo_config_or_manifest_barrier {
+        configuration = configuration
+            .with_acquisition_complete(false)
+            .with_unclassified_inputs();
+    }
     if recorded.is_none() && incomplete_selection {
         // Bounded project selection may have omitted another Cargo owner's
         // context. Only a separately recorded complete view can close it.
@@ -203,7 +405,23 @@ fn acquire_cargo_rows_with_projection_limits(
     outcome.complete &= outcome.diagnostics.is_empty()
         && outcome.suppressed_diagnostics.errors == 0
         && !outcome.cancelled;
-    (outcome, bytes as usize, selected, configuration)
+    let retained = outcome
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "rust.cargo.unavailable")
+        .count();
+    let suppressed = barrier_unavailable_count.saturating_sub(retained);
+    (
+        outcome,
+        bytes as usize,
+        selected,
+        configuration,
+        CargoActivationBarriersOutcome {
+            cargo_barrier_triggered,
+            selection_incomplete: barriers.is_some() && (blocked || selection_incomplete_other),
+            suppressed_barrier_errors: suppressed,
+        },
+    )
 }
 pub(super) fn cargo_input(path: &Path) -> bool {
     matches!(
@@ -2367,6 +2585,7 @@ pub fn acquire_rust_file_dependency_evidence(
         project.root(),
         &selected,
         &configuration,
+        Default::default(),
         limits,
         &mut evidence,
     );
@@ -2560,6 +2779,7 @@ pub fn rust_file_dependency_evidence(
         root,
         selected,
         &configuration,
+        Default::default(),
         limits,
         cancellation,
     )
@@ -2571,6 +2791,7 @@ pub(crate) fn rust_file_dependency_evidence_with_config_view(
     root: &Path,
     selected: &[(ProjectFile, ProjectSourceSnapshot)],
     configuration: &RustCargoConfiguration,
+    unavailable: brokk_bifrost_analysis::analyzer::store::SelectedUnavailableDependencyInputs<'_>,
     limits: &DependencyFileEvidenceLimits,
     cancellation: Option<&CancellationToken>,
 ) -> DependencyFileEvidence {
@@ -2593,7 +2814,14 @@ pub(crate) fn rust_file_dependency_evidence_with_config_view(
             total.saturating_add(snapshot.source().len())
         });
     let mut evidence = shared_file_evidence(cargo_root, outcome, bytes, limits);
-    push_rust_toolchain_evidence(cargo_root, selected, configuration, limits, &mut evidence);
+    push_rust_toolchain_evidence(
+        cargo_root,
+        selected,
+        configuration,
+        unavailable,
+        limits,
+        &mut evidence,
+    );
     evidence
 }
 
@@ -3672,6 +3900,7 @@ source = "git+https://git.example/unused#abcdef"
                         .map(|(file, source)| (file.clone(), source.clone(), Some(true)))
                         .collect::<Vec<_>>(),
                     Some(&view),
+                    Default::default(),
                     &DependencyFileEvidenceLimits::default(),
                 );
             let row = rows
@@ -3722,6 +3951,7 @@ source = "git+https://git.example/unused#abcdef"
                 .map(|(file, source)| (file.clone(), source.clone(), Some(true)))
                 .collect::<Vec<_>>(),
             Some(&view),
+            Default::default(),
             &DependencyFileEvidenceLimits::default(),
         );
         assert!(rows.rows.iter().any(|row| {
@@ -4932,6 +5162,7 @@ source = "git+https://git.example/unused#abcdef"
                 &root(),
                 &selected,
                 &configuration,
+                Default::default(),
                 &DependencyFileEvidenceLimits::default(),
                 &mut result,
             );
@@ -5019,6 +5250,7 @@ source = "git+https://git.example/unused#abcdef"
             &root(),
             &selected,
             &configuration,
+            Default::default(),
             &DependencyFileEvidenceLimits::default(),
             None,
         );
@@ -5272,5 +5504,317 @@ source = "git+https://git.example/unused#abcdef"
         assert!(diagnostics.iter().any(
             |diagnostic| diagnostic.code == "rust.lockfile.unresolved_configuration_activation"
         ));
+    }
+}
+
+#[cfg(test)]
+mod selected_cargo_activation_barrier_tests {
+    use super::*;
+    use crate::analyzer::rust::dependency_discovery::SelectedRustActivationBarriers;
+    use brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause;
+    use brokk_bifrost_core::analyzer::project::FilesystemProject;
+
+    struct PathCap {
+        path: &'static str,
+        cap: usize,
+    }
+    impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PathCap {
+        fn configuration_input_max_bytes(&self, path: &Path) -> Option<usize> {
+            (path == Path::new(self.path)).then_some(self.cap)
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22308: capture caps must follow each Cargo path")]
+    fn r2_per_path_caps_reject_only_the_matching_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("member")).unwrap();
+        for path in ["Cargo.toml", "member/Cargo.toml"] {
+            std::fs::write(
+                root.path().join(path),
+                "[package]\nname='x'\nversion='0.1.0'\n",
+            )
+            .unwrap();
+        }
+        let project = FilesystemProject::new(root.path()).unwrap();
+        for (rejected, admitted) in [
+            ("Cargo.toml", "member/Cargo.toml"),
+            ("member/Cargo.toml", "Cargo.toml"),
+        ] {
+            let cap = PathCap {
+                path: rejected,
+                cap: 0,
+            };
+            let barriers = SelectedRustActivationBarriers::Admitted {
+                unavailable: Default::default(),
+                support: Some(&cap),
+            };
+            let (outcome, _, selected, _, state) =
+                acquire_cargo_activation_rows_with_configuration_and_barriers(
+                    &project,
+                    &DependencyPackLimits::default(),
+                    None,
+                    None,
+                    Some(&barriers),
+                );
+            assert!(state.cargo_barrier_triggered && !outcome.complete);
+            assert!(
+                selected
+                    .iter()
+                    .any(|(f, _)| f.rel_path() == Path::new(admitted))
+            );
+            assert!(
+                !selected
+                    .iter()
+                    .any(|(f, _)| f.rel_path() == Path::new(rejected))
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon("#22308: capture rejection must preserve sibling budgets")]
+    fn r2_capture_limit_applies_before_read_and_preserves_budget() {
+        use brokk_bifrost_core::analyzer::project::Project;
+        use brokk_bifrost_core::analyzer::project_reads::ProjectReadSlot;
+        use std::sync::Mutex;
+        struct Counting {
+            inner: FilesystemProject,
+            project_reads: ProjectReadSlot,
+            limits: Mutex<Vec<(std::path::PathBuf, usize)>>,
+        }
+        impl Project for Counting {
+            fn root(&self) -> &Path {
+                self.inner.root()
+            }
+            fn project_read_slot(&self) -> Option<&ProjectReadSlot> {
+                Some(&self.project_reads)
+            }
+            fn analyzer_languages(&self) -> BTreeSet<brokk_bifrost_core::analyzer::Language> {
+                self.inner.analyzer_languages()
+            }
+            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.all_files()
+            }
+            fn analyzable_files(
+                &self,
+                l: brokk_bifrost_core::analyzer::Language,
+            ) -> std::io::Result<BTreeSet<ProjectFile>> {
+                self.inner.analyzable_files(l)
+            }
+            fn file_by_rel_path(&self, p: &Path) -> Option<ProjectFile> {
+                self.inner.file_by_rel_path(p)
+            }
+            fn read_source_snapshot_limited(
+                &self,
+                f: &ProjectFile,
+                max: usize,
+            ) -> std::io::Result<Option<ProjectSourceSnapshot>> {
+                self.limits
+                    .lock()
+                    .unwrap()
+                    .push((f.rel_path().to_path_buf(), max));
+                self.inner.read_source_snapshot_limited(f, max)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("b")).unwrap();
+        std::fs::write(root.path().join("Cargo.toml"), "x".repeat(256)).unwrap();
+        let good = "[package]\nname='b'\nversion='0.1.0'\n";
+        std::fs::write(root.path().join("b/Cargo.toml"), good).unwrap();
+        let project = Counting {
+            inner: FilesystemProject::new(root.path()).unwrap(),
+            project_reads: Default::default(),
+            limits: Default::default(),
+        };
+        let cap = PathCap {
+            path: "Cargo.toml",
+            cap: 4,
+        };
+        let barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: Default::default(),
+            support: Some(&cap),
+        };
+        let limits = DependencyPackLimits {
+            max_source_files_per_artifact: 1,
+            max_total_artifact_bytes: good.len() as u64,
+            ..Default::default()
+        };
+        let (_, bytes, selected, _, state) =
+            acquire_cargo_activation_rows_with_configuration_and_barriers(
+                &project,
+                &limits,
+                None,
+                None,
+                Some(&barriers),
+            );
+        assert!(state.cargo_barrier_triggered);
+        assert_eq!(bytes, good.len());
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].0.rel_path(), Path::new("b/Cargo.toml"));
+        assert!(
+            project
+                .limits
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(path, cap)| path == Path::new("Cargo.toml") && *cap == 4)
+        );
+    }
+
+    #[test]
+    fn selected_cargo_activation_skips_selection_when_unavailable() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("healthy")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='bad'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("healthy/Cargo.toml"),
+            "[package]\nname='good'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let mut barriers = SelectedRustActivationBarriers::default();
+        barriers
+            .unavailable_mut()
+            .insert("Cargo.toml".into(), UnavailableConfigurationCause::Refused);
+        barriers.unavailable_mut().insert(
+            "missing/Cargo.lock".into(),
+            UnavailableConfigurationCause::Oversized,
+        );
+        let (outcome, _, selected, _, _) =
+            acquire_cargo_activation_rows_with_configuration_and_barriers(
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+                None,
+                Some(&barriers),
+            );
+        assert!(!outcome.complete);
+        assert!(
+            !selected
+                .iter()
+                .any(|(file, _)| file.rel_path() == Path::new("Cargo.toml"))
+        );
+        assert!(selected.is_empty());
+        assert_eq!(
+            outcome
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "rust.cargo.unavailable")
+                .count(),
+            2
+        );
+        barriers = SelectedRustActivationBarriers::StoreUnavailable;
+        let (outcome, _, selected, _, _) =
+            acquire_cargo_activation_rows_with_configuration_and_barriers(
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+                None,
+                Some(&barriers),
+            );
+        assert!(selected.is_empty());
+        assert!(!outcome.complete);
+        assert!(
+            outcome
+                .diagnostics
+                .iter()
+                .any(|d| d.code == "rust.cargo.unavailable")
+        );
+    }
+
+    #[test]
+    fn selected_cargo_activation_cap_boundary() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = "[package]\nname='x'\nversion='0.1.0'\n";
+        let lock = "version=4\n";
+        std::fs::write(root.path().join("Cargo.toml"), manifest).unwrap();
+        std::fs::write(root.path().join("Cargo.lock"), lock).unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        struct Caps {
+            manifest: std::sync::atomic::AtomicUsize,
+            lock: std::sync::atomic::AtomicUsize,
+        }
+        impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for Caps {
+            fn configuration_input_max_bytes(&self, path: &Path) -> Option<usize> {
+                match path.file_name().and_then(|n| n.to_str()) {
+                    Some("Cargo.toml") => {
+                        Some(self.manifest.load(std::sync::atomic::Ordering::Relaxed))
+                    }
+                    Some("Cargo.lock") => {
+                        Some(self.lock.load(std::sync::atomic::Ordering::Relaxed))
+                    }
+                    _ => None,
+                }
+            }
+        }
+        let caps = Caps {
+            manifest: manifest.len().into(),
+            lock: lock.len().into(),
+        };
+        let barriers = SelectedRustActivationBarriers::Admitted {
+            unavailable: Default::default(),
+            support: Some(&caps),
+        };
+        let run = |barriers: &SelectedRustActivationBarriers| {
+            acquire_cargo_activation_rows_with_configuration_and_barriers(
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+                None,
+                Some(barriers),
+            )
+        };
+        assert_eq!(run(&barriers).2.len(), 2);
+        caps.manifest
+            .store(manifest.len() - 1, std::sync::atomic::Ordering::Relaxed);
+        caps.lock
+            .store(lock.len() - 1, std::sync::atomic::Ordering::Relaxed);
+        let (outcome, _, selected, _, _) = run(&barriers);
+        assert!(selected.is_empty());
+        assert!(!outcome.complete);
+        assert_eq!(
+            outcome
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == "rust.cargo.unavailable")
+                .count(),
+            2
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_cargo_activation_unrepresentable_lock_preserves_configuration() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("bad\\dir")).unwrap();
+        std::fs::write(
+            root.path().join("Cargo.toml"),
+            "[package]\nname='app'\nversion='0.1.0'\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("bad\\dir/Cargo.lock"), "version=4\n").unwrap();
+        let project = FilesystemProject::new(root.path()).unwrap();
+        let recorded = RustCargoConfiguration::default().with_acquisition_complete(true);
+        let barriers = SelectedRustActivationBarriers::default();
+        let (outcome, _, selected, configuration, state) =
+            acquire_cargo_activation_rows_with_configuration_and_barriers(
+                &project,
+                &DependencyPackLimits::default(),
+                None,
+                Some(&recorded),
+                Some(&barriers),
+            );
+        assert!(state.cargo_barrier_triggered);
+        assert!(
+            !selected
+                .iter()
+                .any(|(file, _)| file.rel_path() == Path::new("bad\\dir/Cargo.lock"))
+        );
+        assert!(!outcome.complete);
+        assert!(configuration.acquisition_is_complete(Path::new("")));
     }
 }

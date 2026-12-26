@@ -260,6 +260,7 @@ pub(crate) fn build_rooted_cpp_usage_edges<F>(
 where
     F: Fn(&ProjectFile) -> bool + Sync,
 {
+    let _scope = AnalyzerQueryScope::with_cancellation(analyzer, cancellation);
     let resolver = CppEdgeResolver::try_new(analyzer)?;
     Some(resolver.build_rooted_edges(
         analyzer,
@@ -396,6 +397,126 @@ mod bare_implicit_this_inverted_edge_tests {
 
     use brokk_bifrost_core::hash::HashSet;
     use std::sync::Arc;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22198: each unresolved C++ bare call rebuilt every file's macro-composed fields"
+    )]
+    fn rooted_bare_calls_do_not_build_macro_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        ProjectFile::new(root.clone(), "donor.h")
+            .write("#define FIELDS int target;\n")
+            .unwrap();
+        ProjectFile::new(root.clone(), "owner.cpp")
+            .write("#include \"donor.h\"\nstruct Owner { FIELDS };\n")
+            .unwrap();
+        ProjectFile::new(root.clone(), "main.cpp")
+            .write("void caller() { target(1); target(2); }\n")
+            .unwrap();
+        ProjectFile::new(root.clone(), "other.cpp")
+            .write("namespace remote { void target(int) {} }\n")
+            .unwrap();
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let analyzer = workspace.analyzer();
+        let cpp = resolve_analyzer::<CppAnalyzer>(analyzer).expect("C++ analyzer");
+        use brokk_bifrost_analysis::analyzer::usages::inverted_edges::EdgeNodeDomain;
+        use brokk_bifrost_cpp::graph::resolver::VisibilityIndex;
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let dispatch = CppDispatch::new(analyzer, scope.token());
+        let file = ProjectFile::new(root, "main.cpp");
+        let roots = HashSet::from_iter([file.clone()]);
+        let visibility = VisibilityIndex::build(
+            cpp.read_capability(),
+            cpp,
+            scope.token(),
+            &dispatch.source(),
+            &roots,
+        );
+        let callers = HashSet::from_iter(["caller".to_owned()]);
+        let _: RootedUsageEdges = shared::build_cpp_edges(
+            analyzer,
+            scope.token(),
+            &[],
+            &visibility,
+            EdgeNodeDomain::Rooted(&callers),
+            |_| true,
+        );
+        cpp.reset_macro_composed_fields_build_count_for_test();
+        let pending: RootedUsageEdges = shared::build_cpp_edges(
+            analyzer,
+            scope.token(),
+            &[file],
+            &visibility,
+            EdgeNodeDomain::Rooted(&callers),
+            |_| true,
+        );
+        let builds = cpp.macro_composed_fields_build_count_for_test();
+        let edges = pending.resolve(analyzer, &brokk_bifrost_core::CancellationToken::default());
+        assert!(
+            edges.unproven_inbound.contains_key("remote.target"),
+            "fallback candidate missing: {:?}",
+            edges.unproven_inbound
+        );
+        assert_eq!(builds, 0, "bare calls must not build macro fields");
+    }
+
+    /// The bare-call fallback reads the graph inventory, so a candidate added by
+    /// an incremental update must appear exactly as in a cold build, and a
+    /// cancelled scan must not report a complete graph.
+    #[test]
+    fn rooted_bare_call_inventory_after_update_matches_cold() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        ProjectFile::new(root.clone(), "main.cpp")
+            .write("void caller() { target(1); }\n")
+            .unwrap();
+        let project = Arc::new(TestProject::new(&root, Language::Cpp));
+        let workspace =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project.clone(), AnalyzerConfig::default())
+                .unwrap();
+        let callers = HashSet::from_iter(["caller".to_owned()]);
+        let scan = |workspace: &WorkspaceAnalyzer| {
+            build_rooted_cpp_usage_edges(
+                workspace.analyzer(),
+                &callers,
+                &brokk_bifrost_core::CancellationToken::default(),
+                |file| file.rel_path() == std::path::Path::new("main.cpp"),
+            )
+            .expect("C++ graph")
+        };
+        let cancelled = brokk_bifrost_core::CancellationToken::default();
+        cancelled.cancel();
+        let stopped =
+            build_rooted_cpp_usage_edges(workspace.analyzer(), &callers, &cancelled, |_| true)
+                .expect("C++ graph");
+        assert!(
+            !stopped.unproven_sites_complete,
+            "cancelled rooted graph cannot be complete"
+        );
+        let before = scan(&workspace);
+        assert!(!before.unproven_inbound.contains_key("remote.target"));
+        let added = ProjectFile::new(root, "other.cpp");
+        added
+            .write("namespace remote { void target(int) {} }\n")
+            .unwrap();
+        let updated = workspace.update(&std::collections::BTreeSet::from([added]));
+        let warm = scan(&updated);
+        let cold =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let fresh = scan(&cold);
+        assert!(
+            warm.unproven_inbound.contains_key("remote.target"),
+            "new candidate missing: {:?}",
+            warm.unproven_inbound
+        );
+        assert_eq!(warm.unproven_inbound, fresh.unproven_inbound);
+        assert_eq!(warm.unproven_sites, fresh.unproven_sites);
+        assert_eq!(warm.edges, fresh.edges);
+        assert_eq!(warm.unproven_sites_complete, fresh.unproven_sites_complete);
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(

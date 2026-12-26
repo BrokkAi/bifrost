@@ -27,14 +27,11 @@ pub fn assert_dead_code_cache_reset_after_update_paths<A>(
     cache_for: impl for<'a> Fn(&'a A) -> &'a UsageEdgesCache,
     update: impl Fn(&A) -> A,
     update_all: impl Fn(&A) -> A,
-    overlay_clone: impl Fn(&A) -> A,
 ) {
     let updated = update(analyzer);
     assert!(cache_for(&updated).get(key).is_none());
     let rebuilt = update_all(analyzer);
     assert!(cache_for(&rebuilt).get(key).is_none());
-    let overlay = overlay_clone(analyzer);
-    assert!(cache_for(&overlay).get(key).is_none());
 }
 
 #[doc(hidden)]

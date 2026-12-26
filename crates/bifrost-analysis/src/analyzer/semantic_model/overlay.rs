@@ -9029,7 +9029,7 @@ impl GeneratedFileMatcher<'_> {
         )
         .expect("every structural fact provider language has registered support")
         .bind_generated_symbols(
-            self.analyzer.project(),
+            self.analyzer,
             file,
             facts.source(),
             &mut generated.symbols,

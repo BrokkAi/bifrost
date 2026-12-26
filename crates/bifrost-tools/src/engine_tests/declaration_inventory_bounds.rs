@@ -777,7 +777,7 @@ fn bounded_declarations_match_fresh_disk_after_class_rename() {
         for name in ["After", "Before"] {
             // Give symbol search its own cold request so earlier bounded
             // lookups cannot update its live paths and hide stale candidates.
-            let symbols = analyzer.clone_with_project(Arc::clone(&analyzer.project));
+            let symbols = analyzer.clone_pinned_view();
             let patterns = SearchSymbolPatternBatch::compile(vec![name.to_string()], false, None);
             let symbols = symbols.search_symbol_candidates(&patterns, None);
             results.push((

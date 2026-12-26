@@ -74,7 +74,7 @@ impl RustItemSourceCollector {
         if node.kind() == "macro_invocation" {
             self.record_census_macro(node, source);
         }
-        if node.is_error() || node.is_missing() || (node.parent().is_none() && node.has_error()) {
+        if node.is_error() || node.is_missing() || (node.has_error() && node.parent().is_none()) {
             self.facts
                 .impl_census_boundaries
                 .push(RustImplCensusBoundary::without_macro_path(
@@ -391,17 +391,9 @@ impl RustItemSourceCollector {
                     || name.starts_with("rustc_")
                     || (name == "feature"
                         && attribute.arguments.is_some_and(|args| {
-                            let mut stack = vec![args];
-                            while let Some(current) = stack.pop() {
-                                if current.kind() == "identifier"
-                                    && crate::declarations::rust_node_text(current, source)
-                                        == "lang_items"
-                                {
-                                    return true;
-                                }
-                                stack.extend(current.children(&mut current.walk()));
-                            }
-                            false
+                            crate::syntax::rust_feature_attribute_names(args, source, |name| {
+                                name == "lang_items"
+                            })
                         }))
             });
             let kind = if name == Some("derive") {
@@ -858,7 +850,7 @@ fn context_kind(
         // Tree-sitter can return an ERROR root for a parsed token-tree
         // fragment. It still owns a file-root context and checked syntax;
         // its children must not inherit the invoking tree's scope directly.
-        _ if node.parent().is_none() => RustSourceContextKind::FileRoot,
+        "source_file" | "ERROR" if node.parent().is_none() => RustSourceContextKind::FileRoot,
         "mod_item" => RustSourceContextKind::Module,
         "struct_item" | "enum_item" | "union_item" | "type_item" | "associated_type" => {
             RustSourceContextKind::Type

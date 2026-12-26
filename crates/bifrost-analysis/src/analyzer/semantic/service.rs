@@ -280,7 +280,14 @@ pub fn materialize_with_lowerer(
     file: &ProjectFile,
     request: &mut SemanticRequest<'_>,
 ) -> Result<SemanticOutcome<Arc<SemanticArtifact>>, SemanticProviderError> {
-    let outcome = materialize_with_lowerer_inner(analyzer, cache, lowerer, file, request)?;
+    let outcome = materialize_with_lowerer_inner(analyzer, cache, lowerer, file, request);
+    if let Ok(outcome) = &outcome
+        && let Some(artifact) = outcome.available_value()
+    {
+        request.budget.observe_consumed_artifact(artifact);
+    }
+    observe_complete_artifact(file, &outcome, request);
+    let outcome = outcome?;
     // The artifact is the unit of consumption, and its public fingerprint is
     // the one identity that names it without the workspace mount. Recorded on
     // the cache-hit path as well as the fresh path: a hit in a later request is
@@ -337,7 +344,6 @@ pub(crate) fn materialize_with_lowerer_inner(
             staged_budget,
             request,
         );
-        observe_complete_artifact(file, &outcome, request);
         return outcome;
     }
 
@@ -463,7 +469,7 @@ pub(crate) fn materialize_with_lowerer_inner(
                 let mut decode_guard = request.budget.execution_memory().map_or_else(
                     brokk_bifrost_core::execution_memory_budget::MemoryReservation::empty,
                     |memory| {
-                        brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(
+                        brokk_bifrost_core::execution_memory_budget::MemoryReservation::new_shared_artifact_transient(
                             Arc::clone(memory),
                         )
                     },
@@ -544,7 +550,6 @@ pub(crate) fn materialize_with_lowerer_inner(
                 work: SemanticWork::default(),
             }),
         };
-        observe_complete_artifact(file, &outcome, request);
         return outcome;
     }
 
@@ -562,7 +567,7 @@ pub(crate) fn materialize_with_lowerer_after_miss(
 ) -> Result<SemanticOutcome<Arc<SemanticArtifact>>, SemanticProviderError> {
     let mut producer_budget = crate::analyzer::semantic::SemanticBudget::producer();
     if let Some(memory) = request.budget.execution_memory() {
-        producer_budget = producer_budget.with_execution_memory(Arc::clone(memory));
+        producer_budget = producer_budget.with_shared_artifact_execution_memory(Arc::clone(memory));
     }
     let _construction = producer_budget.construction_scope();
     let max_source_bytes = producer_budget.remaining().source_bytes;
@@ -800,7 +805,6 @@ pub(crate) fn materialize_with_lowerer_after_miss(
                     request,
                 );
                 request.budget.record_performed_work(source_work);
-                observe_complete_artifact(file, &outcome, request);
                 return outcome;
             }
             BudgetedValueAcquisition::Leader { permit: leader } => Some(leader),
@@ -839,7 +843,7 @@ pub(crate) fn materialize_with_lowerer_after_miss(
             let mut decode_guard = request.budget.execution_memory().map_or_else(
                 brokk_bifrost_core::execution_memory_budget::MemoryReservation::empty,
                 |memory| {
-                    brokk_bifrost_core::execution_memory_budget::MemoryReservation::new(Arc::clone(
+                    brokk_bifrost_core::execution_memory_budget::MemoryReservation::new_shared_artifact_transient(Arc::clone(
                         memory,
                     ))
                 },
@@ -891,6 +895,13 @@ pub(crate) fn materialize_with_lowerer_after_miss(
                     });
                 }
                 analyzer.refuse_read_reuse();
+                // The stored publication changed under the read, so the missing
+                // value says nothing about the source.
+                analyzer.join_reuse_verdict(
+                    crate::analyzer::reuse_verdict::ReuseVerdict::ExecutionDependent(
+                        crate::analyzer::reuse_verdict::ExecutionCause::Other,
+                    ),
+                );
                 return Ok(SemanticOutcome::Unknown {
                     partial: None,
                     work: source_work,
@@ -934,7 +945,6 @@ pub(crate) fn materialize_with_lowerer_after_miss(
                 started_work,
                 request,
             );
-            observe_complete_artifact(file, &outcome, request);
             return outcome;
         }
     } else {
@@ -1051,9 +1061,26 @@ pub(crate) fn materialize_with_lowerer_after_miss(
             SemanticWork::default(),
             crate::analyzer::semantic::SemanticBudget::producer(),
             &mut producer_request,
-        )?
+        )
     };
-    let outcome = match produced {
+    let produced = match produced {
+        Ok(produced) => produced,
+        Err(error) => {
+            // The validator refuses the same source every time, so repeated
+            // calls into the file must not lower it again.
+            if matches!(error, SemanticProviderError::InvalidArtifact(_))
+                && !request.cancellation.is_cancelled()
+            {
+                cache.publish_deterministic_failure(
+                    permit.expect("artifact flight"),
+                    &error,
+                    producer_work,
+                );
+            }
+            return Err(error);
+        }
+    };
+    match produced {
         SemanticOutcome::Complete { value, work } => {
             if let Some(permit) = permit {
                 cache.publish(permit, &value);
@@ -1075,9 +1102,7 @@ pub(crate) fn materialize_with_lowerer_after_miss(
                 .charge_work(other.work().saturating_sub(producer_work));
             Ok(other)
         }
-    };
-    observe_complete_artifact(file, &outcome, request);
-    outcome
+    }
 }
 
 /// Serve one already-lowered artifact for a file whose content the workspace
@@ -1823,7 +1848,15 @@ pub(crate) fn publish_from_semantic_ir_rows(
         started_work,
         staged_budget,
         request,
-    );
+    )
+    // Rows that decode but do not validate are a store fault, not a property
+    // of the source, so no consumer may treat them as a file it can skip.
+    .map_err(|error| match error {
+        SemanticProviderError::InvalidArtifact(error) => {
+            SemanticProviderError::internal(format!("stored semantic rows are invalid: {error}"))
+        }
+        error => error,
+    });
     drop(decode_guard);
     if let Ok(SemanticOutcome::Complete { value, .. }) = &outcome
         && let Some(permit) = permit
@@ -2423,6 +2456,10 @@ pub(crate) fn replay_ownership_procedure_handle(
             DerivationExecutionCause::Budget,
             work,
         ),
+        SemanticOutcome::Complete {
+            value: Some(selected),
+            work,
+        } => with_ownership_refusals(selected, work).map(|selected| Some(selected.handle)),
         outcome => outcome.map(|selected| selected.map(|selected| selected.handle)),
     })
 }
@@ -2596,7 +2633,7 @@ pub(crate) fn ownership_procedure_handle(
     request: &mut SemanticRequest<'_>,
 ) -> Result<SemanticOutcome<SelectedProcedureHandle>, SemanticProviderError> {
     use crate::analyzer::read_ledger::DerivationExecutionCause;
-    let outcome = acquire_owned_procedure(workspace, base, request, &OwnershipViewFactory)?;
+    let outcome = acquire_ownership_view(workspace, base, request)?;
     Ok(match outcome {
         SemanticOutcome::Cancelled { work, .. } => ownership_acquisition_stopped(
             workspace.analyzer(),
@@ -2609,6 +2646,39 @@ pub(crate) fn ownership_procedure_handle(
             work,
         ),
         outcome => outcome,
+    })
+}
+
+/// The outcome of a memoized ownership selection. A proved layout or pointer
+/// path survives a refused macro guard, but the answer is then partial. Only
+/// that ownership view is an alternate with refusals: candidate admission
+/// falls back to the base body, and an executable body records no refusals.
+fn with_ownership_refusals(
+    selected: SelectedProcedureHandle,
+    work: SemanticWork,
+) -> SemanticOutcome<SelectedProcedureHandle> {
+    if selected.side == CandidateProcedureSide::Alternate && !selected.refusals.is_empty() {
+        SemanticOutcome::Unknown {
+            partial: Some(selected),
+            work,
+        }
+    } else {
+        SemanticOutcome::Complete {
+            value: selected,
+            work,
+        }
+    }
+}
+
+fn acquire_ownership_view(
+    workspace: &crate::analyzer::workspace::WorkspaceAnalyzer,
+    base: &ProcedureHandle,
+    request: &mut SemanticRequest<'_>,
+) -> Result<SemanticOutcome<SelectedProcedureHandle>, SemanticProviderError> {
+    let outcome = acquire_owned_procedure(workspace, base, request, &OwnershipViewFactory)?;
+    Ok(match outcome {
+        SemanticOutcome::Complete { value, work } => with_ownership_refusals(value, work),
+        other => other,
     })
 }
 
@@ -2649,7 +2719,7 @@ pub fn select_pointer_closure_ownership(
             collector.observe_complete(&file, handle.artifact());
         }
     };
-    let outcome = acquire_owned_procedure(workspace, &native_base, request, &OwnershipViewFactory)?;
+    let outcome = acquire_ownership_view(workspace, &native_base, request)?;
     Ok(match outcome {
         SemanticOutcome::Complete { value, work } => SemanticOutcome::Complete {
             value: value.handle,
@@ -3554,9 +3624,27 @@ fn acquire_owned_procedure(
                             let non_auth_bytes = non_authorizing_observations
                                 .iter()
                                 .fold(0usize, |acc, obs| acc.saturating_add(obs.retained_bytes()));
+                            let refusal_bytes = selected
+                                .refusals
+                                .capacity()
+                                .saturating_mul(std::mem::size_of::<CandidateMacroRefusalEvidence>())
+                                .saturating_add(
+                                    selected
+                                        .refusals
+                                        .iter()
+                                        .map(|refusal| match &refusal.reason {
+                                            crate::analyzer::languages::CandidateMacroRefusal::Evidence(detail)
+                                            | crate::analyzer::languages::CandidateMacroRefusal::Route(detail) => {
+                                                detail.capacity()
+                                            }
+                                            _ => 0,
+                                        })
+                                        .sum(),
+                                );
                             let bytes = receipt
                                 .retained_bytes()
                                 .saturating_add(non_auth_bytes)
+                                .saturating_add(refusal_bytes)
                                 .saturating_add(std::mem::size_of::<QueryOwnershipProcedure>())
                                 .saturating_add(std::mem::size_of_val(&proc_key))
                                 .saturating_add(

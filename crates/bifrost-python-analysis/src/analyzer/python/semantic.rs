@@ -111,13 +111,17 @@ use brokk_bifrost_python::imports::{
     python_local_module_alias_path_before_filtered,
 };
 use brokk_bifrost_python::runtime_values::python_runtime_keyed_access_seed;
+use brokk_bifrost_python::source_facts::{
+    PythonFrameAccess, PythonModuleMutationFacts, is_python_frame_spelling,
+};
 use brokk_bifrost_python::structural::{
     PythonDictionaryKeyValue, python_dictionary_key_value, python_exact_dictionary_string_key,
+    python_unwrap_parenthesized,
 };
 use brokk_bifrost_python::syntax::{
     diagnostic_declaration_identifier, is_attribute_identifier,
     python_attribute_names_nested_class_through_current_receiver_bounded,
-    python_plain_string_literal, python_static_attribute_path,
+    python_enclosing_attribute, python_plain_string_literal, python_static_attribute_path,
 };
 
 mod dictionary_keys;
@@ -389,41 +393,40 @@ impl ProgramSemanticsLowerer for PythonSemanticLowerer {
         });
 
         let mut hazard_steps = 0usize;
-        let hazards =
-            brokk_bifrost_python::source_facts::PythonModuleMutationFacts::collect_bounded(
-                prepared.tree().root_node(),
-                prepared.source(),
-                || {
-                    hazard_steps = hazard_steps.saturating_add(1);
-                    !cancellation.is_cancelled()
-                },
-            );
+        let hazards = PythonModuleMutationFacts::collect_with_frame_access(
+            prepared.tree().root_node(),
+            prepared.source(),
+            || {
+                hazard_steps = hazard_steps.saturating_add(1);
+                !cancellation.is_cancelled()
+            },
+            || !cancellation.is_cancelled(),
+        );
         prepass_work = prepass_work.conservative_add(SemanticWork {
             nested_entries: hazard_steps,
             ..SemanticWork::default()
         });
-        let module_dynamic_hazards = match hazards {
-            Some(hazards) => hazards.dynamic_hazard_ranges().collect(),
-            None if cancellation.is_cancelled() => {
-                return Ok(SemanticOutcome::Cancelled {
-                    partial: None,
-                    work: initial_work.conservative_add(prepass_work),
-                });
-            }
-            None if !brokk_bifrost_python::source_facts::python_module_mutation_facts_root_supported(
-                prepared.tree().root_node(),
-            ) => {
-                module_slots_unproved = true;
-                HashSet::default()
-            }
-            None => unreachable!("mutation facts stopped without cancellation on a well-formed module"),
+        let Some((module_mutations, frame_access)) = hazards else {
+            assert!(
+                cancellation.is_cancelled(),
+                "origin facts stopped without cancellation"
+            );
+            return Ok(SemanticOutcome::Cancelled {
+                partial: None,
+                work: initial_work.conservative_add(prepass_work),
+            });
         };
+        // A root with syntax errors has no complete mutation inventory.
+        module_slots_unproved |= module_mutations.is_none();
+        let module_dynamic_hazards: HashSet<_> = module_mutations
+            .iter()
+            .flat_map(|facts| facts.dynamic_hazard_ranges())
+            .collect();
 
         let mut binding_inventories = HashMap::default();
         // These proofs depend only on this prepared file. Keep them local and
         // initialize only after a procedure passes its existing admission work.
         let proven_instance_fields = OnceCell::new();
-        let frame_access_imports = OnceCell::new();
         lower_procedure_batch_classified(
             &mut specs,
             initial_work,
@@ -447,7 +450,7 @@ impl ProgramSemanticsLowerer for PythonSemanticLowerer {
                     structural_node_index,
                     &mut binding_inventories,
                     &proven_instance_fields,
-                    &frame_access_imports,
+                    &frame_access,
                     cancellation,
                     staged_budget,
                 )
@@ -1349,239 +1352,10 @@ fn body_contains_yield(body: Node<'_>) -> bool {
     )
 }
 
-/// Builtins whose call reads the calling frame's local namespace without
-/// receiving it as an argument.
-fn reads_calling_frame(name: &str) -> bool {
-    matches!(name, "locals" | "vars" | "dir" | "eval" | "exec")
-}
-
-/// Names that withhold a fresh-container or local-list certificate. This is
-/// wider than `reads_calling_frame`, which also drives LocalFlow gaps: the
-/// frame-object routes (`currentframe`, `_getframe`, `stack`, `f_*`) and the
-/// `builtins` module only keep a proof from being issued, so an ordinary
-/// function that happens to be named `stack` loses a certificate but never
-/// makes other local-flow answers incomplete.
-fn frame_access_name(name: &str) -> bool {
-    reads_calling_frame(name)
-        || matches!(
-            name,
-            "breakpoint"
-                | "_getframe"
-                | "currentframe"
-                | "f_locals"
-                | "f_back"
-                | "f_globals"
-                | "stack"
-                | "builtins"
-                | "__builtins__"
-        )
-}
-
-/// Builtins that can reach the caller's frame when called. `dir` only returns
-/// names, and the frame attributes (`currentframe`, `_getframe`, `stack`,
-/// `f_*`) need an `f_locals` or `f_globals` access inside the function, which
-/// the per-callable screen catches. A plain local named `stack` is not a
-/// frame access.
-fn aliases_calling_frame(name: &str) -> bool {
-    matches!(
-        name,
-        "locals" | "vars" | "eval" | "exec" | "breakpoint" | "builtins" | "__builtins__"
-    )
-}
-
-/// File-local bindings that name a frame-access object under another name,
-/// such as `from builtins import locals as scope`, plus whether the file
-/// contains a frame-access identifier outside a direct call position.
-/// Computed once per prepared file and shared by the local-list proof and the
-/// syntactic guard.
-#[derive(Default, Debug)]
-struct PythonFrameAccessImports {
-    aliases: HashSet<Box<str>>,
-    /// A frame-access name was used somewhere other than as the direct
-    /// function of a call (an assignment alias, an argument, a container
-    /// entry, an import binding, and so on). No function in the file can
-    /// prove a fresh container then.
-    file_fails_closed: bool,
-}
-
-/// Collect frame-access import bindings and unsafe frame-name uses from the
-/// file. Any import of a frame-access name under any binding name is
-/// recorded, and every function whose callable references that binding fails
-/// closed. A frame-access identifier outside the direct function position of
-/// a call can alias the frame object itself, so it fails the whole file
-/// closed. A `builtins`/`__builtins__` receiver of an attribute whose
-/// attribute is not itself a frame-access name (for example `builtins.len`)
-/// is ordinary module use; `builtins.locals`, `builtins.eval` and any other
-/// frame-access use still fail. A frame-access identifier in attribute-field
-/// position is exempt only when that attribute is the direct function of a
-/// call (`x.locals()`); an uncalled `x.locals` or `b.eval` can alias the
-/// builtin and fails the file closed. Any non-ASCII identifier also fails the
-/// whole file closed: Python normalizes identifiers with NFKC, so a fullwidth
-/// spelling of a frame-access name would otherwise compare unequal while
-/// binding the same builtin. Import statements are classified by their
-/// bindings, so their identifiers skip the frame-name test, but their
-/// spelling still gets the non-ASCII test. A wildcard import
-/// binds only the original names, which the identifier screen already
-/// matches when used.
-fn python_frame_access_imports(
-    root: Node<'_>,
-    source: &str,
-    cancellation: &CancellationToken,
-) -> Result<PythonFrameAccessImports, PythonLoweringError> {
-    let mut aliases: HashSet<Box<str>> = HashSet::default();
-    let mut file_fails_closed = false;
-    let mut visited = 0usize;
-    let mut pending = vec![root];
-    while let Some(node) = pending.pop() {
-        visited += 1;
-        if visited.is_multiple_of(1024) && cancellation.is_cancelled() {
-            return Err(PythonLoweringError::Cancelled(Box::default()));
-        }
-        if node.kind() == "identifier"
-            && node_text(source, node).is_some_and(|name| !name.is_ascii())
-        {
-            file_fails_closed = true;
-            break;
-        }
-        if node.kind() == "identifier"
-            && let Some(name) = node_text(source, node)
-            && aliases_calling_frame(name)
-            && !node.parent().is_some_and(|parent| {
-                (parent.kind() == "attribute"
-                    && field_matches(parent, "attribute", node)
-                    && parent.parent().is_some_and(|caller| {
-                        caller.kind() == "call" && field_matches(caller, "function", parent)
-                    }))
-                    || (parent.kind() == "call" && field_matches(parent, "function", node))
-                    || (matches!(name, "builtins" | "__builtins__")
-                        && parent.kind() == "attribute"
-                        && field_matches(parent, "object", node)
-                        && parent
-                            .child_by_field_name("attribute")
-                            .is_none_or(|attribute| {
-                                node_text(source, attribute).is_none_or(|attribute_name| {
-                                    !aliases_calling_frame(attribute_name)
-                                })
-                            }))
-            })
-        {
-            file_fails_closed = true;
-            break;
-        }
-        if matches!(node.kind(), "import_statement" | "import_from_statement") {
-            // Import identifiers skip the general walk, so check their
-            // spelling here: `from builtins import locals as <fullwidth
-            // scope>` binds the NFKC-normalized name `scope`.
-            let mut import_nodes = vec![node];
-            while let Some(import_node) = import_nodes.pop() {
-                if import_node.kind() == "identifier"
-                    && node_text(source, import_node).is_some_and(|name| !name.is_ascii())
-                {
-                    file_fails_closed = true;
-                    break;
-                }
-                let mut cursor = import_node.walk();
-                import_nodes.extend(import_node.named_children(&mut cursor));
-            }
-            if file_fails_closed {
-                break;
-            }
-            let mut cursor = node.walk();
-            for imported in node.children_by_field_name("name", &mut cursor) {
-                let (name_node, bound_node) = if imported.kind() == "aliased_import" {
-                    let Some(name) = imported.child_by_field_name("name") else {
-                        continue;
-                    };
-                    let Some(alias) = imported.child_by_field_name("alias") else {
-                        continue;
-                    };
-                    (name, alias)
-                } else {
-                    (imported, imported)
-                };
-                let imported_name = if name_node.kind() == "dotted_name" {
-                    let mut inner = name_node.walk();
-                    name_node
-                        .named_children(&mut inner)
-                        .filter(|child| child.kind() == "identifier")
-                        .last()
-                } else {
-                    Some(name_node)
-                };
-                let Some(imported_name) = imported_name.and_then(|node| node_text(source, node))
-                else {
-                    continue;
-                };
-                if frame_access_name(imported_name)
-                    && let Some(bound) = node_text(source, bound_node)
-                {
-                    aliases.insert(Box::<str>::from(bound));
-                }
-            }
-            continue;
-        }
-        let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
-    }
-    Ok(PythonFrameAccessImports {
-        aliases,
-        file_fails_closed,
-    })
-}
-
-/// Whether this identifier can read the calling frame, so a local can be
-/// rebound without being named. The list proof and the syntactic guard share
-/// this screen, including file-local import aliases.
-fn calls_read_the_calling_frame(
-    node: Node<'_>,
-    source: &str,
-    imports: &PythonFrameAccessImports,
-) -> bool {
-    node.kind() == "identifier"
-        && node_text(source, node)
-            .is_some_and(|name| frame_access_name(name) || imports.aliases.contains(name))
-}
-
 /// Whether a lowered callable is an optimized function scope, whose locals
 /// live in fast slots.
 fn is_function_scope(callable: Node<'_>) -> bool {
     matches!(callable.kind(), "function_definition" | "lambda")
-}
-
-/// Whether some call in this procedure's own body can rebind one of its
-/// locals without a projected binding event, so no local-flow proof in the
-/// procedure holds. The names may be rebound, so a match only keeps local-flow
-/// proofs open; it never establishes a fact. A nested callable has its own
-/// frame and sees only the enclosing locals it captures.
-///
-/// A function or lambda body resolves every local at compile time to a fast
-/// slot, which `eval`, `exec` and a `locals()` snapshot cannot rebind; those
-/// calls only read the frame, so `call_expression` records the gap at the
-/// call's own point. A debugger entered through `breakpoint()` can assign a
-/// fast local through `frame.f_locals`. A module or class body has no fast
-/// slots: `exec` and `eval` there can bind a name in the namespace the body
-/// reads.
-fn body_rebinds_locals_dynamically(source: &str, callable: Node<'_>, body: Node<'_>) -> bool {
-    let function_scope = is_function_scope(callable);
-    let mut stack = vec![body];
-    while let Some(node) = stack.pop() {
-        if node.id() != callable.id() && is_nested_execution_boundary(node) {
-            stack.extend(brokk_bifrost_python::bindings::python_executable_scope_children(node));
-            continue;
-        }
-        if node.kind() == "call"
-            && let Some(function) = node.child_by_field_name("function")
-            && function.kind() == "identifier"
-            && node_text(source, function).is_some_and(|name| {
-                name == "breakpoint" || (!function_scope && reads_calling_frame(name))
-            })
-        {
-            return true;
-        }
-        let mut cursor = node.walk();
-        stack.extend(node.named_children(&mut cursor));
-    }
-    false
 }
 
 type PythonLoweringError = ProcedureLoweringError;
@@ -1920,7 +1694,6 @@ fn collect_python_dict_items_proofs<'tree>(
     source: &str,
     bindings: &PythonLexicalScopeInventory<'tree>,
     mutable_captures: &HashSet<Box<str>>,
-    frame_imports: &PythonFrameAccessImports,
     builder: &mut ProcedureCfgBuilder,
     cancellation: &CancellationToken,
 ) -> Result<PythonDictItemsProofs<'tree>, PythonLoweringError> {
@@ -1931,9 +1704,7 @@ fn collect_python_dict_items_proofs<'tree>(
         .parent()
         .filter(|parent| parent.kind() == "decorated_definition")
         .unwrap_or(callable);
-    if frame_imports.file_fails_closed
-        || !python_constant_local_syntax(proof_scope, source).names_safe
-    {
+    if !python_constant_local_syntax(proof_scope, source).names_safe {
         return Ok(PythonDictItemsProofs::default());
     }
     let Some(body) = callable.child_by_field_name("body") else {
@@ -1968,16 +1739,12 @@ fn collect_python_dict_items_proofs<'tree>(
                 .map(|child| (child, nested)),
         );
     }
-    if all_nodes
-        .iter()
-        .any(|node| calls_read_the_calling_frame(*node, source, frame_imports))
-        || all_nodes.iter().any(|node| {
-            node.kind() == "assignment"
-                && node
-                    .parent()
-                    .is_some_and(|parent| parent.kind() == "assignment")
-        })
-    {
+    if all_nodes.iter().any(|node| {
+        node.kind() == "assignment"
+            && node
+                .parent()
+                .is_some_and(|parent| parent.kind() == "assignment")
+    }) {
         return Ok(PythonDictItemsProofs::default());
     }
     statements.sort_by_key(|node| (node.start_byte(), node.end_byte()));
@@ -2316,6 +2083,9 @@ struct LoweringContext<'tree, 'targets> {
     module_has_wildcard_import: bool,
     module_slots_unproved: bool,
     module_dynamic_hazards: &'targets HashSet<(usize, usize)>,
+    frame_access: &'targets PythonFrameAccess,
+    /// Frame-reading calls already lowered to an invoke point.
+    lowered_frame_reads: HashSet<usize>,
     class_names: &'targets HashSet<Box<str>>,
     class_constructors: &'targets HashMap<usize, ProcedureId>,
     local_lambda_targets: Option<&'targets HashMap<usize, ProcedureId>>,
@@ -2423,7 +2193,7 @@ fn lower_procedure<'tree, 'targets>(
     structural_node_index: Option<&'targets StructuralNodeIndex>,
     binding_inventories: &mut HashMap<usize, PythonLexicalScopeInventory<'tree>>,
     proven_instance_fields: &'targets OnceCell<HashMap<Box<str>, HashSet<Box<str>>>>,
-    frame_access_imports: &'targets OnceCell<PythonFrameAccessImports>,
+    frame_access: &'targets PythonFrameAccess,
     cancellation: &'targets CancellationToken,
     budget: &SemanticBudget,
 ) -> Result<(ProcedureSemanticsParts, SemanticWork), PythonLoweringError> {
@@ -2557,6 +2327,8 @@ fn lower_procedure<'tree, 'targets>(
         module_has_wildcard_import,
         module_slots_unproved,
         module_dynamic_hazards,
+        frame_access,
+        lowered_frame_reads: HashSet::default(),
         class_names,
         class_constructors,
         local_lambda_targets,
@@ -2590,47 +2362,41 @@ fn lower_procedure<'tree, 'targets>(
     context.known_instance_fields = known_fields;
     context.known_binding_available_after = available_after;
     context.known_binding_escapes_after = escapes_after;
-    if frame_access_imports.get().is_none() {
-        let computed = python_frame_access_imports(
-            prepared.tree().root_node(),
-            prepared.source(),
-            cancellation,
-        )?;
-        assert!(
-            frame_access_imports.set(computed).is_ok(),
-            "the frame-access scan is computed once per prepared file"
-        );
-    }
-    let frame_access_imports = frame_access_imports
-        .get()
-        .expect("the frame-access scan was just computed");
-    let body_rebinds_dynamically =
-        body_rebinds_locals_dynamically(prepared.source(), spec.callable, spec.body);
-    if body_rebinds_dynamically || frame_access_imports.file_fails_closed {
+    // A function or lambda body resolves every local at compile time to a fast
+    // slot, which `eval`, `exec` and a `locals()` snapshot cannot rebind, so
+    // `call_expression` records those reads at their own points. A live frame
+    // can be kept and read later, and from Python 3.13 its `f_locals` writes
+    // through to the slots. A module body has no fast slots.
+    let locals_open = frame_access.may_expose_frame(spec.callable)
+        || (!is_function_scope(spec.callable) && frame_access.reads_in(spec.callable).is_some());
+    // The proofs below assume that ordinary callees do not inspect or mutate
+    // their caller's frame; tracing, debuggers and reflection through an
+    // indirect callee are outside them.
+    let local_uses_visible = !frame_access.refuses_local_proofs(spec.callable);
+    assert!(
+        !(locals_open && local_uses_visible),
+        "an observable frame refuses every local proof"
+    );
+    if locals_open || frame_access.refuses_file_proofs() {
         context.local_lambda_targets = None;
     }
-    if !body_rebinds_dynamically {
+    if local_uses_visible {
         (
             context.local_list_calls,
             context.local_list_reads,
             context.local_list_writes,
-        ) = direct_local_list_operations(
-            spec.callable,
-            prepared.source(),
-            frame_access_imports,
-            |node, name| {
-                bindings.name_resolution_at(name, node) == PythonLexicalNameResolution::Local
-                    && !spec.mutable_captures.contains(name)
-            },
-        );
+        ) = direct_local_list_operations(spec.callable, prepared.source(), |node, name| {
+            bindings.name_resolution_at(name, node) == PythonLexicalNameResolution::Local
+                && !spec.mutable_captures.contains(name)
+        });
     }
     context.emit_procedure_inputs(&mut builder, entry, spec)?;
     context.emit_local_bindings(&mut builder)?;
-    let syntactically_fresh = context.collect_syntactically_fresh_locals(
-        &mut builder,
-        cancellation,
-        frame_access_imports,
-    )?;
+    let syntactically_fresh = if local_uses_visible {
+        context.collect_syntactically_fresh_locals(&mut builder, cancellation)?
+    } else {
+        PythonSyntacticFreshLocals::default()
+    };
     let has_dict_items_candidate = syntactically_fresh.has_dict_items_candidate;
     assert!(
         context
@@ -2639,13 +2405,12 @@ fn lower_procedure<'tree, 'targets>(
             .is_ok(),
         "the syntactic-fresh set is computed once per procedure"
     );
-    if !body_rebinds_dynamically && has_dict_items_candidate {
+    if has_dict_items_candidate {
         context.dict_items = collect_python_dict_items_proofs(
             spec.callable,
             prepared.source(),
             bindings,
             &spec.mutable_captures,
-            frame_access_imports,
             &mut builder,
             cancellation,
         )?;
@@ -2673,14 +2438,14 @@ fn lower_procedure<'tree, 'targets>(
             "generator construction, suspension, and resumption are not fully modeled",
         )?;
     }
-    if body_rebinds_dynamically {
+    if locals_open {
         context.session.record_gap(
             &mut builder,
             entry,
             SemanticGapSubject::Procedure,
             SemanticCapability::LocalFlow,
             SemanticGapKind::Unsupported,
-            "breakpoint(), or eval, exec, locals(), vars() or dir() in a module or class body, can rebind a local without a projected binding event",
+            "a live frame, a frame-reading builtin that escapes its name, or eval, exec, locals(), vars() or dir() in a module body can observe or rebind a local without a projected binding event",
         )?;
     }
     if context.has_implicit_capture_scope(&mut builder)?
@@ -2788,6 +2553,24 @@ fn lower_procedure<'tree, 'targets>(
                 && reachable[fallthrough.index()]
             {
                 context.publish_none_return(builder, fallthrough)?;
+            }
+            // Lambda defaults and generator bodies can hold a read
+            // that no invoke point carries.
+            if !locals_open
+                && frame_access.reads_in(spec.callable).is_some_and(|reads| {
+                    reads
+                        .iter()
+                        .any(|call| !context.lowered_frame_reads.contains(call))
+                })
+            {
+                context.session.record_gap(
+                    builder,
+                    entry,
+                    SemanticGapSubject::Procedure,
+                    SemanticCapability::LocalFlow,
+                    SemanticGapKind::Unsupported,
+                    "a locals(), vars(), dir(), eval or exec call that is not lowered can read any local",
+                )?;
             }
             #[cfg(test)]
             if OPERAND_OBLIGATION_TEST_FAULT.with(|fault| fault.get() & 1 != 0) {
@@ -3409,7 +3192,6 @@ fn local_list_inventory<'tree, 'source>(
 fn direct_local_list_operations(
     callable: Node<'_>,
     source: &str,
-    frame_imports: &PythonFrameAccessImports,
     is_local: impl Fn(Node<'_>, &str) -> bool,
 ) -> (
     HashMap<usize, LocalListProof>,
@@ -3421,9 +3203,6 @@ fn direct_local_list_operations(
     const MAX_LIST: usize = 32;
     const MAX_CANDIDATES: usize = 32;
     if callable.kind() != "function_definition" {
-        return (HashMap::default(), HashSet::default(), HashMap::default());
-    }
-    if frame_imports.file_fails_closed {
         return (HashMap::default(), HashSet::default(), HashMap::default());
     }
     let body = callable.child_by_field_name("body").unwrap_or(callable);
@@ -3446,17 +3225,6 @@ fn direct_local_list_operations(
     }
     if !python_default_source_encoding(root, source)
         || !python_constant_local_syntax(proof_scope, source).names_safe
-    {
-        return (HashMap::default(), HashSet::default(), HashMap::default());
-    }
-    // Frame inspection exposes locals without naming them. This proof assumes
-    // ordinary callees do not inspect or mutate their caller's frame; tracing,
-    // debuggers and reflection through an indirect callee are outside the
-    // certificate. Python 3.13's frame.f_locals is a write-through proxy, so
-    // even an otherwise optimized function frame can be rebound by a debugger.
-    if nodes
-        .iter()
-        .any(|node| calls_read_the_calling_frame(*node, source, frame_imports))
     {
         return (HashMap::default(), HashSet::default(), HashMap::default());
     }
@@ -4532,11 +4300,47 @@ fn collect_semantic_binding_inventory<'tree>(
     if let Some(error) = stop {
         return Err(error);
     }
-    inventory.ok_or_else(|| {
-        PythonLoweringError::UnsupportedCallableShape(
-            "Python callable binding inventory was unavailable".into(),
-        )
-    })
+    if let Some(inventory) = inventory {
+        return Ok(inventory);
+    }
+    // Error recovery can put syntax that names no parameter in the list, which
+    // leaves the callable without a parameter layout. Lowering reports that as
+    // a gap. Every name in the list that could be a parameter counts as one
+    // here, so that the body cannot read it as a module variable. Only the
+    // names in a well-formed annotation or default cannot be parameters.
+    let mut names = Vec::new();
+    let mut pending = callable
+        .child_by_field_name("parameters")
+        .into_iter()
+        .collect::<Vec<_>>();
+    while let Some(node) = pending.pop() {
+        charge_python_binding_step(builder, cancellation)?;
+        if node.kind() == "identifier" {
+            names.extend(node_text(source, node).map(str::to_owned));
+        }
+        let uses = ["type", "value"].map(|field| {
+            node.child_by_field_name(field)
+                .filter(|child| !child.has_error())
+        });
+        pending.extend(
+            named_children(node)
+                .into_iter()
+                .filter(|child| !uses.contains(&Some(*child))),
+        );
+    }
+    let inventory = PythonLexicalScopeInventory::collect_bounded(callable, source, names, || {
+        match charge_python_binding_step(builder, cancellation) {
+            Ok(()) => true,
+            Err(error) => {
+                stop = Some(error);
+                false
+            }
+        }
+    });
+    match stop {
+        Some(error) => Err(error),
+        None => Ok(inventory.expect("only a stopped walk withholds the inventory")),
+    }
 }
 
 fn callable_returns_value(_source: &str, spec: &ProcedureSpec<'_>) -> bool {
@@ -4547,14 +4351,13 @@ fn callable_returns_value(_source: &str, spec: &ProcedureSpec<'_>) -> bool {
 /// such as `pkg.sub` in `pkg.sub.func(...)`.
 fn attribute_is_callee_path(mut node: Node<'_>) -> bool {
     loop {
-        let Some(parent) = node.parent() else {
-            return false;
-        };
-        if parent.kind() == "attribute" && field_matches(parent, "object", node) {
-            node = parent;
+        if let Some(attribute) = python_enclosing_attribute(node) {
+            node = attribute;
             continue;
         }
-        return parent.kind() == "call" && field_matches(parent, "function", node);
+        return node.parent().is_some_and(|parent| {
+            parent.kind() == "call" && field_matches(parent, "function", node)
+        });
     }
 }
 
@@ -5414,15 +5217,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 continue;
             }
             if matches!(node.kind(), "identifier" | "keyword_identifier") {
-                if is_attribute_identifier(node)
-                    && node_text(self.prepared.source(), node).is_some_and(|name| {
-                        reads_calling_frame(name)
-                            || matches!(
-                                name,
-                                "breakpoint" | "_getframe" | "currentframe" | "f_locals"
-                            )
-                    })
-                {
+                let frame_spelling =
+                    node_text(self.prepared.source(), node).is_some_and(is_python_frame_spelling);
+                if frame_spelling && is_attribute_identifier(node) {
                     return Ok(false);
                 }
                 let parent = node.parent();
@@ -5450,8 +5247,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                         return Ok(false);
                     };
                     if python_capture_unstable_name(name)
-                        || reads_calling_frame(name)
-                        || name == "breakpoint"
+                        || frame_spelling
                         || name.starts_with("__")
                         || name == "super"
                     {
@@ -6535,10 +6331,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     /// has no path back to the binding and narrowing finds no binding to
     /// constrain. Name the binding instead.
     fn walrus_binding_value(&self, node: Node<'tree>) -> Option<ValueId> {
-        let mut node = node;
-        while node.kind() == "parenthesized_expression" {
-            node = first_runtime_named_child(node)?;
-        }
+        let node = python_unwrap_parenthesized(node);
         if node.kind() != "named_expression" {
             return None;
         }
@@ -6688,6 +6481,21 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             }
             "return_statement" => {
                 let values = runtime_expression_children(node);
+                if values.len() > 1 {
+                    // `return a, b` has one operand, an expression list. Only
+                    // error recovery supplies several, as in
+                    // `return class.strip()`.
+                    let point = self.malformed_syntax(builder, node, entry)?;
+                    self.session.record_gap(
+                        builder,
+                        point,
+                        SemanticGapSubject::Point,
+                        SemanticCapability::ReturnFlow,
+                        SemanticGapKind::Unknown,
+                        "the returned value did not parse",
+                    )?;
+                    return Ok(());
+                }
                 let route = builder
                     .resolve_completion(
                         scope,
@@ -6733,31 +6541,15 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     }
                     terminal
                 };
-                match values.as_slice() {
-                    [] => self.publish_none_return(builder, completion)?,
-                    [source_node] => {
+                match values.first() {
+                    None => self.publish_none_return(builder, completion)?,
+                    Some(source_node) => {
                         let source = self.expression_value(
                             builder,
                             *source_node,
                             self.expression_value_kind(*source_node),
                         )?;
                         self.publish_return(builder, completion, source)?;
-                    }
-                    _ => {
-                        let value = self.value(builder, completion, SemanticValueKind::Return)?;
-                        self.session.record_gap(
-                            builder,
-                            terminal,
-                            SemanticGapSubject::Point,
-                            SemanticCapability::ReturnFlow,
-                            SemanticGapKind::Unsupported,
-                            "Python tuple return identity is not decomposed into independent values",
-                        )?;
-                        self.append_effect(
-                            builder,
-                            completion,
-                            SemanticEffect::ProcedureReturn { value: Some(value) },
-                        )?;
                     }
                 }
                 if completion == terminal {
@@ -8617,13 +8409,10 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let operands = named_children(node);
         let operators = children_by_field_name(node, "operators");
         if operators.is_empty() || operands.len() != operators.len().saturating_add(1) {
-            return Err(PythonLoweringError::Invalid(format!(
-                "comparison_operator at bytes {}..{} has {} operand(s) and {} operator(s)",
-                node.start_byte(),
-                node.end_byte(),
-                operands.len(),
-                operators.len()
-            )));
+            // Error recovery keeps the unparsed part of `a < b c` as another
+            // operand, so nothing says which operands are compared.
+            self.malformed_syntax(builder, node, entry)?;
+            return Ok(());
         }
 
         let operand_entries = operands
@@ -8762,12 +8551,29 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                                 node,
                                 self.expression_value_kind(node),
                             )?;
-                            (
+                            let predicate = if matches!(operator.kind(), "==" | "!=") {
+                                let [left, right] = [operands[index], operands[index + 1]];
+                                GuardPredicate::ValueEquality {
+                                    left: self.expression_value(
+                                        builder,
+                                        left,
+                                        self.expression_value_kind(left),
+                                    )?,
+                                    right: self.expression_value(
+                                        builder,
+                                        right,
+                                        self.expression_value_kind(right),
+                                    )?,
+                                    negated: operator.kind() == "!=",
+                                }
+                            } else {
+                                // One chain can mix operators, so name the
+                                // operator this decision tests.
                                 GuardPredicate::Opaque {
-                                    digest: GuardConditionDigest::from_syntax_kind(node.kind()),
-                                },
-                                Some(subject),
-                            )
+                                    digest: GuardConditionDigest::from_syntax_kind(operator.kind()),
+                                }
+                            };
+                            (predicate, Some(subject))
                         }
                     }
                 }
@@ -9190,13 +8996,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         &mut self,
         builder: &mut ProcedureCfgBuilder,
         cancellation: &CancellationToken,
-        frame_imports: &PythonFrameAccessImports,
     ) -> Result<PythonSyntacticFreshLocals, PythonLoweringError> {
         let mut fresh = PythonSyntacticFreshLocals::default();
         if self.callable.kind() != "function_definition" {
-            return Ok(fresh);
-        }
-        if frame_imports.file_fails_closed {
             return Ok(fresh);
         }
         // Python compares identifiers after NFKC normalization and mangles
@@ -9295,9 +9097,6 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let mut stack = vec![(self.callable, false)];
         while let Some((node, nested)) = stack.pop() {
             charge_python_binding_step(builder, cancellation)?;
-            if calls_read_the_calling_frame(node, source, frame_imports) {
-                return Ok(fresh);
-            }
             if node != self.callable
                 && matches!(node.kind(), "identifier" | "keyword_identifier")
                 && !identifier_is_name_role(node)
@@ -11929,11 +11728,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         // point, not the call site, because a call-site gap only refines the
         // call's own target and result and cannot hide another read. It is
         // still scoped to this point: in a function body the call cannot
-        // rebind a local, and `body_rebinds_locals_dynamically` opens the
-        // whole procedure where it can.
-        if function.kind() == "identifier"
-            && node_text(self.prepared.source(), function).is_some_and(reads_calling_frame)
+        // rebind a local, and `lower_procedure` opens the whole procedure
+        // where it can.
+        if self
+            .frame_access
+            .reads_in(self.callable)
+            .is_some_and(|reads| reads.contains(&node.id()))
         {
+            self.lowered_frame_reads.insert(node.id());
             self.session.record_gap(
                 builder,
                 invoke,
@@ -11979,6 +11781,14 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         scope: ScopeFrameId,
         stack: &mut Vec<Work<'tree>>,
     ) -> Result<(), PythonLoweringError> {
+        // Only an async function can suspend, but `await` also parses in any
+        // other scope.
+        if self.callable.kind() != "function_definition"
+            || !has_direct_token(self.callable, "async")
+        {
+            self.malformed_syntax(builder, node, entry)?;
+            return Ok(());
+        }
         let awaited_node = first_named_child(node);
         let awaited = awaited_node
             .map(|awaited_node| {
@@ -12332,6 +12142,32 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         Ok(claims)
     }
 
+    /// Lowers a node that is not valid Python where it stands. Like an
+    /// `ERROR` node, it ends the path in a gap. Nothing inside it is lowered, so
+    /// its calls are a gap too. The gaps get a point of their own, because
+    /// `entry` can already hold one for the same capability.
+    fn malformed_syntax(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        entry: ProgramPointId,
+    ) -> Result<ProgramPointId, PythonLoweringError> {
+        let point = self.session.add_node_point(builder, node, Vec::new())?;
+        self.session
+            .add_target_edge(builder, entry, EdgeTarget::normal(point))?;
+        self.session
+            .add_unhandled_control_syntax_gap(builder, point, node.kind())?;
+        self.session.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::Point,
+            SemanticCapability::Calls,
+            SemanticGapKind::Unsupported,
+            "calls in invalid syntax are not lowered",
+        )?;
+        Ok(point)
+    }
+
     fn unhandled_control_syntax(
         &mut self,
         builder: &mut ProcedureCfgBuilder,
@@ -12339,6 +12175,17 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         entry: ProgramPointId,
         _next: EdgeTarget,
     ) -> Result<(), PythonLoweringError> {
+        // An assertion already has a control-flow gap where its condition
+        // starts, and one point cannot hold two for the same capability.
+        let occupied = builder.has_gap(
+            entry,
+            SemanticGapSubject::Point,
+            SemanticCapability::NormalControlFlow,
+        )?;
+        if occupied {
+            self.malformed_syntax(builder, node, entry)?;
+            return Ok(());
+        }
         self.session
             .add_unhandled_control_syntax_gap(builder, entry, node.kind())
             .map(|_| ())
@@ -14148,10 +13995,7 @@ fn python_argument_value_node(argument: Node<'_>) -> Node<'_> {
 }
 
 fn python_aggregate_literal<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
-    let mut candidate = node;
-    while candidate.kind() == "parenthesized_expression" {
-        candidate = first_runtime_named_child(candidate)?;
-    }
+    let candidate = python_unwrap_parenthesized(node);
     matches!(
         candidate.kind(),
         "tuple" | "expression_list" | "list" | "set" | "dictionary"
@@ -14442,14 +14286,10 @@ mod tests {
         let file = ProjectFile::new(std::env::temp_dir(), "fixture.py");
         let owner = brokk_bifrost_core::retention_budget::RetentionBudget::new(64 * 1024 * 1024);
         let mut hazard_steps = 0;
-        brokk_bifrost_python::source_facts::PythonModuleMutationFacts::collect_bounded(
-            prepared.tree().root_node(),
-            source,
-            || {
-                hazard_steps += 1;
-                true
-            },
-        )
+        PythonModuleMutationFacts::collect_bounded(prepared.tree().root_node(), source, || {
+            hazard_steps += 1;
+            true
+        })
         .unwrap();
         let mut limits = SemanticBudget::default().limits();
         limits.nested_entries = 73;
@@ -15308,18 +15148,15 @@ mod tests {
                 .unwrap();
             let inner = outer.child_by_field_name("body").unwrap();
             assert_eq!(inner.kind(), "lambda");
-            assert_eq!(
-                body_rebinds_locals_dynamically(source, outer, inner),
-                outer_rebinds
-            );
-            assert_eq!(
-                body_rebinds_locals_dynamically(
-                    source,
-                    inner,
-                    inner.child_by_field_name("body").unwrap()
-                ),
-                inner_rebinds
-            );
+            let (_, frame_access) = PythonModuleMutationFacts::collect_with_frame_access(
+                tree.root_node(),
+                source,
+                || true,
+                || true,
+            )
+            .unwrap();
+            assert_eq!(frame_access.may_expose_frame(outer), outer_rebinds);
+            assert_eq!(frame_access.may_expose_frame(inner), inner_rebinds);
         }
     }
     #[test]
@@ -16705,12 +16542,8 @@ def run():
             );
             let tree = parse(&source);
             let callable = first_node_of_kind(&tree, "function_definition");
-            let (calls, reads, writes) = direct_local_list_operations(
-                callable,
-                &source,
-                &PythonFrameAccessImports::default(),
-                |_, _| true,
-            );
+            let (calls, reads, writes) =
+                direct_local_list_operations(callable, &source, |_, _| true);
             if expected {
                 assert_eq!(
                     (calls.len(), reads.len(), writes.len()),
@@ -16731,12 +16564,7 @@ def run():
         let safe = "def run(item):\n    values = []\n    values.append(item)\n    values.append('safe')\n    removed = values.pop(0)\n    result = values[0]\n    return result\n";
         let tree = parse(safe);
         let function = first_node_of_kind(&tree, "function_definition");
-        let (calls, reads, writes) = direct_local_list_operations(
-            function,
-            safe,
-            &PythonFrameAccessImports::default(),
-            |_, _| true,
-        );
+        let (calls, reads, writes) = direct_local_list_operations(function, safe, |_, _| true);
         assert_eq!((calls.len(), reads.len(), writes.len()), (3, 1, 0));
 
         let cases = [
@@ -16769,9 +16597,6 @@ def run():
             safe.replace("    values.append(item)", "    f = lambda: values\n    values.append(item)"),
             safe.replace("    values.append(item)", "    f = [values for _ in ()]\n    values.append(item)"),
             safe.replace("    values.append(item)", "    f = [item for _ in ()]\n    values.append(item)"),
-            safe.replace("    values.append(item)", "    breakpoint()\n    values.append(item)"),
-            safe.replace("    values.append(item)", "    sys._getframe()\n    values.append(item)"),
-            safe.replace("    values.append(item)", "    get = locals\n    values.append(item)"),
             safe.replace("    values = []", "    global values\n    values = []"),
             safe.replace("values[0]", "values[0,]"),
             safe.replace("values.pop(0)", "values.pop(0, 1)"),
@@ -16781,12 +16606,8 @@ def run():
         for source in cases {
             let tree = parse(&source);
             let function = first_node_of_kind(&tree, "function_definition");
-            let (calls, reads, writes) = direct_local_list_operations(
-                function,
-                &source,
-                &PythonFrameAccessImports::default(),
-                |_, _| true,
-            );
+            let (calls, reads, writes) =
+                direct_local_list_operations(function, &source, |_, _| true);
             assert!(
                 calls.is_empty() && reads.is_empty() && writes.is_empty(),
                 "{source}"
@@ -16794,13 +16615,88 @@ def run():
         }
         let module = "values = []\nvalues.append('x')\nresult = values[0]\n";
         let tree = parse(module);
-        let (calls, reads, writes) = direct_local_list_operations(
-            tree.root_node(),
-            module,
-            &PythonFrameAccessImports::default(),
-            |_, _| true,
-        );
+        let (calls, reads, writes) =
+            direct_local_list_operations(tree.root_node(), module, |_, _| true);
         assert!(calls.is_empty() && reads.is_empty() && writes.is_empty());
+    }
+
+    #[test]
+    fn local_proofs_need_a_frame_no_code_observes() {
+        let refused = |prefix: &str, statement: &str| {
+            let source = format!(
+                "import sys\n{prefix}def run(item, module, key):\n    {statement}\n    return item\n"
+            );
+            let tree = parse(&source);
+            let mut run = first_node_of_kind(&tree, "module").named_child(0);
+            while let Some(node) = run
+                && node
+                    .child_by_field_name("name")
+                    .and_then(|name| node_text(&source, name))
+                    != Some("run")
+            {
+                run = node.next_named_sibling();
+            }
+            PythonModuleMutationFacts::collect_with_frame_access(
+                tree.root_node(),
+                &source,
+                || true,
+                || true,
+            )
+            .unwrap()
+            .1
+            .refuses_local_proofs(run.expect("the fixture defines run"))
+        };
+        for (prefix, statement) in [
+            ("", "module.append(key)"),
+            ("", "sys.modules[key].other()"),
+            ("", "getattr(module, 'other')()"),
+            ("def other(model): return model.eval()\n", "key()"),
+            ("def other(): return locals()\n", "key()"),
+            (
+                "import builtins\ndef other(): return builtins.len([])\n",
+                "key()",
+            ),
+            ("stack = []\n", "key()"),
+        ] {
+            assert!(!refused(prefix, statement), "{prefix}{statement}");
+        }
+        for (prefix, statement) in [
+            ("", "breakpoint()"),
+            ("", "sys._getframe()"),
+            ("", "get = locals"),
+            // The receiver may be the builtins module.
+            ("", "module.locals()"),
+            ("", "module.stack()"),
+            ("", "nested = lambda: module.eval(key)"),
+            ("", "sys.modules[key].locals()"),
+            ("", "getattr(module, 'locals')()"),
+            // The called value may be a reader.
+            ("snapshot = locals\n", "key()"),
+            ("def grab(module): return module.locals\n", "key()"),
+            (
+                "def grab(module): return getattr(module, 'locals')\n",
+                "key()",
+            ),
+            ("import builtins\nkept = {'b': builtins}\n", "key()"),
+            ("from compat import stack as s\n", "s()"),
+            (
+                "from builtins import locals as snapshot\n",
+                "module.snapshot()",
+            ),
+            (
+                "class C:\n    from builtins import locals as snapshot\n",
+                "module.other()",
+            ),
+        ] {
+            assert!(refused(prefix, statement), "{prefix}{statement}");
+        }
+        for (prefix, certified) in [("", 1), ("snapshot = locals\n", 0)] {
+            let source = format!(
+                "{prefix}def run(item):\n    values = []\n    values.append(item)\n    result = values[0]\n    return result\n"
+            );
+            let parts = lower_fixture_named(&source, Some("run"));
+            assert_eq!(parts.certified_calls().len(), certified, "{prefix}");
+        }
     }
 
     #[test]
@@ -17543,11 +17439,12 @@ def run():
             ("x <= x", vec!["nan x false"]),
             ("x >= x", vec!["nan x false"]),
             // Strict self-order and pairs without a plain name and a typed
-            // numeric literal stay opaque.
+            // numeric literal stay opaque, except that equality of any two
+            // values keeps its operands.
             ("x < x", vec!["opaque"]),
             ("x < y", vec!["opaque"]),
             ("x < 1j", vec!["opaque"]),
-            ("x == 1j", vec!["opaque"]),
+            ("x == 1j", vec!["value_equality"]),
             (
                 "x < 340282366920938463463374607431768211456",
                 vec!["opaque"],
@@ -17555,7 +17452,7 @@ def run():
             ("x is 5", vec!["opaque"]),
             ("x is not 5", vec!["opaque"]),
             ("o.x < 5", vec!["opaque"]),
-            ("x == 'a'", vec!["opaque"]),
+            ("x == 'a'", vec!["value_equality"]),
             ("x in 5", vec!["opaque"]),
             ("x < 2 + 3", vec!["opaque"]),
             // Boolean structure yields one decision per leaf.

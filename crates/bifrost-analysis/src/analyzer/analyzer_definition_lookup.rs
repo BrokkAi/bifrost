@@ -826,6 +826,9 @@ impl<'a> AnalyzerDefinitionLookup<'a> {
             RelationalBatchOutcome::Complete(mut results) => {
                 results.sort_by_key(|result| result.ordinal);
                 assert_eq!(results.len(), requests.len());
+                if results.iter().any(|result| !result.complete) {
+                    self.incomplete.store(true, Ordering::Release);
+                }
                 results.into_iter().map(|result| result.value).collect()
             }
             RelationalBatchOutcome::Cancelled => {

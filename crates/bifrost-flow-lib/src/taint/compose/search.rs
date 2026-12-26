@@ -32,6 +32,7 @@ use crate::value_flow::{
     DurableCallSiteKey, DurableProcedureKey, ValueFlowCarrier, ValueFlowObservationPhase,
     ValueFlowPlan, ValueFlowSinkId,
 };
+use brokk_bifrost_analysis::analyzer::semantic::FieldMatch;
 use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, Reachability, reverse_reachability,
 };
@@ -57,7 +58,7 @@ use super::provider::{
     ExecutionEndpointStatus, ExecutionSource, InteriorObservation, InteriorSeed, InteriorTarget,
     Openness, StoreChannelLink, StoreWriteObservation,
 };
-use super::provider::{ModelOutputRefusal, bound_return_member_matches, projected_model_actual};
+use super::provider::{ModelOutputRefusal, bound_return_member_match, projected_model_actual};
 use super::{ComposeError, CompositionBudget};
 
 // Keep the CFG algorithm's typed stop when its ordering proof is unavailable.
@@ -3976,7 +3977,9 @@ where
                         .written_heap_ports
                         .as_ref()
                         .is_some_and(|written| {
-                            !written.iter().any(|port| heap_ports_overlap(heap, port))
+                            written
+                                .iter()
+                                .all(|port| heap_ports_overlap(heap, port) == FieldMatch::Different)
                         })
                     {
                         continue;
@@ -6152,13 +6155,9 @@ where
                     .partial_flows(&candidate.procedure, request)
                     .map_err(|error| classified_provider_error(self.provider, error))?;
                 let mappings =
-                    returned_member_callee_ports(candidate, result, &rows.ports, |declared| {
-                        self.provider.canonical_returned_field(
-                            &candidate.procedure,
-                            &call_key.0,
-                            declared,
-                            request,
-                        )
+                    returned_member_callee_ports(candidate, result, &rows.ports, |field| {
+                        self.provider
+                            .returns_field_owner(&candidate.procedure, field, request)
                     });
                 let callee_ports = self.binding_port_step(&call_key, candidate, result, mappings);
                 // A demanded result, or a member of one, that opens no callee
@@ -6174,10 +6173,11 @@ where
                     _ => false,
                 };
                 // A carried member path is answered only by the whole return's
-                // published flows, so an omitted member flow stays open too.
-                let answered = callee_ports
-                    .iter()
-                    .any(|port| carried_return_member(port, &rows.ports).is_none());
+                // published flows, and a member whose owner is unproven can be
+                // another struct's, so an omitted member flow stays open too.
+                let answered = callee_ports.iter().any(|(port, found)| {
+                    *found == FieldMatch::Same && carried_return_member(port, &rows.ports).is_none()
+                });
                 if demands_result
                     && !answered
                     && rows.may_omit_flows()
@@ -6207,13 +6207,13 @@ where
                         reason,
                     });
                 }
-                for callee_port in callee_ports {
+                for (callee_port, found) in callee_ports {
                     self.open_callee_root(
                         id,
                         &call_key,
                         candidate,
                         callee_port,
-                        dispatch.uncertain,
+                        dispatch.uncertain || found != FieldMatch::Same,
                     );
                 }
             }
@@ -7774,17 +7774,14 @@ fn is_input_port(port: &PartialFlowPort) -> bool {
 /// not an alias certificate for the callee's storage. A whole-result demand
 /// observes the returned aggregate's contents, so it also opens every member
 /// the callee publishes on that return (#12777); a member demand opens only
-/// its own path, carried into the whole return when no member matches.
+/// its own path, carried into the whole return unless a published member is
+/// proven to be the demanded one.
 fn returned_member_callee_ports(
     candidate: &DispatchCandidate,
     result: &PartialFlowPort,
     ports: &[PartialFlowPort],
-    mut canonical_field: impl FnMut(
-        &brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
-    ) -> Option<
-        brokk_bifrost_analysis::analyzer::semantic::SemanticLocator,
-    >,
-) -> Vec<PartialFlowPort> {
+    mut returns_owner: impl FnMut(&brokk_bifrost_analysis::analyzer::semantic::SemanticLocator) -> bool,
+) -> Vec<(PartialFlowPort, FieldMatch)> {
     candidate
         .returns
         .iter()
@@ -7799,27 +7796,33 @@ fn returned_member_callee_ports(
                     PartialFlowPort::NormalReturn | PartialFlowPort::IndexedNormalReturn { .. }
                 ) =>
             {
-                let matched = ports
+                let mut matched = ports
                     .iter()
-                    .filter(|port| {
-                        bound_return_member_matches(result, port, caller, returned, |field| {
-                            canonical_field(field)
-                        })
+                    .filter_map(|port| {
+                        let found = bound_return_member_match(
+                            result,
+                            port,
+                            caller,
+                            returned,
+                            &mut returns_owner,
+                        );
+                        (found != FieldMatch::Different).then(|| (port.clone(), found))
                     })
-                    .cloned()
                     .collect::<Vec<_>>();
-                // No published member answers this path: the member may
-                // still live inside a whole returned value. Carry the path
+                // No published member is proven to answer this path: the member
+                // may still live inside a whole returned value. Carry the path
                 // into the callee's return (#12777) instead of dropping it.
-                Some(if matched.is_empty() {
-                    vec![PartialFlowPort::Heap {
-                        root: Box::new(returned.clone()),
-                        selectors: selectors.clone(),
-                        tail: *tail,
-                    }]
-                } else {
-                    matched
-                })
+                if matched.iter().all(|(_, found)| *found != FieldMatch::Same) {
+                    matched.push((
+                        PartialFlowPort::Heap {
+                            root: Box::new(returned.clone()),
+                            selectors: selectors.clone(),
+                            tail: *tail,
+                        },
+                        FieldMatch::Same,
+                    ));
+                }
+                Some(matched)
             }
             _ if caller == result => Some(
                 std::iter::once(returned.clone())
@@ -7829,6 +7832,7 @@ fn returned_member_callee_ports(
                             .filter(|port| super::provider::is_returned_member(port, returned))
                             .cloned(),
                     )
+                    .map(|port| (port, FieldMatch::Same))
                     .collect(),
             ),
             _ => None,

@@ -67,7 +67,7 @@ impl BaseReceiverProof {
 
     /// The only production constructor of an established projection. The raw
     /// projection binds the owner's formals to its own application slots
-    /// (`dense_formal_slot_substitutions`); it never names a runtime `B<T>`.
+    /// (`formal_slot_substitutions`); it never names a runtime `B<T>`.
     pub(super) fn establish(&self, raw: GenericTypeProjection) -> EstablishedGenericProjection {
         EstablishedGenericProjection { projection: raw }
     }
@@ -412,11 +412,10 @@ impl PreparedBaseReceiver {
         {
             return Ok(());
         }
-        let rule = TypeTransferRule::new_with_reference_indirection(
+        let rule = TypeTransferRule::new(
             self.request.source_reference,
             self.request.receiver_slot,
-            0,
-            0,
+            LayerChange::NONE,
             TypeTransferValueTransform::ToRuntime { addressable: false },
             self.request.completion.combine(&self.parents.completion),
         );
@@ -478,7 +477,7 @@ impl PreparedBaseReceiver {
             let Some(argument) = argument else {
                 return Ok(None);
             };
-            if argument.indirection_delta != 0 || argument.reference_indirection_delta != 0 {
+            if !argument.layers.is_empty() {
                 return Ok(None);
             }
             evaluation.demand_slot(argument.slot);
@@ -488,10 +487,12 @@ impl PreparedBaseReceiver {
             if state.completion() != &ResolutionCompletion::Complete {
                 return Ok(None);
             }
-            actuals.push(argument.slot);
+            actuals.push(Some(argument.slot));
         }
-        let Some(substitutions) =
-            dense_formal_slot_substitutions(self.request.owner, formals, &actuals)
+        if actuals.len() != formals.len() {
+            return Ok(None);
+        }
+        let Some(substitutions) = formal_slot_substitutions(self.request.owner, &formals, &actuals)
         else {
             return Ok(None);
         };
@@ -501,7 +502,7 @@ impl PreparedBaseReceiver {
             let Some(state) = states.get(&actual) else {
                 return Ok(None);
             };
-            if !matches!(state.possible_values(), [ResolutionSlotValue::TypeObject(ty, None)] if ty.identity() == formal && ty.indirection() == 0 && ty.reference_indirection() == 0)
+            if !matches!(state.possible_values(), [ResolutionSlotValue::TypeObject(ty, None)] if ty.identity() == formal && ty.layers().is_empty())
             {
                 return Ok(None);
             }
@@ -762,10 +763,9 @@ mod tests {
         let frontier = SemanticId::for_test(b"base-parent-frontier");
         let provisional = SemanticId::for_test(b"base-provisional-gap");
         let owner = SemanticId::for_test(b"base-owner");
-        let ty = ResolutionTypeRef::new_with_reference_indirection(
+        let ty = ResolutionTypeRef::with_layers(
             SemanticId::for_test(b"parent-application"),
-            2,
-            1,
+            TypeLayers::from_counts(2, 1, 0).unwrap(),
         );
         let parent = NormalizedDirectParent {
             kind: Some(super::super::super::NominalSupertypeKind::Superclass),
@@ -846,28 +846,35 @@ mod tests {
     }
 
     #[test]
-    fn dense_formal_projection_binds_actual_slots_in_positional_order() {
+    fn formal_projection_binds_actual_slots_at_their_own_positions() {
         use super::super::super::typed_fact_lowering::LoweredGenericFormal;
         let owner = SemanticId::for_test(b"generic-owner");
         let first = SemanticId::for_test(b"formal-0");
         let second = SemanticId::for_test(b"formal-1");
         let actuals = [
-            SemanticId::for_test(b"actual-slot-0"),
-            SemanticId::for_test(b"actual-slot-1"),
+            Some(SemanticId::for_test(b"actual-slot-0")),
+            Some(SemanticId::for_test(b"actual-slot-1")),
         ];
         let formals = vec![
             LoweredGenericFormal::new(owner, 1, second),
             LoweredGenericFormal::new(owner, 0, first),
         ];
         assert_eq!(
-            dense_formal_slot_substitutions(owner, formals.clone(), &actuals),
+            formal_slot_substitutions(owner, &formals, &actuals),
             Some(
-                [(first, actuals[0]), (second, actuals[1])]
+                [(first, actuals[0].unwrap()), (second, actuals[1].unwrap())]
                     .into_iter()
                     .collect()
             )
         );
-        assert!(dense_formal_slot_substitutions(owner, formals, &actuals[..1]).is_none());
+        assert!(formal_slot_substitutions(owner, &formals, &actuals[..1]).is_none());
+        // A const parameter at position 0 has neither a formal nor an actual.
+        let sparse = [LoweredGenericFormal::new(owner, 1, second)];
+        assert_eq!(
+            formal_slot_substitutions(owner, &sparse, &[None, actuals[1]]),
+            Some([(second, actuals[1].unwrap())].into_iter().collect())
+        );
+        assert!(formal_slot_substitutions(owner, &sparse, &[actuals[1]]).is_none());
     }
 
     #[test]

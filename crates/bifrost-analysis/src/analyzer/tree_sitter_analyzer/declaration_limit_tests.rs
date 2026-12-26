@@ -268,13 +268,10 @@ fn stored_publication_read_distinguishes_absent_head_from_missing_authority() {
 
     // A source this generation never indexed has no reusable live identity,
     // so the read refuses instead of answering for different bytes.
-    let other_root = tempfile::tempdir().unwrap();
-    std::fs::write(other_root.path().join("sample.py"), "value = 2\n").unwrap();
-    let outside = ProjectFile::new(other_root.path().canonicalize().unwrap(), "sample.py");
-    let outside_analyzer =
-        analyzer.clone_with_project(Arc::new(TestProject::new(outside.root(), Language::Python)));
+    let outside = ProjectFile::new(analyzer.project().root(), "outside.py");
+    outside.write("value = 2\n").unwrap();
     let read = crate::analyzer::semantic::service::stored_semantic_ir_publication_read(
-        &outside_analyzer,
+        &analyzer,
         &outside,
         |store, key| {
             store
@@ -345,12 +342,13 @@ fn dirty_state(
         "test state".to_string(),
         DirtyFileStateStatus::Retryable,
     );
-    analyzer
-        .state
-        .dirty_file_states
-        .lock()
-        .expect("dirty state lock")
-        .insert(key, dirty);
+    let before = analyzer.state.dirty_state_view();
+    let same = analyzer.state.dirty_state_view();
+    assert!(before.ptr_eq(&same));
+    analyzer.state.insert_dirty_file_state_for_test(key, dirty);
+    let after = analyzer.state.dirty_state_view();
+    assert!(!before.ptr_eq(&after));
+    assert_eq!(after.len(), before.len() + 1);
 }
 
 fn parsed_state(
@@ -1092,57 +1090,68 @@ fn retention_census_does_not_fill_cold_file_state_roots() {
     );
 }
 
+fn publication_workspace() -> (tempfile::TempDir, Arc<dyn Project>, AnalyzerStoreContext) {
+    let temp = tempfile::tempdir().expect("temporary workspace");
+    let root = temp.path().canonicalize().expect("absolute workspace root");
+    std::fs::write(root.join("sample.py"), "value = 1\n").expect("write fixture source");
+    let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Python));
+    let context = ephemeral_store_context(project.as_ref()).expect("shared store");
+    (temp, project, context)
+}
+
+fn publication_analyzer(
+    project: Arc<dyn Project>,
+    context: AnalyzerStoreContext,
+) -> TreeSitterAnalyzer<PythonAdapter> {
+    TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
+        project,
+        PythonAdapter {
+            declare_file_classes: true,
+            ..PythonAdapter::default()
+        },
+        AnalyzerConfig::default(),
+        context,
+        None,
+    )
+    .expect("build analyzer")
+}
+
+fn install_competing_writer(
+    root: std::path::PathBuf,
+    context: AnalyzerStoreContext,
+) -> impl FnOnce() -> Arc<WorkspaceSnapshots> {
+    use std::cell::OnceCell;
+    use std::rc::Rc;
+
+    let result = Rc::new(OnceCell::new());
+    let writer = Rc::clone(&result);
+    // Publish on the shared store between the first writer's build_state and selection.
+    super::construction_selection_observer::install_after_build_state(move || {
+        std::fs::write(root.join("added.py"), "other = 3\n").expect("add fixture source");
+        let project = Arc::new(TestProject::new(root, Language::Python));
+        let analyzer = publication_analyzer(project, context);
+        writer
+            .set(analyzer.selected_workspace_snapshots())
+            .expect("one publication");
+    });
+    move || Arc::clone(result.get().expect("the observer ran"))
+}
+
 #[test]
 #[hardwon(
     "#13346: construction adopted another process's store head instead of its own publication"
 )]
 fn construction_selects_its_own_publication() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use brokk_bifrost_store::analyzer::store::language_support::neutral_fixture;
 
-    let _rules =
-        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
-            Language::Python,
-        ]);
-    let adapter = || PythonAdapter {
-        declare_file_classes: true,
-        ..PythonAdapter::default()
-    };
-    let temp = tempfile::tempdir().expect("temporary workspace");
-    let root = temp.path().canonicalize().expect("absolute workspace root");
-    std::fs::write(root.join("sample.py"), "value = 1\n").expect("write fixture source");
-    let project: Arc<dyn Project> = Arc::new(TestProject::new(root.clone(), Language::Python));
-    let context = ephemeral_store_context(project.as_ref()).expect("shared store");
-    // The second analyzer is another process on the same store.
-    let second_context = context.for_second_build(project.as_ref());
-    let second = Rc::new(RefCell::new(None));
-    {
-        let second = Rc::clone(&second);
-        super::construction_selection_observer::install_after_build_state(move || {
-            // It publishes after the first analyzer's build_state and before
-            // the first selects.
-            std::fs::write(root.join("added.py"), "other = 3\n").expect("add fixture source");
-            let project: Arc<dyn Project> = Arc::new(TestProject::new(root, Language::Python));
-            let analyzer = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
-                project,
-                adapter(),
-                AnalyzerConfig::default(),
-                second_context,
-                None,
-            )
-            .expect("second analyzer");
-            *second.borrow_mut() = Some(analyzer.selected_workspace_snapshots());
-        });
-    }
-    let first = TreeSitterAnalyzer::new_with_config_storage_context_and_progress(
-        project,
-        adapter(),
-        AnalyzerConfig::default(),
-        context,
-        None,
-    )
-    .expect("first analyzer");
-    let second = second.borrow().clone().expect("the observer ran");
+    let _rules = neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+    let (_temp, project, context) = publication_workspace();
+    let second = install_competing_writer(
+        project.root().to_path_buf(),
+        context.for_second_build(project.as_ref()),
+    );
+    let first = publication_analyzer(project, context);
+    let second = second();
     let selected = first.selected_workspace_snapshots();
     assert_ne!(
         selected.get("python"),
@@ -1154,6 +1163,46 @@ fn construction_selects_its_own_publication() {
         first.state.listed_snapshots.load_full(),
         "construction selects what it published"
     );
+}
+
+#[test]
+#[hardwon(
+    "#22871: rebuild_with_membership adopted another writer's store head instead of \
+     its own publication"
+)]
+fn rebuild_with_membership_selects_its_own_publication() {
+    use brokk_bifrost_store::analyzer::store::language_support::neutral_fixture;
+
+    let _rules = neutral_fixture::neutral_rules_fixture(&[Language::Python]);
+    let (_temp, project, context) = publication_workspace();
+    let root = project.root().to_path_buf();
+    let second_context = context.for_second_build(project.as_ref());
+    let baseline = publication_analyzer(project, context);
+    let original = baseline.selected_workspace_snapshots();
+
+    std::fs::write(root.join("during.py"), "value = 2\n").expect("force a rebuild revision");
+    let second = install_competing_writer(root, second_context);
+    let rebuilt = baseline.update_all_with_progress(None);
+    let competing = second();
+    let listed = rebuilt.state.listed_snapshots.load_full();
+    let selected = rebuilt.selected_workspace_snapshots();
+
+    let before = original.get("python").expect("baseline selection");
+    let published = listed.get("python").expect("rebuild publication");
+    let after = competing.get("python").expect("competing publication");
+    for snapshot in [
+        published,
+        after,
+        selected.get("python").expect("rebuild selection"),
+    ] {
+        assert_eq!(snapshot.workspace_id, before.workspace_id);
+        assert_eq!(snapshot.generation, before.generation);
+    }
+    assert!(before.revision < published.revision);
+    assert!(published.revision < after.revision);
+    assert_ne!(selected, competing, "rebuild adopted the competing head");
+    assert_eq!(selected, listed, "rebuild selects what it published");
+    assert_eq!(baseline.selected_workspace_snapshots(), original);
 }
 
 #[test]
@@ -2009,4 +2058,148 @@ fn live_unplaceable_file_without_snapshot_withdraws_inventory() {
     .expect("refresh path symbol units for the live unplaceable source");
     assert!(!inventory.is_listed());
     assert!(!inventory.indexed);
+}
+
+#[test]
+fn selected_source_is_indexed_accounted_or_inventory_incomplete() {
+    use crate::analyzer::CodeUnitIndex;
+
+    let _rules =
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+            Language::Python,
+        ]);
+    let long_line = format!("value = {}\n", "x".repeat(100_000));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    for (path, source) in [
+        ("binary.py", "value = 1\0"),
+        ("long.py", long_line.as_str()),
+        ("denied.py", "value = 1\n"),
+    ] {
+        std::fs::write(root.join(path), source).unwrap();
+    }
+    let project: Arc<dyn Project> =
+        Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(&root).unwrap());
+    let analyzer = TreeSitterAnalyzer::new(project, PythonAdapter::default());
+    let assert_accounted = |batch: &crate::analyzer::QueryBatch<ProjectFile>, path: &str| {
+        assert!(
+            !batch.complete
+                || batch
+                    .rows
+                    .iter()
+                    .any(|file| file.rel_path() == std::path::Path::new(path))
+                || batch
+                    .known_non_indexed
+                    .iter()
+                    .any(|entry| entry.path() == std::path::Path::new(path)),
+            "{path}: {batch:?}"
+        );
+    };
+    let inventory = analyzer.indexed_source_files();
+    for path in ["binary.py", "long.py", "denied.py"] {
+        assert_accounted(&inventory, path);
+    }
+    assert!(
+        inventory
+            .known_non_indexed
+            .iter()
+            .any(|entry| entry.path() == std::path::Path::new("binary.py"))
+    );
+    assert!(
+        inventory
+            .known_non_indexed
+            .iter()
+            .any(|entry| entry.path() == std::path::Path::new("long.py"))
+    );
+
+    let denied = ProjectFile::new(&root, "denied.py");
+    analyzer
+        .state
+        .live_oid_refusals
+        .lock()
+        .unwrap()
+        .insert(denied, "test denial".into());
+    let inventory = analyzer.indexed_source_files();
+    assert!(!inventory.complete, "{inventory:?}");
+    assert_accounted(&inventory, "denied.py");
+
+    let project: Arc<dyn Project> =
+        Arc::new(brokk_bifrost_core::analyzer::project::FilesystemProject::new(root).unwrap());
+    let keyless = TreeSitterAnalyzer::new(
+        project,
+        PythonAdapter {
+            package_identity_unavailable: true,
+            ..PythonAdapter::default()
+        },
+    );
+    let inventory = keyless.indexed_source_files();
+    assert!(
+        !inventory.complete,
+        "the unavailable publication identity must leave the inventory incomplete: {inventory:?}"
+    );
+    assert_accounted(&inventory, "denied.py");
+}
+
+#[test]
+#[hardwon(
+    "#22517: file_source retained every discarded one-pass read in the request prepared-source cache"
+)]
+fn one_pass_file_source_reads_leave_the_prepared_source_cache_empty() {
+    let _language_hooks =
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+            Language::Python,
+        ]);
+    let (_temp, analyzer) = analyzer(&[
+        ("a.py", "a = 1\n"),
+        ("b.py", "b = 2\n"),
+        ("c.py", "c = 3\n"),
+    ]);
+    let files = analyzer.project().all_files().expect("workspace files");
+    let scope = crate::analyzer::AnalyzerQueryScope::new(&analyzer);
+    for file in &files {
+        assert!(analyzer.file_source(file).is_some(), "{file:?}");
+    }
+    let prepared = analyzer
+        .active_query_cache_handle(|cache| &cache.prepared_sources)
+        .expect("an open query scope has a prepared-source cache");
+    assert!(
+        prepared
+            .read()
+            .expect("prepared-source cache read lock")
+            .is_empty()
+    );
+    // The same scope still caches a prepared syntax read, so the empty cache
+    // above is not an inactive one.
+    let first = files.iter().next().expect("one file");
+    assert!(matches!(
+        analyzer.prepared_syntax_limited(scope.token(), first, usize::MAX),
+        Ok(Some(_))
+    ));
+    assert_eq!(
+        prepared
+            .read()
+            .expect("prepared-source cache read lock")
+            .len(),
+        1
+    );
+}
+
+#[test]
+#[hardwon("#22512: omitted retained bodies must not masquerade as selected source")]
+fn omitted_retained_body_does_not_answer_file_source() {
+    let _language_hooks =
+        brokk_bifrost_store::analyzer::store::language_support::neutral_fixture::neutral_rules_fixture(&[
+            Language::Python,
+        ]);
+    let (_temp, mut analyzer) = analyzer(&[("main.py", "value = 1\n")]);
+    let file = analyzer.analyzed_live_files().pop().expect("selected file");
+    let oid = analyzer.live_snapshot().oid_for_path(&file).unwrap();
+    let key = analyzer.variant_cache_key(oid, &file).unwrap();
+    let mut state = parsed_state(&analyzer, &file, "value = 1\n");
+    state.source.clear();
+    analyzer.clear_retained_file_states_for_test();
+    analyzer.source_snapshot_file_states = Arc::new([(key, Arc::new(state))].into_iter().collect());
+    assert_eq!(analyzer.file_source(&file).as_deref(), Some("value = 1\n"));
+    std::fs::remove_file(file.abs_path()).unwrap();
+    assert_eq!(analyzer.file_source(&file), None);
 }

@@ -44,6 +44,7 @@ use brokk_bifrost_analysis::analyzer::semantic::cfg::ScopeBinding;
 use brokk_bifrost_analysis::analyzer::semantic::cfg::ScopeFrameId;
 
 use brokk_bifrost_analysis::analyzer::semantic::lowering::ConditionTargets;
+use brokk_bifrost_analysis::analyzer::semantic::lowering::DerivedValueHooks;
 use brokk_bifrost_analysis::analyzer::semantic::lowering::{
     ShortCircuitKind, schedule_short_circuit_condition_with_completions,
 };
@@ -72,9 +73,9 @@ use brokk_bifrost_analysis::analyzer::semantic::inventory::{
     ProcedureInventoryBuilder, ProcedureInventoryOutcome,
 };
 use brokk_bifrost_analysis::analyzer::semantic::lowering::{
-    CallSiteScaffold, CleanupRoutePlanner, ControlTarget, PointMetadata, ProcedureLoweringError,
-    ProcedureLoweringSession, ProcedureLoweringStart, drive_procedure_work, finish_procedure,
-    missing_field, node_text, source_anchor,
+    CallSiteScaffold, CleanupRoutePlanner, CompoundAssignmentTarget, ControlTarget, PointMetadata,
+    ProcedureLoweringError, ProcedureLoweringSession, ProcedureLoweringStart, drive_procedure_work,
+    finish_procedure, missing_field, node_text, source_anchor,
 };
 use brokk_bifrost_analysis::analyzer::semantic::*;
 use brokk_bifrost_analysis::impl_program_semantics_provider;
@@ -92,6 +93,11 @@ use crate::analyzer::RubyAnalyzer;
 use brokk_bifrost_core::hash::HashMap;
 
 use brokk_bifrost_core::hash::HashSet;
+
+/// The operators whose result is computed from their operands' content. A
+/// comparison, a match and a negation yield a separate truth value or position.
+const OPERAND_CARRYING_BINARY_OPERATORS: [&str; 11] =
+    ["+", "-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>"];
 
 /// The ruby adapter lever (#11570): `levers/ruby-adapter.tokens`. Add a line there
 /// when a change alters the semantics this lowerer publishes for unchanged
@@ -559,6 +565,29 @@ fn ruby_logical_not_operand<'tree>(source: &str, node: Node<'tree>) -> Option<No
         return None;
     }
     node.child_by_field_name("operand")
+}
+
+fn ruby_operator_carries_operands(node: Node<'_>, operator: Option<&str>) -> bool {
+    operator.is_some_and(|operator| match node.kind() {
+        "binary" => OPERAND_CARRYING_BINARY_OPERATORS.contains(&operator),
+        "unary" => matches!(operator, "-" | "+" | "~"),
+        _ => false,
+    })
+}
+
+/// The local a chain such as `y << a << b` appends to. Every `<<` in the chain
+/// returns its receiver when that receiver is a String or an Array.
+fn ruby_append_target<'tree>(source: &str, node: Node<'tree>) -> Option<Node<'tree>> {
+    let mut receiver = node;
+    while receiver.kind() == "binary"
+        && receiver
+            .child_by_field_name("operator")
+            .and_then(|operator| node_text(source, operator))
+            == Some("<<")
+    {
+        receiver = peel_ruby_condition_parentheses(receiver.child_by_field_name("left")?);
+    }
+    (receiver.id() != node.id() && receiver.kind() == "identifier").then_some(receiver)
 }
 
 fn peel_ruby_condition_parentheses(mut node: Node<'_>) -> Node<'_> {
@@ -1863,7 +1892,11 @@ struct RubyControlFrame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RubyLocalStorage {
     Class(Box<str>),
-    Indexable { element_class: Option<Box<str>> },
+    Indexable {
+        element_class: Option<Box<str>>,
+    },
+    /// An Integer literal, whose `<<` shifts instead of appending.
+    Integer,
 }
 
 struct LoweringContext<'tree, 'targets> {
@@ -2235,6 +2268,37 @@ fn lower_procedure<'tree, 'request>(
     finish_procedure(builder, entry, normal_exit, exceptional_exit, cancellation)
 }
 
+impl<'stack, 'tree, 'targets> DerivedValueHooks<'tree, 'targets, WorkStack<'stack, 'tree>>
+    for LoweringContext<'tree, 'targets>
+{
+    type Error = RubyLoweringError;
+
+    fn session(&mut self) -> &mut ProcedureLoweringSession<'targets> {
+        &mut self.session
+    }
+
+    fn derived_value(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+    ) -> Result<Option<ValueId>, RubyLoweringError> {
+        self.expression_value(builder, node, expression_value_kind(self.source, node))
+            .map(Some)
+    }
+
+    fn schedule_operands(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        entry: ProgramPointId,
+        operands: &[Node<'tree>],
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'stack, 'tree>,
+    ) -> Result<(), RubyLoweringError> {
+        self.schedule_expressions(builder, entry, operands, next, scope, stack)
+    }
+}
+
 impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
     fn emit_procedure_inputs(
         &mut self,
@@ -2554,6 +2618,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                     element_class: None,
                 })
             }
+            "integer" => Some(RubyLocalStorage::Integer),
             "identifier" => node_text(self.source, right)
                 .and_then(|source| self.binding_value(source))
                 .and_then(|(source, _)| self.local_storage.get(&source).cloned()),
@@ -5844,7 +5909,9 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             return self.session.add_target_edge(builder, entry, next);
         }
         let terminal = self.point(builder, node, Vec::new())?;
-        if !matches!(operator, Some("!" | "not")) {
+        if ruby_operator_carries_operands(node, operator) {
+            self.operator_operand_flows(builder, node, terminal)?;
+        } else if !matches!(operator, Some("!" | "not")) {
             self.record_operator_result_gap(builder, node, terminal)?;
         }
         if matches!(operator, Some("!" | "not")) {
@@ -5893,6 +5960,64 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             EdgeTarget::normal(terminal),
             scope,
             stack,
+        )
+    }
+
+    /// The operands of an arithmetic, bitwise or string operator reach its
+    /// result, and the right operand of `<<` also reaches the local it appends
+    /// to. A Ruby operator is a method call that any file, or the receiver's
+    /// own singleton class, may define, so the flows stay unproven.
+    fn operator_operand_flows(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        terminal: ProgramPointId,
+    ) -> Result<(), RubyLoweringError> {
+        // A signed literal such as `-1` already has an exact value kind.
+        if ruby_scalar_literal_value_kind(self.source, node).is_none()
+            && let Some(result) = self.expression_values.get(&node.id()).copied()
+        {
+            let operands = runtime_expression_children(node)
+                .into_iter()
+                .map(|operand| {
+                    self.expression_value(
+                        builder,
+                        operand,
+                        expression_value_kind(self.source, operand),
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            self.operator_flows(builder, terminal, operands, result)?;
+        }
+        self.record_operator_result_gap(builder, node, terminal)?;
+        let Some((binding, _)) = ruby_append_target(self.source, node)
+            .and_then(|target| node_text(self.source, target))
+            .and_then(|name| self.binding_value(name))
+        else {
+            return Ok(());
+        };
+        if self.local_storage.get(&binding) == Some(&RubyLocalStorage::Integer) {
+            return Ok(());
+        }
+        let right = required_field(node, "right")?;
+        let appended =
+            self.expression_value(builder, right, expression_value_kind(self.source, right))?;
+        self.operator_flows(builder, terminal, vec![appended], binding)
+    }
+
+    fn operator_flows(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+        operands: Vec<ValueId>,
+        target: ValueId,
+    ) -> Result<(), RubyLoweringError> {
+        self.session.append_unproven_language_defined_value_flows(
+            builder,
+            point,
+            operands,
+            target,
+            "a Ruby operator may run a user-defined method",
         )
     }
 
@@ -6118,20 +6243,13 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .collect::<Vec<_>>();
         let result =
             self.expression_value(builder, node, expression_value_kind(self.source, node))?;
-        let operands = interpolations
-            .iter()
-            .map(|interpolation| {
-                self.expression_value(builder, *interpolation, SemanticValueKind::Temporary)
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.session
-            .append_language_defined_value_flows(builder, terminal, operands, result)?;
-        self.session.add_target_edge(builder, terminal, next)?;
-        self.schedule_expressions(
+        self.derive_from_operands(
             builder,
-            entry,
+            result,
             &interpolations,
-            EdgeTarget::normal(terminal),
+            entry,
+            terminal,
+            next,
             scope,
             stack,
         )
@@ -6222,23 +6340,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
         let terminal = self.point(builder, node, Vec::new())?;
         let result =
             self.expression_value(builder, node, expression_value_kind(self.source, node))?;
-        let operands = parts
-            .iter()
-            .map(|part| {
-                self.expression_value(builder, *part, expression_value_kind(self.source, *part))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        self.session
-            .append_language_defined_value_flows(builder, terminal, operands, result)?;
-        self.session.add_target_edge(builder, terminal, next)?;
-        self.schedule_expressions(
-            builder,
-            entry,
-            &parts,
-            EdgeTarget::normal(terminal),
-            scope,
-            stack,
-        )
+        self.derive_from_operands(builder, result, &parts, entry, terminal, next, scope, stack)
     }
 
     /// See [`unmodeled_heredocs`]: the body's interpolations are lowered
@@ -6371,6 +6473,26 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             .child_by_field_name("operator")
             .and_then(|operator| node_text(self.source, operator));
         let short_circuit = matches!(operator, Some("||=" | "&&="));
+        if node.kind() == "operator_assignment"
+            && !short_circuit
+            && left.kind() == "identifier"
+            && let Some((binding, flow)) =
+                node_text(self.source, left).and_then(|name| self.binding_value(name))
+        {
+            self.update_local_storage(node, left, right);
+            return self.local_compound_assignment(
+                builder,
+                node,
+                CompoundAssignmentTarget::Binding {
+                    value: binding,
+                    flow,
+                },
+                entry,
+                next,
+                scope,
+                stack,
+            );
+        }
         let dispatching_target = assignment_target_dispatches(left);
         let safe_navigation = left.kind() == "call"
             && left
@@ -6588,22 +6710,7 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
             self.record_operator_result_gap(builder, node, merge.unwrap_or(terminal))?;
         }
         if node.kind() == "operator_assignment" && !short_circuit {
-            self.session.record_gap(
-                builder,
-                terminal,
-                SemanticGapSubject::Point,
-                SemanticCapability::Calls,
-                SemanticGapKind::Unsupported,
-                "Ruby operator assignment may dispatch through reader, operator, and writer methods",
-            )?;
-            self.session.record_gap(
-                builder,
-                terminal,
-                SemanticGapSubject::Point,
-                SemanticCapability::ExceptionalControlFlow,
-                SemanticGapKind::Unknown,
-                "Ruby operator-assignment dispatch and coercion may raise",
-            )?;
+            self.operator_assignment_gaps(builder, terminal)?;
         }
         self.session.add_target_edge(
             builder,
@@ -6736,6 +6843,72 @@ impl<'tree, 'targets> LoweringContext<'tree, 'targets> {
                 stack,
             )
         }
+    }
+
+    /// `y += t` reads `y`, evaluates `t`, runs the operator and writes `y`, as
+    /// `y = y + t` does.
+    #[allow(clippy::too_many_arguments)]
+    fn local_compound_assignment(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        node: Node<'tree>,
+        target: CompoundAssignmentTarget,
+        entry: ProgramPointId,
+        next: EdgeTarget,
+        scope: ScopeFrameId,
+        stack: &mut WorkStack<'_, 'tree>,
+    ) -> Result<(), RubyLoweringError> {
+        let left = required_field(node, "left")?;
+        let right = required_field(node, "right")?;
+        let old = self.expression_value(builder, left, SemanticValueKind::Temporary)?;
+        assert!(
+            self.emit_lexical_input_flow(builder, left, entry, old)?,
+            "a local compound assignment has a binding"
+        );
+        let value =
+            self.expression_value(builder, right, expression_value_kind(self.source, right))?;
+        let result = self.expression_value(builder, node, SemanticValueKind::Temporary)?;
+        let operation = self.point(builder, node, Vec::new())?;
+        let write = self.point(builder, node, Vec::new())?;
+        self.operator_flows(builder, operation, vec![old, value], result)?;
+        self.session
+            .add_target_edge(builder, operation, EdgeTarget::normal(write))?;
+        self.session
+            .append_compound_update_write(builder, write, target, result)?;
+        self.record_operator_result_gap(builder, node, operation)?;
+        self.operator_assignment_gaps(builder, operation)?;
+        self.session.add_target_edge(builder, write, next)?;
+        self.schedule_expressions(
+            builder,
+            entry,
+            &[right],
+            EdgeTarget::normal(operation),
+            scope,
+            stack,
+        )
+    }
+
+    fn operator_assignment_gaps(
+        &mut self,
+        builder: &mut ProcedureCfgBuilder,
+        point: ProgramPointId,
+    ) -> Result<(), RubyLoweringError> {
+        self.session.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::Point,
+            SemanticCapability::Calls,
+            SemanticGapKind::Unsupported,
+            "Ruby operator assignment may dispatch through reader, operator, and writer methods",
+        )?;
+        self.session.record_gap(
+            builder,
+            point,
+            SemanticGapSubject::Point,
+            SemanticCapability::ExceptionalControlFlow,
+            SemanticGapKind::Unknown,
+            "Ruby operator-assignment dispatch and coercion may raise",
+        )
     }
 
     fn parallel_assignment_parts(

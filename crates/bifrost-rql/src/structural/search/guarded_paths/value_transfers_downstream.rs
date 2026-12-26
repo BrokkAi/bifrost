@@ -116,6 +116,14 @@ fn local_sources(
         // The walk checked that the result can be traced before it asked.
         super::consumers::call_result_source(analysis.sem, call)
             .into_iter()
+            // A call that never runs or never returns has no live route to
+            // witness its result.
+            .filter(|source| match source {
+                Source::LocalWrite { occurrence, .. } | Source::MemoryWrite { occurrence, .. } => {
+                    analysis.control.live(occurrence.point)
+                }
+                Source::Input { .. } => true,
+            })
             .collect()
     } else if port == ValueTransferPort::Input {
         inputs

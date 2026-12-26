@@ -58,6 +58,7 @@ pub mod test_detection;
 pub mod test_paths;
 pub mod tree_identity;
 pub mod tree_walk;
+pub mod type_layers;
 pub mod type_relations;
 pub mod usages;
 pub mod version_range;

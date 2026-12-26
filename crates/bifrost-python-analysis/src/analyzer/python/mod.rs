@@ -12,6 +12,7 @@ pub mod adapter;
 #[cfg(test)]
 mod build_import_roots_tests;
 mod cache;
+mod call_unwritable_globals;
 mod clones;
 mod default_arguments;
 pub(crate) mod diagnostics;
@@ -344,10 +345,6 @@ struct PythonMemoBundle {
         native_request::PythonSelectedSummaryReceiptKey,
         native_request::PythonCachedSummary,
     >,
-    module_mutation_refusals: brokk_bifrost_analysis::analyzer::mutation_memo::EpochAnswerCache<
-        mutation_facts::RefusalKey,
-        mutation_facts::Refusal,
-    >,
     generation: u64,
     imported_code_units: Arc<
         brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
@@ -413,10 +410,19 @@ struct PythonMemoBundle {
             hierarchy::DirectRead,
         >,
     >,
-    class_member_mutation_free: Arc<cache::PythonClassMutationCache>,
-    module_member_mutation_free: Arc<
-        WorkspaceAuthorityMemo<brokk_bifrost_analysis::analyzer::mutation_memo::MemberCache<bool>>,
+    /// Whole ancestor walks that recorded no incomplete read, keyed as
+    /// `direct_ancestors` is.
+    ancestor_walks: Arc<
+        brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache<
+            hierarchy::AncestorKey,
+            hierarchy::AncestorWalk,
+        >,
     >,
+    /// The Python mutation memos: the epoch refusal memo, the completed-member
+    /// memo and the class cache. Reachable only through
+    /// `mutation_facts::permitted_mutation_memos`, which refuses a question
+    /// that cannot replay a retained answer's evidence.
+    mutation_memos: Arc<mutation_facts::PythonMutationMemoSet>,
     /// Byte-bounded outcomes and read receipts, separated by test-filter
     /// variant (#1748). Cold builds do not wait behind another query's deadline.
     /// One index per model input identity, see `descendant_index`.
@@ -442,34 +448,40 @@ struct PythonMemoBundle {
 impl_forward_query_provider!(PythonAnalyzer);
 
 // Owned by one authority or reverse-index computation, never by the analyzer.
+#[derive(Clone)]
+enum CachedConfigSourceStatus {
+    Present {
+        source: std::sync::Arc<str>,
+        roots: Result<
+            std::sync::Arc<[String]>,
+            brokk_bifrost_python::declarations::PythonImportRootUnknownCause,
+        >,
+    },
+    Absent,
+    Unavailable,
+}
+
 struct BuildImportRoots {
     configs: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
         std::path::PathBuf,
         (
-            Option<String>,
+            CachedConfigSourceStatus,
             brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
         ),
     >,
     memberships: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
         std::path::PathBuf,
         (
-            bool,
+            brokk_bifrost_python::declarations::PythonMarkerPresence,
             brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
         ),
     >,
     #[cfg(test)]
     fills: std::sync::atomic::AtomicUsize,
-    effective: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
+    selection: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
         std::path::PathBuf,
         (
-            std::path::PathBuf,
-            brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
-        ),
-    >,
-    declared: brokk_bifrost_core::analyzer::pool_memo::KeyedPoolSafeMemo<
-        std::path::PathBuf,
-        (
-            Option<std::path::PathBuf>,
+            brokk_bifrost_python::declarations::PythonImportRootOutcome,
             brokk_bifrost_analysis::analyzer::common::QueryCacheBuildReceipt,
         ),
     >,
@@ -482,8 +494,7 @@ impl BuildImportRoots {
             fills: Default::default(),
             configs: Default::default(),
             memberships: Default::default(),
-            declared: Default::default(),
-            effective: Default::default(),
+            selection: Default::default(),
         }
     }
 
@@ -532,30 +543,6 @@ impl BuildImportRoots {
             Err(root) => root,
         }
     }
-
-    fn declared(
-        &self,
-        analyzer: &PythonAnalyzer,
-        project: &dyn brokk_bifrost_core::analyzer::project::Project,
-        file: &ProjectFile,
-    ) -> Option<std::path::PathBuf> {
-        self.read(analyzer, file, &self.declared, || {
-            let parent = file
-                .rel_path()
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())?;
-            brokk_bifrost_python::declarations::python_configured_import_root(
-                file.root(),
-                parent,
-                &RootInputs {
-                    analyzer,
-                    project,
-                    roots: self,
-                },
-            )
-            .expect("project inputs are infallible")
-        })
-    }
 }
 
 struct RootInputs<'a> {
@@ -564,21 +551,68 @@ struct RootInputs<'a> {
     roots: &'a BuildImportRoots,
 }
 
+impl RootInputs<'_> {
+    fn cached_configuration(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<CachedConfigSourceStatus> {
+        use brokk_bifrost_python::declarations::{
+            PythonImportRootConfigSource, PythonImportRootInputs,
+        };
+        let cell = self.roots.configs.cell(&path.to_path_buf());
+        let built = std::cell::Cell::new(false);
+        let value = cell.get_or_try_build_pool_independent(|| {
+            built.set(true);
+            let (value, receipt) = brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(self.analyzer, || {
+                brokk_bifrost_python::declarations::ProjectImportRootInputs(self.project)
+                    .configuration_source_status(path)
+                    .map(|status| match status {
+                        PythonImportRootConfigSource::Present(source) => {
+                            let roots = brokk_bifrost_python::declarations::parse_python_packaging_roots(path, &source).map(std::sync::Arc::from);
+                            CachedConfigSourceStatus::Present { source: std::sync::Arc::from(source.as_ref()), roots }
+                        }
+                        PythonImportRootConfigSource::Absent => CachedConfigSourceStatus::Absent,
+                        PythonImportRootConfigSource::Unavailable => CachedConfigSourceStatus::Unavailable,
+                    })
+            });
+            match value {
+                Ok(value) if receipt.is_complete() && receipt.unattributed_reads() == 0 => Ok((value, receipt)),
+                other => Err(other),
+            }
+        });
+        match value {
+            Ok(value) => {
+                if !built.get() {
+                    value.1.replay();
+                }
+                Ok(value.0.clone())
+            }
+            Err(value) => value,
+        }
+    }
+}
+
 impl brokk_bifrost_python::declarations::PythonImportRootInputs for RootInputs<'_> {
-    fn contains(&self, path: &std::path::Path) -> bool {
+    fn marker_presence(
+        &self,
+        path: &std::path::Path,
+    ) -> brokk_bifrost_python::declarations::PythonMarkerPresence {
         let cell = self.roots.memberships.cell(&path.to_path_buf());
         let built = std::cell::Cell::new(false);
         let value = cell.get_or_try_build_pool_independent(|| {
             built.set(true);
-            let (present, receipt) =
+            let (presence, receipt) =
                 brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
                     self.analyzer,
-                    || self.project.file_by_rel_path(path).is_some(),
+                    || {
+                        brokk_bifrost_python::declarations::ProjectImportRootInputs(self.project)
+                            .marker_presence(path)
+                    },
                 );
             if receipt.is_complete() && receipt.unattributed_reads() == 0 {
-                Ok((present, receipt))
+                Ok((presence, receipt))
             } else {
-                Err(present)
+                Err(presence)
             }
         });
         match value {
@@ -588,44 +622,56 @@ impl brokk_bifrost_python::declarations::PythonImportRootInputs for RootInputs<'
                 }
                 value.0
             }
-            Err(present) => present,
+            Err(presence) => presence,
         }
     }
-
+    fn contains(&self, path: &std::path::Path) -> bool {
+        matches!(
+            self.marker_presence(path),
+            brokk_bifrost_python::declarations::PythonMarkerPresence::Present
+        )
+    }
+    fn configuration_source_status(
+        &self,
+        path: &std::path::Path,
+    ) -> std::io::Result<brokk_bifrost_python::declarations::PythonImportRootConfigSource<'_>> {
+        use brokk_bifrost_python::declarations::PythonImportRootConfigSource;
+        Ok(match self.cached_configuration(path)? {
+            CachedConfigSourceStatus::Present { source, .. } => {
+                PythonImportRootConfigSource::Present(std::borrow::Cow::Owned(source.to_string()))
+            }
+            CachedConfigSourceStatus::Absent => PythonImportRootConfigSource::Absent,
+            CachedConfigSourceStatus::Unavailable => PythonImportRootConfigSource::Unavailable,
+        })
+    }
+    fn configuration_roots(
+        &self,
+        path: &std::path::Path,
+        source: &str,
+    ) -> Result<Vec<String>, brokk_bifrost_python::declarations::PythonImportRootUnknownCause> {
+        if let Some(cached) = self.roots.configs.cell(&path.to_path_buf()).get()
+            && let CachedConfigSourceStatus::Present {
+                source: cached_source,
+                roots,
+            } = &cached.0
+            && cached_source.as_ref() == source
+        {
+            return roots.clone().map(|roots| roots.to_vec());
+        }
+        brokk_bifrost_python::declarations::parse_python_packaging_roots(path, source)
+    }
     fn configuration_source(
         &self,
         path: &std::path::Path,
     ) -> std::io::Result<Option<std::borrow::Cow<'_, str>>> {
-        let cell = self.roots.configs.cell(&path.to_path_buf());
-        let built = std::cell::Cell::new(false);
-        let value = cell.get_or_try_build_pool_independent(|| {
-            built.set(true);
-            let (value, receipt) =
-                brokk_bifrost_analysis::analyzer::common::capture_query_cache_build(
-                    self.analyzer,
-                    || {
-                        brokk_bifrost_python::declarations::ProjectImportRootInputs(self.project)
-                            .configuration_source(path)
-                            .expect("project inputs are infallible")
-                            .map(std::borrow::Cow::into_owned)
-                    },
-                );
-            if receipt.is_complete() && receipt.unattributed_reads() == 0 {
-                Ok((value, receipt))
-            } else {
-                Err(value)
+        use brokk_bifrost_python::declarations::PythonImportRootConfigSource;
+        match self.configuration_source_status(path)? {
+            PythonImportRootConfigSource::Present(source) => Ok(Some(source)),
+            PythonImportRootConfigSource::Absent => Ok(None),
+            PythonImportRootConfigSource::Unavailable => {
+                Err(std::io::Error::other("Python configuration is unavailable"))
             }
-        });
-        Ok(match value {
-            Ok(value) => {
-                if !built.get() {
-                    value.1.replay();
-                }
-                value.0.clone()
-            }
-            Err(value) => value,
         }
-        .map(std::borrow::Cow::Owned))
     }
 }
 
@@ -637,6 +683,24 @@ struct OperationRoots<'a> {
 }
 
 impl brokk_bifrost_python::source_support::PythonImportRoots for OperationRoots<'_> {
+    fn selection(
+        &self,
+        project: &dyn brokk_bifrost_core::analyzer::project::Project,
+        file: &ProjectFile,
+    ) -> brokk_bifrost_python::declarations::PythonImportRootOutcome {
+        self.roots
+            .read(self.analyzer, file, &self.roots.selection, || {
+                brokk_bifrost_python::declarations::python_import_root_selection_typed(
+                    file.root(),
+                    file.rel_path(),
+                    &RootInputs {
+                        analyzer: self.analyzer,
+                        project,
+                        roots: self.roots,
+                    },
+                )
+            })
+    }
     fn operation_roots(
         &self,
     ) -> Option<&dyn brokk_bifrost_python::source_support::PythonImportRoots> {
@@ -671,15 +735,26 @@ impl brokk_bifrost_python::source_support::PythonImportRoots for OperationRoots<
                         adapter.path_synthetic_module_from_published_name(file, name)
                     }
                     Some(None) => {
-                        let root =
-                            brokk_bifrost_python::source_support::PythonImportRoots::effective(
+                        use brokk_bifrost_analysis::analyzer::store::StoreError;
+                        use brokk_bifrost_python::declarations::PythonImportRootOutcome;
+                        let selected =
+                            brokk_bifrost_python::source_support::PythonImportRoots::selection(
                                 self,
                                 self.analyzer.project(),
                                 file,
                             );
+                        let root = match selected {
+                            PythonImportRootOutcome::Selected(root) => root,
+                            PythonImportRootOutcome::Unknown(reason) => {
+                                return Err(StoreError::unresolved_anchor(format!(
+                                    "Python import root unavailable: {reason:?}"
+                                )));
+                            }
+                        };
                         let components =
                             brokk_bifrost_python::declarations::python_module_components_from_root(
-                                file, &root,
+                                file,
+                                &root.canonical,
                             );
                         Ok(
                             brokk_bifrost_python::declarations::module_code_unit_from_components(
@@ -692,32 +767,6 @@ impl brokk_bifrost_python::source_support::PythonImportRoots for OperationRoots<
                 }
             },
         )
-    }
-    fn declared(
-        &self,
-        project: &dyn brokk_bifrost_core::analyzer::project::Project,
-        file: &ProjectFile,
-    ) -> Option<std::path::PathBuf> {
-        self.roots.declared(self.analyzer, project, file)
-    }
-    fn effective(
-        &self,
-        project: &dyn brokk_bifrost_core::analyzer::project::Project,
-        file: &ProjectFile,
-    ) -> std::path::PathBuf {
-        self.roots
-            .read(self.analyzer, file, &self.roots.effective, || {
-                brokk_bifrost_python::declarations::python_import_root_with_inputs(
-                    file.root(),
-                    file.rel_path(),
-                    &RootInputs {
-                        analyzer: self.analyzer,
-                        project,
-                        roots: self.roots,
-                    },
-                )
-                .expect("project inputs are infallible")
-            })
     }
 }
 
@@ -751,7 +800,6 @@ impl PythonMemoBundle {
         Self {
             generation,
             selected_summary_receipts: brokk_bifrost_analysis::analyzer::common::BudgetedKeyedCache::with_entry_cap(budget, "python.selected_summary", Some(32), |key: &native_request::PythonSelectedSummaryReceiptKey| key.heap_bytes(), |value: &native_request::PythonCachedSummary| std::mem::size_of::<native_request::PythonCachedSummary>() + value.receipt.allocated_bytes()),
-            module_mutation_refusals: brokk_bifrost_analysis::analyzer::mutation_memo::epoch_answer_cache(budget, "python.module_mutation_refusals"),
             imported_code_units: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(
                 budget, "python.imported_code_units", memo_budget / 16,
                 |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file),
@@ -771,10 +819,14 @@ impl PythonMemoBundle {
             export_index: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.export_index", memo_budget / 16, |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file))),
             import_binder: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.import_binder", memo_budget / 16, |file: &ProjectFile| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(file))),
             direct_ancestors: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.direct_ancestors", memo_budget / 16, |key: &hierarchy::AncestorKey| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&key.0))),
-            class_member_mutation_free: Arc::new(build_python_class_mutation_cache(budget)),
-            module_member_mutation_free: Arc::new(WorkspaceAuthorityMemo::new(
-                WorkspaceFactFamily::PythonModuleMemberMutation,
-                brokk_bifrost_analysis::analyzer::mutation_memo::member_cache(budget, "python.module_member_mutation_free"),
+            ancestor_walks: Arc::new(brokk_bifrost_analysis::analyzer::common::BudgetedReplayingAccountedCache::with_byte_cap(budget, "python.ancestor_walks", memo_budget / 16, |key: &hierarchy::AncestorKey| brokk_bifrost_core::retention_budget::RetainedBytes::retained_bytes(&key.0))),
+            mutation_memos: Arc::new(mutation_facts::PythonMutationMemoSet::new(
+                brokk_bifrost_analysis::analyzer::mutation_memo::epoch_answer_cache(budget, "python.module_mutation_refusals"),
+                Arc::new(build_python_class_mutation_cache(budget)),
+                Arc::new(WorkspaceAuthorityMemo::new(
+                    WorkspaceFactFamily::PythonModuleMemberMutation,
+                    brokk_bifrost_analysis::analyzer::mutation_memo::member_cache(budget, "python.module_member_mutation_free"),
+                )),
             )),
             direct_descendant_index: new_descendant_index(budget),
             reverse_import_index: Arc::new(WorkspaceAuthorityMemo::new(
@@ -993,30 +1045,6 @@ impl PythonAnalyzer {
             .store(1, std::sync::atomic::Ordering::Release);
     }
 
-    #[doc(hidden)]
-    pub fn clone_with_project(&self, project: Arc<dyn Project>) -> Self {
-        let mut clone = self.clone();
-        clone.inner = clone.inner.clone_with_project(project);
-        if clone.inner.workspace_configuration_changed() {
-            let clone = Self::from_inner(clone.inner.reproject_workspace(), self.memo_budget);
-            return clone;
-        }
-        clone.detach_reconcile_state();
-        // Workspace-derived results, including negative proofs, are view-local.
-        // Only source facts keyed by generation, content and placement can be
-        // shared safely between reprojected snapshots.
-        let previous = self.memos();
-        let mut memos = PythonMemoBundle::new(
-            clone.inner.analyzer_store().retention_budget(),
-            self.memo_budget,
-            previous.generation,
-        );
-        memos.source_facts = previous.source_facts.clone();
-        memos.module_global_source_facts = previous.module_global_source_facts.clone();
-        clone.memos = Arc::new(std::sync::RwLock::new(Arc::new(memos)));
-        clone
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(project: Arc<dyn Project>) -> Self {
         Self::new_with_config(project, AnalyzerConfig::default())
@@ -1189,9 +1217,26 @@ impl PythonAnalyzer {
         scan: impl FnOnce() -> Option<bool>,
     ) -> bool {
         bundle_fill("class_member_mutation_free", || {
-            let answer = self
-                .memos()
-                .class_member_mutation_free
+            // A cancelled request gets no answer from a warm entry: it polls
+            // before the memo can serve a hit or start a fill, and records the
+            // cancellation once.
+            if self
+                .active_query_cancellation()
+                .is_some_and(|token| token.is_cancelled())
+            {
+                self.record_query_incomplete(
+                    brokk_bifrost_analysis::analyzer::QueryReadIncomplete::Cancelled,
+                );
+                return false;
+            }
+            // One gate decides whether this question may reach the memo at all.
+            // A blocked question runs the uncached scan: it can get, publish,
+            // revive and replay no entry.
+            let Some(memos) = mutation_facts::permitted_mutation_memos(self) else {
+                return scan().unwrap_or(false);
+            };
+            let answer = memos
+                .class()
                 .read(&memo_attribution(self), |memo, capture| {
                     let key = PythonClassMutationKey::new(identity_groups, member);
                     let entry = if let Some(entry) = cache::PythonClassMutationCache::get_entry(memo, &key) {
@@ -1207,9 +1252,26 @@ impl PythonAnalyzer {
                             }),
                         );
                         match attempt {
-                            Ok(entry) => self.memos().class_member_mutation_free.retain_entry(memo, key, entry),
+                            // Only a clean closed component is kept: no
+                            // incomplete reason, no unattributed read, no
+                            // store failure and no persistence refusal. A kept
+                            // entry would answer the next question as a hit
+                            // that carries none of that evidence.
+                            Ok(entry) if receipt.reusable_closed_component() => {
+                                memos.class().retain_entry(memo, key, entry)
+                            }
+                            Ok(entry) => {
+                                // The build already forwarded its live
+                                // completion and channels into this caller, so
+                                // replaying its receipt again would report the
+                                // same failure twice.
+                                let value = *entry.value();
+                                Arc::new(capture.build(|| value))
+                            }
                             Err(value) => {
-                                receipt.replay();
+                                // A declined fill's evidence reached this
+                                // caller when the build forwarded it, as the
+                                // dirty miss above did.
                                 Arc::new(capture.build(|| value))
                             }
                         }
@@ -1231,8 +1293,22 @@ impl PythonAnalyzer {
         scan: impl FnOnce() -> Option<bool>,
     ) -> bool {
         bundle_fill("module_member_mutation_free", || {
+            // One gate decides whether this question may reach the memo at all.
+            // A blocked question scans for itself and is attributed as an
+            // uncertified source, exactly as a cold blocked question is: a warm
+            // entry would otherwise certify an answer the blocked scan could
+            // never have proved.
+            let Some(memos) = mutation_facts::permitted_mutation_memos(self) else {
+                let answer = scan();
+                brokk_bifrost_analysis::analyzer::workspace_authority::record_workspace_authority_read(
+                    self,
+                    WorkspaceFactFamily::PythonModuleMemberMutation,
+                    mutation_facts::module_read_inputs(module, member, None),
+                );
+                return answer.unwrap_or(false);
+            };
             brokk_bifrost_analysis::analyzer::mutation_memo::read_completed_member(
-                &self.memos().module_member_mutation_free,
+                memos.member(),
                 self,
                 module,
                 member,
@@ -1887,6 +1963,15 @@ impl CodeUnitIndex for PythonAnalyzer {
 }
 
 impl IAnalyzer for PythonAnalyzer {
+    fn exclude_open_candidate_sites(
+        &self,
+        targets: &[CodeUnit],
+        open_sites: &[(std::path::PathBuf, usize, usize, Box<str>)],
+        cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Option<std::collections::HashSet<CodeUnit>> {
+        native_usages::exclude_open_candidate_sites(self, targets, open_sites, cancellation)
+    }
+
     fn ensure_resolution_for_tool(
         &self,
         build: &brokk_bifrost_core::CancellationToken,
@@ -1990,6 +2075,12 @@ impl IAnalyzer for PythonAnalyzer {
     fn test_detection_provider(&self) -> Option<&dyn TestDetectionProvider> {
         Some(self)
     }
+
+    brokk_bifrost_analysis::forward_tree_sitter_wrapper!(IAnalyzer {
+        indexed_source_files_of,
+        selected_generation_ignore_rules,
+        selected_generation_source,
+    });
 
     fn find_test_assertion_smells(
         &self,
@@ -3068,6 +3159,9 @@ impl LanguageSupport for PythonSupport {
                 | WorkspaceFactFamily::PythonReverseImports,
                 FactSubject::Whole,
             ) => python.workspace_authority_answer(family),
+            (WorkspaceFactFamily::PythonModuleSpellings, FactSubject::File { rel_path }) => {
+                mutation_facts::selected_module_name_answer(analyzer, rel_path)
+            }
             (WorkspaceFactFamily::PythonParentWriteOpens, FactSubject::Whole) => {
                 native_request::parent_write_answer(python)
             }
@@ -3077,18 +3171,14 @@ impl LanguageSupport for PythonSupport {
             (
                 WorkspaceFactFamily::PythonModuleMemberMutation,
                 FactSubject::NamedMember { owner, member },
-            ) => mutation_facts::module_member_mutation_free(
-                analyzer,
-                owner,
-                member,
-                200_000,
-                &|| true,
+            ) => mutation_facts::verified_module_member_mutation_free(
+                analyzer, owner, member, 200_000,
             )
             .map(mutation_facts::answer_digest),
             (
                 WorkspaceFactFamily::PythonClassMemberMutation,
                 FactSubject::NameGroupMember { names, member },
-            ) => mutation_facts::class_member_mutation_free(analyzer, names, member)
+            ) => mutation_facts::verified_class_member_mutation_free(analyzer, names, member)
                 .map(mutation_facts::answer_digest),
             (WorkspaceFactFamily::PythonEnvironmentBinding, FactSubject::Named { name })
                 if name.as_ref() == "reconcile" =>
@@ -3125,6 +3215,21 @@ impl LanguageSupport for PythonSupport {
         gap: &brokk_bifrost_analysis::analyzer::semantic::SemanticGap,
     ) -> bool {
         type_flow::python_external_field_read_discharges_gap(workspace, procedure, gap)
+    }
+
+    fn call_unwritable_globals(
+        &self,
+        workspace: &brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer,
+        procedure: &brokk_bifrost_analysis::analyzer::semantic::ProcedureHandle,
+        locations: &[&brokk_bifrost_analysis::analyzer::semantic::AbstractLocation],
+        cancellation: &brokk_bifrost_core::cancellation::CancellationToken,
+    ) -> Vec<bool> {
+        call_unwritable_globals::call_unwritable_globals(
+            workspace,
+            procedure,
+            locations,
+            cancellation,
+        )
     }
 
     fn expand_imported_external_callee(
@@ -3383,6 +3488,7 @@ impl LanguageSupport for PythonSupport {
         &self,
         analyzer: &dyn IAnalyzer,
         candidates: &[CodeUnit],
+        _file_cap: usize,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<
         brokk_bifrost_analysis::analyzer::languages::DeadCodeCoverage,
     > {
@@ -3846,20 +3952,6 @@ impl brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer for Pyth
         self
     }
 
-    fn clone_with_project(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(PythonAnalyzer::clone_with_project(self, project))
-    }
-
-    fn clone_for_index_warm(
-        &self,
-        project: Arc<dyn Project>,
-    ) -> Box<dyn brokk_bifrost_analysis::analyzer::multi_analyzer::LanguageAnalyzer> {
-        Box::new(PythonAnalyzer::clone_with_project(self, project))
-    }
-
     fn import_analysis_provider(&self) -> Option<&dyn ImportAnalysisProvider> {
         Some(self)
     }
@@ -3974,6 +4066,8 @@ mod dependency_packs {
                 "RECORD",
                 "top_level.txt",
                 "pyproject.toml",
+                "setup.cfg",
+                "setup.py",
                 ".python-version",
                 "uv.lock",
                 "poetry.lock",
@@ -4348,16 +4442,27 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
     > {
         if selection.mount_file_version_id(mount)?.is_none() {
             // An unpublished overlay has no retained file projection yet.
-            return Ok(Some(brokk_bifrost_python::declarations::python_module_fq(
-                project, file,
-            )));
+            let Some(conn) = selection.pinned_selection_reads() else {
+                return Ok(None);
+            };
+            return match adapter::PythonAdapter::project_module_components_with_conn(
+                project, conn, file,
+            ) {
+                Ok(components) => Ok(Some(
+                    brokk_bifrost_core::analyzer::fq_name::FqName::from_package_components(
+                        &components,
+                    ),
+                )),
+                Err(error) if error.is_unresolved_anchor() => Ok(None),
+                Err(error) => Err(error),
+            };
         }
         selection.python_definition_module_anchor(mount, file)
     }
 
     fn selected_module_definition(
         &self,
-        project: &dyn brokk_bifrost_analysis::analyzer::Project,
+        _project: &dyn brokk_bifrost_analysis::analyzer::Project,
         file: &ProjectFile,
         module_anchor: Option<&brokk_bifrost_core::analyzer::fq_name::FqName>,
     ) -> brokk_bifrost_analysis::analyzer::store::Result<Option<CodeUnit>> {
@@ -4375,9 +4480,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
                         )
                     })
             }
-            None => Ok(brokk_bifrost_python::declarations::module_code_unit(
-                project, file,
-            )),
+            None => Ok(None),
         }
     }
 
@@ -4395,33 +4498,89 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
         files: &std::collections::BTreeSet<ProjectFile>,
         inputs: &mut std::collections::BTreeSet<ProjectFile>,
     ) -> std::io::Result<()> {
-        use brokk_bifrost_analysis::analyzer::store::workspace_inputs::metadata_ancestor_directories;
-        for directory in metadata_ancestor_directories(files.iter().filter(|file| {
+        use brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause;
+        // A strict caller never captures unavailable evidence. A path that
+        // is refused or non-regular stays out of the inputs, so discovery
+        // remains incomplete and cannot certify carry; a path the selected
+        // view cannot classify at all is an error, as it always was.
+        let mut unavailable = std::collections::BTreeMap::new();
+        self.include_native_metadata_paths_capturing_unavailable(
+            project,
+            files,
+            inputs,
+            &mut unavailable,
+        )?;
+        if let Some((file, _)) = unavailable
+            .iter()
+            .find(|(_, cause)| **cause == UnavailableConfigurationCause::Indeterminate)
+        {
+            return Err(std::io::Error::other(format!(
+                "unavailable metadata path: {}",
+                file.rel_path().display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn captures_unavailable_configuration_inputs(&self) -> bool {
+        true
+    }
+
+    fn configuration_input_max_bytes(&self, rel_path: &std::path::Path) -> Option<usize> {
+        if !self.is_configuration_input_path(rel_path) {
+            None
+        } else if external::is_python_version_file_path(rel_path) {
+            Some(external::MAX_PYTHON_TOOLCHAIN_DECLARATION_BYTES as usize)
+        } else {
+            Some(brokk_bifrost_semantic_model::analyzer::semantic_model::dependency_evidence::DependencyFileEvidenceLimits::default().max_file_bytes)
+        }
+    }
+
+    fn include_native_metadata_paths_capturing_unavailable(
+        &self,
+        project: &dyn brokk_bifrost_analysis::analyzer::Project,
+        files: &std::collections::BTreeSet<ProjectFile>,
+        inputs: &mut std::collections::BTreeSet<ProjectFile>,
+        unavailable: &mut std::collections::BTreeMap<
+            ProjectFile,
+            brokk_bifrost_analysis::analyzer::store::UnavailableConfigurationCause,
+        >,
+    ) -> std::io::Result<()> {
+        use brokk_bifrost_analysis::analyzer::store::workspace_inputs::{
+            OptionalMetadata, classify_optional_metadata_rel, metadata_ancestor_directories,
+        };
+        let mut visited = std::collections::BTreeSet::new();
+        let directories = metadata_ancestor_directories(files.iter().filter(|file| {
             file.rel_path()
                 .extension()
                 .is_some_and(|extension| extension == "py")
-        })) {
-            for name in ["pyproject.toml", "setup.py", "__init__.py"] {
-                let path = std::path::Path::new(name);
-                if self.is_configuration_input_path(path) {
-                    use brokk_bifrost_analysis::analyzer::store::workspace_inputs::lookup_optional_metadata_rel;
-                    let path = directory.join(path);
-                    match lookup_optional_metadata_rel(project, &path) {
-                        Ok(Some(file)) => {
-                            inputs.insert(file);
-                        }
-                        Ok(None) => {}
-                        Err(error)
-                            if brokk_bifrost_core::contained_read::NonRegularFile::is(&error)
-                                || brokk_bifrost_core::contained_read::refusal(&error)
-                                    .is_some() =>
-                        {
-                            // The lookup retains the unavailable observation. Do
-                            // not capture bytes or claim absence: discovery must
-                            // remain incomplete and cannot certify carry.
-                            inputs.remove(&ProjectFile::new(project.root(), path));
-                        }
-                        Err(error) => return Err(error),
+        }));
+        let paths = directories
+            .into_iter()
+            .flat_map(|directory| {
+                brokk_bifrost_python::declarations::PYTHON_CONFIGURATION_INPUT_NAMES
+                    .into_iter()
+                    .map(move |name| directory.join(name))
+            })
+            .chain(
+                external::PYTHON_TOOLCHAIN_DECLARATION_NAMES
+                    .into_iter()
+                    .map(std::path::PathBuf::from),
+            );
+        for path in paths {
+            if visited.insert(path.clone()) && self.is_configuration_input_path(&path) {
+                match classify_optional_metadata_rel(project, &path) {
+                    OptionalMetadata::Present(file) => {
+                        inputs.insert(file);
+                    }
+                    OptionalMetadata::Absent => {}
+                    OptionalMetadata::Unavailable(cause) => {
+                        // Do not capture bytes or claim absence: discovery
+                        // records the path so it stays incomplete and cannot
+                        // certify carry.
+                        let file = ProjectFile::new(project.root(), path);
+                        inputs.remove(&file);
+                        unavailable.insert(file, cause);
                     }
                 }
             }
@@ -4502,6 +4661,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
                 root_object: None,
                 authority: ImplicitBaseAuthority::Intrinsic { descriptor: owner },
                 completion: ResolutionCompletion::Complete,
+                decorators: ResolutionCompletion::Complete,
             }));
         }
         let Some(mut inputs) =
@@ -4536,6 +4696,7 @@ impl brokk_bifrost_analysis::analyzer::store::StoreLanguageSupport for PythonSup
                 brokk_bifrost_python::declarations::PYTHON_CONFIGURATION_INPUT_NAMES.contains(&name)
             })
             || packaging::is_python_lock_activation_input(path)
+            || external::is_python_toolchain_declaration_path(path)
     }
 }
 
@@ -4729,27 +4890,47 @@ impl PythonAnalyzer {
                 .read(
                     &memo_attribution(self),
                     |(memo, digest)| {
-                        let value =
-                            brokk_bifrost_analysis::analyzer::common::complete_budgeted_arc_cell_pool(
-                                self,
-                                memo,
-                                || {
-                                    PythonModuleSpellings::build(
-                                        self.inner.workspace_language_files(),
-                                        self.inner.adapter().shared_project(),
-                                    )
-                                },
-                                || {
-                                    PythonModuleSpellings::build(
-                                        self.inner.workspace_language_files(),
-                                        self.inner.adapter().shared_project(),
-                                    )
-                                },
-                            );
-                        let answer = complete_whole_fact(memo, digest, |value| {
-                            authority_digest(value.authority_rows_with(|file| roots.declared(self.project(), file)))
-                        });
-                        (value, answer)
+                        use brokk_bifrost_analysis::analyzer::common as analysis_common;
+                        let build_spellings = || {
+                            use brokk_bifrost_core::analyzer::common::language_for_file;
+                            let project = self.inner.adapter().shared_project();
+                            self.inner.project().all_files_shared().ok().map(|files| {
+                                PythonModuleSpellings::build(
+                                    files
+                                        .iter()
+                                        .filter(|file| language_for_file(file) == Language::Python)
+                                        .cloned(),
+                                    project,
+                                )
+                            })
+                        };
+                        match analysis_common::complete_budgeted_arc_cell_pool_while(
+                            self,
+                            memo,
+                            &|| true,
+                            build_spellings,
+                            build_spellings,
+                        ) {
+                            Some(value) => {
+                                let answer = complete_whole_fact(memo, digest, |value| {
+                                    let rows = value.authority_rows_with_selection(|file| {
+                                        Some(roots.selection(self.project(), file))
+                                    });
+                                    authority_digest(rows)
+                                });
+                                (value, answer)
+                            }
+                            None => (
+                                Arc::new(
+                                    brokk_bifrost_core::retention_budget::Accounted::uncharged(
+                                        PythonModuleSpellings::unavailable(
+                                            self.inner.adapter().shared_project(),
+                                        ),
+                                    ),
+                                ),
+                                None,
+                            ),
+                        }
                     },
                     |(_, answer)| answer.map_or(AuthorityInputs::Unnamed, whole_fact),
                 )

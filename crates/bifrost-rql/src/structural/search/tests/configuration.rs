@@ -1894,6 +1894,30 @@ fn uncertified_configuration_listing_cannot_prove_empty_scope() {
         {
             Ok(self.0.iter().any(|path| keep(path, brokk_bifrost_core::analyzer::project::BoundedConfigurationEntry::UnmaterializedFile)))
         }
+        fn any_omitted_named_entry(
+            &self,
+            _: &[&str],
+            _: &[&str],
+            _: &brokk_bifrost_core::CancellationToken,
+        ) -> Result<bool, brokk_bifrost_core::analyzer::project::ConfigurationListingError>
+        {
+            Err(ListingUnknown {
+                reason: "test resolver has no named-entry census".into(),
+            }
+            .into())
+        }
+        fn dirs_with_omitted_direct_files(
+            &self,
+            _: &[&str],
+            _: &dyn Fn(&str) -> bool,
+            _: &brokk_bifrost_core::CancellationToken,
+        ) -> Result<Vec<String>, brokk_bifrost_core::analyzer::project::ConfigurationListingError>
+        {
+            Err(ListingUnknown {
+                reason: "test resolver has no direct-entry census".into(),
+            }
+            .into())
+        }
         fn omitted_files(&self, _: &[&str]) -> Result<Vec<String>, ListingUnknown> {
             unimplemented!()
         }

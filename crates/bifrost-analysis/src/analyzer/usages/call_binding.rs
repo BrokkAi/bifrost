@@ -788,8 +788,7 @@ pub fn call_binding_report(
                         if unit
                             .as_ref()
                             .is_some_and(|unit| unit.source().language() == Language::Python)
-                            && named
-                            && argument.name.is_some()
+                            && is_written_keyword(argument)
                         {
                             CallBindingReason::UnknownKeyword
                         } else {
@@ -952,6 +951,13 @@ fn receiver_formal_name(
         })
         .and_then(|slot| slot.names.first())
         .map(|name| canonical_parameter_name(name))
+}
+
+/// Whether this actual is written as `name=value`. Only such an actual can bind
+/// as [`CallBindingReason::UnknownKeyword`], so callers may rule that reason out
+/// from the call shape alone.
+pub fn is_written_keyword(argument: &super::call_shape::ArgumentRow) -> bool {
+    argument.name.is_some() && !argument.spread
 }
 
 fn receiver_row(

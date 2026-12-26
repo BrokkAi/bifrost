@@ -2487,7 +2487,7 @@ impl crate::OuterMarker for crate::outer::nested::X { fn from_outer_mount(&self)
                 })
                 .expect("trait family");
             match trait_family {
-                RustMemberFamily::Proven { implemented_by, .. } => {
+                RustMemberFamily::NotEnumerable { implemented_by, reason: brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::CoverageIncomplete, .. } => {
                     assert!(
                         implemented_by
                             .iter()
@@ -2495,7 +2495,7 @@ impl crate::OuterMarker for crate::outer::nested::X { fn from_outer_mount(&self)
                         "mounted trait method must pair with mounted impl method: {implemented_by:?}"
                     );
                 }
-                other => panic!("expected Proven trait family, got {other:?}"),
+                other => panic!("expected open trait family, got {other:?}"),
             }
 
             let impl_family =
@@ -2506,7 +2506,7 @@ impl crate::OuterMarker for crate::outer::nested::X { fn from_outer_mount(&self)
                 })
                 .expect("impl family");
             match impl_family {
-                RustMemberFamily::Proven { implements, .. } => {
+                RustMemberFamily::NotEnumerable { implements, reason: brokk_bifrost_core::analyzer::structural::resolution::MemberFamilyReason::CoverageIncomplete, .. } => {
                     assert!(
                         implements
                             .iter()
@@ -2514,7 +2514,7 @@ impl crate::OuterMarker for crate::outer::nested::X { fn from_outer_mount(&self)
                         "mounted impl method must pair with mounted trait method: {implements:?}"
                     );
                 }
-                other => panic!("expected Proven impl family, got {other:?}"),
+                other => panic!("expected open impl family, got {other:?}"),
             }
 
             let impl_file = ProjectFile::new(project.as_path(), "src/reloc_impl.rs");
@@ -3093,6 +3093,95 @@ pub fn target() {}",
                 .map(|unit| unit.source().rel_path().to_owned())
                 .collect::<BTreeSet<_>>();
             assert_eq!(main_modules, ["b/src/main.rs"].map(PathBuf::from).into());
+        });
+    }
+
+    /// Cargo compiles `extra.rs` in every case. The engine derives no crate for
+    /// a target root outside its package, or for a manifest over the
+    /// configuration size limit, so there the file has facts and no placement.
+    #[test]
+    #[hardwon("#17963: a root half in a file with no placement recorded a complete absence")]
+    fn usage_graph_withholds_calls_of_a_file_no_crate_places() {
+        let package = "[package]\nname='bad'\nversion='0.1.0'\nedition='2021'\n";
+        let inside = format!("{package}[lib]\npath='shared/lib.rs'\n");
+        let outside = format!("{package}[lib]\npath='../shared/lib.rs'\n");
+        // `RustSupport::configuration_input_max_bytes` admits 4 MiB of manifest.
+        let padding = "x".repeat(4 * 1024 * 1024);
+        let oversized = format!("{inside}#{padding}\n");
+        for (label, manifest, source_root, complete) in [
+            ("inside", &inside, "bad/shared", true),
+            ("outside", &outside, "shared", false),
+            ("oversized", &oversized, "bad/shared", false),
+        ] {
+            for (import, call) in [
+                ("", "crate::t()"),
+                ("", "super::t()"),
+                ("use crate::t;", "t()"),
+            ] {
+                let project = InlineTestProject::new()
+                    .file("Cargo.toml", "[workspace]\nmembers=['bad']\n")
+                    .file("bad/Cargo.toml", manifest)
+                    .file(
+                        format!("{source_root}/lib.rs"),
+                        "pub mod extra;\npub fn t() {}\n",
+                    )
+                    .file(
+                        format!("{source_root}/extra.rs"),
+                        format!("{import}\npub fn caller() {{ {call}; }}\n"),
+                    )
+                    .build();
+                let workspace = project.certified_workspace_analyzer(AnalyzerConfig::default());
+                prepare_rust_for_test(&workspace);
+                let graph = crate::searchtools::usage_graph(
+                    workspace.analyzer(),
+                    serde_json::from_value(serde_json::json!({"include_tests": true})).unwrap(),
+                );
+                let graph = serde_json::to_value(graph).unwrap();
+                assert_eq!(graph["complete"], complete, "{label} {call}: {graph:#}");
+                assert_eq!(
+                    graph["edges"].as_array().unwrap().len(),
+                    usize::from(complete),
+                    "{label} {call}: {graph:#}"
+                );
+                let withheld = graph["withheld_references"].as_array().unwrap();
+                assert_eq!(
+                    withheld
+                        .iter()
+                        .any(|row| row["name"] == "t" && row["line"] == 2),
+                    !complete,
+                    "{label} {call}: {graph:#}"
+                );
+            }
+        }
+    }
+
+    /// The published crate has no `o`. The edit declares it, and no file holds it.
+    #[test]
+    #[hardwon("#22696: a path through a module with no file answered a complete NoDefinition")]
+    fn rust_overlay_module_without_a_file_opens_its_prefix() {
+        let (_project_dir, project) = canonical_tempdir();
+        write(
+            project.as_path(),
+            "Cargo.toml",
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        write(project.as_path(), "src/lib.rs", "pub fn caller() {}\n");
+        with_certified_rust_routes(project.as_path(), |analyzer| {
+            let library = ProjectFile::new(project.as_path(), "src/lib.rs");
+            let editor = analyzer.with_saved_edits(saved_project_with_edits(
+                project.as_path(),
+                &[(&library.abs_path(), "mod o;\npub fn caller() { o::m(); }\n")],
+            ));
+            super::super::ensure_test_analyzer_resolution(&editor);
+            let answer = crate::searchtools::get_definitions_by_location(
+                &editor,
+                serde_json::from_value(serde_json::json!({
+                    "references": [{"path": "src/lib.rs", "line": 2, "column": 22}]
+                }))
+                .unwrap(),
+            );
+            let answer = serde_json::to_value(answer).unwrap();
+            assert_eq!(answer["results"][0]["status"], "incomplete", "{answer:#}");
         });
     }
 
@@ -5712,19 +5801,30 @@ pub trait Marker {}
             self.stale_listing
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
-        fn directory_entries(&self, parent: &Path) -> std::io::Result<BTreeSet<ProjectFile>> {
+        fn directory_entries(
+            &self,
+            parent: &Path,
+        ) -> std::io::Result<
+            std::collections::BTreeMap<
+                ProjectFile,
+                brokk_bifrost_core::analyzer::project::DirectoryEntryKind,
+            >,
+        > {
             if self
                 .fail_identity
                 .load(std::sync::atomic::Ordering::Relaxed)
             {
-                // A vanished entry forces the real identity probe to fail.
-                return Ok(BTreeSet::from([ProjectFile::new(self.root(), "vanished")]));
+                // A vanished directory forces the real identity probe to fail.
+                return Ok(std::collections::BTreeMap::from([(
+                    ProjectFile::new(self.root(), "vanished"),
+                    brokk_bifrost_core::analyzer::project::DirectoryEntryKind::Directory,
+                )]));
             }
             Ok(self
                 .delegate
                 .directory_entries(parent)?
                 .into_iter()
-                .filter(|file| {
+                .filter(|(file, _)| {
                     !self
                         .hidden
                         .iter()
@@ -24637,9 +24737,10 @@ pub mod second;
         std::fs::remove_file(root.join("src/data.txt")).unwrap();
         std::fs::create_dir(root.join("src/data.txt")).unwrap();
         analyzer = update(analyzer, "src/data.txt");
-        assert!(
-            !state(&analyzer).0,
-            "directory target must invalidate certificate"
+        assert_eq!(
+            state(&analyzer),
+            (true, BTreeSet::new(), true),
+            "a certified empty directory hides no Rust source"
         );
         assert_eq!(
             state(&analyzer),
@@ -24761,6 +24862,164 @@ pub mod second;
         analyzer = update(analyzer, "src/link/real.rs");
         assert_eq!(state(&analyzer), (true, BTreeSet::new(), true));
         assert_eq!(state(&analyzer), from_scratch(), "placed module control");
+        // A link whose certified entries hold nothing Rust reads keeps the
+        // certificate, and every change that adds such an entry removes it.
+        std::fs::create_dir_all(root.join("docs/inner")).unwrap();
+        std::fs::write(root.join("docs/guide.md"), "guide").unwrap();
+        std::fs::write(root.join("docs/inner/note.md"), "note").unwrap();
+        std::os::unix::fs::symlink("../docs", root.join("src/clean")).unwrap();
+        brokk_bifrost_core::gitblob::test_repo::commit_all(&repository, "clean link");
+        analyzer = update(analyzer, "src/clean");
+        let clean = (true, BTreeSet::new(), true);
+        let hidden = (false, BTreeSet::from(["src/clean".to_string()]), true);
+        assert_eq!(
+            state(&analyzer),
+            clean,
+            "certified link without Rust inputs"
+        );
+        assert_eq!(state(&analyzer), from_scratch());
+        for path in [
+            "docs/added.rs",
+            "docs/inner/added.RS",
+            "docs/Cargo.toml",
+            "docs/rust-toolchain.toml",
+        ] {
+            std::fs::write(root.join(path), "").unwrap();
+            analyzer = update(analyzer, path);
+            assert_eq!(state(&analyzer), hidden, "{path} added to the target");
+            assert_eq!(state(&analyzer), from_scratch(), "{path} added");
+            std::fs::remove_file(root.join(path)).unwrap();
+            analyzer = update(analyzer, path);
+            assert_eq!(state(&analyzer), clean, "{path} removed from the target");
+            assert_eq!(state(&analyzer), from_scratch(), "{path} removed");
+        }
+        for (target, expected) in [("../shared", &hidden), ("../docs/inner", &clean)] {
+            std::fs::remove_file(root.join("src/clean")).unwrap();
+            std::os::unix::fs::symlink(target, root.join("src/clean")).unwrap();
+            analyzer = update(analyzer, "src/clean");
+            assert_eq!(state(&analyzer), *expected, "retargeted to {target}");
+            assert_eq!(state(&analyzer), from_scratch(), "retargeted to {target}");
+        }
+    }
+
+    /// What the usage tools answer for a crate whose `src/<link>` is a link to
+    /// `pkg/d`: the edges into each `t`, and whether the scan of `symbol` is
+    /// complete. The crate is read cold and after an update that adds `source`.
+    #[cfg(unix)]
+    fn answers_beside_directory_link(
+        link: &str,
+        source: &str,
+        symbol: &str,
+    ) -> (Vec<String>, String, bool) {
+        use crate::searchtools::{
+            ScanUsagesByReferenceParams, UsageGraphParams, scan_usages_by_reference, usage_graph,
+        };
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+
+        let read = |initial: &str| {
+            let fixture = InlineTestProject::new()
+                .file("Cargo.toml", "[package]\nname = 'app'\nversion = '0.1.0'\n")
+                .file("src/lib.rs", initial)
+                .file("src/foo.rs", "pub fn t() {}\n")
+                .file("pkg/foo.rs", "pub fn t() {}\n")
+                .file("pkg/d/note.md", "note\n")
+                .file("shared/up.rs", "pub fn t() {}\n")
+                .build();
+            std::os::unix::fs::symlink("../pkg/d", fixture.root().join("src").join(link)).unwrap();
+            // The link hides no Rust source, so only the literal rule can
+            // withhold an answer.
+            assert!(rust_listing_certificate(fixture.root()));
+            let mut analyzer = WorkspaceAnalyzer::build_ephemeral_footgun(
+                crate::inline_project::certified_project_at(fixture.root()),
+                AnalyzerConfig::default(),
+            )
+            .unwrap();
+            super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
+            if initial != source {
+                fixture.file("src/lib.rs").write(source).unwrap();
+                analyzer = analyzer.update(&BTreeSet::from([fixture.file("src/lib.rs")]));
+                super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
+            }
+            let edges = usage_graph(
+                analyzer.analyzer(),
+                UsageGraphParams {
+                    include_same_owner: true,
+                    include_tests: true,
+                    paths: None,
+                    depth: 1,
+                },
+            )
+            .edges
+            .iter()
+            .map(|edge| format!("{} -> {}", edge.from, edge.to))
+            .collect::<Vec<_>>();
+            let scan = serde_json::to_value(scan_usages_by_reference(
+                analyzer.analyzer(),
+                ScanUsagesByReferenceParams {
+                    symbols: vec![symbol.to_owned()],
+                    include_tests: true,
+                    paths: None,
+                    include_same_owner: true,
+                },
+            ))
+            .unwrap();
+            let result = &scan["results"][0];
+            (
+                edges,
+                result["status"].as_str().unwrap().to_owned(),
+                result["complete"].as_bool().unwrap_or(true),
+            )
+        };
+        let cold = read(source);
+        assert_eq!(read("pub fn caller() {}\n"), cold, "update: {source}");
+        cold
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon(
+        "#16938: `..` after a directory link was dropped textually, so usages resolved into a file rustc does not compile"
+    )]
+    fn rust_source_literals_do_not_cross_directory_links_textually() {
+        // rustc compiles pkg/foo.rs for each of these, never src/foo.rs.
+        for (link, source) in [
+            (
+                "link",
+                "#[path = \"link/../foo.rs\"]\npub mod foo;\npub fn caller() { foo::t(); }\n",
+            ),
+            (
+                "link",
+                "include!(\"link/../foo.rs\");\npub fn caller() { t(); }\n",
+            ),
+            (
+                "inl",
+                "pub mod inl {\n    #[path = \"../foo.rs\"]\n    pub mod foo;\n}\npub fn caller() { inl::foo::t(); }\n",
+            ),
+        ] {
+            let (edges, status, complete) =
+                answers_beside_directory_link(link, source, "app.pkg.foo.t");
+            assert_eq!(edges, Vec::<String>::new(), "{source}");
+            assert_eq!(
+                (status.as_str(), complete),
+                ("unverified_absent", false),
+                "{source}"
+            );
+        }
+        // A leading `..` out of a source file's own directory is textual.
+        for (source, symbol) in [
+            (
+                "#[path = \"../shared/up.rs\"]\npub mod up;\npub fn caller() { up::t(); }\n",
+                "app.up.t",
+            ),
+            (
+                "include!(\"../shared/up.rs\");\npub fn caller() { t(); }\n",
+                "app.t",
+            ),
+        ] {
+            let (edges, status, complete) = answers_beside_directory_link("link", source, symbol);
+            assert_eq!(edges, [format!("app.caller -> {symbol}")], "{source}");
+            assert_eq!((status.as_str(), complete), ("found", true), "{source}");
+        }
     }
 
     #[test]
@@ -29020,6 +29279,180 @@ replay! { replay! { mod doubly_replayed; } }
         }
     }
 
+    #[test]
+    #[hardwon(
+        "#15632: a failed block import kept waiting on an open outer glob, and a nested extern-prelude lookup waited only on its immediate parent"
+    )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "inspect published binding certificates"
+    )]
+    fn block_binding_completeness_waits_on_exactly_the_scopes_that_can_supply_it() {
+        let modules = [
+            // A failed import reserves every namespace, so the outer glob is unreachable.
+            (
+                "failed",
+                "use unindexed::*; fn run() { use crate::missing as f; f(); }",
+            ),
+            // A value-only import releases the type and macro namespaces to the open glob.
+            (
+                "released",
+                "use unindexed::*; fn run() { use crate::values::f; f(); }",
+            ),
+            // The open module glob can still hide the extern prelude, two scopes out.
+            (
+                "nested_open",
+                "use unindexed::*; fn run() { use crate::shadow::*; { use dep::Item as f; } }",
+            ),
+            // Without the extern prelude there is no such read to wait for.
+            (
+                "nested_no_prelude",
+                "#![no_implicit_prelude] use unindexed::*; fn run() { use crate::shadow::*; { use dep::Item as f; } }",
+            ),
+            // A named import hides the open module and the extern prelude.
+            (
+                "nested_named",
+                "use unindexed::*; fn run() { use crate::shadow::dep; { use dep::Item as f; } }",
+            ),
+            // The module hides the prelude for good, so the open block between is irrelevant.
+            (
+                "nested_hidden",
+                "use ::dep; fn run() { use unindexed::*; { use crate::same::*; { use dep::Item as f; } } }",
+            ),
+            // The last segment is an extern crate: only the type namespace is taken.
+            (
+                "extern_root",
+                "use unindexed::*; fn run() { use ::dep as f; }",
+            ),
+            // So a second import can still reach the outer function of the same name.
+            (
+                "extern_root_released",
+                "fn g() {} fn run() { use ::dep as g; { use g as f; f(); } }",
+            ),
+            // `dep` releases its type namespace late; until then `f` has not failed.
+            (
+                "late_prelude",
+                "use unindexed::*; use crate::chain3::X as dep; fn run() { use dep::Item as f; }",
+            ),
+        ];
+        let source = modules.iter().fold(
+            "mod values { pub fn f() {} }
+mod shadow { pub mod dep { pub struct Item; } }
+mod same { pub use ::dep; }
+mod types { pub type X = (); }
+mod functions { pub fn X() {} }
+mod chain1 { pub use crate::types::X; use crate::functions::*; }
+mod chain2 { pub use crate::chain1::X; use crate::functions::*; }
+mod chain3 { use crate::chain2::X; pub use crate::functions::*; }
+"
+            .to_string(),
+            |source, (name, body)| source + &format!("mod {name} {{ {body} }}\n"),
+        );
+        let project = InlineTestProject::new()
+            .file("Cargo.toml", "[workspace]\nmembers=['app','dep']\nresolver='2'\n")
+            .file("app/Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n[dependencies]\ndep={path='../dep'}\nunindexed='1'\n")
+            .file("dep/Cargo.toml", "[package]\nname='dep'\nversion='0.1.0'\nedition='2021'\n")
+            .file("dep/src/lib.rs", "pub struct Item;\n")
+            .file("app/src/lib.rs", source)
+            .build();
+        let analyzer = project.workspace_analyzer(AnalyzerConfig::default());
+        super::super::ensure_test_analyzer_resolution(analyzer.analyzer());
+        let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.store().unwrap().as_ref(),
+        );
+        let conn = store.read_conn_for_workspace(&Default::default()).unwrap();
+        conn.execute("INSERT INTO selected_workspace_revisions SELECT workspace_id,lang,generation,revision FROM workspace_heads WHERE lang='rust'", []).unwrap();
+        brokk_bifrost_analysis::analyzer::store::fill_selected_rust_units(&conn).unwrap();
+        // The innermost block's `f`: (namespace, complete, target count).
+        let innermost = |module: &str| -> Vec<(String, bool, i64)> {
+            conn.prepare(
+                "SELECT n.namespace,n.complete,(SELECT COUNT(*) FROM rust_resolution_unit_summary_binding_alternatives a WHERE a.summary_id=n.summary_id AND a.owner_handle=n.owner_handle AND a.namespace=n.namespace AND a.name=n.name)
+                 FROM selected_rust_unit_summaries u JOIN rust_resolution_unit_summary_contexts c ON c.summary_id=u.summary_id
+                 JOIN rust_resolution_unit_summary_binding_owners o ON o.summary_id=u.summary_id AND o.kind='local' AND o.module_path=?1
+                 JOIN rust_resolution_unit_summary_binding_names n ON n.summary_id=o.summary_id AND n.owner_handle=o.owner_handle AND n.name='f'
+                 WHERE c.crate_name='app' AND NOT EXISTS(SELECT 1 FROM rust_resolution_unit_summary_binding_owners inner_owner WHERE inner_owner.summary_id=o.summary_id AND inner_owner.parent_owner_handle=o.owner_handle)
+                 ORDER BY n.namespace"
+            ).unwrap().query_map([format!("crate::{module}")], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?))).unwrap().collect::<rusqlite::Result<_>>().unwrap()
+        };
+        let row = |namespace: &str, complete, targets| (namespace.to_string(), complete, targets);
+        for (module, expected) in [
+            (
+                "failed",
+                [
+                    row("macro", true, 0),
+                    row("type", true, 0),
+                    row("value", true, 0),
+                ],
+            ),
+            (
+                "released",
+                [
+                    row("macro", false, 0),
+                    row("type", false, 0),
+                    row("value", true, 1),
+                ],
+            ),
+            (
+                "nested_open",
+                [
+                    row("macro", false, 0),
+                    row("type", false, 1),
+                    row("value", false, 1),
+                ],
+            ),
+            (
+                "nested_no_prelude",
+                [
+                    row("macro", false, 0),
+                    row("type", true, 1),
+                    row("value", true, 1),
+                ],
+            ),
+            (
+                "nested_named",
+                [
+                    row("macro", false, 0),
+                    row("type", true, 1),
+                    row("value", true, 1),
+                ],
+            ),
+            (
+                "nested_hidden",
+                [
+                    row("macro", false, 0),
+                    row("type", true, 1),
+                    row("value", true, 1),
+                ],
+            ),
+            (
+                "extern_root",
+                [
+                    row("macro", false, 0),
+                    row("type", true, 1),
+                    row("value", false, 0),
+                ],
+            ),
+            (
+                "extern_root_released",
+                [
+                    row("macro", true, 0),
+                    row("type", true, 1),
+                    row("value", true, 1),
+                ],
+            ),
+            (
+                "late_prelude",
+                [
+                    row("macro", false, 0),
+                    row("type", true, 1),
+                    row("value", true, 1),
+                ],
+            ),
+        ] {
+            assert_eq!(innermost(module), expected, "{module}");
+        }
+    }
+
     // The deleted SQL fixtures could pair an inventory topology with a
     // different foreign topology. The native driver selects the scheduled
     // topology and resolves its exact summary before loading the solver;
@@ -29767,5 +30200,498 @@ replay! { replay! { mod doubly_replayed; } }
         );
         let snapshot = manifest_binding_snapshot(store);
         assert_eq!(detached_receipt_complete(store, &snapshot), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22325: non-UTF-8 omission must not replace an exact source failure")]
+    fn non_exact_listing_omission_keeps_exact_failure_on_cold_warm_and_reopen() {
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, WorkspaceFileListingCache};
+        use std::os::unix::ffi::OsStringExt;
+
+        let fixture = InlineTestProject::new()
+            .file("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n")
+            .file("src/lib.rs", "pub fn app() {}\n")
+            .build();
+        let exact = fixture.root().join("src/bad\u{fffd}.rs");
+        std::fs::write(&exact, vec![b' '; 1024 * 1024 + 1]).unwrap();
+        let non_exact = fixture
+            .root()
+            .join(std::ffi::OsString::from_vec(b"src/bad\xff.rs".to_vec()));
+        match std::os::unix::fs::symlink("lib.rs", &non_exact) {
+            Ok(()) => {}
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
+            Err(error) => panic!("cannot create non-UTF-8 symlink: {error}"),
+        }
+        let cache = Arc::new(WorkspaceFileListingCache::new(fixture.root().to_path_buf()));
+        let project = Arc::new(
+            FilesystemProject::with_cached_listing(fixture.root(), Arc::clone(&cache)).unwrap(),
+        );
+        let build = || {
+            WorkspaceAnalyzer::build_persisted(project.clone(), AnalyzerConfig::default()).unwrap()
+        };
+        let mut analyzer = build();
+        let state = |analyzer: &WorkspaceAnalyzer| {
+            let (complete, failures) = rust_head_listing_certificate(analyzer);
+            (
+                complete,
+                failures
+                    .into_iter()
+                    .collect::<std::collections::BTreeMap<_, _>>(),
+            )
+        };
+        let cold = state(&analyzer);
+        assert!(!cold.0);
+        assert!(cold.1.contains_key("src/bad\u{fffd}.rs"), "{cold:?}");
+        assert_eq!(
+            cold.1
+                .get("\0non-exact-listing-omission")
+                .map(String::as_str),
+            Some("omission: NonExactWorkspacePath")
+        );
+        std::fs::remove_file(&non_exact).unwrap();
+        cache.invalidate();
+        let file = ProjectFile::new(
+            fixture.root(),
+            non_exact.strip_prefix(fixture.root()).unwrap(),
+        );
+        analyzer = analyzer.update(&BTreeSet::from([file.clone()]));
+        let without = state(&analyzer);
+        assert!(
+            !without.0 && without.1.contains_key("src/bad\u{fffd}.rs"),
+            "{without:?}"
+        );
+        assert!(!without.1.contains_key("\0non-exact-listing-omission"));
+        std::os::unix::fs::symlink("lib.rs", &non_exact).unwrap();
+        cache.invalidate();
+        analyzer = analyzer.update(&BTreeSet::from([file]));
+        assert_eq!(state(&analyzer), cold);
+        let fresh_cache = Arc::new(WorkspaceFileListingCache::new(fixture.root().to_path_buf()));
+        let fresh_project =
+            Arc::new(FilesystemProject::with_cached_listing(fixture.root(), fresh_cache).unwrap());
+        let fresh =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fresh_project, AnalyzerConfig::default())
+                .unwrap();
+        assert_eq!(state(&fresh), cold);
+        drop(analyzer);
+        let reopened = build();
+        assert_eq!(state(&reopened), cold);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22325: each non-exact omission must keep the global listing incomplete")]
+    fn non_exact_listing_omission_survives_until_last_link_is_removed() {
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, WorkspaceFileListingCache};
+        use brokk_bifrost_rust::cargo_routes::rust_listing_failure_is_path_bounded;
+        let fixture = InlineTestProject::new()
+            .file("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n")
+            .file("src/lib.rs", "pub fn app() {}\n")
+            .file("sub/keep.txt", "keep\n")
+            .build();
+        for path in [r"src\gen.rs", r"sub/bad\name.rs"] {
+            std::os::unix::fs::symlink("missing", fixture.root().join(path)).unwrap();
+        }
+        let cache = Arc::new(WorkspaceFileListingCache::new(fixture.root().to_path_buf()));
+        let project = Arc::new(
+            FilesystemProject::with_cached_listing(fixture.root(), Arc::clone(&cache)).unwrap(),
+        );
+        let mut analyzer =
+            WorkspaceAnalyzer::build_ephemeral_footgun(project, AnalyzerConfig::default()).unwrap();
+        let key = "\0non-exact-listing-omission";
+        let reason = "omission: NonExactWorkspacePath";
+        assert!(!rust_listing_failure_is_path_bounded(key, reason));
+        for (index, path) in [r"src\gen.rs", r"sub/bad\name.rs"].into_iter().enumerate() {
+            let (complete, failures) = rust_head_listing_certificate(&analyzer);
+            assert!(
+                !complete && failures.iter().any(|(k, v)| k == key && v == reason),
+                "{failures:?}"
+            );
+            std::fs::remove_file(fixture.root().join(path)).unwrap();
+            cache.invalidate();
+            analyzer = analyzer.update(&BTreeSet::from([ProjectFile::new(fixture.root(), path)]));
+            let (complete, failures) = rust_head_listing_certificate(&analyzer);
+            if index == 0 {
+                assert!(
+                    !complete && failures.iter().any(|(k, _)| k == key),
+                    "{failures:?}"
+                );
+            } else {
+                assert!(
+                    complete && failures.iter().all(|(k, _)| k != key),
+                    "{failures:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22325: exact and documentation-only omissions retain their listing identities")]
+    fn non_exact_listing_omission_exact_control_survives_warm_and_reopen() {
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+        use brokk_bifrost_core::analyzer::project::{FilesystemProject, WorkspaceFileListingCache};
+        let fixture = InlineTestProject::new()
+            .file("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n")
+            .file("src/lib.rs", "pub fn app() {}\n")
+            .build();
+        std::os::unix::fs::symlink("missing", fixture.root().join("src/link.rs")).unwrap();
+        std::os::unix::fs::symlink("missing", fixture.root().join("docs.txt")).unwrap();
+        let cache = Arc::new(WorkspaceFileListingCache::new(fixture.root().to_path_buf()));
+        let project = Arc::new(
+            FilesystemProject::with_cached_listing(fixture.root(), Arc::clone(&cache)).unwrap(),
+        );
+        let build = || {
+            WorkspaceAnalyzer::build_persisted(project.clone(), AnalyzerConfig::default()).unwrap()
+        };
+        let analyzer = build();
+        let initial = rust_head_listing_certificate(&analyzer);
+        assert!(!initial.0);
+        assert!(
+            initial
+                .1
+                .iter()
+                .any(|(key, reason)| key == "src/link.rs" && reason == "omission: DanglingSymlink"),
+            "{initial:?}"
+        );
+        assert!(initial.1.iter().all(|(key, _)| key != "docs.txt"));
+        let doc = fixture.file("README.md");
+        doc.write("edited\n").unwrap();
+        cache.invalidate();
+        let analyzer = analyzer.update(&BTreeSet::from([doc]));
+        assert_eq!(rust_head_listing_certificate(&analyzer), initial);
+        let fresh_project = Arc::new(FilesystemProject::new(fixture.root()).unwrap());
+        let fresh =
+            WorkspaceAnalyzer::build_ephemeral_footgun(fresh_project, AnalyzerConfig::default())
+                .unwrap();
+        assert_eq!(rust_head_listing_certificate(&fresh), initial);
+        drop(analyzer);
+        assert_eq!(rust_head_listing_certificate(&build()), initial);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[hardwon("#22325: a non-exact omission must not overwrite the root bounded-tree witness")]
+    fn non_exact_listing_omission_preserves_bounded_tree_record() {
+        use brokk_bifrost_analysis::analyzer::workspace::WorkspaceAnalyzer;
+        use brokk_bifrost_analysis::revision_input::image::bounded_listing::{
+            BoundedSets, GitTreeResolver,
+        };
+        use brokk_bifrost_analysis::revision_input::image::{
+            RevisionImageProject, RevisionObjectDatabase,
+        };
+        use brokk_bifrost_analysis::revision_input::tree_builder::{
+            SyntheticTreeBuilder, TreeChange,
+        };
+        use brokk_bifrost_core::analyzer::project::{
+            BoundedTreeOmission, WorkspaceFileOmission, WorkspaceFileOmissionReason,
+        };
+        use brokk_bifrost_core::analyzer::tree_identity::HostExternalContext;
+        use brokk_bifrost_rust::cargo_routes::rust_listing_failure_is_path_bounded;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        git2::Repository::init(&root).unwrap();
+        let objects = Arc::new(RevisionObjectDatabase::new_ephemeral(&[]).unwrap());
+        let changes = [
+            ("Cargo.toml", "[package]\nname='app'\nversion='0.1.0'\n"),
+            ("src/lib.rs", "pub fn app() {}\n"),
+        ]
+        .into_iter()
+        .map(|(path, text)| TreeChange::UpsertBytes {
+            rel_path: path.into(),
+            bytes: text.as_bytes().to_vec(),
+            mode: 0o100644,
+        })
+        .collect::<Vec<_>>();
+        let tree = SyntheticTreeBuilder::build(&objects, None, &changes).unwrap();
+        let oid: git2::Oid = tree.into();
+        let selected = ["Cargo.toml", "src/lib.rs"];
+        let entries = objects
+            .with_repository(|repo| {
+                let tree = repo.find_tree(oid).unwrap();
+                selected
+                    .iter()
+                    .map(|path| {
+                        (
+                            PathBuf::from(path),
+                            tree.get_path(Path::new(path)).unwrap().id(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        let record = BoundedTreeOmission::new(oid, selected.iter().map(|s| (*s).to_owned()));
+        let expected_digest = record.digest();
+        let resolver = GitTreeResolver::open(
+            Arc::clone(&objects),
+            BoundedSets {
+                tree: oid,
+                materialized: Arc::clone(record.materialized()),
+                overlay_present: Arc::clone(record.overlay_present()),
+                overlay_absent: Arc::clone(record.overlay_absent()),
+                digest: record.digest(),
+            },
+        )
+        .unwrap();
+        let bounded = WorkspaceFileOmission {
+            path: PathBuf::new(),
+            reason: WorkspaceFileOmissionReason::BoundedTree,
+            directory_entries: None,
+            link_target: None,
+            bounded: Some(Arc::new(record.with_resolver(Arc::new(resolver)))),
+        };
+        let extra = WorkspaceFileOmission {
+            path: PathBuf::from(r"src\bad.rs"),
+            reason: WorkspaceFileOmissionReason::DanglingSymlink,
+            directory_entries: None,
+            link_target: None,
+            bounded: None,
+        };
+        for has_extra in [true, false] {
+            let mut omissions = vec![bounded.clone()];
+            if has_extra {
+                omissions.push(extra.clone());
+            }
+            let image = Arc::new(
+                RevisionImageProject::from_bounded_tree(
+                    Arc::clone(&objects),
+                    tree,
+                    root.clone(),
+                    entries.clone(),
+                    omissions,
+                    HostExternalContext::default(),
+                    Some(root.clone()),
+                )
+                .unwrap(),
+            );
+            let budget = brokk_bifrost_analysis::analyzer::test_support::workspace_test_budget();
+            let view = WorkspaceAnalyzer::open_tree_view(
+                image.clone(),
+                AnalyzerConfig::default(),
+                Some(&BTreeSet::from([Language::Rust])),
+                None,
+                Some(image.blob_identities()),
+                &budget,
+                &brokk_bifrost_analysis::CancellationToken::new(),
+            )
+            .unwrap();
+            let snapshot = &view.snapshots()["rust"];
+            let store = brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+                view.store().unwrap().as_ref(),
+            );
+            let version =
+                brokk_bifrost_analysis::analyzer::store::rust_source_listing_derivation_identity();
+            let failures = store
+                .rust_source_listing_failures(snapshot, version)
+                .unwrap()
+                .unwrap();
+            assert!(
+                failures
+                    .iter()
+                    .any(|(key, reason)| key.is_empty() && reason == "omission: BoundedTree"),
+                "{failures:?}"
+            );
+            let key = "\0non-exact-listing-omission";
+            let reason = "omission: NonExactWorkspacePath";
+            assert_eq!(
+                failures.iter().any(|(k, v)| k == key && v == reason),
+                has_extra,
+                "{failures:?}"
+            );
+            assert!(!rust_listing_failure_is_path_bounded(key, reason));
+            let persisted = store
+                .rust_source_listing_bounded_record(snapshot, version)
+                .unwrap()
+                .expect("typed bounded tree record");
+            assert_eq!(persisted.tree, oid.as_bytes());
+            assert_eq!(persisted.digest, expected_digest);
+        }
+    }
+
+    fn assert_dotted_path_ambiguity(
+        analyzer: &dyn brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer,
+        symbol: &str,
+        paths: &str,
+    ) {
+        use crate::searchtools::selectors::{
+            SelectableDefinitionGroups, resolve_selectable_definition_groups,
+        };
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+        use brokk_bifrost_analysis::analyzer::symbol_lookup::resolve_codeunit_fuzzy;
+        use brokk_bifrost_core::analyzer::query_token::QueryScope;
+
+        let scope = AnalyzerQueryScope::new(analyzer);
+        let resolution = resolve_selectable_definition_groups(
+            analyzer,
+            scope.token(),
+            symbol,
+            resolve_codeunit_fuzzy,
+        )
+        .answer(analyzer);
+        let SelectableDefinitionGroups::NotFound(missing) = resolution else {
+            panic!("expected ambiguous path for {symbol}");
+        };
+        assert_eq!(
+            missing.note,
+            Some(format!("path is ambiguous; retry with one of: {paths}"))
+        );
+    }
+
+    #[test]
+    fn dotted_selector_preflight_keeps_non_rust_paths_cold() {
+        use crate::searchtools::{SymbolLookupParams, get_symbol_locations};
+        use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+
+        let fixture = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='cold'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub struct Marker;\n")
+            .file("dir/foo.py", "class Bar: pass\n")
+            .file("Widget.js", "export class Widget {}\n")
+            .file("a/foo.js", "export function bar() {}\n")
+            .file("dir/foo.js", "export class Bar {}\n")
+            .build();
+        let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(
+                    &[Language::Python, Language::JavaScript],
+                    &token,
+                    &token,
+                )
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        let pinned = workspace.pin_current_view(&token).unwrap();
+        let store = workspace.store().unwrap();
+        let stamp = store.publication_stamp();
+        for analyzer in [workspace.analyzer(), pinned.analyzer().analyzer()] {
+            for symbol in [
+                "foo.js::Bar",
+                "foo.js:Bar",
+                "dir/foo.py.Bar",
+                "Widget.js",
+                "dir/foo.js.Bar",
+                "missing.py:Widget",
+            ] {
+                let result = get_symbol_locations(
+                    analyzer,
+                    SymbolLookupParams {
+                        symbols: vec![symbol.into()],
+                    },
+                );
+                assert!(result.incomplete.is_empty(), "{symbol}: {result:?}");
+                if let Some(path) = symbol.strip_suffix(".Bar") {
+                    assert!(
+                        result.locations.iter().any(|x| x.path == path),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(
+                        result.not_found.iter().any(|x| x.input == symbol),
+                        "{result:?}"
+                    );
+                }
+                assert_eq!(store.publication_stamp(), stamp, "{symbol}");
+            }
+        }
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+
+        prepare_rust_for_test(&workspace);
+        assert_dotted_path_ambiguity(workspace.analyzer(), "foo.js.Bar", "a/foo.js, dir/foo.js");
+    }
+
+    #[test]
+    #[hardwon("#21197: inferred C++ header selectors triggered cold Rust resolution")]
+    fn dotted_selector_inferred_headers_leave_rust_cold() {
+        use crate::searchtools::{SymbolLookupParams, get_symbol_locations};
+        use brokk_bifrost_analysis::analyzer::ResolutionEnsureOutcome;
+        use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+
+        let fixture = InlineTestProject::new()
+            .file(
+                "Cargo.toml",
+                "[package]\nname='value'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("src/lib.rs", "pub fn to_value() {}\n")
+            .file("include/header.inc", "struct Item {};\n")
+            .file("a/ConfigHeader", "struct Val {};\n")
+            .file("b/ConfigHeader", "struct Val {};\n")
+            .file(
+                "main.cpp",
+                concat!(
+                    "#include \"include/header.inc\"\n",
+                    "#include \"a/ConfigHeader\"\n",
+                    "#include \"b/ConfigHeader\"\n",
+                ),
+            )
+            .build();
+        let workspace = fixture.certified_workspace_analyzer(AnalyzerConfig::default());
+        let token = brokk_bifrost_core::CancellationToken::new();
+        assert!(matches!(
+            workspace
+                .ensure_resolution_for_languages(&[Language::Cpp], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::Ready(_)
+        ));
+        let pinned = workspace.pin_current_view(&token).unwrap();
+        let store = workspace.store().unwrap();
+        let stamp = store.publication_stamp();
+        let params = |symbol: &str| SymbolLookupParams {
+            symbols: vec![symbol.into()],
+        };
+        for analyzer in [workspace.analyzer(), pinned.analyzer().analyzer()] {
+            for symbol in ["header.inc::Item", "header.inc:Item"] {
+                let result = get_symbol_locations(analyzer, params(symbol));
+                assert!(result.incomplete.is_empty(), "{symbol}: {result:?}");
+                assert!(
+                    result
+                        .locations
+                        .iter()
+                        .any(|x| x.path == "include/header.inc"),
+                    "{symbol}: {result:?}"
+                );
+            }
+            assert_eq!(store.publication_stamp(), stamp);
+        }
+        assert!(matches!(
+            pinned
+                .analyzer()
+                .ensure_resolution_for_languages(&[Language::Rust], &token, &token)
+                .unwrap(),
+            ResolutionEnsureOutcome::NotPrepared { .. }
+        ));
+
+        prepare_rust_for_test(&workspace);
+        let analyzer = workspace.analyzer();
+        let _scope = AnalyzerQueryScope::new(analyzer);
+        let index = analyzer.workspace_file_index_cell().expect("active query");
+        let result = get_symbol_locations(analyzer, params("value.to_value"));
+        assert!(result.incomplete.is_empty(), "{result:?}");
+        assert!(
+            result.locations.iter().any(|x| x.path == "src/lib.rs"),
+            "{result:?}"
+        );
+        assert!(index.get().is_none());
+
+        let result = get_symbol_locations(analyzer, params("ConfigHeader.Item"));
+        assert!(result.incomplete.is_empty(), "{result:?}");
+        assert!(result.locations.is_empty(), "{result:?}");
+        assert_dotted_path_ambiguity(
+            analyzer,
+            "ConfigHeader.Item",
+            "a/ConfigHeader, b/ConfigHeader",
+        );
     }
 }

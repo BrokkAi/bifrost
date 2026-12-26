@@ -29,6 +29,7 @@ use brokk_bifrost_core::analyzer::resolution_facts::{
     find_scope_in_chain,
 };
 use brokk_bifrost_core::analyzer::structural::resolution::DeclaredVisibility;
+use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
 use brokk_bifrost_core::hash::{HashMap, HashSet};
 
@@ -78,7 +79,6 @@ pub struct LoweredBinaryOperation {
     pub left: SemanticId,
     pub right: SemanticId,
     pub operator: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryOperator,
-    pub right_reference: brokk_bifrost_core::analyzer::resolution_facts::ResolutionBinaryReference,
 }
 
 /// One value-producing constructor, evaluated only in the requesting query.
@@ -170,8 +170,7 @@ pub struct LoweredTypeArgument {
     application: SemanticId,
     ordinal: u32,
     argument: SemanticId,
-    indirection_delta: i8,
-    reference_indirection_delta: i8,
+    layers: TypeLayers,
 }
 
 impl LoweredTypeArgument {
@@ -179,15 +178,13 @@ impl LoweredTypeArgument {
         application: SemanticId,
         ordinal: u32,
         argument: SemanticId,
-        indirection_delta: i8,
-        reference_indirection_delta: i8,
+        layers: TypeLayers,
     ) -> Self {
         Self {
             application,
             ordinal,
             argument,
-            indirection_delta,
-            reference_indirection_delta,
+            layers,
         }
     }
 
@@ -200,11 +197,8 @@ impl LoweredTypeArgument {
     pub const fn argument(&self) -> SemanticId {
         self.argument
     }
-    pub const fn indirection_delta(&self) -> i8 {
-        self.indirection_delta
-    }
-    pub const fn reference_indirection_delta(&self) -> i8 {
-        self.reference_indirection_delta
+    pub const fn layers(&self) -> TypeLayers {
+        self.layers
     }
 }
 
@@ -224,8 +218,7 @@ pub struct LoweredGenericTypeAliasParameter {
     ordinal: u32,
     parameter: SemanticId,
     target: SemanticId,
-    indirection_delta: i8,
-    reference_indirection_delta: i8,
+    layers: TypeLayers,
 }
 
 /// One declaration's type-parameter identity and source position.
@@ -293,16 +286,14 @@ impl LoweredGenericTypeAliasParameter {
         ordinal: u32,
         parameter: SemanticId,
         target: SemanticId,
-        indirection_delta: i8,
-        reference_indirection_delta: i8,
+        layers: TypeLayers,
     ) -> Self {
         Self {
             alias,
             ordinal,
             parameter,
             target,
-            indirection_delta,
-            reference_indirection_delta,
+            layers,
         }
     }
 
@@ -318,11 +309,8 @@ impl LoweredGenericTypeAliasParameter {
     pub const fn target(&self) -> SemanticId {
         self.target
     }
-    pub const fn indirection_delta(&self) -> i8 {
-        self.indirection_delta
-    }
-    pub const fn reference_indirection_delta(&self) -> i8 {
-        self.reference_indirection_delta
+    pub const fn layers(&self) -> TypeLayers {
+        self.layers
     }
 }
 
@@ -1685,33 +1673,20 @@ impl LoweredCallableParameterApplicability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LoweredCallableResultBinding {
     ordinal: u32,
-    indirection_delta: i64,
-    reference_indirection_delta: i64,
+    change: LayerChange,
 }
 
 impl LoweredCallableResultBinding {
-    pub const fn new(
-        ordinal: u32,
-        indirection_delta: i64,
-        reference_indirection_delta: i64,
-    ) -> Self {
-        Self {
-            ordinal,
-            indirection_delta,
-            reference_indirection_delta,
-        }
+    pub const fn new(ordinal: u32, change: LayerChange) -> Self {
+        Self { ordinal, change }
     }
 
     pub const fn ordinal(&self) -> u32 {
         self.ordinal
     }
 
-    pub const fn indirection_delta(&self) -> i64 {
-        self.indirection_delta
-    }
-
-    pub const fn reference_indirection_delta(&self) -> i64 {
-        self.reference_indirection_delta
+    pub const fn change(&self) -> LayerChange {
+        self.change
     }
 }
 
@@ -2707,8 +2682,7 @@ impl LoweredTypedFragment {
             );
             validate_operand_promotion_rule(
                 transfer.kind(),
-                transfer.rule().indirection_delta(),
-                transfer.rule().reference_indirection_delta(),
+                transfer.rule().change(),
                 transfer.rule().value_transform(),
             );
             match transfer.kind() {
@@ -2716,8 +2690,7 @@ impl LoweredTypedFragment {
                 | ResolutionTypeTransferKind::ConditionalPayload => {
                     validate_type_identity_transfer(
                         source_role,
-                        transfer.rule().indirection_delta(),
-                        transfer.rule().reference_indirection_delta(),
+                        transfer.rule().change(),
                         transfer.rule().value_transform(),
                     )
                 }
@@ -2753,15 +2726,13 @@ impl LoweredTypedFragment {
                 ResolutionTypeTransferKind::ValueJoin => validate_value_join_transfer(
                     source_role,
                     output_role,
-                    transfer.rule().indirection_delta(),
-                    transfer.rule().reference_indirection_delta(),
+                    transfer.rule().change(),
                     transfer.rule().value_transform(),
                 ),
                 ResolutionTypeTransferKind::IndexOperand
                 | ResolutionTypeTransferKind::ElementOperand => validate_operand_gate_transfer(
                     source_role,
-                    transfer.rule().indirection_delta(),
-                    transfer.rule().reference_indirection_delta(),
+                    transfer.rule().change(),
                     transfer.rule().value_transform(),
                 ),
                 ResolutionTypeTransferKind::ExpressionResult
@@ -2783,8 +2754,7 @@ impl LoweredTypedFragment {
                 | ResolutionTypeTransferKind::ComponentSlice => validate_component_transfer(
                     source_role,
                     output_role,
-                    transfer.rule().indirection_delta(),
-                    transfer.rule().reference_indirection_delta(),
+                    transfer.rule().change(),
                     transfer.rule().value_transform(),
                 ),
                 ResolutionTypeTransferKind::Unwrap => assert!(
@@ -2801,8 +2771,7 @@ impl LoweredTypedFragment {
                         transfer.kind(),
                         source_role,
                         output_role,
-                        transfer.rule().indirection_delta(),
-                        transfer.rule().reference_indirection_delta(),
+                        transfer.rule().change(),
                         transfer.rule().value_transform(),
                     )
                 }
@@ -2837,8 +2806,8 @@ impl LoweredTypedFragment {
                         "a trait-bound item binding names a written type"
                     );
                     assert!(
-                        transfer.rule().indirection_delta() >= 0
-                            && transfer.rule().reference_indirection_delta() >= 0,
+                        transfer.rule().change().indirection_delta() >= 0
+                            && transfer.rule().change().reference_delta() >= 0,
                         "a written item binding has non-negative layers"
                     );
                 }
@@ -2849,12 +2818,8 @@ impl LoweredTypedFragment {
                         "an adapter gate names the adapter call's result"
                     );
                     assert_eq!(
-                        (
-                            transfer.rule().indirection_delta(),
-                            transfer.rule().reference_indirection_delta(),
-                            transfer.rule().value_transform(),
-                        ),
-                        (0, 0, TypeTransferValueTransform::ToNoValue),
+                        (transfer.rule().change(), transfer.rule().value_transform()),
+                        (LayerChange::NONE, TypeTransferValueTransform::ToNoValue),
                         "an adapter gate produces no value"
                     );
                 }
@@ -2868,8 +2833,7 @@ impl LoweredTypedFragment {
             }
             if transfer.kind() == ResolutionTypeTransferKind::AddressOf {
                 validate_address_of_transfer(
-                    transfer.rule().indirection_delta(),
-                    transfer.rule().reference_indirection_delta(),
+                    transfer.rule().change(),
                     transfer.rule().value_transform(),
                 );
                 assert!(
@@ -2883,11 +2847,8 @@ impl LoweredTypedFragment {
             }
             if transfer.kind() == ResolutionTypeTransferKind::TypeUnion {
                 assert_eq!(
-                    (
-                        transfer.rule().indirection_delta(),
-                        transfer.rule().reference_indirection_delta(),
-                    ),
-                    (0, 0),
+                    transfer.rule().change(),
+                    LayerChange::NONE,
                     "type-identity transfer must preserve indirection"
                 );
                 assert_eq!(
@@ -2897,11 +2858,7 @@ impl LoweredTypedFragment {
                 );
             }
             if transfer.kind() == ResolutionTypeTransferKind::TypeAlias {
-                assert!(transfer.rule().indirection_delta() >= 0);
-                assert!(
-                    (0..=transfer.rule().indirection_delta())
-                        .contains(&transfer.rule().reference_indirection_delta())
-                );
+                assert!(transfer.rule().change().pushed_only().is_some());
                 assert_eq!(
                     transfer.rule().value_transform(),
                     TypeTransferValueTransform::Preserve
@@ -2909,11 +2866,8 @@ impl LoweredTypedFragment {
             }
             if transfer.kind() == ResolutionTypeTransferKind::Initialization {
                 assert_eq!(
-                    (
-                        transfer.rule().indirection_delta(),
-                        transfer.rule().reference_indirection_delta(),
-                    ),
-                    (0, 0),
+                    transfer.rule().change(),
+                    LayerChange::NONE,
                     "initialization transfer must preserve indirection"
                 );
                 assert!(
@@ -2928,11 +2882,8 @@ impl LoweredTypedFragment {
             }
             if transfer.kind() == ResolutionTypeTransferKind::Unwrap {
                 assert_eq!(
-                    (
-                        transfer.rule().indirection_delta(),
-                        transfer.rule().reference_indirection_delta(),
-                    ),
-                    (-1, 0),
+                    transfer.rule().change(),
+                    LayerChange::strip(TypeLayers::pointers(1)),
                     "unwrap transfer must remove exactly one unproven indirection layer"
                 );
                 assert_eq!(
@@ -3713,8 +3664,7 @@ pub fn lower_typed_resolution_facts_with_identities(
                 identities.type_slot_semantic(fact.application),
                 fact.ordinal,
                 identities.type_slot_semantic(fact.argument),
-                fact.indirection_delta,
-                fact.reference_indirection_delta,
+                fact.layers,
             )
         })
         .collect::<Vec<_>>();
@@ -3739,8 +3689,7 @@ pub fn lower_typed_resolution_facts_with_identities(
                 fact.ordinal,
                 identities.source_definition_semantic(fact.parameter),
                 identities.type_slot_semantic(fact.target),
-                fact.indirection_delta,
-                fact.reference_indirection_delta,
+                fact.layers,
             )
         })
         .collect::<Vec<_>>();
@@ -3869,11 +3818,10 @@ pub fn lower_typed_resolution_facts_with_identities(
         transfers.push(LoweredTypeTransfer::new(
             source_slot,
             fact.kind,
-            TypeTransferRule::new_with_reference_indirection(
+            TypeTransferRule::new(
                 identities.semantic(transfer_rule_semantic_identity(fact)),
                 target_slot,
-                i64::from(fact.indirection_delta),
-                i64::from(fact.reference_indirection_delta),
+                fact.change,
                 lower_value_transform(fact.value_transform),
                 completion,
             ),
@@ -3888,7 +3836,13 @@ pub fn lower_typed_resolution_facts_with_identities(
             "duplicate intrinsic type seed: {fact:?}"
         );
         let output = index.slot(fact.output);
-        let spelling = index.name(fact.name);
+        // One identity has one descriptor, so the stored spelling is the one the
+        // identity was derived from, not the alias the source wrote.
+        let spelling = super::universe::canonical_intrinsic_type_spelling(
+            language,
+            fact.kind,
+            index.name(fact.name),
+        );
         let identity = if fact.kind == IntrinsicTypeKind::Structural {
             if index.site(output.site).kind == ResolutionSiteKind::TypeDeclaration {
                 // A declaration-backed structural type owns the same identity
@@ -4419,8 +4373,7 @@ pub fn lower_typed_resolution_facts_with_identities(
             .or_default()
             .push(LoweredCallableResultBinding::new(
                 binding.parameter_ordinal,
-                i64::from(binding.indirection_delta),
-                i64::from(binding.reference_indirection_delta),
+                binding.change,
             ));
     }
     let mut receivers_by_callable = HashMap::default();
@@ -4441,8 +4394,7 @@ pub fn lower_typed_resolution_facts_with_identities(
                         parameter.callable,
                         LoweredCallableResultBinding::new(
                             parameter.position,
-                            i64::from(parameter.indirection_delta),
-                            i64::from(parameter.reference_indirection_delta),
+                            LayerChange::push(parameter.layers),
                         ),
                     )
                     .is_none(),
@@ -4675,7 +4627,6 @@ pub fn lower_typed_resolution_facts_with_identities(
                 left: identities.type_slot_semantic(fact.left),
                 right: identities.type_slot_semantic(fact.right),
                 operator: fact.operator,
-                right_reference: fact.right_reference,
             })
             .collect(),
     )
@@ -5251,8 +5202,6 @@ impl<'facts> TypedFactIndex<'facts> {
                 .unwrap_or_else(|| panic!("unknown type argument value: {argument:?}"));
             assert_eq!(application.role, ResolutionTypeSlotRole::TargetTypeIdentity);
             assert_eq!(value.role, ResolutionTypeSlotRole::TargetTypeIdentity);
-            assert!(argument.indirection_delta >= 0);
-            assert!(argument.reference_indirection_delta >= 0);
             type_argument_ordinals
                 .entry(argument.application)
                 .or_default()
@@ -5294,8 +5243,6 @@ impl<'facts> TypedFactIndex<'facts> {
                     .role,
                 ResolutionTypeSlotRole::TargetTypeIdentity
             );
-            assert!(parameter.indirection_delta >= 0);
-            assert!(parameter.reference_indirection_delta >= 0);
             alias_parameter_ordinals
                 .entry(parameter.alias)
                 .or_default()
@@ -5740,15 +5687,16 @@ fn validate_output_producer_rows<Slot>(
 /// A unary star has exactly two disjoint category alternatives over one input.
 /// Validate the pair before treating it as one output producer.
 fn validate_indirection_producers<Slot: Copy + Eq + std::hash::Hash + std::fmt::Debug>(
-    rows: impl Iterator<Item = (Slot, Slot, i64, i64, TypeTransferValueTransform)>,
+    rows: impl Iterator<Item = (Slot, Slot, LayerChange, TypeTransferValueTransform)>,
 ) {
     let mut groups = HashMap::default();
-    for (source, target, delta, reference_delta, transform) in rows {
+    for (source, target, change, transform) in rows {
         assert_eq!(
-            reference_delta, 0,
+            change.reference_delta(),
+            0,
             "unary pointers do not change reference layers"
         );
-        let bit = match (delta, transform) {
+        let bit = match (change.indirection_delta(), transform) {
             (1, TypeTransferValueTransform::TypeObjectOnly) => 1,
             (-1, TypeTransferValueTransform::AddressableRuntimeOnly) => 2,
             other => panic!("invalid unary indirection transfer {other:?}"),
@@ -5783,8 +5731,7 @@ fn validate_output_producers(facts: &FileResolutionFacts, index: &TypedFactIndex
                 (
                     fact.input,
                     fact.output,
-                    i64::from(fact.indirection_delta),
-                    i64::from(fact.reference_indirection_delta),
+                    fact.change,
                     lower_value_transform(fact.value_transform),
                 )
             }),
@@ -5863,14 +5810,13 @@ fn normalized_callable_parameters<'facts>(
 
 fn validate_operand_promotion_rule(
     kind: ResolutionTypeTransferKind,
-    delta: i64,
-    reference_delta: i64,
+    change: LayerChange,
     transform: TypeTransferValueTransform,
 ) {
     if kind.is_operand_promotion() {
         assert_eq!(
-            (delta, reference_delta),
-            (0, 0),
+            change,
+            LayerChange::NONE,
             "promotion does not adjust type layers"
         );
         assert_eq!(
@@ -5883,8 +5829,7 @@ fn validate_operand_promotion_rule(
 
 fn validate_operand_gate_transfer(
     input: ResolutionTypeSlotRole,
-    delta: i64,
-    reference_delta: i64,
+    change: LayerChange,
     transform: TypeTransferValueTransform,
 ) {
     assert!(
@@ -5894,7 +5839,7 @@ fn validate_operand_gate_transfer(
         ),
         "operand gate requires an evaluated operand"
     );
-    assert_eq!((delta, reference_delta), (0, 0));
+    assert_eq!(change, LayerChange::NONE);
     assert_eq!(
         transform,
         TypeTransferValueTransform::Preserve,
@@ -5913,16 +5858,14 @@ fn validate_transfer_roles(
     );
     validate_operand_promotion_rule(
         fact.kind,
-        i64::from(fact.indirection_delta),
-        i64::from(fact.reference_indirection_delta),
+        fact.change,
         lower_value_transform(fact.value_transform),
     );
     match fact.kind {
         ResolutionTypeTransferKind::TypeIdentity
         | ResolutionTypeTransferKind::ConditionalPayload => validate_type_identity_transfer(
             input,
-            i64::from(fact.indirection_delta),
-            i64::from(fact.reference_indirection_delta),
+            fact.change,
             lower_value_transform(fact.value_transform),
         ),
         ResolutionTypeTransferKind::TypeUnion | ResolutionTypeTransferKind::TypeAlias => {
@@ -5960,15 +5903,13 @@ fn validate_transfer_roles(
         ResolutionTypeTransferKind::ValueJoin => validate_value_join_transfer(
             input,
             output,
-            i64::from(fact.indirection_delta),
-            i64::from(fact.reference_indirection_delta),
+            fact.change,
             lower_value_transform(fact.value_transform),
         ),
         ResolutionTypeTransferKind::IndexOperand | ResolutionTypeTransferKind::ElementOperand => {
             validate_operand_gate_transfer(
                 input,
-                i64::from(fact.indirection_delta),
-                i64::from(fact.reference_indirection_delta),
+                fact.change,
                 lower_value_transform(fact.value_transform),
             )
         }
@@ -5993,8 +5934,7 @@ fn validate_transfer_roles(
             fact.kind,
             input,
             output,
-            i64::from(fact.indirection_delta),
-            i64::from(fact.reference_indirection_delta),
+            fact.change,
             lower_value_transform(fact.value_transform),
         ),
         ResolutionTypeTransferKind::ComponentElement
@@ -6006,8 +5946,7 @@ fn validate_transfer_roles(
         | ResolutionTypeTransferKind::ComponentSlice => validate_component_transfer(
             input,
             output,
-            i64::from(fact.indirection_delta),
-            i64::from(fact.reference_indirection_delta),
+            fact.change,
             lower_value_transform(fact.value_transform),
         ),
         ResolutionTypeTransferKind::IterationElement
@@ -6041,7 +5980,7 @@ fn validate_transfer_roles(
                 "a trait-bound item binding names a written type: {fact:?}"
             );
             assert!(
-                fact.indirection_delta >= 0 && fact.reference_indirection_delta >= 0,
+                fact.change.indirection_delta() >= 0 && fact.change.reference_delta() >= 0,
                 "a written item binding has non-negative layers: {fact:?}"
             );
         }
@@ -6052,12 +5991,11 @@ fn validate_transfer_roles(
                 "an adapter gate names the adapter call's result: {fact:?}"
             );
             assert_eq!(
+                (fact.change, fact.value_transform),
                 (
-                    fact.indirection_delta,
-                    fact.reference_indirection_delta,
-                    fact.value_transform,
+                    LayerChange::NONE,
+                    ResolutionTypeTransferValueTransform::ToNoValue
                 ),
-                (0, 0, ResolutionTypeTransferValueTransform::ToNoValue),
                 "an adapter gate produces no value: {fact:?}"
             );
         }
@@ -6070,11 +6008,7 @@ fn validate_transfer_roles(
         | ResolutionTypeTransferKind::AddressOf => {}
     }
     if fact.kind == ResolutionTypeTransferKind::AddressOf {
-        validate_address_of_transfer(
-            i64::from(fact.indirection_delta),
-            i64::from(fact.reference_indirection_delta),
-            lower_value_transform(fact.value_transform),
-        );
+        validate_address_of_transfer(fact.change, lower_value_transform(fact.value_transform));
         assert!(
             matches!(
                 input,
@@ -6085,8 +6019,8 @@ fn validate_transfer_roles(
     }
     if fact.kind == ResolutionTypeTransferKind::TypeUnion {
         assert_eq!(
-            (fact.indirection_delta, fact.reference_indirection_delta),
-            (0, 0),
+            fact.change,
+            LayerChange::NONE,
             "type-identity transfer must preserve indirection: {fact:?}"
         );
         assert_eq!(
@@ -6096,8 +6030,7 @@ fn validate_transfer_roles(
         );
     }
     if fact.kind == ResolutionTypeTransferKind::TypeAlias {
-        assert!(fact.indirection_delta >= 0);
-        assert!((0..=fact.indirection_delta).contains(&fact.reference_indirection_delta));
+        assert!(fact.change.pushed_only().is_some());
         assert_eq!(
             fact.value_transform,
             ResolutionTypeTransferValueTransform::Preserve
@@ -6105,8 +6038,8 @@ fn validate_transfer_roles(
     }
     if fact.kind == ResolutionTypeTransferKind::Initialization {
         assert_eq!(
-            (fact.indirection_delta, fact.reference_indirection_delta),
-            (0, 0),
+            fact.change,
+            LayerChange::NONE,
             "initialization transfer must preserve indirection: {fact:?}"
         );
         assert!(
@@ -6124,8 +6057,8 @@ fn validate_transfer_roles(
         // `Option`/`Result` payload encoding adds, and adds no reference
         // layer, so the output still satisfies references <= total.
         assert_eq!(
-            (fact.indirection_delta, fact.reference_indirection_delta),
-            (-1, 0),
+            fact.change,
+            LayerChange::strip(TypeLayers::pointers(1)),
             "unwrap transfer must remove exactly one unproven indirection layer: {fact:?}"
         );
         assert_eq!(
@@ -6139,8 +6072,7 @@ fn validate_transfer_roles(
 fn validate_component_transfer(
     input: ResolutionTypeSlotRole,
     output: ResolutionTypeSlotRole,
-    delta: i64,
-    reference_delta: i64,
+    change: LayerChange,
     transform: TypeTransferValueTransform,
 ) {
     assert!(
@@ -6155,8 +6087,8 @@ fn validate_component_transfer(
     );
     if output == ResolutionTypeSlotRole::ExpressionValue {
         assert_eq!(
-            (delta, reference_delta),
-            (0, 0),
+            change,
+            LayerChange::NONE,
             "runtime component projection preserves component indirection"
         );
         assert!(
@@ -6169,8 +6101,7 @@ fn validate_component_transfer(
 fn validate_value_join_transfer(
     input: ResolutionTypeSlotRole,
     output: ResolutionTypeSlotRole,
-    delta: i64,
-    reference_delta: i64,
+    change: LayerChange,
     transform: TypeTransferValueTransform,
 ) {
     assert!(
@@ -6182,8 +6113,8 @@ fn validate_value_join_transfer(
     );
     assert_eq!(output, ResolutionTypeSlotRole::ExpressionValue);
     assert_eq!(
-        (delta, reference_delta),
-        (0, 0),
+        change,
+        LayerChange::NONE,
         "value join preserves indirection"
     );
     assert_eq!(
@@ -6195,24 +6126,21 @@ fn validate_value_join_transfer(
 
 pub fn validate_type_identity_transfer(
     input: ResolutionTypeSlotRole,
-    delta: i64,
-    reference_delta: i64,
+    change: LayerChange,
     transform: TypeTransferValueTransform,
 ) {
     // Kotlin smart-cast refinement preserves the binding's declared projection
     // and lifts that occurrence's static type into an independent union bound.
     assert!(
         matches!(
-            (input, delta, reference_delta, transform),
+            (input, change, transform),
             (
                 ResolutionTypeSlotRole::TargetTypeIdentity,
-                0,
-                0,
+                LayerChange::NONE,
                 TypeTransferValueTransform::Preserve
             ) | (
                 ResolutionTypeSlotRole::ExpressionValue,
-                0,
-                0,
+                LayerChange::NONE,
                 TypeTransferValueTransform::StaticTypeObject
             )
         ),
@@ -6220,16 +6148,13 @@ pub fn validate_type_identity_transfer(
     );
 }
 
-/// A binding-mode output has a `BindingMode` component row, which adds the
-/// reference layer a reference-typed matched value imposes (the
-/// borrowed-reference `AddressOf` tuple), and a `BindingModeScrutinee` row,
-/// which names that matched value without contributing a value of its own.
+/// The component row supplies a value. The scrutinee determines whether
+/// the evaluator adds a shared or mutable reference to it.
 pub fn validate_binding_mode_transfer(
     kind: ResolutionTypeTransferKind,
     input: ResolutionTypeSlotRole,
     output: ResolutionTypeSlotRole,
-    delta: i64,
-    reference_delta: i64,
+    change: LayerChange,
     transform: TypeTransferValueTransform,
 ) {
     assert!(
@@ -6242,30 +6167,29 @@ pub fn validate_binding_mode_transfer(
     assert_eq!(output, ResolutionTypeSlotRole::ExpressionValue);
     let expected = match kind {
         ResolutionTypeTransferKind::BindingMode => (
-            1,
-            1,
+            LayerChange::NONE,
             TypeTransferValueTransform::ToRuntime { addressable: false },
         ),
         ResolutionTypeTransferKind::BindingModeScrutinee => {
-            (0, 0, TypeTransferValueTransform::ToNoValue)
+            (LayerChange::NONE, TypeTransferValueTransform::ToNoValue)
         }
         _ => unreachable!("binding-mode validation takes a binding-mode kind: {kind:?}"),
     };
     assert_eq!(
-        (delta, reference_delta, transform),
+        (change, transform),
         expected,
         "binding-mode transfer {kind:?} has an unapproved tuple"
     );
 }
 
-fn validate_address_of_transfer(
-    delta: i64,
-    reference_delta: i64,
-    transform: TypeTransferValueTransform,
-) {
+fn validate_address_of_transfer(change: LayerChange, transform: TypeTransferValueTransform) {
     assert!(
         matches!(
-            (delta, reference_delta, transform),
+            (
+                change.indirection_delta(),
+                change.reference_delta(),
+                transform
+            ),
             (1, 0, TypeTransferValueTransform::AddressableOperandOnly)
                 | (1, 0, TypeTransferValueTransform::RuntimeOnly)
                 | (
@@ -6984,8 +6908,7 @@ fn validate_lowered_output_producers(
                 (
                     row.source_slot(),
                     row.rule().target_slot(),
-                    row.rule().indirection_delta(),
-                    row.rule().reference_indirection_delta(),
+                    row.rule().change(),
                     row.rule().value_transform(),
                 )
             }),
@@ -7169,13 +7092,12 @@ fn frontier_sort_key(row: &LoweredTypedFrontier) -> SemanticId {
 
 fn transfer_sort_key(
     row: &LoweredTypeTransfer,
-) -> (SemanticId, u8, SemanticId, i64, i64, SemanticId) {
+) -> (SemanticId, u8, SemanticId, LayerChange, SemanticId) {
     (
         row.source_slot(),
         transfer_kind_rank(row.kind()),
         row.rule().target_slot(),
-        row.rule().indirection_delta(),
-        row.rule().reference_indirection_delta(),
+        row.rule().change(),
         row.rule().semantic(),
     )
 }
@@ -7320,12 +7242,25 @@ fn transfer_rule_semantic_identity(fact: ResolutionTypeTransferFact) -> Resoluti
     }
     hasher.field(
         "indirection_delta",
-        &i64::from(fact.indirection_delta).to_be_bytes(),
+        &fact.change.indirection_delta().to_be_bytes(),
     );
     hasher.field(
         "reference_indirection_delta",
-        &i64::from(fact.reference_indirection_delta).to_be_bytes(),
+        &fact.change.reference_delta().to_be_bytes(),
     );
+    if !fact.change.determined_by_deltas() {
+        for (side, layers) in [
+            ("strip", fact.change.stripped()),
+            ("push", fact.change.pushed()),
+        ] {
+            hasher.field(side, &layers.indirection().to_be_bytes());
+            hasher.field("references", &layers.references().to_be_bytes());
+            hasher.field(
+                "mutable_references",
+                &layers.mutable_references().to_be_bytes(),
+            );
+        }
+    }
     ResolutionSemanticIdentity::fragment_local(hasher.finish())
 }
 
@@ -7660,14 +7595,7 @@ pub mod typed_fixture_assertions {
         nonzero.transfers[initialization_index] = LoweredTypeTransfer::new(
             nonzero.transfers[initialization_index].source_slot(),
             nonzero.transfers[initialization_index].kind(),
-            TypeTransferRule::new_with_reference_indirection(
-                prior.semantic(),
-                prior.target_slot(),
-                1,
-                1,
-                prior.value_transform(),
-                prior.completion().clone(),
-            ),
+            prior.with_change(LayerChange::push(TypeLayers::SHARED_REFERENCE)),
         );
         let mut wrong_category = valid.clone();
         let prior = wrong_category.transfers[initialization_index]
@@ -7676,11 +7604,10 @@ pub mod typed_fixture_assertions {
         wrong_category.transfers[initialization_index] = LoweredTypeTransfer::new(
             wrong_category.transfers[initialization_index].source_slot(),
             wrong_category.transfers[initialization_index].kind(),
-            TypeTransferRule::new_with_reference_indirection(
+            TypeTransferRule::new(
                 prior.semantic(),
                 prior.target_slot(),
-                0,
-                0,
+                LayerChange::NONE,
                 TypeTransferValueTransform::ToRuntime { addressable: true },
                 prior.completion().clone(),
             ),
@@ -7705,14 +7632,7 @@ pub mod typed_fixture_assertions {
         wrong_target_role.transfers[initialization_index] = LoweredTypeTransfer::new(
             wrong_target_role.transfers[initialization_index].source_slot(),
             wrong_target_role.transfers[initialization_index].kind(),
-            TypeTransferRule::new_with_reference_indirection(
-                prior.semantic(),
-                invalid_target,
-                prior.indirection_delta(),
-                prior.reference_indirection_delta(),
-                prior.value_transform(),
-                prior.completion().clone(),
-            ),
+            prior.with_target_slot(invalid_target),
         );
 
         for invalid in [

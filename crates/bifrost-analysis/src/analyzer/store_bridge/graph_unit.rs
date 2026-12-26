@@ -139,7 +139,6 @@ pub(crate) fn stage_unit_reference_edges(
         &mut NativeReferenceEdgeBatchProjector<'_>,
         &[SemanticId],
         &ResolutionSession,
-        &mut Vec<SemanticId>,
     ) -> Result<bool>,
     mut stage: impl FnMut(
         &ProjectFile,
@@ -273,7 +272,6 @@ pub(crate) fn stage_unit_reference_edges(
             session: &session,
         };
         let mut budget_omitted_definitions: Vec<SemanticId> = Vec::new();
-        let mut unprojected = Vec::new();
         let mut projection_cancelled = false;
         let mut summary = rules.stage_unit_batches(
             operation,
@@ -307,7 +305,7 @@ pub(crate) fn stage_unit_reference_edges(
                     .catalog_mut()
                     .replace_reference_facts(projection_facts);
                 let definitions = projector.pending_definitions(batch);
-                if !project_definitions(projector, &definitions, &session, &mut unprojected)? {
+                if !project_definitions(projector, &definitions, &session)? {
                     // A budget refusal omits this batch from an otherwise
                     // native result; only a real caller cancellation (or a
                     // non-budget stop) cancels the whole unit.
@@ -330,7 +328,24 @@ pub(crate) fn stage_unit_reference_edges(
                 Ok(())
             },
         )?;
-        if projection_cancelled || cancellation.is_cancelled() {
+        let cancelled_summary = summary
+            .completion
+            .contains_reason(ResolutionIncompleteReason::Cancelled)
+            || summary
+                .reference_enumeration_completion
+                .contains_reason(ResolutionIncompleteReason::Cancelled);
+        // A bounded unit session reports budget exhaustion by cancelling its
+        // child token, which forward staging surfaces as `Cancelled` in the
+        // incomplete summary. That is a native incomplete result, not an
+        // operation-level cancellation: the caller token is live and the
+        // session stop is `Exceeded`. Selected-read cancellation with a live
+        // caller and no budget stop keeps the cancelled outcome.
+        let budget_exhausted =
+            projection_refusal(cancellation, &session) == ProjectionRefusal::BudgetExceeded;
+        if projection_cancelled
+            || cancellation.is_cancelled()
+            || (cancelled_summary && !budget_exhausted)
+        {
             return Ok(SelectedResolutionOperationOutcome::Cancelled(
                 cancelled_completion(),
             ));
@@ -346,13 +361,6 @@ pub(crate) fn stage_unit_reference_edges(
                 .reference_enumeration_completion
                 .combine(&completion);
         }
-        if !unprojected.is_empty() {
-            summary.include_completion(&ResolutionCompletion::incomplete(
-                unprojected
-                    .into_iter()
-                    .map(ResolutionIncompleteReason::UnsupportedSemantic),
-            ));
-        }
         Ok(SelectedResolutionOperationOutcome::Native(summary))
     })
 }
@@ -363,7 +371,6 @@ pub(crate) fn project_native_graph_definitions(
     definitions: &[SemanticId],
     cancellation: &CancellationToken,
     projection_session: &ResolutionSession,
-    unprojected_definitions: &mut Vec<SemanticId>,
 ) -> Result<bool> {
     let Some(provenances) = operation.semantic_provenances(definitions, cancellation)? else {
         return Ok(false);
@@ -429,7 +436,6 @@ pub(crate) fn project_native_graph_definitions(
                                 .catalog_mut()
                                 .insert_out_of_graph_declaration(semantic);
                             edge_projector.mark_projected(semantic);
-                            unprojected_definitions.push(semantic);
                         }
                         SelectedNativeDefinitions::Cancelled => {
                             return Ok(false);
@@ -449,6 +455,7 @@ pub(crate) fn project_native_graph_definitions(
 pub(crate) mod tests {
     use super::*;
     use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+    use brokk_bifrost_test_macros::hardwon;
 
     fn budget_exhausted_session(caller: &CancellationToken) -> ResolutionSession {
         let session = ResolutionSession::bounded(
@@ -515,7 +522,7 @@ pub(crate) mod tests {
     use crate::analyzer::Language;
     use crate::analyzer::operation::stage::{
         GoForwardOperationContext, GoGraphFileContext, GoPackageStageUnit,
-        JvmForwardOperationContext, JvmGraphFileContext, RustGraphDefinitionProjection,
+        JvmForwardOperationContext, JvmGraphFileContext, RustGraphDefinition,
     };
     use crate::analyzer::resolution::batch::{
         BatchCandidateOutcome, BatchCandidateRequest, BatchEndpointClassification, ReferenceSeed,
@@ -574,6 +581,7 @@ pub(crate) mod tests {
             absent_member: None,
             type_bound_receiver: false,
             external_unindexed_receiver: false,
+            untyped_receiver: false,
             observed_type_identity: None,
             binding: ResolutionAnswer::new([target], [], ResolutionCompletion::Complete),
             root_projections: Box::new([]),
@@ -1371,6 +1379,13 @@ pub(crate) mod tests {
         ) -> Box<dyn BatchResolutionFragmentSource + 'a> {
             Box::new(KernelFakeLexical)
         }
+        fn forward_lexical_source_for_starts<'a>(
+            &'a self,
+            _fragments: &'a HashSet<BindingFragmentId>,
+            _starts: &'a [std::ops::Range<usize>],
+        ) -> Box<dyn BatchResolutionFragmentSource + 'a> {
+            unimplemented!()
+        }
         fn reference_projection_facts(
             &self,
             _batch: &FactReferenceBatchAnswer,
@@ -1531,14 +1546,16 @@ pub(crate) mod tests {
         }
         fn project_rust_graph_definitions(
             &self,
+            _crate_keys: &[[u8; 32]],
             _definitions: &[SemanticId],
             _cancellation: &CancellationToken,
             _session: &ResolutionSession,
-        ) -> Result<RustGraphDefinitionProjection> {
+        ) -> Result<Option<Vec<(SemanticId, RustGraphDefinition)>>> {
             unimplemented!()
         }
         fn stage_rust_workspace_reference_batches(
             &self,
+            _crate_keys: &[[u8; 32]],
             _blueprint: &dyn SelectedFactResolutionBlueprintApi,
             _lexical: &dyn BatchResolutionFragmentSource,
             _typed: &dyn SelectedTypedFactSource,
@@ -1554,6 +1571,17 @@ pub(crate) mod tests {
         context: Option<SelectedResolutionContextSet>,
         batch: FactReferenceBatchAnswer,
         forward_charges: usize,
+        forward_cancel: Option<KernelForwardCancel>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum KernelForwardCancel {
+        /// A bounded session's forward staging exhausts its budget and reports
+        /// the stop as `Cancelled` in the incomplete summary.
+        BudgetExhausted,
+        /// A selected-read cancellation occurs after a batch is staged while
+        /// the caller token stays live.
+        SelectedRead,
     }
 
     impl GraphUnitRules for KernelFakeRules {
@@ -1593,13 +1621,33 @@ pub(crate) mod tests {
             _maximum_batch_size: usize,
             sink: &mut dyn FnMut(&FactReferenceBatchAnswer) -> Result<()>,
         ) -> Result<FactResolutionBatchSummary> {
-            for _ in 0..self.forward_charges {
-                assert!(session.summary_step(), "forward charge within budget");
-            }
-            sink(&self.batch)?;
             let mut summary = FactResolutionBatchSummary::empty();
-            summary.reference_count = 1;
-            summary.batch_count = 1;
+            match self.forward_cancel {
+                None => {
+                    for _ in 0..self.forward_charges {
+                        assert!(session.summary_step(), "forward charge within budget");
+                    }
+                    sink(&self.batch)?;
+                    summary.reference_count = 1;
+                    summary.batch_count = 1;
+                }
+                Some(KernelForwardCancel::BudgetExhausted) => {
+                    assert!(!session.summary_step(), "zero allowance must refuse");
+                    let completion =
+                        ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]);
+                    summary.completion = completion.clone();
+                    summary.reference_enumeration_completion = completion;
+                }
+                Some(KernelForwardCancel::SelectedRead) => {
+                    sink(&self.batch)?;
+                    summary.reference_count = 1;
+                    summary.batch_count = 1;
+                    let completion =
+                        ResolutionCompletion::incomplete([ResolutionIncompleteReason::Cancelled]);
+                    summary.completion = completion.clone();
+                    summary.reference_enumeration_completion = completion;
+                }
+            }
             Ok(summary)
         }
     }
@@ -1607,6 +1655,7 @@ pub(crate) mod tests {
     fn run_kernel_case(
         budget: Option<ReceiverAnalysisBudget>,
         forward_charges: usize,
+        forward_cancel: Option<KernelForwardCancel>,
         cancel_in_projection: bool,
     ) -> (
         SelectedResolutionOperationOutcome<FactResolutionBatchSummary>,
@@ -1630,6 +1679,7 @@ pub(crate) mod tests {
             context: Some(kernel_empty_context()),
             batch: kernel_batch(BindingFragmentId::at_ordinal(0), target),
             forward_charges,
+            forward_cancel,
         };
         let mut projector = NativeReferenceEdgeBatchProjector::new(analyzer);
         let cancellation = CancellationToken::new();
@@ -1644,7 +1694,7 @@ pub(crate) mod tests {
             &cancellation,
             &mut SelectedResolutionContextMetrics,
             &mut projector,
-            |projector, definitions, session, _unprojected| {
+            |projector, definitions, session| {
                 assert_eq!(definitions, &[target]);
                 if cancel_in_projection {
                     projection_cancellation.cancel();
@@ -1676,7 +1726,7 @@ pub(crate) mod tests {
             max_summary_expansions: 2,
             ..ReceiverAnalysisBudget::default()
         };
-        let (outcome, staged, caller_cancelled) = run_kernel_case(Some(budget), 2, false);
+        let (outcome, staged, caller_cancelled) = run_kernel_case(Some(budget), 2, None, false);
         assert!(!staged, "refused batch must be omitted from staging");
         assert!(!caller_cancelled, "{caller_cancelled:?}");
         let SelectedResolutionOperationOutcome::Native(summary) = outcome else {
@@ -1699,12 +1749,61 @@ pub(crate) mod tests {
     #[test]
     fn kernel_projection_caller_cancel_yields_cancelled() {
         let (outcome, staged, caller_cancelled) =
-            run_kernel_case(Some(ReceiverAnalysisBudget::default()), 0, true);
+            run_kernel_case(Some(ReceiverAnalysisBudget::default()), 0, None, true);
         assert!(caller_cancelled, "{caller_cancelled:?}");
         assert!(!staged, "{staged:?}");
         assert!(
             matches!(outcome, SelectedResolutionOperationOutcome::Cancelled(_)),
             "real caller cancellation must yield Cancelled"
+        );
+    }
+
+    #[test]
+    #[hardwon(
+        "1ce9851fce69: JVM bounded-session budget exhaustion reports Cancelled in its incomplete summary but must stay a Native outcome"
+    )]
+    fn kernel_budget_exhaustion_summary_stays_native_while_selected_read_cancel_is_cancelled() {
+        let (budget_outcome, budget_staged, budget_caller_cancelled) = run_kernel_case(
+            Some(ReceiverAnalysisBudget {
+                max_summary_expansions: 0,
+                ..ReceiverAnalysisBudget::default()
+            }),
+            0,
+            Some(KernelForwardCancel::BudgetExhausted),
+            false,
+        );
+        assert!(!budget_staged, "forward-stopped budget stages no batch");
+        assert!(!budget_caller_cancelled, "{budget_caller_cancelled:?}");
+        let SelectedResolutionOperationOutcome::Native(summary) = budget_outcome else {
+            panic!("bounded unit budget exhaustion must stay Native");
+        };
+        for completion in [
+            &summary.completion,
+            &summary.reference_enumeration_completion,
+        ] {
+            let rendered = format!("{completion:?}");
+            assert!(
+                rendered.starts_with("Incomplete(") && rendered.contains("Cancelled"),
+                "{rendered}"
+            );
+        }
+
+        let (selected_read_outcome, selected_read_staged, selected_read_caller_cancelled) =
+            run_kernel_case(None, 0, Some(KernelForwardCancel::SelectedRead), false);
+        assert!(
+            selected_read_staged,
+            "selected-read cancellation follows a staged batch"
+        );
+        assert!(
+            !selected_read_caller_cancelled,
+            "{selected_read_caller_cancelled:?}"
+        );
+        assert!(
+            matches!(
+                selected_read_outcome,
+                SelectedResolutionOperationOutcome::Cancelled(_)
+            ),
+            "selected-read cancellation with a live caller must yield Cancelled"
         );
     }
 }

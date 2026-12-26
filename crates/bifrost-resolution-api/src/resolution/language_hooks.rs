@@ -10,6 +10,7 @@ use super::selected_type_reads::{
 };
 use crate::language_support::StoreLanguageSupport;
 use brokk_bifrost_core::analyzer::Language;
+use brokk_bifrost_core::analyzer::type_layers::LayerChange;
 
 /// A selected read distinguishes unavailable evidence, cancellation and an
 /// exhausted answer, including a complete empty collection.
@@ -21,8 +22,7 @@ pub enum ContextualSelectedRead<T> {
 
 pub struct ContextualDeclaredType {
     pub slot: super::SemanticId,
-    pub indirection: i64,
-    pub reference_indirection: i64,
+    pub change: LayerChange,
 }
 
 /// Selected reads needed to decide a contextual closure signature.

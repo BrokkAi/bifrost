@@ -12,9 +12,11 @@
 //! arena whose lifetime escapes the parse operation.
 
 use super::model::{CodeUnit, ProcedureKind};
+use super::source_facts::SourceOccurrenceId;
 use super::structural::occurrences::labelled_enum;
 use super::structural::resolution::{DeclaredVisibility, HoistingClass};
 use crate::analyzer::dense_id::define_dense_id;
+use crate::analyzer::type_layers::{LayerChange, TypeLayers};
 use crate::hash::HashSet;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -694,9 +696,8 @@ labelled_enum! {
         /// the matched value; when the matched value is itself a reference,
         /// the binder takes that component behind one more reference layer.
         /// This is the component row: its input is the component and its
-        /// tuple is the borrowed-reference `AddressOf` tuple `(1, 1, ToRuntime
-        /// { addressable: false })`, which the evaluator applies only when the
-        /// matched value is a reference. Every component row is paired with
+        /// layer change is empty. The evaluator derives the reference layer
+        /// and its mutability from the matched value. Every component row is paired with
         /// one `BindingModeScrutinee` row into the same output. Kinds are
         /// append-only because their ordinals are persisted vocabulary codes.
         BindingMode => "binding_mode",
@@ -852,17 +853,31 @@ pub enum ResolutionTypeTransferValueTransform {
     StaticTypeObject,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResolutionTypeTransferFact {
     pub input: ResolutionTypeSlotId,
     pub output: ResolutionTypeSlotId,
     pub kind: ResolutionTypeTransferKind,
-    /// Signed indirection keeps language-specific pointer/reference syntax out
-    /// of the common transfer-kind vocabulary.
-    pub indirection_delta: i8,
-    /// Signed change to the indirection proven to come from references.
-    pub reference_indirection_delta: i8,
+    /// The pointer and reference layers this transfer removes and adds, kept
+    /// out of the common transfer-kind vocabulary.
+    pub change: LayerChange,
     pub value_transform: ResolutionTypeTransferValueTransform,
+}
+
+impl std::fmt::Debug for ResolutionTypeTransferFact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolutionTypeTransferFact")
+            .field("input", &self.input)
+            .field("output", &self.output)
+            .field("kind", &self.kind)
+            .field("indirection_delta", &self.change.indirection_delta())
+            .field(
+                "reference_indirection_delta",
+                &self.change.reference_delta(),
+            )
+            .field("value_transform", &self.value_transform)
+            .finish()
+    }
 }
 
 impl ResolutionTypeTransferFact {
@@ -870,16 +885,14 @@ impl ResolutionTypeTransferFact {
         input: ResolutionTypeSlotId,
         output: ResolutionTypeSlotId,
         kind: ResolutionTypeTransferKind,
-        indirection_delta: i8,
-        reference_indirection_delta: i8,
+        change: LayerChange,
         value_transform: ResolutionTypeTransferValueTransform,
     ) -> Self {
         Self {
             input,
             output,
             kind,
-            indirection_delta,
-            reference_indirection_delta,
+            change,
             value_transform,
         }
     }
@@ -921,14 +934,6 @@ labelled_enum! {
     }
 }
 
-labelled_enum! {
-    ResolutionBinaryReference, ALL_RESOLUTION_BINARY_REFERENCES {
-        Unknown => "unknown",
-        Shared => "shared",
-        Mutable => "mutable",
-    }
-}
-
 /// A runtime binary operation. Operand order is semantic; only the requesting
 /// language provider can prove the result type from the two operand values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -937,7 +942,6 @@ pub struct ResolutionBinaryOperationFact {
     pub left: ResolutionTypeSlotId,
     pub right: ResolutionTypeSlotId,
     pub operator: ResolutionBinaryOperator,
-    pub right_reference: ResolutionBinaryReference,
 }
 
 /// A type constructor that produces its output after its element slot resolves.
@@ -969,8 +973,7 @@ pub struct ResolutionMacroTypeCandidateFact {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResolutionFunctionShapeTypeFact {
     pub slot: ResolutionTypeSlotId,
-    pub indirection_delta: i8,
-    pub reference_indirection_delta: i8,
+    pub layers: TypeLayers,
 }
 
 /// The parenthesized function-family bound written on one type: the bound of a
@@ -1066,8 +1069,7 @@ pub struct ResolutionTypeArgumentFact {
     pub application: ResolutionTypeSlotId,
     pub ordinal: u32,
     pub argument: ResolutionTypeSlotId,
-    pub indirection_delta: i8,
-    pub reference_indirection_delta: i8,
+    pub layers: TypeLayers,
 }
 
 /// One generic type alias formal and its target type expression. The target
@@ -1080,8 +1082,7 @@ pub struct ResolutionGenericTypeAliasParameterFact {
     pub ordinal: u32,
     pub parameter: ResolutionSiteId,
     pub target: ResolutionTypeSlotId,
-    pub indirection_delta: i8,
-    pub reference_indirection_delta: i8,
+    pub layers: TypeLayers,
 }
 
 /// One positional formal parameter of a generic type, alias, or callable
@@ -1392,8 +1393,7 @@ pub struct ResolutionCallableReceiverFact {
 pub struct ResolutionCallableResultTypeParameterFact {
     pub callable: ResolutionSiteId,
     pub position: u32,
-    pub indirection_delta: i8,
-    pub reference_indirection_delta: i8,
+    pub layers: TypeLayers,
 }
 
 /// One ordinary parameter whose argument decides a callable's result type.
@@ -1401,15 +1401,14 @@ pub struct ResolutionCallableResultTypeParameterFact {
 /// The callable's result type is one of its own type parameters, and this
 /// parameter's declared type is that same type parameter behind layers: for
 /// `fn pick<T>(value: &T) -> T`, the result is the argument at ordinal 0 with
-/// one reference layer removed. The deltas are the result's layers minus the
+/// one reference layer removed. The change is the result's layers minus the
 /// parameter's. A call's argument at `parameter_ordinal` therefore gives the
 /// call's result type directly, with no inference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ResolutionCallableResultBindingFact {
     pub callable: ResolutionSiteId,
     pub parameter_ordinal: u32,
-    pub indirection_delta: i8,
-    pub reference_indirection_delta: i8,
+    pub change: LayerChange,
 }
 
 labelled_enum! {
@@ -1554,6 +1553,7 @@ pub enum ResolutionNameLookupKind {
     InterfaceMethod,
     SupertypeName,
     AliasTarget,
+    UnderlyingTypeName,
 }
 
 /// The positioned identifier carrying a candidate lookup name.
@@ -2674,6 +2674,9 @@ pub enum PythonNativeMemberRole {
     DescriptorCandidate,
     OrdinaryValue,
     Unknown,
+    /// A field that is annotated but never bound: `x: T` in a class body, or
+    /// `self.x: T` in a method without a receiver write.
+    AnnotationOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2881,6 +2884,14 @@ pub struct FileResolutionFacts {
     pub jvm_aliases: Vec<ResolutionJvmAliasFact>,
     pub jvm_alias_owner_segments: Vec<ResolutionJvmAliasOwnerSegmentFact>,
     pub identifiers: Vec<PositionedIdentifierFact>,
+    /// Producer scratch for [`FileResolutionFacts::name_unnamed_sites`], which
+    /// empties it before the facts leave the parse. Never persisted.
+    pub unnamed_sites: Vec<(
+        ResolutionSiteId,
+        ResolutionIdentifierRole,
+        ResolutionNamespace,
+        Option<ResolutionTypeSlotId>,
+    )>,
     /// Reference sites whose source spelling must remain queryable even when
     /// no lexical path exists. Names and namespaces come from their positioned
     /// identifiers. This requests inventory, not a resolved target or export.
@@ -3115,6 +3126,128 @@ impl FileResolutionFacts {
         let gap = ResolutionGapFact::new(site, kind);
         if !self.gaps.contains(&gap) {
             self.gaps.push(gap);
+        }
+    }
+
+    /// Record that `site` has no spelling: recovery put a zero-width token, or
+    /// an empty quoted name, where the grammar wants an identifier. The caller
+    /// also records the `MalformedSyntax` gap that leaves its scope open.
+    pub fn add_unnamed_site(
+        &mut self,
+        site: ResolutionSiteId,
+        role: ResolutionIdentifierRole,
+        namespace: ResolutionNamespace,
+        qualifier: Option<ResolutionTypeSlotId>,
+    ) {
+        self.unnamed_sites.push((site, role, namespace, qualifier));
+    }
+
+    /// Give an unnamed site that other rows rely on a name no source can spell.
+    ///
+    /// A binder, member, export or call needs an identifier. The placeholder
+    /// keeps every such relation well formed, matches no reference, and leaves
+    /// the site's gap to report the incompleteness. A site that no such row
+    /// names stays without an identifier, as producers publish it today.
+    ///
+    /// Lowering reads a gap on a named declaration as uncertainty about that
+    /// one name. A placeholder is not the name the source meant, so each named
+    /// declaration also gets a gap on a site that declares nothing, which
+    /// leaves every lookup through its scope open. `occurrences` is the source
+    /// occurrence of each site, or empty for a producer that publishes none.
+    pub fn name_unnamed_sites(&mut self, occurrences: &mut Vec<SourceOccurrenceId>) {
+        let unnamed = std::mem::take(&mut self.unnamed_sites);
+        if unnamed.is_empty() {
+            return;
+        }
+        let required = self
+            .binders
+            .iter()
+            .filter(|row| !matches!(row.kind, ResolutionBinderKind::Alias { .. }))
+            .map(|row| row.declaration)
+            .chain(
+                self.member_owners
+                    .iter()
+                    .flat_map(|row| [row.member, row.owner]),
+            )
+            .chain(self.root_exports.iter().map(|row| row.declaration))
+            .chain(self.package_members.iter().map(|row| row.declaration))
+            .chain(
+                self.additional_definition_namespaces
+                    .iter()
+                    .map(|row| row.declaration),
+            )
+            .chain(self.reference_owners.iter().map(|row| row.reference))
+            .chain(self.calls.iter().map(|row| row.callee))
+            .chain(self.binding_projections.iter().map(|row| row.reference))
+            .chain(
+                self.declaration_type_slots
+                    .iter()
+                    .map(|row| row.declaration),
+            )
+            .collect::<HashSet<_>>();
+        for (site, role, namespace, qualifier) in unnamed {
+            if !required.contains(&site) {
+                continue;
+            }
+            let name = ResolutionNameId::try_from_index(self.names.len())
+                .expect("resolution name count exceeds u32");
+            self.names.push(ResolutionNameFact {
+                id: name,
+                // Scala and Kotlin quote almost any name, but never a line break.
+                spelling: format!("<missing\n{site}>"),
+            });
+            self.identifiers.push(PositionedIdentifierFact {
+                site,
+                name,
+                role,
+                namespace,
+                qualifier,
+            });
+            if role == ResolutionIdentifierRole::Declaration {
+                let declaration = self.sites[site.index()];
+                assert_eq!(declaration.id, site, "resolution site IDs are positional");
+                let id = self.add_site(
+                    declaration.scope,
+                    ResolutionSiteKind::UnsupportedDeclaration,
+                    declaration.start_byte,
+                    declaration.end_byte,
+                );
+                if !occurrences.is_empty() {
+                    occurrences.push(occurrences[site.index()]);
+                    assert_eq!(occurrences.len(), self.sites.len());
+                }
+                self.gaps.push(ResolutionGapFact::new(
+                    id,
+                    ResolutionGapKind::MalformedSyntax,
+                ));
+            }
+        }
+    }
+
+    /// Withdraw the repeated claim of every parameter that is not the last of
+    /// its list, because typed lowering requires the last-in-list form. Some
+    /// languages admit another position, and grammars also accept it in source
+    /// that a compiler rejects. The gap says that the parameter's applicability
+    /// is unproven. Producers call this after their last parameter row.
+    pub fn repair_repeated_parameters(&mut self) {
+        let mut last_ordinal = crate::hash::HashMap::<(ResolutionSiteId, u32), u32>::default();
+        for parameter in &self.callable_parameters {
+            let last = last_ordinal
+                .entry((parameter.callable, parameter.list_ordinal))
+                .or_insert(parameter.ordinal);
+            *last = (*last).max(parameter.ordinal);
+        }
+        let mut unproven = Vec::new();
+        for parameter in &mut self.callable_parameters {
+            if parameter.repeated
+                && last_ordinal[&(parameter.callable, parameter.list_ordinal)] != parameter.ordinal
+            {
+                parameter.repeated = false;
+                unproven.push(parameter.parameter);
+            }
+        }
+        for site in unproven {
+            self.add_gap(site, ResolutionGapKind::UnsupportedCallApplicability);
         }
     }
 

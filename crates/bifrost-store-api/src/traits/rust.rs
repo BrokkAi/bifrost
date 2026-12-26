@@ -11,7 +11,7 @@ use crate::{
     rust_drop_inventory::{RustDropInventoryReason, RustDropInventorySubject},
     rust_macro_invocations::RustMacroInvocationsAnswer,
     rust_unit_summaries::*,
-    snapshot::{WorkspaceSnapshotId, WorkspaceSnapshots},
+    snapshot::WorkspaceSnapshots,
 };
 use brokk_bifrost_core::{analyzer::rust_facts::RustUsageFacts, gitblob::BlobKey};
 use brokk_bifrost_semantic_api::analyzer::semantic::{StableDigest, read_ledger::LookupQuestion};
@@ -122,10 +122,4 @@ pub trait RustStoreApi: Send + Sync {
         question: &LookupQuestion,
         cancellation: &brokk_bifrost_core::CancellationToken,
     ) -> Result<RustMacroInvocationsAnswer>;
-    fn has_live_partial_non_rs_crate_probes(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool>;
-    fn has_rust_crate_path_probe(
-        &self,
-        snapshot: &WorkspaceSnapshotId,
-        probe_key: &str,
-    ) -> Result<bool>;
 }

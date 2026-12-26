@@ -16,21 +16,27 @@
 //! engine reason. Witnesses are the engine's own evidence, rendered one
 //! [`SiteContextView`] per step. A path is never reconstructed here.
 
-use std::collections::HashMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use brokk_bifrost_analysis::analyzer::WorkspaceAnalyzer;
 use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmError, CfgAlgorithmRequest, shortest_path,
 };
-use brokk_bifrost_analysis::analyzer::semantic::{
-    ArgumentDomain, AsyncResumeKind, CallArgumentExpansion, CallSiteId, EvidenceCompleteness,
-    IcfgProvider, ObservationPhase, ProcedureHandle, ProcedurePortHandle, ProgramPointHandle,
-    ProgramPointId, ProofStatus, SemanticArtifact, SemanticArtifactKey, SemanticBudget,
-    SemanticCallArgument, SemanticEffect, SemanticEvent, SemanticExecutionBudget, SemanticLocator,
-    SemanticOutcome, SemanticRequest, SemanticValueKind, ValueAtPoint, ValueFlowKind, ValueId,
-    WorkspaceIcfgProvider,
+use brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::common::{
+    Interruption, WorkStager,
 };
+use brokk_bifrost_analysis::analyzer::semantic::{
+    ArgumentDomain, AsyncResumeKind, CallArgumentExpansion, EvidenceCompleteness, IcfgProvider,
+    ObservationPhase, ProcedureHandle, ProcedureId, ProcedureInterpretation, ProcedurePortHandle,
+    ProcedureSemantics, ProgramPointHandle, ProgramPointId, ProofStatus, SemanticArtifact,
+    SemanticArtifactKey, SemanticBudget, SemanticCallArgument, SemanticCallSite, SemanticEffect,
+    SemanticEvent, SemanticExecutionBudget, SemanticGapSubject, SemanticLocator, SemanticOutcome,
+    SemanticRequest, SemanticValueKind, SourceMapping, SourceMappingKind, ValueAtPoint,
+    ValueFlowKind, ValueId, WorkspaceIcfgProvider, WorkspaceSemanticOracle,
+};
+use brokk_bifrost_core::admitted_text::AdmittedText;
 use brokk_bifrost_core::analyzer::model::{ProjectFile, Range};
 use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
 use brokk_bifrost_core::cancellation::CancellationToken;
@@ -48,7 +54,8 @@ use brokk_bifrost_flow_lib::value_flow::{
 };
 use brokk_bifrost_rql_api::CodeQueryExecutionLimits;
 use brokk_bifrost_tools::program_point_selection::{
-    PointSelectionRefusal, SelectedProgramPoint, SourcePosition, select_program_point,
+    PointCandidates, PointSelectionRefusal, PointSelectionRefusalWithHints, SelectedProgramPoint,
+    SourcePosition, select_enclosing_procedure_entry, select_program_point_with_hints,
 };
 use brokk_bifrost_tools::site_context::{
     NotAnalyzedCause, SiteAdmission, SiteAdmissionRefusal, SiteContext, SiteContextView,
@@ -100,6 +107,8 @@ pub struct PointParams {
     pub role: Option<PointRole>,
     /// The zero-based argument position of `role: argument`.
     pub argument_index: Option<usize>,
+    /// Zero-based normal result position for multi-result calls.
+    pub result_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -174,6 +183,28 @@ impl PointParams {
                 self.path
             ))),
         }
+    }
+
+    fn validate_for_question(&self, question: FlowQuestion) -> Result<(), FlowQueryInvalid> {
+        if self.result_index.is_some() {
+            if !matches!(
+                self.role.unwrap_or(PointRole::Value),
+                PointRole::Value | PointRole::Call
+            ) {
+                return Err(FlowQueryInvalid(
+                    "result_index applies only to role value or call".into(),
+                ));
+            }
+            if question != FlowQuestion::ValueFlow {
+                return Err(FlowQueryInvalid(
+                    "result_index applies only to question value_flow".into(),
+                ));
+            }
+        }
+        if self.result_index.is_some() {
+            self.site_role()?;
+        }
+        Ok(())
     }
 
     fn site_role(&self) -> Result<SiteRole, FlowQueryInvalid> {
@@ -476,13 +507,70 @@ pub enum Unsupported {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CandidateHints {
+    pub candidates: Vec<CandidateView>,
+    pub candidates_truncated: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CandidateView {
+    pub line: usize,
+    pub column: usize,
+    pub role: &'static str,
+    pub kind: AdmittedText,
+    pub text: AdmittedText,
+}
+
+fn admit_candidate_hints(
+    hints: Result<Option<PointCandidates>, PointSelectionRefusal>,
+    label: &'static str,
+    admission: &SiteAdmission<'_>,
+) -> Result<Option<CandidateHints>, SiteAdmissionRefusal> {
+    let Ok(Some(hints)) = hints else {
+        return Ok(None);
+    };
+    let admitted = (|| -> Result<CandidateHints, SiteAdmissionRefusal> {
+        let mut candidates = Vec::with_capacity(hints.candidates.len());
+        for candidate in hints.candidates {
+            candidates.push(CandidateView {
+                line: candidate.line,
+                column: candidate.column,
+                role: label,
+                kind: admission.formatted(format_args!("{:?}", candidate.kind))?,
+                text: admission.copy(&candidate.text)?,
+            });
+        }
+        Ok(CandidateHints {
+            candidates,
+            candidates_truncated: hints.truncated,
+        })
+    })();
+    match admitted {
+        Ok(hints) => Ok(Some(hints)),
+        Err(SiteAdmissionRefusal::RetainedBytes) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RefusalView {
-    NoNodeAtPosition,
-    Ambiguous { candidates: usize },
-    UnsupportedNode { node_kind: String },
+    NoNodeAtPosition {
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        hints: Option<CandidateHints>,
+    },
+    Ambiguous {
+        candidates: usize,
+    },
+    UnsupportedNode {
+        node_kind: AdmittedText,
+        #[serde(flatten, skip_serializing_if = "Option::is_none")]
+        hints: Option<CandidateHints>,
+    },
     FileNotAnalyzed,
-    ProcedureUnavailable { cause: NotAnalyzedCauseView },
+    ProcedureUnavailable {
+        cause: NotAnalyzedCauseView,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -570,32 +658,136 @@ pub struct SummaryIdentityView {
 
 /// A selected point with its caller-facing index.
 pub(crate) struct Selected {
+    result_index: Option<usize>,
     label: String,
     selected: SelectedProgramPoint,
 }
 
 fn refusal_view(
-    refusal: &PointSelectionRefusal,
+    refusal: PointSelectionRefusal,
+    hints: Result<Option<PointCandidates>, PointSelectionRefusal>,
+    hint_label: &'static str,
     admission: &SiteAdmission<'_>,
 ) -> Result<RefusalView, SiteAdmissionRefusal> {
+    if matches!(
+        hints,
+        Err(PointSelectionRefusal::ProcedureUnavailable(
+            NotAnalyzedCause::Cancelled
+        ))
+    ) {
+        return Ok(RefusalView::ProcedureUnavailable {
+            cause: brokk_bifrost_tools::site_context::not_analyzed_view(
+                &NotAnalyzedCause::Cancelled,
+                admission,
+            )?,
+        });
+    }
     Ok(match refusal {
-        PointSelectionRefusal::NoNodeAtPosition => RefusalView::NoNodeAtPosition,
+        PointSelectionRefusal::NoNodeAtPosition => RefusalView::NoNodeAtPosition {
+            hints: admit_candidate_hints(hints, hint_label, admission)?,
+        },
         PointSelectionRefusal::Ambiguous(candidates) => RefusalView::Ambiguous {
             candidates: candidates.len(),
         },
-        PointSelectionRefusal::UnsupportedNode(kind) => RefusalView::UnsupportedNode {
-            node_kind: format!("{kind:?}"),
-        },
+        PointSelectionRefusal::UnsupportedNode(kind) => {
+            let node_kind = admission.formatted(format_args!("{kind:?}"))?;
+            let hints = admit_candidate_hints(hints, hint_label, admission)?;
+            RefusalView::UnsupportedNode { node_kind, hints }
+        }
         PointSelectionRefusal::FileNotAnalyzed => RefusalView::FileNotAnalyzed,
         PointSelectionRefusal::ProcedureUnavailable(cause) => RefusalView::ProcedureUnavailable {
-            cause: brokk_bifrost_tools::site_context::not_analyzed_view(cause, admission)?,
+            cause: brokk_bifrost_tools::site_context::not_analyzed_view(&cause, admission)?,
         },
     })
+}
+
+#[derive(Default)]
+struct GoBuiltinHintState {
+    budget: SemanticBudget,
+    proven_by_procedure: HashMap<ProcedureId, bool>,
+    artifact: Option<SemanticArtifactKey>,
+    cancelled: bool,
+    budget_exceeded: bool,
+}
+
+fn go_builtin_hint_is_cancelled(
+    state: &RefCell<GoBuiltinHintState>,
+    cancellation: &CancellationToken,
+) -> bool {
+    cancellation.is_cancelled() || state.borrow().cancelled
+}
+
+fn cancelled_hint_refusal(point: String) -> Unsupported {
+    Unsupported::PointRefused {
+        point,
+        refusal: RefusalView::ProcedureUnavailable {
+            cause: brokk_bifrost_tools::site_context::NotAnalyzedCauseView::Cancelled,
+        },
+    }
+}
+
+fn apply_go_builtin_hint_budget_stop(failure: &mut PointSelectionRefusalWithHints) {
+    if let Ok(Some(hints)) = &mut failure.hints {
+        if hints.candidates.is_empty() {
+            failure.hints = Ok(None);
+        } else {
+            hints.truncated = true;
+        }
+    }
+}
+
+fn go_builtin_hint_authority<'a>(
+    workspace: &'a WorkspaceAnalyzer,
+    oracle: &OnceCell<WorkspaceSemanticOracle<'a>>,
+    state: &RefCell<GoBuiltinHintState>,
+    procedure: &ProcedureHandle,
+    cancellation: &CancellationToken,
+) -> bool {
+    if cancellation.is_cancelled() {
+        state.borrow_mut().cancelled = true;
+        return false;
+    }
+    {
+        let state = state.borrow();
+        if state.cancelled || state.budget_exceeded {
+            return false;
+        }
+        if let Some(proven) = state.proven_by_procedure.get(&procedure.id()) {
+            return *proven;
+        }
+    }
+    let oracle = oracle.get_or_init(|| workspace.semantic_oracle_provider());
+    let mut state = state.borrow_mut();
+    let artifact = procedure.artifact().key();
+    debug_assert!(
+        state
+            .artifact
+            .as_ref()
+            .is_none_or(|expected| expected == artifact)
+    );
+    if state.artifact.is_none() {
+        state.artifact = Some(artifact.clone());
+    }
+    match go_builtin_assumptions_proven(oracle, procedure, &mut state.budget, cancellation) {
+        Ok(proven) => {
+            state.proven_by_procedure.insert(procedure.id(), proven);
+            proven
+        }
+        Err(Interruption::Cancelled) => {
+            state.cancelled = true;
+            false
+        }
+        Err(Interruption::Budget(_)) => {
+            state.budget_exceeded = true;
+            false
+        }
+    }
 }
 
 fn select_all(
     workspace: &WorkspaceAnalyzer,
     side: &str,
+    question: FlowQuestion,
     points: &[PointParams],
     cancellation: &CancellationToken,
 ) -> Result<Result<Vec<Selected>, Unsupported>, FlowQueryError> {
@@ -623,24 +815,96 @@ fn select_all(
                 refusal: RefusalView::FileNotAnalyzed,
             }));
         }
-        match select_program_point(
+        let requested = params.site_role()?;
+        if side == "from"
+            && matches!(question, FlowQuestion::CallPath)
+            && matches!(requested, SiteRole::Value)
+        {
+            match select_enclosing_procedure_entry(
+                workspace,
+                &file,
+                params.position()?,
+                cancellation,
+            ) {
+                Ok(point) => selected.push(Selected {
+                    result_index: params.result_index,
+                    label,
+                    selected: point,
+                }),
+                Err(refusal) => {
+                    let admission = SiteAdmission::new(Some(workspace.retention_budget()));
+                    return Ok(Err(Unsupported::PointRefused {
+                        point: label,
+                        refusal: refusal_view(refusal, Ok(None), "value", &admission)?,
+                    }));
+                }
+            }
+            continue;
+        }
+        let hint_role = if params.result_index.is_some()
+            || (side == "to" && matches!(question, FlowQuestion::CallPath))
+        {
+            SiteRole::Call
+        } else {
+            requested.clone()
+        };
+        let hint_oracle = OnceCell::new();
+        let hint_state = RefCell::new(GoBuiltinHintState::default());
+        let accept_hint = |point: &ProgramPointHandle| {
+            if !matches!(question, FlowQuestion::ValueFlow) {
+                return true;
+            }
+            match value_flow_operand_hint(&hint_role, params.result_index, point, cancellation) {
+                OperandHintMatch::Reject => false,
+                OperandHintMatch::Accept => true,
+                OperandHintMatch::NeedsGoBuiltinAuthority => go_builtin_hint_authority(
+                    workspace,
+                    &hint_oracle,
+                    &hint_state,
+                    point.procedure(),
+                    cancellation,
+                ),
+            }
+        };
+        match select_program_point_with_hints(
             workspace,
             &file,
             params.position()?,
-            params.site_role()?,
+            requested,
+            &hint_role,
+            accept_hint,
             cancellation,
         ) {
-            Ok(point) => selected.push(Selected {
-                label,
-                selected: point,
-            }),
-            Err(refusal) => {
+            Ok(point) => {
+                if params.result_index.is_some() && point.node_kind != NormalizedKind::Call {
+                    return Ok(Err(Unsupported::NoObservableValue { point: label }));
+                }
+                selected.push(Selected {
+                    result_index: params.result_index,
+                    label,
+                    selected: point,
+                });
+            }
+            Err(mut failure) => {
+                if go_builtin_hint_is_cancelled(&hint_state, cancellation) {
+                    return Ok(Err(cancelled_hint_refusal(label)));
+                }
+                if hint_state.borrow().budget_exceeded {
+                    apply_go_builtin_hint_budget_stop(&mut failure);
+                }
+                let hint_label = match hint_role {
+                    SiteRole::Value => "value",
+                    SiteRole::Call => "call",
+                    SiteRole::Binding => "binding",
+                    SiteRole::Argument { .. } => "argument",
+                    SiteRole::Receiver => "receiver",
+                    SiteRole::Return => "return",
+                    _ => unreachable!("point role"),
+                };
+                let admission = SiteAdmission::new(Some(workspace.retention_budget()));
                 return Ok(Err(Unsupported::PointRefused {
                     point: label,
-                    refusal: refusal_view(
-                        &refusal,
-                        &SiteAdmission::new(Some(workspace.retention_budget())),
-                    )?,
+                    refusal: refusal_view(failure.refusal, failure.hints, hint_label, &admission)?,
                 }));
             }
         }
@@ -713,6 +977,9 @@ fn run_flow_query_inner(
     }
     debug_assert!(params.points().count() >= 2);
     let question = params.question;
+    for point in params.points() {
+        point.validate_for_question(question)?;
+    }
     let (from_count, to_count) = (params.from.len(), params.to.len());
     // Value flow takes one origin and any number of destinations, or any
     // number of origins and one destination. The other questions take one pair.
@@ -792,11 +1059,11 @@ fn run_flow_query_inner(
             }
         }
     }
-    let from = match select_all(workspace, "from", &params.from, cancellation)? {
+    let from = match select_all(workspace, "from", question, &params.from, cancellation)? {
         Ok(points) => points,
         Err(reason) => return Ok(FlowQueryResult::Unsupported { question, reason }),
     };
-    let to = match select_all(workspace, "to", &params.to, cancellation)? {
+    let to = match select_all(workspace, "to", question, &params.to, cancellation)? {
         Ok(points) => points,
         Err(reason) => return Ok(FlowQueryResult::Unsupported { question, reason }),
     };
@@ -864,11 +1131,16 @@ pub(crate) fn span_site(
     }
 }
 
-/// Resolves the sites of durable keys through the artifact that owns them.
+/// Resolves the sites of durable keys through the procedures that own them.
 struct StepSites<'a> {
     workspace: &'a WorkspaceAnalyzer,
     cancellation: &'a CancellationToken,
     artifacts: HashMap<SemanticArtifactKey, Arc<SemanticArtifact>>,
+    procedures: HashMap<DurableProcedureKey, ProcedureHandle>,
+}
+
+fn unavailable_step(detail: impl std::fmt::Display) -> FlowQueryError {
+    FlowQueryError::Internal(format!("a witness step is unavailable: {detail}"))
 }
 
 impl<'a> StepSites<'a> {
@@ -877,53 +1149,88 @@ impl<'a> StepSites<'a> {
             workspace,
             cancellation,
             artifacts: HashMap::new(),
+            procedures: HashMap::new(),
         }
     }
 
-    fn procedure(&mut self, key: &DurableProcedureKey) -> ProcedureHandle {
-        let artifact_key = &key.0;
-        if !self.artifacts.contains_key(artifact_key) {
-            let file = ProjectFile::new(
-                self.workspace.analyzer().project().root().to_path_buf(),
-                artifact_key.path().as_path(),
-            );
+    fn artifact(
+        &mut self,
+        key: &SemanticArtifactKey,
+    ) -> Result<Arc<SemanticArtifact>, FlowQueryError> {
+        if let Some(artifact) = self.artifacts.get(key) {
+            return Ok(artifact.clone());
+        }
+        let file = ProjectFile::new(
+            self.workspace.analyzer().project().root().to_path_buf(),
+            key.path().as_path(),
+        );
+        let mut budget = SemanticBudget::default();
+        let outcome = self
+            .workspace
+            .materialize_program_semantics(
+                &file,
+                &mut SemanticRequest::new(&mut budget, self.cancellation),
+            )
+            .map_err(unavailable_step)?;
+        let SemanticOutcome::Complete { value, .. } = outcome else {
+            return Err(unavailable_step("its artifact did not materialize"));
+        };
+        if value.key() != key {
+            return Err(unavailable_step("its artifact changed"));
+        }
+        self.artifacts.insert(key.clone(), value.clone());
+        Ok(value)
+    }
+
+    /// The body the search read under `key`. A dense ID belongs to one
+    /// interpretation, so only that body resolves the IDs of its keys.
+    fn procedure(&mut self, key: &DurableProcedureKey) -> Result<ProcedureHandle, FlowQueryError> {
+        if let Some(procedure) = self.procedures.get(key) {
+            return Ok(procedure.clone());
+        }
+        let mut procedure = self
+            .artifact(&key.0)?
+            .procedure_handle(key.1)
+            .ok_or_else(|| unavailable_step("its artifact lacks the procedure"))?;
+        if key.2 != ProcedureInterpretation::Base {
             let mut budget = SemanticBudget::default();
             let outcome = self
                 .workspace
-                .materialize_program_semantics(
-                    &file,
+                .executable_procedure_handle(
+                    &procedure,
                     &mut SemanticRequest::new(&mut budget, self.cancellation),
                 )
-                .expect("the search read this artifact, so it materializes again");
+                .map_err(unavailable_step)?;
             let SemanticOutcome::Complete { value, .. } = outcome else {
-                panic!("the search read this artifact, so it materializes completely");
+                return Err(unavailable_step("its body was not selected"));
             };
-            self.artifacts.insert(artifact_key.clone(), value);
+            procedure = value.handle;
         }
-        self.artifacts[artifact_key]
-            .procedure_handle(key.1)
-            .expect("a hop names a procedure of its artifact")
+        procedure
+            .validate_durable_locator(key)
+            .map_err(unavailable_step)?;
+        self.procedures.insert(key.clone(), procedure.clone());
+        Ok(procedure)
     }
 
-    fn procedure_site(&mut self, key: &DurableProcedureKey) -> SiteContext {
-        let procedure = self.procedure(key);
-        locator_site(
+    fn procedure_site(&mut self, key: &DurableProcedureKey) -> Result<SiteContext, FlowQueryError> {
+        let procedure = self.procedure(key)?;
+        Ok(locator_site(
             self.workspace,
             procedure.semantics().locator(),
             SiteRole::Value,
-        )
+        ))
     }
 
-    fn call_site(&mut self, key: &DurableCallSiteKey) -> SiteContext {
-        let procedure = self.procedure(&key.0);
-        let call: CallSiteId = key.1;
-        let handle = procedure
-            .call_site_handle(call)
-            .expect("a hop names a call of its procedure");
+    fn call_site(&mut self, key: &DurableCallSiteKey) -> Result<SiteContext, FlowQueryError> {
+        let handle = self
+            .procedure(&key.0)?
+            .call_site_handle(key.1)
+            .ok_or_else(|| unavailable_step("its procedure lacks the call"))?;
         let locator = handle
             .locator()
-            .expect("a call named by a hop has a source mapping");
-        locator_site(self.workspace, locator, SiteRole::Call)
+            .ok_or_else(|| unavailable_step("its call has no source mapping"))?;
+        Ok(locator_site(self.workspace, locator, SiteRole::Call))
     }
 }
 
@@ -1014,6 +1321,157 @@ fn await_value_resume<'a>(
     }
 }
 
+enum PointInvocations<'a> {
+    None,
+    One(&'a SemanticCallSite),
+    Multiple(usize),
+}
+
+fn point_invocations<'a>(
+    semantics: &'a ProcedureSemantics,
+    point_id: ProgramPointId,
+    cancellation: &CancellationToken,
+) -> Option<PointInvocations<'a>> {
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let point = semantics.point(point_id).expect("a selected point exists");
+    let mut first = None;
+    let mut count = 0usize;
+    for (index, event) in point.events.iter().enumerate() {
+        if index.is_multiple_of(256) && cancellation.is_cancelled() {
+            return None;
+        }
+        if let SemanticEffect::Invoke { call_site } = event.effect {
+            if first.is_none() {
+                first = Some(
+                    semantics
+                        .call_site(call_site)
+                        .expect("validated call site exists"),
+                );
+            }
+            count += 1;
+        }
+    }
+    Some(match (count, first) {
+        (0, _) => PointInvocations::None,
+        (1, Some(call)) => PointInvocations::One(call),
+        _ => PointInvocations::Multiple(count),
+    })
+}
+
+fn inline_call_result_values(
+    semantics: &ProcedureSemantics,
+    point_id: ProgramPointId,
+    canonical_mapping: &SourceMapping,
+    cancellation: &CancellationToken,
+) -> Option<Vec<ValueId>> {
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let point = semantics.point(point_id).expect("a selected point exists");
+    let mut thrown_values = HashSet::new();
+    let mut backing_allocations = HashSet::new();
+    let mut point_allocations = Vec::new();
+    let mut raw_candidates = Vec::new();
+    for (index, event) in point.events.iter().enumerate() {
+        if index.is_multiple_of(256) && cancellation.is_cancelled() {
+            return None;
+        }
+        match event.effect {
+            SemanticEffect::Throw { value: Some(value) } => {
+                thrown_values.insert(value);
+            }
+            SemanticEffect::ValueFlow {
+                kind: ValueFlowKind::BackingStoreAlternative { allocation, .. },
+                target,
+                ..
+            } => {
+                backing_allocations.insert(allocation);
+                raw_candidates.push(target);
+            }
+            SemanticEffect::ValueFlow { target, .. }
+            | SemanticEffect::Assignment { target, .. } => {
+                raw_candidates.push(target);
+            }
+            SemanticEffect::Allocation { allocation } => point_allocations.push(allocation),
+            SemanticEffect::Gap { gap } => {
+                if let SemanticGapSubject::Value(value) =
+                    semantics.gap(gap).expect("validated gap exists").subject
+                {
+                    raw_candidates.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (index, allocation) in point_allocations.into_iter().enumerate() {
+        if index.is_multiple_of(256) && cancellation.is_cancelled() {
+            return None;
+        }
+        if !backing_allocations.contains(&allocation) {
+            raw_candidates.push(
+                semantics
+                    .allocation(allocation)
+                    .expect("validated allocation exists")
+                    .result,
+            );
+        }
+    }
+    raw_candidates.sort_unstable();
+    raw_candidates.dedup();
+    let mut values = Vec::new();
+    for (index, id) in raw_candidates.into_iter().enumerate() {
+        if index.is_multiple_of(256) && cancellation.is_cancelled() {
+            return None;
+        }
+        let value = semantics.value(id).expect("candidate value exists");
+        if matches!(value.kind, SemanticValueKind::Exception) || thrown_values.contains(&id) {
+            continue;
+        }
+        let source_matches = semantics
+            .source_mapping(value.source)
+            .is_some_and(|mapping| {
+                mapping.kind == SourceMappingKind::Exact
+                    && (mapping.ast_identity == canonical_mapping.ast_identity
+                        || (mapping.ast_identity.is_none()
+                            && mapping.locator.mount() == canonical_mapping.locator.mount()
+                            && mapping.locator.path() == canonical_mapping.locator.path()
+                            && mapping.locator.anchor().span()
+                                == canonical_mapping.locator.anchor().span()))
+            });
+        if source_matches {
+            values.push(id);
+        }
+    }
+    Some(values)
+}
+
+fn go_builtin_assumptions_proven(
+    oracle: &WorkspaceSemanticOracle<'_>,
+    procedure: &ProcedureHandle,
+    budget: &mut SemanticBudget,
+    cancellation: &CancellationToken,
+) -> Result<bool, Interruption> {
+    if procedure
+        .semantics()
+        .go_predeclared_builtin_assumptions()
+        .is_empty()
+    {
+        return Ok(true);
+    }
+    let mut staged = WorkStager::new(&SemanticRequest::new(budget, cancellation));
+    let result = brokk_bifrost_analysis::analyzer::semantic::workspace_oracle::value_flow::unproven_go_builtin_assumptions(
+        oracle,
+        procedure,
+        oracle.limits().dispatch_targets(),
+        &mut staged,
+        cancellation,
+    );
+    *budget = staged.budget;
+    result.map(|unproven| unproven.is_empty())
+}
+
 /// The values observed at each selected point. A point whose observation is
 /// not complete is an incomplete answer with the engine's typed cause.
 fn observe_endpoints(
@@ -1036,54 +1494,117 @@ fn observe_endpoints(
             SiteRole::Call | SiteRole::Argument { .. } | SiteRole::Receiver
         ) || (matches!(role, SiteRole::Value)
             && point.selected.node_kind == NormalizedKind::Call);
+        if point.result_index.is_some() && !call_operand {
+            return Ok(Err(ObservationStop::NoValue(point.label.clone())));
+        }
         let mut observation_point = execution.clone();
         let mut phase = ValueFlowObservationPhase::AfterEffects;
         let mut expected = Vec::<ValueId>::new();
         if call_operand {
-            let calls = semantics
-                .call_sites()
-                .iter()
-                .filter(|call| call.point == execution.id())
-                .collect::<Vec<_>>();
-            let call = match calls.as_slice() {
-                [] => return Ok(Err(ObservationStop::NoValue(point.label.clone()))),
-                [call] => *call,
-                _ => {
-                    return Ok(Err(ObservationStop::Ambiguous(
-                        point.label.clone(),
-                        calls.len(),
-                    )));
-                }
+            let Some(invocation) = point_invocations(semantics, execution.id(), cancellation)
+            else {
+                return Ok(Err(ObservationStop::Incomplete(
+                    point.label.clone(),
+                    NotAnalyzedCause::Cancelled,
+                )));
             };
-            let observation = match role {
-                SiteRole::Argument { index, .. } => {
-                    let Some(ordinary) = ordinary_call_arguments(&call.arguments) else {
+            match invocation {
+                PointInvocations::None => {
+                    if procedure.artifact().key().language().language()
+                        != brokk_bifrost_core::analyzer::model::Language::Go
+                    {
+                        return Ok(Err(ObservationStop::NoValue(point.label.clone())));
+                    }
+                    let mapping = semantics
+                        .source_mapping(
+                            semantics
+                                .point(execution.id())
+                                .expect("point exists")
+                                .source,
+                        )
+                        .expect("canonical Go point source exists");
+                    if mapping.kind != SourceMappingKind::Exact
+                        || mapping.ast_identity != Some(point.selected.identity)
+                    {
+                        return Ok(Err(ObservationStop::NoValue(point.label.clone())));
+                    }
+                    match go_builtin_assumptions_proven(oracle, procedure, budget, cancellation) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Ok(Err(ObservationStop::Incomplete(
+                                point.label.clone(),
+                                NotAnalyzedCause::Unknown,
+                            )));
+                        }
+                        Err(Interruption::Cancelled) => {
+                            return Ok(Err(ObservationStop::Incomplete(
+                                point.label.clone(),
+                                NotAnalyzedCause::Cancelled,
+                            )));
+                        }
+                        Err(Interruption::Budget(exceeded)) => {
+                            return Ok(Err(ObservationStop::Incomplete(
+                                point.label.clone(),
+                                NotAnalyzedCause::ExceededBudget(exceeded),
+                            )));
+                        }
+                    }
+                    if matches!(role, SiteRole::Argument { .. } | SiteRole::Receiver) {
+                        return Ok(Err(ObservationStop::NoValue(point.label.clone())));
+                    }
+                    let Some(results) =
+                        inline_call_result_values(semantics, execution.id(), mapping, cancellation)
+                    else {
                         return Ok(Err(ObservationStop::Incomplete(
                             point.label.clone(),
-                            NotAnalyzedCause::Unknown,
+                            NotAnalyzedCause::Cancelled,
                         )));
                     };
-                    if let Some(argument) = ordinary.get(*index) {
-                        expected.push(argument.value);
+                    expected.extend(results);
+                    if expected.len() == 1 && matches!(point.result_index, Some(index) if index > 0)
+                    {
+                        expected.clear();
                     }
-                    call.input_observation()
                 }
-                SiteRole::Receiver => {
-                    expected.extend(call.receiver);
-                    call.input_observation()
-                }
-                _ => {
-                    expected.extend(call.normal_result_values());
-                    let Some(observation) = call.result_observation() else {
-                        return Ok(Err(ObservationStop::NoValue(point.label.clone())));
+                PointInvocations::One(call) => {
+                    let observation = match role {
+                        SiteRole::Argument { index, .. } => {
+                            let Some(ordinary) = ordinary_call_arguments(&call.arguments) else {
+                                return Ok(Err(ObservationStop::Incomplete(
+                                    point.label.clone(),
+                                    NotAnalyzedCause::Unknown,
+                                )));
+                            };
+                            if let Some(argument) = ordinary.get(*index) {
+                                expected.push(argument.value);
+                            }
+                            call.input_observation()
+                        }
+                        SiteRole::Receiver => {
+                            expected.extend(call.receiver);
+                            call.input_observation()
+                        }
+                        _ => {
+                            if let Some(index) = point.result_index {
+                                expected.extend(call.normal_result(index));
+                            } else {
+                                expected.extend(call.normal_result_values());
+                            }
+                            let Some(observation) = call.result_observation() else {
+                                return Ok(Err(ObservationStop::NoValue(point.label.clone())));
+                            };
+                            observation
+                        }
                     };
-                    observation
+                    observation_point = procedure
+                        .point_handle(observation.point())
+                        .expect("a validated call observation owns its point");
+                    phase = value_flow_phase(observation.phase());
                 }
-            };
-            observation_point = procedure
-                .point_handle(observation.point())
-                .expect("a validated call observation owns its point");
-            phase = value_flow_phase(observation.phase());
+                PointInvocations::Multiple(count) => {
+                    return Ok(Err(ObservationStop::Ambiguous(point.label.clone(), count)));
+                }
+            }
         } else if matches!(role, SiteRole::Binding) {
             if matches!(
                 point.selected.node_kind,
@@ -1651,7 +2172,28 @@ fn value_flow(
                 .collect();
             witness_reasons.push(witness_hop_reason(selected));
         }
-        witnesses.insert(*key, (hop_witness(&mut sites, pair)?, witness_reasons));
+        let witness = match hop_witness(&mut sites, pair) {
+            Ok(witness) => witness,
+            // The request ended while its steps were read; that is a typed
+            // stop, not an engine failure.
+            Err(FlowQueryError::Internal(_)) if cancellation.is_cancelled() => {
+                return answered_all(
+                    &SiteAdmission::new(Some(workspace.retention_budget())),
+                    question,
+                    from,
+                    to,
+                    |_, _| PairOutcome {
+                        answer: Answer::Incomplete,
+                        witness: None,
+                        reasons: vec![EngineReason::DeadlineExceeded],
+                    },
+                    FlowEngine::CompositionSearch,
+                    FlowGranularity::Point,
+                );
+            }
+            Err(error) => return Err(error),
+        };
+        witnesses.insert(*key, (witness, witness_reasons));
     }
     let from_index: HashMap<&str, usize> = from
         .iter()
@@ -1746,7 +2288,7 @@ fn best_quality_path(paths: &[(Vec<Hop>, HopQuality)]) -> Option<&(Vec<Hop>, Hop
 fn hop_witness(
     sites: &mut StepSites<'_>,
     pair: &SourceSinkPair,
-) -> Result<Witness, SiteAdmissionRefusal> {
+) -> Result<Witness, FlowQueryError> {
     let Some((hops, _quality)) = best_path(pair) else {
         return Ok(Witness::WitnessUnavailable {
             cause: WitnessTruncationCause::RetentionExhausted.into(),
@@ -1774,12 +2316,12 @@ fn summary_identity(
     }
 }
 
-fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdmissionRefusal> {
+fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, FlowQueryError> {
     let uncertain = |uncertain: bool| Some(HopQuality::from_uncertain(uncertain).into());
     let (step, site, proof, summary) = match hop {
         Hop::Invocation { call, quality, .. } => (
             "invocation",
-            sites.call_site(call),
+            sites.call_site(call)?,
             Some((*quality).into()),
             None,
         ),
@@ -1787,12 +2329,17 @@ fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdm
             write_call,
             uncertain: flag,
             ..
-        } => ("store", sites.call_site(write_call), uncertain(*flag), None),
+        } => (
+            "store",
+            sites.call_site(write_call)?,
+            uncertain(*flag),
+            None,
+        ),
         Hop::Interior {
             procedure, quality, ..
         } => (
             "interior",
-            sites.procedure_site(procedure),
+            sites.procedure_site(procedure)?,
             Some((*quality).into()),
             None,
         ),
@@ -1800,7 +2347,7 @@ fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdm
             procedure, quality, ..
         } => (
             "stored",
-            sites.procedure_site(procedure),
+            sites.procedure_site(procedure)?,
             Some((*quality).into()),
             None,
         ),
@@ -1808,15 +2355,15 @@ fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdm
             call,
             uncertain: flag,
             ..
-        } => ("callee", sites.call_site(call), uncertain(*flag), None),
+        } => ("callee", sites.call_site(call)?, uncertain(*flag), None),
         Hop::Caller {
             call,
             uncertain: flag,
             ..
-        } => ("caller", sites.call_site(call), uncertain(*flag), None),
+        } => ("caller", sites.call_site(call)?, uncertain(*flag), None),
         Hop::CallHandoff { call, quality, .. } => (
             "call_handoff",
-            sites.call_site(call),
+            sites.call_site(call)?,
             Some((*quality).into()),
             None,
         ),
@@ -1826,7 +2373,7 @@ fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdm
             ..
         } => (
             "closure",
-            sites.procedure_site(closure),
+            sites.procedure_site(closure)?,
             uncertain(*flag),
             None,
         ),
@@ -1837,15 +2384,15 @@ fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdm
             ..
         } => (
             "model",
-            sites.call_site(call),
+            sites.call_site(call)?,
             Some((*quality).into()),
             summary.as_deref().map(summary_identity),
         ),
-        Hop::Unmodeled { call, .. } => ("unmodeled", sites.call_site(call), uncertain(true), None),
-        Hop::ClosedCall { call, .. } => ("model", sites.call_site(call), uncertain(false), None),
+        Hop::Unmodeled { call, .. } => ("unmodeled", sites.call_site(call)?, uncertain(true), None),
+        Hop::ClosedCall { call, .. } => ("model", sites.call_site(call)?, uncertain(false), None),
         Hop::OrdinaryCallSlot { call, quality, .. } => (
             "call_handoff",
-            sites.call_site(call),
+            sites.call_site(call)?,
             Some((*quality).into()),
             None,
         ),
@@ -1856,7 +2403,7 @@ fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdm
             ..
         } => (
             "sanitizer",
-            sites.call_site(call),
+            sites.call_site(call)?,
             Some(StepProof {
                 proven: *proven,
                 complete: !*flag,
@@ -1867,7 +2414,7 @@ fn hop_step(sites: &mut StepSites<'_>, hop: &Hop) -> Result<WitnessStep, SiteAdm
             call,
             uncertain: flag,
             ..
-        } => ("transform", sites.call_site(call), uncertain(*flag), None),
+        } => ("transform", sites.call_site(call)?, uncertain(*flag), None),
     };
     Ok(WitnessStep {
         site: view(
@@ -2151,9 +2698,568 @@ fn ordinary_call_arguments(arguments: &[SemanticCallArgument]) -> Option<&[Seman
         .then_some(ordinary)
 }
 
+enum OperandHintMatch {
+    Reject,
+    Accept,
+    NeedsGoBuiltinAuthority,
+}
+
+fn value_flow_operand_hint(
+    role: &SiteRole,
+    result_index: Option<usize>,
+    point: &ProgramPointHandle,
+    cancellation: &CancellationToken,
+) -> OperandHintMatch {
+    if result_index.is_none() && !matches!(role, SiteRole::Receiver | SiteRole::Argument { .. }) {
+        return OperandHintMatch::Accept;
+    }
+    let procedure = point.procedure();
+    let Some(invocation) = point_invocations(procedure.semantics(), point.id(), cancellation)
+    else {
+        return OperandHintMatch::Reject;
+    };
+    let call = match invocation {
+        PointInvocations::None => {
+            if !matches!(role, SiteRole::Call)
+                || result_index != Some(0)
+                || procedure.artifact().key().language().language()
+                    != brokk_bifrost_core::analyzer::model::Language::Go
+            {
+                return OperandHintMatch::Reject;
+            }
+            let mapping = procedure
+                .semantics()
+                .source_mapping(
+                    procedure
+                        .semantics()
+                        .point(point.id())
+                        .expect("point exists")
+                        .source,
+                )
+                .expect("canonical Go point source exists");
+            // Go emits canonical source_point on inline builtin boundaries and
+            // never aliases another Call onto that point.
+            if mapping.kind != SourceMappingKind::Exact || mapping.ast_identity.is_none() {
+                return OperandHintMatch::Reject;
+            }
+            return if inline_call_result_values(
+                procedure.semantics(),
+                point.id(),
+                mapping,
+                cancellation,
+            )
+            .is_some_and(|values| values.len() == 1)
+            {
+                OperandHintMatch::NeedsGoBuiltinAuthority
+            } else {
+                OperandHintMatch::Reject
+            };
+        }
+        PointInvocations::One(call) => call,
+        PointInvocations::Multiple(_) => return OperandHintMatch::Reject,
+    };
+    if let Some(index) = result_index {
+        return if call.normal_result(index).is_some() && call.result_observation().is_some() {
+            OperandHintMatch::Accept
+        } else {
+            OperandHintMatch::Reject
+        };
+    }
+    let matches = match role {
+        SiteRole::Receiver => call.receiver.is_some(),
+        SiteRole::Argument { index, .. } => {
+            ordinary_call_arguments(&call.arguments).is_some_and(|args| args.get(*index).is_some())
+        }
+        _ => true,
+    };
+    if matches {
+        OperandHintMatch::Accept
+    } else {
+        OperandHintMatch::Reject
+    }
+}
+
+#[cfg(test)]
+fn matches_value_flow_operand(
+    role: &SiteRole,
+    result_index: Option<usize>,
+    point: &ProgramPointHandle,
+    cancellation: &CancellationToken,
+) -> bool {
+    matches!(
+        value_flow_operand_hint(role, result_index, point, cancellation),
+        OperandHintMatch::Accept | OperandHintMatch::NeedsGoBuiltinAuthority
+    )
+}
+
 #[cfg(test)]
 mod block_argument_tests {
     use super::*;
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22430: result indices must apply only to value-flow call results"
+    )]
+    fn issue_22430_result_index_validation_and_hints() {
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use brokk_bifrost_core::analyzer::model::Language;
+        let make = |role, argument_index| PointParams {
+            path: "main.go".into(),
+            line: Some(4),
+            column: Some(1),
+            byte_offset: None,
+            role,
+            argument_index,
+            result_index: Some(1),
+        };
+        for (role, arg) in [
+            (PointRole::Argument, Some(0)),
+            (PointRole::Receiver, None),
+            (PointRole::Binding, None),
+            (PointRole::Return, None),
+        ] {
+            assert_eq!(
+                make(Some(role), arg)
+                    .validate_for_question(FlowQuestion::ValueFlow)
+                    .unwrap_err()
+                    .0,
+                "result_index applies only to role value or call"
+            );
+        }
+        for question in [FlowQuestion::ControlPath, FlowQuestion::CallPath] {
+            assert_eq!(
+                make(Some(PointRole::Call), None)
+                    .validate_for_question(question)
+                    .unwrap_err()
+                    .0,
+                "result_index applies only to question value_flow"
+            );
+        }
+        let source = "package main\nfunc one() int { return 0 }\nfunc two() (int, error) { return 0, nil }\nfunc run() { one(); _, _ = two() }\nfunc arithmetic(a int, b int) { x := a + b; _ = x }\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+        let Err(Unsupported::PointRefused {
+            refusal: RefusalView::NoNodeAtPosition { hints: Some(hints) },
+            ..
+        }) = select_all(
+            &fixture.analyzer,
+            "from",
+            FlowQuestion::ValueFlow,
+            &[make(Some(PointRole::Call), None)],
+            &CancellationToken::default(),
+        )
+        .unwrap()
+        else {
+            panic!("expected call hints")
+        };
+        assert_eq!(
+            hints
+                .candidates
+                .iter()
+                .map(|h| &*h.text)
+                .collect::<Vec<_>>(),
+            vec!["two()"]
+        );
+        let result = select_all(
+            &fixture.analyzer,
+            "from",
+            FlowQuestion::ValueFlow,
+            &[PointParams {
+                path: "main.go".into(),
+                line: Some(5),
+                column: Some(1),
+                byte_offset: None,
+                role: None,
+                argument_index: None,
+                result_index: Some(0),
+            }],
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        match result {
+            Err(Unsupported::NoObservableValue { point }) => assert_eq!(point, "from[0]"),
+            Err(Unsupported::PointRefused {
+                refusal:
+                    RefusalView::UnsupportedNode { hints, .. }
+                    | RefusalView::NoNodeAtPosition { hints, .. },
+                ..
+            }) => assert!(
+                hints
+                    .iter()
+                    .flat_map(|hints| hints.candidates.iter())
+                    .all(|hint| hint.text.as_ref() != "a + b"),
+                "a non-call expression must not become a result-index hint: {hints:?}"
+            ),
+            _ => panic!("arithmetic selection did not refuse as expected"),
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20450: value-flow operand validation applies only to value_flow hints"
+    )]
+    fn operand_hint_filtering_matches_question_endpoint_semantics() {
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use brokk_bifrost_core::analyzer::model::Language;
+        let cancel = CancellationToken::default();
+
+        // Value flow filters missing/unobservable operands on Go calls.
+        let go_source = "package main\ntype R struct{}\nfunc (r R) m(x int) {}\nfunc f() {}\nfunc g(x int) {}\nfunc run(r R, x int) { f(); g(x); r.m(x) }\n";
+        let go_fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", go_source)]);
+        for (role, argument_index, expected) in [
+            (PointRole::Argument, Some(0), vec!["g(x)", "r.m(x)"]),
+            (PointRole::Argument, Some(1), vec![]),
+            (PointRole::Receiver, None, vec!["r.m(x)"]),
+        ] {
+            let params = PointParams {
+                path: "main.go".into(),
+                line: Some(6),
+                column: Some(1),
+                byte_offset: None,
+                role: Some(role),
+                argument_index,
+                result_index: None,
+            };
+            let Err(Unsupported::PointRefused {
+                refusal: RefusalView::NoNodeAtPosition { hints: Some(hints) },
+                ..
+            }) = select_all(
+                &go_fixture.analyzer,
+                "from",
+                FlowQuestion::ValueFlow,
+                &[params],
+                &cancel,
+            )
+            .unwrap()
+            else {
+                panic!("expected value_flow hints");
+            };
+            assert_eq!(
+                hints
+                    .candidates
+                    .iter()
+                    .map(|hint| &*hint.text)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+
+        // Python splat call f(*args): filtered out for value_flow argument hints,
+        // but kept and retryable for control_path and call_path origins.
+        let py_source = "def f(*a):\n    return a\n\ndef run(args):\n    f(*args)\n";
+        let py_fixture =
+            AnalyzerFixture::new_for_language(Language::Python, &[("app.py", py_source)]);
+        let py_params = |line, column| PointParams {
+            path: "app.py".into(),
+            line: Some(line),
+            column: Some(column),
+            byte_offset: None,
+            role: Some(PointRole::Argument),
+            argument_index: Some(0),
+            result_index: None,
+        };
+        let Err(Unsupported::PointRefused {
+            refusal: RefusalView::NoNodeAtPosition { hints: Some(vf) },
+            ..
+        }) = select_all(
+            &py_fixture.analyzer,
+            "from",
+            FlowQuestion::ValueFlow,
+            &[py_params(5, 1)],
+            &cancel,
+        )
+        .unwrap()
+        else {
+            panic!("expected value_flow hints");
+        };
+        assert!(vf.candidates.is_empty(), "{vf:?}");
+        for question in [FlowQuestion::ControlPath, FlowQuestion::CallPath] {
+            let Err(Unsupported::PointRefused {
+                refusal: RefusalView::NoNodeAtPosition { hints: Some(hints) },
+                ..
+            }) = select_all(
+                &py_fixture.analyzer,
+                "from",
+                question,
+                &[py_params(5, 1)],
+                &cancel,
+            )
+            .unwrap()
+            else {
+                panic!("expected hints for {question:?}");
+            };
+            assert_eq!(
+                hints
+                    .candidates
+                    .iter()
+                    .map(|hint| &*hint.text)
+                    .collect::<Vec<_>>(),
+                vec!["f(*args)"]
+            );
+            let retry = select_all(
+                &py_fixture.analyzer,
+                "from",
+                question,
+                &[py_params(
+                    hints.candidates[0].line,
+                    hints.candidates[0].column,
+                )],
+                &cancel,
+            )
+            .unwrap();
+            assert!(
+                retry.is_ok(),
+                "hinted splat call must select for {question:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20450: candidate preview text must be admitted by the response owner"
+    )]
+    fn hint_retained_text_is_admitted_and_released() {
+        use brokk_bifrost_core::retention_budget::RetentionBudget;
+        use brokk_bifrost_tools::program_point_selection::PointCandidate;
+        let candidate = PointCandidate {
+            line: 1,
+            column: 2,
+            kind: NormalizedKind::Call,
+            text: "example_call()".to_owned(),
+        };
+        let make = |n| {
+            Ok(Some(PointCandidates {
+                candidates: vec![candidate.clone(); n],
+                truncated: false,
+            }))
+        };
+        let owner = RetentionBudget::for_test_capacity(4096);
+        let view = refusal_view(
+            PointSelectionRefusal::NoNodeAtPosition,
+            make(1),
+            "call",
+            &SiteAdmission::new(Some(&owner)),
+        )
+        .unwrap();
+        let one = owner.accounted_bytes();
+        assert!(one > 0);
+        assert!(matches!(
+            view,
+            RefusalView::NoNodeAtPosition { hints: Some(_) }
+        ));
+        drop(view);
+        assert_eq!(owner.accounted_bytes(), 0);
+        let small = RetentionBudget::for_test_capacity(one);
+        let view = refusal_view(
+            PointSelectionRefusal::NoNodeAtPosition,
+            make(2),
+            "call",
+            &SiteAdmission::new(Some(&small)),
+        )
+        .unwrap();
+        assert!(matches!(
+            view,
+            RefusalView::NoNodeAtPosition { hints: None }
+        ));
+        assert_eq!(small.accounted_bytes(), 0);
+        let kind_owner = RetentionBudget::for_test_capacity(4096);
+        let kind_only = refusal_view(
+            PointSelectionRefusal::UnsupportedNode(NormalizedKind::Identifier),
+            Ok(None),
+            "call",
+            &SiteAdmission::new(Some(&kind_owner)),
+        )
+        .unwrap();
+        let kind_bytes = kind_owner.accounted_bytes();
+        assert!(kind_bytes > 0);
+        drop(kind_only);
+        assert_eq!(kind_owner.accounted_bytes(), 0);
+        // Fits either node_kind or one hint individually, but not both together:
+        // mandatory node_kind must win while optional hints degrade to None.
+        let tight = RetentionBudget::for_test_capacity(kind_bytes.max(one));
+        let preserved = refusal_view(
+            PointSelectionRefusal::UnsupportedNode(NormalizedKind::Identifier),
+            make(1),
+            "call",
+            &SiteAdmission::new(Some(&tight)),
+        )
+        .unwrap();
+        assert!(matches!(
+            &preserved,
+            RefusalView::UnsupportedNode {
+                node_kind,
+                hints: None,
+            } if &**node_kind == "Identifier"
+        ));
+        assert_eq!(tight.accounted_bytes(), kind_bytes);
+        drop(preserved);
+        assert_eq!(tight.accounted_bytes(), 0);
+        assert!(matches!(
+            refusal_view(
+                PointSelectionRefusal::NoNodeAtPosition,
+                make(1),
+                "call",
+                &SiteAdmission::new(None)
+            ),
+            Err(SiteAdmissionRefusal::OwnerUnavailable)
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20450: call-path destination hints name whole calls for operand roles"
+    )]
+    fn call_path_destination_operand_hints_select_whole_calls() {
+        use brokk_bifrost_analysis::test_support::AnalyzerFixture;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_tools::program_point_selection::select_program_point;
+        let source = "package main\nfunc f() { g(1) }\nfunc g(a int) int { return a }\n";
+        let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+        let file = ProjectFile::new(fixture.project_root(), "main.go");
+        let cancel = CancellationToken::default();
+        for (role, argument_index) in [(PointRole::Argument, Some(0)), (PointRole::Receiver, None)]
+        {
+            let params = PointParams {
+                path: "main.go".into(),
+                line: Some(2),
+                column: Some(1),
+                byte_offset: None,
+                role: Some(role),
+                argument_index,
+                result_index: None,
+            };
+            let result = select_all(
+                &fixture.analyzer,
+                "to",
+                FlowQuestion::CallPath,
+                &[params],
+                &cancel,
+            )
+            .unwrap();
+            let Err(Unsupported::PointRefused {
+                refusal: RefusalView::NoNodeAtPosition { hints: Some(hints) },
+                ..
+            }) = result
+            else {
+                panic!("expected hints")
+            };
+            assert!(!hints.candidates.is_empty());
+            for hint in hints.candidates {
+                assert_eq!(hint.role, "call");
+                let selected = select_program_point(
+                    &fixture.analyzer,
+                    &file,
+                    SourcePosition::LineColumn {
+                        line: hint.line,
+                        column: hint.column,
+                    },
+                    SiteRole::Call,
+                    &cancel,
+                )
+                .expect("whole-call retry");
+                assert_eq!(selected.node_kind, NormalizedKind::Call);
+                let SiteLocation::Source { text, .. } = &selected.site.site else {
+                    panic!("source")
+                };
+                assert_eq!(text, "g(1)");
+            }
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#20450: unavailable hints preserve refusals while cancellation propagates"
+    )]
+    fn hint_unavailability_and_cancellation() {
+        let owner = brokk_bifrost_core::retention_budget::RetentionBudget::for_test_capacity(4096);
+        let admission = SiteAdmission::new(Some(&owner));
+        let refusal = PointSelectionRefusal::UnsupportedNode(NormalizedKind::Call);
+        let preserved = refusal_view(refusal, Ok(None), "call", &admission).unwrap();
+        assert!(matches!(
+            &preserved,
+            RefusalView::UnsupportedNode {
+                node_kind,
+                hints: None,
+            } if &**node_kind == "Call"
+        ));
+        let preserved = refusal_view(
+            PointSelectionRefusal::NoNodeAtPosition,
+            Err(PointSelectionRefusal::ProcedureUnavailable(
+                NotAnalyzedCause::Unknown,
+            )),
+            "value",
+            &admission,
+        )
+        .unwrap();
+        assert!(matches!(
+            preserved,
+            RefusalView::NoNodeAtPosition { hints: None }
+        ));
+        let cancelled = refusal_view(
+            PointSelectionRefusal::NoNodeAtPosition,
+            Err(PointSelectionRefusal::ProcedureUnavailable(
+                NotAnalyzedCause::Cancelled,
+            )),
+            "value",
+            &admission,
+        )
+        .unwrap();
+        assert!(matches!(
+            cancelled,
+            RefusalView::ProcedureUnavailable {
+                cause: NotAnalyzedCauseView::Cancelled,
+            }
+        ));
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22431: Go builtin hint authority stops must remain typed and non-exhaustive"
+    )]
+    fn go_builtin_hint_interruption_latches() {
+        use brokk_bifrost_tools::program_point_selection::PointCandidate;
+        let candidate = PointCandidate {
+            line: 1,
+            column: 1,
+            kind: NormalizedKind::Call,
+            text: "len(xs)".to_owned(),
+        };
+        let mut nonempty = PointSelectionRefusalWithHints {
+            refusal: PointSelectionRefusal::NoNodeAtPosition,
+            hints: Ok(Some(PointCandidates {
+                candidates: vec![candidate],
+                truncated: false,
+            })),
+        };
+        apply_go_builtin_hint_budget_stop(&mut nonempty);
+        assert!(nonempty.hints.as_ref().unwrap().as_ref().unwrap().truncated);
+        let mut empty = PointSelectionRefusalWithHints {
+            refusal: PointSelectionRefusal::NoNodeAtPosition,
+            hints: Ok(Some(PointCandidates {
+                candidates: Vec::new(),
+                truncated: false,
+            })),
+        };
+        apply_go_builtin_hint_budget_stop(&mut empty);
+        assert!(empty.hints.unwrap().is_none());
+
+        let state = RefCell::new(GoBuiltinHintState {
+            cancelled: true,
+            ..GoBuiltinHintState::default()
+        });
+        assert!(go_builtin_hint_is_cancelled(
+            &state,
+            &CancellationToken::new()
+        ));
+        assert!(matches!(
+            cancelled_hint_refusal("from[0]".to_owned()),
+            Unsupported::PointRefused {
+                refusal: RefusalView::ProcedureUnavailable {
+                    cause: NotAnalyzedCauseView::Cancelled,
+                },
+                ..
+            }
+        ));
+    }
 
     #[test]
     #[brokk_bifrost_test_macros::hardwon(
@@ -2338,5 +3444,743 @@ mod block_argument_tests {
             ArgumentDomain::LanguageDefined("other".into()),
         );
         assert!(ordinary_call_arguments(&[other]).is_none());
+    }
+}
+
+#[cfg(test)]
+mod inline_call_result_tests {
+    use super::*;
+    use brokk_bifrost_analysis::analyzer::semantic::{
+        ActualBorrowKind, AllocationId, AllocationKind, AllocationSite, BackingStoreOffset,
+        CallInvocationMode, CallSiteId, CallTargetDispatch, CallableTarget,
+        CallableTargetResolution, ContentIdentity, ControlContinuation, DeclarationLocator,
+        DeclarationSegment, DeclarationSegmentKind, Evidence, EvidenceId, ExecutionTiming,
+        ProcedureId, ProcedureKind, ProgramPointSourceSite, SemanticCallSite, SemanticCapability,
+        SemanticGap, SemanticGapDischarge, SemanticGapId, SemanticGapImpacts, SemanticGapKind,
+        SemanticLanguage, SemanticRole, SemanticValue, SourceAnchor, SourceMapping,
+        SourceMappingId, SourcePosition, SourceRevision, SourceSpan, StaticTypeClass,
+        StructuralNodeIdentity, ValueUseKind, tree_sitter_adapter_capabilities,
+    };
+    use brokk_bifrost_analysis::test_support::{
+        minimal_semantic_procedure, semantic_artifact_key_fixture,
+    };
+    use brokk_bifrost_core::analyzer::model::Language;
+
+    #[derive(Clone, Copy)]
+    enum ResultShape {
+        Assignment,
+        ValueFlow,
+        Allocation,
+        Gap,
+        MultipleFlows,
+        Void,
+        OrdinaryCall,
+        AliasFallback,
+        ConflictingIdentity,
+        OtherIdentity,
+        SyntheticValue,
+        Panic,
+        GeneralAppend,
+        NonGo,
+        LargeEvents,
+        LargeAllocations,
+    }
+
+    fn fixture(shape: ResultShape) -> (ProgramPointHandle, StructuralNodeIdentity, ValueId) {
+        fixture_in_language(shape, Language::Go)
+    }
+
+    fn fixture_in_language(
+        shape: ResultShape,
+        language: Language,
+    ) -> (ProgramPointHandle, StructuralNodeIdentity, ValueId) {
+        let key = semantic_artifact_key_fixture(
+            "inline-mount",
+            if language == Language::Go {
+                "inline.go"
+            } else {
+                "inline.py"
+            },
+            SemanticLanguage::Standard(language),
+            SourceRevision::Disk {
+                content: ContentIdentity::hash_bytes(b"inline-source"),
+            },
+            "go",
+            "adapter",
+            "ir",
+            "configuration",
+            "dependencies",
+        );
+        let anchor = SourceAnchor::new(
+            SourceSpan::new(SourcePosition::new(0, 0, 0), SourcePosition::new(10, 0, 10)).unwrap(),
+            0,
+        );
+        let declaration = DeclarationLocator::new(vec![
+            DeclarationSegment::named(DeclarationSegmentKind::Function, "run", anchor, 0).unwrap(),
+        ])
+        .unwrap();
+        let locator = SemanticLocator::new(
+            key.mount(),
+            key.path().clone(),
+            key.language(),
+            declaration,
+            SemanticRole::Procedure,
+            anchor,
+        );
+        let mut parts =
+            minimal_semantic_procedure(ProcedureId::new(0), locator, ProcedureKind::Function);
+        let identity = StructuralNodeIdentity::new(key.revision().content(), 17);
+        parts.source_mappings[0].ast_identity = Some(identity);
+        let source = SourceMappingId::new(0);
+        let evidence = EvidenceId::new(0);
+        let result = ValueId::new(0);
+        let operand = ValueId::new(1);
+        for id in [result, operand] {
+            parts.values.push(SemanticValue {
+                actual_borrow: ActualBorrowKind::Unknown,
+                id,
+                kind: if matches!(shape, ResultShape::OrdinaryCall) && id == operand {
+                    SemanticValueKind::Callable
+                } else {
+                    SemanticValueKind::Temporary
+                },
+                source,
+                evidence,
+                static_type_class: StaticTypeClass::Unknown,
+                static_type_origin: None,
+            });
+        }
+        if matches!(
+            shape,
+            ResultShape::Assignment
+                | ResultShape::ValueFlow
+                | ResultShape::Allocation
+                | ResultShape::Gap
+                | ResultShape::MultipleFlows
+                | ResultShape::OtherIdentity
+                | ResultShape::SyntheticValue
+                | ResultShape::GeneralAppend
+        ) {
+            parts.source_mappings.push(SourceMapping {
+                id: SourceMappingId::new(1),
+                locator: parts.source_mappings[0].locator.clone(),
+                kind: if matches!(shape, ResultShape::SyntheticValue) {
+                    SourceMappingKind::Synthetic
+                } else {
+                    SourceMappingKind::Exact
+                },
+                ast_identity: if matches!(shape, ResultShape::OtherIdentity) {
+                    Some(StructuralNodeIdentity::new(key.revision().content(), 18))
+                } else {
+                    None
+                },
+            });
+            for value in &mut parts.values {
+                value.source = SourceMappingId::new(1);
+            }
+        }
+        let point = ProgramPointId::new(0);
+        let mut events = parts.points[0].events.to_vec();
+        let mut event = |effect| {
+            events.push(SemanticEvent::new(effect, source, evidence));
+        };
+        match shape {
+            ResultShape::Assignment => event(SemanticEffect::Assignment {
+                target: result,
+                value: operand,
+            }),
+            ResultShape::ValueFlow => event(SemanticEffect::ValueFlow {
+                kind: ValueFlowKind::Local,
+                source: operand,
+                target: result,
+            }),
+            ResultShape::Allocation => {
+                parts.allocations.push(AllocationSite {
+                    id: AllocationId::new(0),
+                    point,
+                    result,
+                    kind: AllocationKind::Object,
+                    source,
+                    evidence,
+                });
+                event(SemanticEffect::Allocation {
+                    allocation: AllocationId::new(0),
+                });
+            }
+            ResultShape::Gap => {
+                parts.gaps.push(SemanticGap {
+                    id: SemanticGapId::new(0),
+                    point,
+                    subject: SemanticGapSubject::Value(result),
+                    capability: SemanticCapability::Values,
+                    impacts: SemanticGapImpacts::for_gap(
+                        SemanticCapability::Values,
+                        SemanticGapSubject::Value(result),
+                    ),
+                    kind: SemanticGapKind::Unknown,
+                    budget: None,
+                    discharge: SemanticGapDischarge::None,
+                    dispatch: CallTargetDispatch::Unspecified,
+                    detail: Arc::from("recover result is not modeled"),
+                    source,
+                    evidence,
+                });
+                event(SemanticEffect::Gap {
+                    gap: SemanticGapId::new(0),
+                });
+            }
+            ResultShape::MultipleFlows => {
+                for target in [result, operand] {
+                    event(SemanticEffect::ValueFlow {
+                        kind: ValueFlowKind::Local,
+                        source: result,
+                        target,
+                    });
+                }
+            }
+            ResultShape::OtherIdentity | ResultShape::SyntheticValue => {
+                event(SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source: operand,
+                    target: result,
+                });
+            }
+            ResultShape::Panic => {
+                parts.values[0].kind = SemanticValueKind::Exception;
+                event(SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source: operand,
+                    target: result,
+                });
+                event(SemanticEffect::Throw {
+                    value: Some(result),
+                });
+            }
+            ResultShape::GeneralAppend => {
+                let fresh = ValueId::new(2);
+                parts.values.push(SemanticValue {
+                    actual_borrow: ActualBorrowKind::Unknown,
+                    id: fresh,
+                    kind: SemanticValueKind::Temporary,
+                    source,
+                    evidence,
+                    static_type_class: StaticTypeClass::Unknown,
+                    static_type_origin: None,
+                });
+                parts.allocations.push(AllocationSite {
+                    id: AllocationId::new(0),
+                    point,
+                    result: fresh,
+                    kind: AllocationKind::Slice,
+                    source,
+                    evidence,
+                });
+                event(SemanticEffect::Allocation {
+                    allocation: AllocationId::new(0),
+                });
+                event(SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::BackingStoreAlternative {
+                        offset: BackingStoreOffset::Zero,
+                        allocation: AllocationId::new(0),
+                    },
+                    source: operand,
+                    target: result,
+                });
+            }
+            ResultShape::Void => {}
+            ResultShape::AliasFallback => {
+                parts.source_mappings[0].kind = SourceMappingKind::Enclosing;
+                parts.source_mappings[0].ast_identity = None;
+                for (id, kind, ast_identity) in [
+                    (1, SourceMappingKind::Exact, Some(identity)),
+                    (2, SourceMappingKind::Exact, Some(identity)),
+                ] {
+                    parts.source_mappings.push(SourceMapping {
+                        id: SourceMappingId::new(id),
+                        locator: parts.source_mappings[0].locator.clone(),
+                        kind,
+                        ast_identity,
+                    });
+                    parts.evidence_rows.push(Evidence {
+                        id: EvidenceId::new(id),
+                        proof: ProofStatus::Proven,
+                        completeness: EvidenceCompleteness::Complete,
+                        sources: vec![SourceMappingId::new(id)].into_boxed_slice(),
+                    });
+                    parts.program_point_sources.push(ProgramPointSourceSite {
+                        source: SourceMappingId::new(id),
+                        evidence: EvidenceId::new(id),
+                        point,
+                    });
+                }
+                for value in &mut parts.values {
+                    value.source = SourceMappingId::new(2);
+                }
+                event(SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source: operand,
+                    target: result,
+                });
+            }
+            ResultShape::ConflictingIdentity => {
+                parts.source_mappings[0].ast_identity =
+                    Some(StructuralNodeIdentity::new(key.revision().content(), 18));
+                parts.source_mappings.push(SourceMapping {
+                    id: SourceMappingId::new(1),
+                    locator: parts.source_mappings[0].locator.clone(),
+                    kind: SourceMappingKind::Exact,
+                    ast_identity: Some(identity),
+                });
+                parts.evidence_rows.push(Evidence {
+                    id: EvidenceId::new(1),
+                    proof: ProofStatus::Proven,
+                    completeness: EvidenceCompleteness::Complete,
+                    sources: vec![SourceMappingId::new(1)].into_boxed_slice(),
+                });
+                parts.program_point_sources.push(ProgramPointSourceSite {
+                    source: SourceMappingId::new(1),
+                    evidence: EvidenceId::new(1),
+                    point,
+                });
+                event(SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source: operand,
+                    target: result,
+                });
+            }
+            ResultShape::OrdinaryCall => {
+                let call = CallSiteId::new(0);
+                parts.call_sites.push(SemanticCallSite {
+                    id: call,
+                    point,
+                    invocation_mode: CallInvocationMode::Ordinary,
+                    execution_timing: ExecutionTiming::SameEvaluation,
+                    callee: operand,
+                    receiver: Some(operand),
+                    member_selection: None,
+                    arguments: Box::new([SemanticCallArgument::direct(
+                        operand,
+                        ArgumentDomain::Positional,
+                    )]),
+                    normal_results: Box::new([]),
+                    result: Some(result),
+                    thrown: None,
+                    declared_targets: CallableTargetResolution::Proven(CallableTarget::Local(
+                        ProcedureId::new(0),
+                    )),
+                    target_evidence: evidence,
+                    normal_continuation: ControlContinuation::Target(ProgramPointId::new(1)),
+                    exceptional_continuation: ControlContinuation::Target(ProgramPointId::new(2)),
+                    source,
+                    evidence,
+                });
+                event(SemanticEffect::Invoke { call_site: call });
+                let mut normal_events = parts.points[1].events.to_vec();
+                normal_events.push(SemanticEvent::new(
+                        SemanticEffect::CallContinuation {
+                            call_site: call,
+                            kind: brokk_bifrost_analysis::analyzer::semantic::CallContinuationKind::Normal,
+                        },
+                        source,
+                        evidence,
+                    ));
+                parts.points[1].events = normal_events.into_boxed_slice();
+                let mut exceptional_events = parts.points[2].events.to_vec();
+                exceptional_events.push(SemanticEvent::new(
+                        SemanticEffect::CallContinuation {
+                            call_site: call,
+                            kind: brokk_bifrost_analysis::analyzer::semantic::CallContinuationKind::Exceptional,
+                        },
+                        source,
+                        evidence,
+                    ));
+                parts.points[2].events = exceptional_events.into_boxed_slice();
+            }
+            ResultShape::NonGo => event(SemanticEffect::ValueFlow {
+                kind: ValueFlowKind::Local,
+                source: operand,
+                target: result,
+            }),
+            ResultShape::LargeEvents => {
+                for _ in 0..256 {
+                    event(SemanticEffect::ValueUse {
+                        kind: ValueUseKind::Dereference,
+                        value: operand,
+                    });
+                }
+                event(SemanticEffect::ValueFlow {
+                    kind: ValueFlowKind::Local,
+                    source: operand,
+                    target: result,
+                });
+            }
+            ResultShape::LargeAllocations => {
+                for ordinal in 0..257 {
+                    let allocation = AllocationId::new(ordinal);
+                    parts.allocations.push(AllocationSite {
+                        id: allocation,
+                        point,
+                        result,
+                        kind: AllocationKind::Object,
+                        source,
+                        evidence,
+                    });
+                    event(SemanticEffect::Allocation { allocation });
+                }
+            }
+        }
+        parts.points[0].events = events.into_boxed_slice();
+        let artifact =
+            SemanticArtifact::try_new(key, tree_sitter_adapter_capabilities().build(), vec![parts])
+                .expect("validated inline result fixture");
+        let procedure = Arc::new(artifact)
+            .procedure_handle(ProcedureId::new(0))
+            .expect("fixture procedure");
+        let point = procedure.point_handle(point).expect("inline point");
+        (point, identity, result)
+    }
+
+    fn canonical_mapping(point: &ProgramPointHandle) -> &SourceMapping {
+        point
+            .procedure()
+            .semantics()
+            .source_mapping(
+                point
+                    .procedure()
+                    .semantics()
+                    .point(point.id())
+                    .expect("fixture point")
+                    .source,
+            )
+            .expect("canonical fixture mapping")
+    }
+
+    fn endpoint_stop(
+        point: ProgramPointHandle,
+        selected_identity: StructuralNodeIdentity,
+    ) -> ObservationStop {
+        use brokk_bifrost_analysis::analyzer::{EmptyAnalyzer, TestProject};
+        use brokk_bifrost_analysis::site_context::{
+            SiteContext, SiteLocation, SiteValue, UnknownValueCause,
+        };
+        use brokk_bifrost_core::analyzer::structural::kinds::NormalizedKind;
+
+        let directory = tempfile::tempdir().expect("endpoint fixture directory");
+        let workspace = WorkspaceAnalyzer::Empty(EmptyAnalyzer::new(Arc::new(TestProject::new(
+            directory.path(),
+            Language::Go,
+        ))));
+        let oracle =
+            brokk_bifrost_analysis::analyzer::semantic::WorkspaceSemanticOracle::new(&workspace);
+        let selected = Selected {
+            result_index: None,
+            label: "from[0]".to_owned(),
+            selected: SelectedProgramPoint {
+                identity: selected_identity,
+                node_kind: NormalizedKind::Call,
+                point,
+                site: SiteContext {
+                    site: SiteLocation::Source {
+                        path: ProjectFile::new(directory.path().to_path_buf(), "inline.go"),
+                        byte_range: 0..10,
+                        start_line: 1,
+                        start_column: 1,
+                        end_line: 1,
+                        end_column: 11,
+                        text: "len(xs)".to_owned(),
+                    },
+                    role: SiteRole::Call,
+                    value: SiteValue::Unknown(UnknownValueCause::NotConstant),
+                },
+            },
+        };
+        match observe_endpoints(
+            &oracle,
+            &[selected],
+            &mut SemanticBudget::default(),
+            &CancellationToken::new(),
+        )
+        .expect("endpoint observation")
+        {
+            Ok(_) => panic!("endpoint unexpectedly produced a value"),
+            Err(stop) => stop,
+        }
+    }
+
+    #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22431: inline call results were not observable without a SemanticCallSite"
+    )]
+    fn inline_result_shapes_and_operand_selection_are_sound() {
+        let cancel = CancellationToken::default();
+        for shape in [
+            ResultShape::Assignment,
+            ResultShape::ValueFlow,
+            ResultShape::Allocation,
+            ResultShape::Gap,
+        ] {
+            let (point, _identity, result) = fixture(shape);
+            assert_eq!(
+                inline_call_result_values(
+                    point.procedure().semantics(),
+                    point.id(),
+                    canonical_mapping(&point),
+                    &cancel,
+                )
+                .expect("inline result observation"),
+                vec![result]
+            );
+            assert!(matches_value_flow_operand(
+                &SiteRole::Call,
+                Some(0),
+                &point,
+                &cancel
+            ));
+            assert!(!matches_value_flow_operand(
+                &SiteRole::Call,
+                Some(1),
+                &point,
+                &cancel
+            ));
+            assert!(!matches_value_flow_operand(
+                &SiteRole::Value,
+                Some(0),
+                &point,
+                &cancel
+            ));
+            assert!(!matches_value_flow_operand(
+                &SiteRole::Argument {
+                    index: 0,
+                    name: None,
+                },
+                None,
+                &point,
+                &cancel
+            ));
+            assert!(!matches_value_flow_operand(
+                &SiteRole::Receiver,
+                None,
+                &point,
+                &cancel
+            ));
+        }
+
+        let (append, _identity, result) = fixture(ResultShape::GeneralAppend);
+        assert_eq!(
+            inline_call_result_values(
+                append.procedure().semantics(),
+                append.id(),
+                canonical_mapping(&append),
+                &cancel,
+            )
+            .expect("general append observation"),
+            vec![result]
+        );
+        assert!(matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &append,
+            &cancel
+        ));
+
+        let (panic, _identity, _) = fixture(ResultShape::Panic);
+        assert!(
+            inline_call_result_values(
+                panic.procedure().semantics(),
+                panic.id(),
+                canonical_mapping(&panic),
+                &cancel,
+            )
+            .expect("panic observation")
+            .is_empty()
+        );
+        assert!(!matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &panic,
+            &cancel
+        ));
+
+        for shape in [ResultShape::OtherIdentity, ResultShape::SyntheticValue] {
+            let (point, _identity, _) = fixture(shape);
+            assert!(
+                inline_call_result_values(
+                    point.procedure().semantics(),
+                    point.id(),
+                    canonical_mapping(&point),
+                    &cancel,
+                )
+                .expect("inline result observation")
+                .is_empty()
+            );
+            assert!(!matches_value_flow_operand(
+                &SiteRole::Call,
+                Some(0),
+                &point,
+                &cancel
+            ));
+        }
+
+        let (multiple, _identity, _) = fixture(ResultShape::MultipleFlows);
+        assert_eq!(
+            inline_call_result_values(
+                multiple.procedure().semantics(),
+                multiple.id(),
+                canonical_mapping(&multiple),
+                &cancel,
+            )
+            .expect("multiple result observation")
+            .len(),
+            2
+        );
+        assert!(!matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &multiple,
+            &cancel
+        ));
+        assert!(!matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(1),
+            &multiple,
+            &cancel
+        ));
+
+        let (aliased, identity, _) = fixture(ResultShape::AliasFallback);
+        assert_eq!(
+            canonical_mapping(&aliased).kind,
+            SourceMappingKind::Enclosing
+        );
+        assert!(!matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &aliased,
+            &cancel
+        ));
+        assert!(matches!(
+            endpoint_stop(aliased, identity),
+            ObservationStop::NoValue(_)
+        ));
+
+        let (conflicting, selected_identity, _) = fixture(ResultShape::ConflictingIdentity);
+        assert_ne!(
+            canonical_mapping(&conflicting).ast_identity,
+            Some(selected_identity)
+        );
+        assert!(matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &conflicting,
+            &cancel
+        ));
+        assert!(matches!(
+            endpoint_stop(conflicting, selected_identity),
+            ObservationStop::NoValue(_)
+        ));
+
+        let (void, _identity, _) = fixture(ResultShape::Void);
+        assert!(
+            inline_call_result_values(
+                void.procedure().semantics(),
+                void.id(),
+                canonical_mapping(&void),
+                &cancel,
+            )
+            .expect("void observation")
+            .is_empty()
+        );
+        assert!(!matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &void,
+            &cancel
+        ));
+        assert!(matches_value_flow_operand(
+            &SiteRole::Call,
+            None,
+            &void,
+            &cancel
+        ));
+
+        let (ordinary, _, result) = fixture(ResultShape::OrdinaryCall);
+        assert_eq!(
+            ordinary.procedure().semantics().call_sites()[0].result,
+            Some(result)
+        );
+        assert!(matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &ordinary,
+            &cancel
+        ));
+        assert!(matches_value_flow_operand(
+            &SiteRole::Argument {
+                index: 0,
+                name: None,
+            },
+            None,
+            &ordinary,
+            &cancel
+        ));
+        assert!(matches_value_flow_operand(
+            &SiteRole::Receiver,
+            None,
+            &ordinary,
+            &cancel
+        ));
+
+        let (python, _, _) = fixture_in_language(ResultShape::NonGo, Language::Python);
+        assert!(!matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &python,
+            &cancel
+        ));
+
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let (point, _identity, _) = fixture(ResultShape::ValueFlow);
+        assert!(
+            inline_call_result_values(
+                point.procedure().semantics(),
+                point.id(),
+                canonical_mapping(&point),
+                &cancelled,
+            )
+            .is_none()
+        );
+        assert!(point_invocations(point.procedure().semantics(), point.id(), &cancelled).is_none());
+        assert!(!matches_value_flow_operand(
+            &SiteRole::Call,
+            Some(0),
+            &point,
+            &cancelled
+        ));
+
+        let (large_events, _, _) = fixture(ResultShape::LargeEvents);
+        let event_cancellation = CancellationToken::cancel_after_checks_for_test(2);
+        assert!(
+            inline_call_result_values(
+                large_events.procedure().semantics(),
+                large_events.id(),
+                canonical_mapping(&large_events),
+                &event_cancellation,
+            )
+            .is_none()
+        );
+        assert!(event_cancellation.cancel_after_checks_tripped_for_test());
+
+        let (large_allocations, _, _) = fixture(ResultShape::LargeAllocations);
+        let allocation_cancellation = CancellationToken::cancel_after_checks_for_test(3);
+        assert!(
+            inline_call_result_values(
+                large_allocations.procedure().semantics(),
+                large_allocations.id(),
+                canonical_mapping(&large_allocations),
+                &allocation_cancellation,
+            )
+            .is_none()
+        );
+        assert!(allocation_cancellation.cancel_after_checks_tripped_for_test());
     }
 }

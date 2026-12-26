@@ -1115,3 +1115,169 @@ fn parenthesized_member_call_structural_facts() {
             .all(|role| role.role != Role::Receiver)
     );
 }
+
+fn assert_disjoint_object_macro_probes_preserve_projections(
+    file: &ProjectFile,
+    source: &str,
+    label: impl std::fmt::Display,
+) {
+    use crate::graph::syntax::{MacroReplacementField, ObjectMacroReplacement};
+    use brokk_bifrost_core::hash::HashMap;
+    let syntax = tree(source);
+    let plain = if matches!(
+        file.rel_path().extension().and_then(|e| e.to_str()),
+        Some("h" | "hpp")
+    ) {
+        let ancestry = ParentIndex::new(syntax.root_node());
+        parse_cpp_file_with_readings(file, source, syntax.root_node(), &ancestry).0
+    } else {
+        parse_cpp_file(file, source, &syntax)
+    };
+    let probes = plain
+        .source_facts
+        .as_ref()
+        .unwrap()
+        .cpp
+        .as_ref()
+        .unwrap()
+        .object_macro_probes
+        .as_ref()
+        .unwrap();
+    let mut stack = vec![syntax.root_node()];
+    let mut seed = HashMap::default();
+    while let Some(node) = stack.pop() {
+        if matches!(
+            node.kind(),
+            "identifier" | "field_identifier" | "type_identifier"
+        ) {
+            let name = &source[node.byte_range()];
+            if probes
+                .binary_search_by(|probe| probe.as_str().cmp(name))
+                .is_err()
+            {
+                seed.insert(
+                    name.to_string(),
+                    ObjectMacroReplacement {
+                        fields: vec![MacroReplacementField {
+                            name: "bifrost_probe".into(),
+                            declaration: "int bifrost_probe;".into(),
+                            field_type: None,
+                            names_function_type: false,
+                        }],
+                        nested: Vec::new(),
+                    },
+                );
+            }
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
+    let seeded =
+        crate::adapter::parse_cpp_file_with_object_macro_fields(file, source, &syntax, seed);
+    assert!(
+        !crate::adapter::cpp_projections_differ(&plain, &seeded),
+        "{label}"
+    );
+}
+
+// The root tests/fixtures corpus is private and absent from the projected
+// public workspace, so keep public coverage self-contained here.
+#[test]
+fn disjoint_object_macro_probes_preserve_inline_fixture_projections() {
+    let root = std::env::temp_dir();
+    for (name, source) in [
+        (
+            "probe.c",
+            r#"
+#include <stdint.h>
+#define PACKET_LIMIT 16
+typedef struct Packet {
+    uint32_t length;
+    uint8_t payload[PACKET_LIMIT];
+    struct Header { uint16_t flags; } header;
+} Packet;
+enum PacketKind { Small, Large = 4 };
+static int packet_size(const Packet *packet) {
+    struct Local { int count; };
+    struct Local local = { 0 };
+    return local.count + (int)packet->length;
+}
+"#,
+        ),
+        (
+            "probe.cpp",
+            r#"
+#include <vector>
+namespace sample {
+enum class Mode { Fast, Slow };
+template <typename Value>
+class Holder {
+public:
+    explicit Holder(Value value) : value_(value) {}
+    Value get() const { return value_; }
+private:
+    Value value_;
+};
+struct Outer {
+    struct Inner { int count; };
+    Inner inner;
+    int total() const { return inner.count + static_cast<int>(Mode::Fast); }
+};
+int count_values(const std::vector<int>& values) {
+    int total = 0;
+    for (int value : values) {
+        auto add = [&total](int item) { total += item; };
+        add(value);
+    }
+    return total;
+}
+}
+"#,
+        ),
+        (
+            "probe.hpp",
+            r#"
+#pragma once
+struct Outer {
+    struct Inner { int value; };
+    Inner inner;
+};
+struct MacroFieldsOwner { OWNER_FIELDS };
+inline int read_inner(const Outer& outer) {
+    struct Local { int value; };
+    return outer.inner.value + Local{1}.value;
+}
+"#,
+        ),
+    ] {
+        let file = ProjectFile::new(&root, name);
+        assert_disjoint_object_macro_probes_preserve_projections(&file, source, name);
+    }
+}
+
+#[test]
+fn header_local_class_probes_are_owned_by_each_reading() {
+    let source =
+        "struct outer { struct inner { int v; } i; }; void f() { struct Local { FIELD }; }";
+    let syntax = tree(source);
+    let file = ProjectFile::new(std::env::temp_dir(), "local.h");
+    let ancestry = ParentIndex::new(syntax.root_node());
+    let (cpp, c) = parse_cpp_file_with_readings(&file, source, syntax.root_node(), &ancestry);
+    let c = c.unwrap();
+    let cpp_only = crate::adapter::parse_cpp_file_in_dialect(
+        &file,
+        source,
+        &syntax,
+        brokk_bifrost_core::analyzer::model::LanguageDialect::Standard(
+            brokk_bifrost_core::analyzer::Language::Cpp,
+        ),
+    );
+    let c_only = crate::adapter::parse_cpp_file_in_dialect(
+        &file,
+        source,
+        &syntax,
+        brokk_bifrost_core::analyzer::model::LanguageDialect::CppC,
+    );
+    assert_eq!(cpp.source_facts, cpp_only.source_facts);
+    assert_eq!(c.source_facts, c_only.source_facts);
+}

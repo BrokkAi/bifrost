@@ -94,7 +94,14 @@ pub(crate) fn collect_go_semantic_diagnostics(
         };
         let view = request
             .import_diagnostic_view(file, &cancellation)
-            .map_err(|error| format!("Go canonical import binding read failed: {error}"))?
+            .map_err(|error| {
+                if error.is_cancelled() {
+                    analyzer.record_query_incomplete(
+                        brokk_bifrost_analysis::analyzer::i_analyzer::QueryReadIncomplete::Cancelled,
+                    );
+                }
+                format!("Go canonical import binding read failed: {error}")
+            })?
             .ok_or_else(|| "Go selected import context unavailable".to_string())?;
         if !view.source_authority_gaps.is_empty() {
             return Err(format!(

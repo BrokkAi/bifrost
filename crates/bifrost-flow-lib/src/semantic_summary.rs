@@ -15,9 +15,9 @@ use brokk_bifrost_analysis::analyzer::semantic::cfg_algorithms::{
     CfgAlgorithmBudget, CfgAlgorithmRequest, DenseBidirectionalGraph, strongly_connected_components,
 };
 use brokk_bifrost_analysis::analyzer::semantic::{
-    DeclarationLocator, ProcedureHandle, SemanticArtifactKey, SemanticLocator, SemanticRole,
-    StableDigest, UnmaterializedExternalTarget, authored_procedure_target_identity_for_pack,
-    is_unmaterialized_external_artifact,
+    CallSiteHandle, DeclarationLocator, DispatchBoundary, OracleRelationOwner, ProcedureHandle,
+    SemanticArtifactKey, SemanticLocator, SemanticRole, StableDigest, UnmaterializedExternalTarget,
+    authored_procedure_target_identity_for_pack, is_unmaterialized_external_artifact,
 };
 use brokk_bifrost_core::cancellation::CancellationToken;
 use brokk_bifrost_core::hash::{HashMap, HashSet, map_with_capacity};
@@ -30,7 +30,8 @@ use brokk_bifrost_analysis::analyzer::semantic_model::{
     CompiledSummaryOutput, CompiledSummaryPort, CompiledSummaryTransfer, CompiledSyncMapOperation,
     CompiledTaskSpawnCondition, Completeness, PROCEDURE_SUMMARY_SUPPORTED_CONTRACT_VERSIONS,
     ProcedureSummaryApplicability, ProcedureSummaryMatch, ResolvedActiveSemanticModels,
-    SemanticModelMatchDisposition, compiled_flow_claims_agree,
+    SemanticModelMatchDisposition, activated_procedure_summary_flow_claims_agree,
+    compiled_summary_callee_ids,
 };
 
 const LOCATION_KEY_DOMAIN: &[u8] = b"bifrost.semantic-model.procedure-summary.location.v1";
@@ -200,11 +201,253 @@ impl ExactProcedureSummaryTargetBinding {
 
 pub use brokk_bifrost_flow_api::semantic_summary::ProcedureSummaryBindingError;
 
-struct SelectedUnmaterializedSummaryFamily {
-    order: usize,
-    shard: Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelShard>,
-    language: String,
-    root_ids: HashSet<String>,
+#[doc(hidden)]
+pub struct PartitionedUnmaterializedSummaryFamily<'a> {
+    pub order: usize,
+    pub shard: Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelShard>,
+    pub root_ids: HashSet<String>,
+    pub admitted: Vec<AdmittedUnmaterializedSummary<'a>>,
+}
+
+/// One admitted call shape and its selected authored summary.
+#[doc(hidden)]
+pub type AdmittedUnmaterializedSummary<'a> = (
+    ExternalSummaryCallIdentity,
+    ExternalSummaryCallSlot,
+    brokk_bifrost_analysis::analyzer::semantic_model::ActivatedProcedureSummary,
+    brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding,
+    &'a UnmaterializedExternalTarget,
+);
+
+fn partition_admitted_unmaterialized_summary_families<'a>(
+    active: &ResolvedActiveSemanticModels,
+    admitted: Vec<AdmittedUnmaterializedSummary<'a>>,
+) -> Vec<PartitionedUnmaterializedSummaryFamily<'a>> {
+    let mut families = HashMap::<usize, PartitionedUnmaterializedSummaryFamily<'a>>::default();
+    for item in admitted {
+        let selected = &item.2;
+        let family = match families.entry(Arc::as_ptr(&selected.shard) as usize) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let Ok(order) = active.procedure_summary_shard_order(&selected.shard) else {
+                    continue;
+                };
+                entry.insert(PartitionedUnmaterializedSummaryFamily {
+                    order,
+                    shard: Arc::clone(&selected.shard),
+                    root_ids: HashSet::default(),
+                    admitted: Vec::new(),
+                })
+            }
+        };
+        family.root_ids.insert(selected.record.id.clone());
+        family.admitted.push(item);
+    }
+    let mut families = families.into_values().collect::<Vec<_>>();
+    families.sort_unstable_by_key(|family| family.order);
+    families
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LOWER_OCCURRENCE_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[doc(hidden)]
+pub struct LoweredUnmaterializedSummary {
+    pub record_id: String,
+    pub target: ExternalSummaryTarget,
+    pub summary: SemanticProcedureSummary,
+    pub authorizations: Vec<CallAuthorizedUnmaterializedSummaryBinding>,
+}
+
+/// Lower each selected declaration at every resolver-owned formal locator.
+#[doc(hidden)]
+pub fn lower_unmaterialized_summary_family_by_formal_locator<'a>(
+    payload: &[Arc<CompiledProcedureSummary>],
+    root_ids: impl IntoIterator<Item = &'a str>,
+    shard: &Arc<brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelShard>,
+    admitted: &[AdmittedUnmaterializedSummary<'_>],
+    root_artifact: &SemanticArtifactKey,
+    compatibility: ExternalSummaryCompatibilityKey,
+) -> Result<Vec<LoweredUnmaterializedSummary>, ProcedureSummaryBindingError> {
+    let by_id = payload
+        .iter()
+        .map(|summary| (summary.id.as_str(), summary))
+        .collect::<HashMap<_, _>>();
+    let mut pending = root_ids.into_iter().map(str::to_owned).collect::<Vec<_>>();
+    let mut selected_ids = HashSet::default();
+    let mut reverse = HashMap::<String, Vec<String>>::default();
+    while let Some(id) = pending.pop() {
+        if !selected_ids.insert(id.clone()) {
+            continue;
+        }
+        let summary = by_id.get(id.as_str()).ok_or_else(|| {
+            ProcedureSummaryBindingError::ActiveModelSelection {
+                detail: format!(
+                    "activated procedure-summary dependency `{id}` is missing from its payload"
+                ),
+            }
+        })?;
+        for child in compiled_summary_callee_ids(summary) {
+            reverse
+                .entry(child.to_owned())
+                .or_default()
+                .push(id.clone());
+            pending.push(child.to_owned());
+        }
+    }
+    type Authorization = (ExternalSummaryCallIdentity, ExternalSummaryCallSlot, brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding);
+    type FormalGroups<'a> =
+        BTreeMap<SemanticLocator, (&'a UnmaterializedExternalTarget, Vec<Authorization>)>;
+    let mut admitted_by_record = HashMap::<(&str, &str), FormalGroups<'_>>::default();
+    for (call, slot, selected, binding, target) in admitted {
+        #[cfg(test)]
+        LOWER_OCCURRENCE_VISITS.with(|visits| visits.set(visits.get() + 1));
+        if !Arc::ptr_eq(&selected.shard, shard)
+            || target.language().semantic_pack_label() != shard.manifest.language
+        {
+            continue;
+        }
+        let Some(summary) = by_id.get(selected.record.id.as_str()) else {
+            continue;
+        };
+        if selected.record.model_id != summary.model_id
+            || target.has_receiver() != summary.target.has_receiver
+        {
+            continue;
+        }
+        let Some((_owner, member)) = authored_procedure_target_identity_for_pack(
+            &shard.manifest.language,
+            shard.manifest.schema_version,
+            &summary.target.path,
+            &summary.target.symbol,
+        ) else {
+            return Err(ProcedureSummaryBindingError::TargetMismatch {
+                summary_id: summary.id.clone(),
+            });
+        };
+        if member != target.member() {
+            continue;
+        }
+        let group = admitted_by_record
+            .entry((summary.id.as_str(), summary.model_id.as_str()))
+            .or_default()
+            .entry(binding.formal_locator().clone())
+            .or_insert_with(|| (*target, Vec::new()));
+        group.1.push((*call, *slot, binding.clone()));
+    }
+    let mut unavailable = HashSet::default();
+    let mut queue = Vec::new();
+    for summary in payload
+        .iter()
+        .filter(|summary| selected_ids.contains(&summary.id))
+    {
+        let Some((_owner, _member)) = authored_procedure_target_identity_for_pack(
+            &shard.manifest.language,
+            shard.manifest.schema_version,
+            &summary.target.path,
+            &summary.target.symbol,
+        ) else {
+            return Err(ProcedureSummaryBindingError::TargetMismatch {
+                summary_id: summary.id.clone(),
+            });
+        };
+        let has_occurrence =
+            admitted_by_record.contains_key(&(summary.id.as_str(), summary.model_id.as_str()));
+        if !has_occurrence && unavailable.insert(summary.id.clone()) {
+            queue.push(summary.id.clone());
+        }
+    }
+    while let Some(id) = queue.pop() {
+        for caller in reverse.get(&id).into_iter().flatten() {
+            if unavailable.insert(caller.clone()) {
+                queue.push(caller.clone());
+            }
+        }
+    }
+    let summaries = payload
+        .iter()
+        .filter(|summary| selected_ids.contains(&summary.id) && !unavailable.contains(&summary.id))
+        .cloned()
+        .collect::<Vec<_>>();
+    if summaries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut nodes = Vec::new();
+    let mut groups = BTreeMap::<ExternalSummaryTarget, (String, Vec<Authorization>)>::new();
+    for summary in &summaries {
+        let by_formal = admitted_by_record
+            .remove(&(summary.id.as_str(), summary.model_id.as_str()))
+            .unwrap_or_default();
+        if by_formal.is_empty() {
+            return Err(ProcedureSummaryBindingError::MissingBinding {
+                summary_id: summary.id.clone(),
+            });
+        }
+        for (formal, (target, authorizations)) in by_formal {
+            let locator =
+                ExternalSummaryTarget::internal_summary_locator(&formal, &summary.model_id)
+                    .ok_or_else(|| ProcedureSummaryBindingError::TargetMismatch {
+                        summary_id: summary.id.clone(),
+                    })?;
+            let summary_target =
+                ExternalSummaryTarget::from_locator(&locator).ok_or_else(|| {
+                    ProcedureSummaryBindingError::TargetMismatch {
+                        summary_id: summary.id.clone(),
+                    }
+                })?;
+            let receiver = summary
+                .target
+                .has_receiver
+                .then_some(ExactProcedureSummaryReceiver);
+            let parameters = (0..summary.target.parameter_count)
+                .map(ExactProcedureSummaryParameter::new)
+                .collect();
+            let binding = ExactProcedureSummaryTargetBinding::new(
+                summary.id.clone(),
+                summary.target.clone(),
+                target.provenance_artifact_key(root_artifact),
+                locator,
+                ExactProcedureSummaryBoundary::new(receiver, parameters),
+            );
+            if groups
+                .insert(summary_target.clone(), (summary.id.clone(), authorizations))
+                .is_some()
+            {
+                return Err(ProcedureSummaryBindingError::ActiveModelSelection {
+                    detail: "two procedure-summary records share one bound target".to_owned(),
+                });
+            }
+            nodes.push((summary.as_ref(), binding));
+        }
+    }
+    let mut lowered = Vec::with_capacity(groups.len());
+    let set = lower_bound_nodes(&nodes, compatibility)?;
+    for (target, summary) in set.entries() {
+        let (record_id, authorizations) = groups.remove(target).ok_or_else(|| {
+            ProcedureSummaryBindingError::ActiveModelSelection {
+                detail: "lowered procedure summary lacks resolver-owned target aliases".to_owned(),
+            }
+        })?;
+        lowered.push(LoweredUnmaterializedSummary {
+            record_id,
+            target: target.clone(),
+            summary: summary.clone(),
+            authorizations: authorizations
+                .into_iter()
+                .map(
+                    |(call, slot, binding)| CallAuthorizedUnmaterializedSummaryBinding {
+                        call,
+                        slot,
+                        binding,
+                    },
+                )
+                .collect(),
+        });
+    }
+    debug_assert!(groups.is_empty());
+    Ok(lowered)
 }
 
 /// Select and bind the activated procedure summaries that model exact
@@ -257,15 +500,72 @@ pub fn bind_compiled_receiver_adjustment_summary(
         })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmaterializedExternalCallOccurrence {
+    pub call: ExternalSummaryCallIdentity,
+    pub slot: ExternalSummaryCallSlot,
+    pub target: UnmaterializedExternalTarget,
+}
+
+impl UnmaterializedExternalCallOccurrence {
+    pub fn for_call(
+        call: &CallSiteHandle,
+        slot: ExternalSummaryCallSlot,
+        target: UnmaterializedExternalTarget,
+    ) -> Self {
+        Self::for_identity(ExternalSummaryCallIdentity::for_call(call), slot, target)
+    }
+
+    #[doc(hidden)]
+    pub fn for_identity(
+        call: ExternalSummaryCallIdentity,
+        slot: ExternalSummaryCallSlot,
+        target: UnmaterializedExternalTarget,
+    ) -> Self {
+        Self { call, slot, target }
+    }
+}
+
+pub fn unmaterialized_external_call_occurrences(
+    boundaries: &[DispatchBoundary],
+) -> Vec<UnmaterializedExternalCallOccurrence> {
+    let mut result = Vec::new();
+    for boundary in boundaries {
+        for provenance in boundary.provenance.iter() {
+            if let OracleRelationOwner::Dispatch(call) = provenance.owner() {
+                for (slot, target) in [
+                    (
+                        ExternalSummaryCallSlot::Declared,
+                        boundary.unmaterialized_external_target(),
+                    ),
+                    (
+                        ExternalSummaryCallSlot::Executed,
+                        boundary.executed_external_target(),
+                    ),
+                ] {
+                    if let Some(target) = target {
+                        result.push(UnmaterializedExternalCallOccurrence::for_call(
+                            call,
+                            slot,
+                            target.clone(),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
 pub fn bind_active_unmaterialized_procedure_summaries(
     active: &ResolvedActiveSemanticModels,
-    targets: &[UnmaterializedExternalTarget],
+    occurrences: &[UnmaterializedExternalCallOccurrence],
     root_artifact: &SemanticArtifactKey,
     compatibility: ExternalSummaryCompatibilityKey,
 ) -> Result<Option<ExternalSemanticSummarySet>, ProcedureSummaryBindingError> {
     bind_unmaterialized_summary_matches(
         active,
-        targets,
+        occurrences,
         root_artifact,
         compatibility,
         |target| {
@@ -280,13 +580,13 @@ pub fn bind_active_unmaterialized_procedure_summaries(
 /// Bind paths only through the same immutable publication that admitted them.
 pub fn bind_snapshot_unmaterialized_procedure_summaries(
     snapshot: &brokk_bifrost_analysis::analyzer::semantic_model::ActiveSemanticModelSnapshot,
-    targets: &[UnmaterializedExternalTarget],
+    occurrences: &[UnmaterializedExternalCallOccurrence],
     root_artifact: &SemanticArtifactKey,
     compatibility: ExternalSummaryCompatibilityKey,
 ) -> Result<Option<ExternalSemanticSummarySet>, ProcedureSummaryBindingError> {
     bind_unmaterialized_summary_matches(
         snapshot.active_models(),
-        targets,
+        occurrences,
         root_artifact,
         compatibility,
         |target| snapshot.procedure_summaries_for_external_target(target),
@@ -294,9 +594,68 @@ pub fn bind_snapshot_unmaterialized_procedure_summaries(
     )
 }
 
+/// Select once per full target while retaining independent call authorizations.
+#[doc(hidden)]
+pub fn select_admitted_unmaterialized_summary_families<'a>(
+    active: &ResolvedActiveSemanticModels,
+    occurrences: &'a [UnmaterializedExternalCallOccurrence],
+    mut select: impl FnMut(&'a UnmaterializedExternalTarget) -> ProcedureSummaryMatch,
+) -> Result<Vec<PartitionedUnmaterializedSummaryFamily<'a>>, ProcedureSummaryBindingError> {
+    let mut selected_by_target = HashMap::default();
+    // Refuse the whole occurrence key when any arm refuses or disagrees.
+    let mut grouped = BTreeMap::new();
+    for occurrence in occurrences {
+        let target = &occurrence.target;
+        let cached = match selected_by_target.entry(target) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let matched = select(target);
+                let selected = select_unmaterialized_flow_summary(&matched)?;
+                let candidate = selected.and_then(|selected| {
+                    selected
+                        .bind_unmaterialized_call_shape(target)
+                        .map(|binding| (selected.clone(), binding))
+                });
+                entry.insert(candidate)
+            }
+        };
+        let candidate = cached
+            .as_ref()
+            .map(|(selected, binding)| (selected.clone(), binding.clone(), target));
+        let key = (occurrence.call, target.locator().clone(), occurrence.slot);
+        match grouped.entry(key) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(candidate);
+            }
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                let agrees = match (entry.get(), &candidate) {
+                    (Some((left, lb, _)), Some((right, rb, _))) => {
+                        Arc::ptr_eq(&left.shard, &right.shard)
+                            && left.record.id == right.record.id
+                            && lb == rb
+                    }
+                    _ => false,
+                };
+                if !agrees {
+                    entry.insert(None);
+                }
+            }
+        }
+    }
+    let admitted = grouped
+        .into_iter()
+        .filter_map(|((call, _, slot), candidate)| {
+            candidate.map(|(selected, binding, target)| (call, slot, selected, binding, target))
+        })
+        .collect();
+    Ok(partition_admitted_unmaterialized_summary_families(
+        active, admitted,
+    ))
+}
+
 fn bind_unmaterialized_summary_matches(
     active: &ResolvedActiveSemanticModels,
-    targets: &[UnmaterializedExternalTarget],
+    occurrences: &[UnmaterializedExternalCallOccurrence],
     root_artifact: &SemanticArtifactKey,
     compatibility: ExternalSummaryCompatibilityKey,
     select: impl Fn(&UnmaterializedExternalTarget) -> ProcedureSummaryMatch,
@@ -305,34 +664,9 @@ fn bind_unmaterialized_summary_matches(
         &Arc<CompiledProcedureSummary>,
     ) -> Arc<CompiledProcedureSummary>,
 ) -> Result<Option<ExternalSemanticSummarySet>, ProcedureSummaryBindingError> {
-    let mut families = HashMap::<usize, SelectedUnmaterializedSummaryFamily>::default();
-    for target in targets {
-        let matched = select(target);
-        let Some(selected) = select_unmaterialized_flow_summary(&matched)? else {
-            continue;
-        };
-        let family = match families.entry(Arc::as_ptr(&selected.shard) as usize) {
-            std::collections::hash_map::Entry::Occupied(family) => family.into_mut(),
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                // An open shard order cannot place the family. Its targets
-                // keep their call boundaries, as an incomplete selection does.
-                let Ok(order) = active.procedure_summary_shard_order(&selected.shard) else {
-                    continue;
-                };
-                slot.insert(SelectedUnmaterializedSummaryFamily {
-                    order,
-                    shard: Arc::clone(&selected.shard),
-                    language: selected.shard.manifest.language.clone(),
-                    root_ids: HashSet::default(),
-                })
-            }
-        };
-        family.root_ids.insert(selected.record.id.clone());
-    }
-
-    let mut families = families.into_values().collect::<Vec<_>>();
-    families.sort_unstable_by_key(|family| family.order);
+    let families = select_admitted_unmaterialized_summary_families(active, occurrences, select)?;
     let mut aliases = Vec::new();
+    let mut unmaterialized_summaries = Vec::new();
     for family in families {
         // An open family read leaves this family's targets unbound.
         let Ok(payload) = active
@@ -344,153 +678,22 @@ fn bind_unmaterialized_summary_matches(
             .iter()
             .map(|record| admit(&family.shard, record))
             .collect::<Vec<_>>();
-        let by_id = payload
-            .iter()
-            .map(|summary| (summary.id.as_str(), summary))
-            .collect::<HashMap<_, _>>();
-        let mut pending = family.root_ids.into_iter().collect::<Vec<_>>();
-        pending.sort_unstable_by(|left, right| right.cmp(left));
-        let mut selected_ids = HashSet::default();
-        while let Some(id) = pending.pop() {
-            if !selected_ids.insert(id.clone()) {
-                continue;
-            }
-            let summary = by_id.get(id.as_str()).ok_or_else(|| {
-                ProcedureSummaryBindingError::ActiveModelSelection {
-                    detail: format!(
-                        "activated procedure-summary dependency `{id}` is missing from its payload"
-                    ),
-                }
-            })?;
-            for effect in &summary.effects {
-                match effect {
-                    CompiledSummaryEffect::Call { callee, .. } => pending.push(callee.clone()),
-                    CompiledSummaryEffect::AmbiguousCall { candidates, .. } => {
-                        pending.extend(candidates.iter().cloned());
-                    }
-                    CompiledSummaryEffect::Allocation { .. }
-                    | CompiledSummaryEffect::Escape { .. }
-                    | CompiledSummaryEffect::UnknownCall { .. }
-                    | CompiledSummaryEffect::UnknownCallBoundary { .. }
-                    | CompiledSummaryEffect::Sanitize { .. } => {}
-                }
-            }
-        }
-        let summaries = payload
-            .iter()
-            .filter(|summary| selected_ids.contains(&summary.id))
-            .cloned()
-            .collect::<Vec<_>>();
-        let mut bindings = Vec::with_capacity(summaries.len());
-        let mut bindings_by_summary_target = BTreeMap::<
-            ExternalSummaryTarget,
-            Vec<brokk_bifrost_analysis::analyzer::semantic_model::UnmaterializedExternalSummaryCallShapeBinding>,
-        >::new();
-        for summary in &summaries {
-            let Some((_owner, member)) = authored_procedure_target_identity_for_pack(
-                &family.shard.manifest.language,
-                family.shard.manifest.schema_version,
-                &summary.target.path,
-                &summary.target.symbol,
-            ) else {
-                return Err(ProcedureSummaryBindingError::TargetMismatch {
-                    summary_id: summary.id.clone(),
-                });
-            };
-            let mut applicable = Vec::new();
-            // No owner prefilter: the active matcher also selects a summary
-            // authored under a declaration alias of the resolved owner
-            // (#9903). The re-match and the call-shape binding prove the owner.
-            for target in targets.iter().filter(|target| {
-                target.language().semantic_pack_label() == family.language
-                    && target.has_receiver() == summary.target.has_receiver
-                    && member == target.member()
-            }) {
-                let matched = select(target);
-                let Some(selected) = select_unmaterialized_flow_summary(&matched)? else {
-                    continue;
-                };
-                if Arc::ptr_eq(&selected.shard, &family.shard)
-                    && selected.record.model_id == summary.model_id
-                    && selected.record.id == summary.id
-                {
-                    let binding =
-                        selected
-                            .bind_unmaterialized_call_shape(target)
-                            .ok_or_else(|| ProcedureSummaryBindingError::TargetMismatch {
-                                summary_id: summary.id.clone(),
-                            })?;
-                    applicable.push((target, binding));
-                }
-            }
-            // Different call sites with the same resolver-owned target
-            // locator are one semantic alias. Their argument value IDs differ,
-            // but the binding and summary locator are identical.
-            applicable.sort_unstable_by(|left, right| {
-                left.1.actual_locator().cmp(right.1.actual_locator())
-            });
-            applicable.dedup_by(|left, right| left.1.actual_locator() == right.1.actual_locator());
-            let Some((target, first_binding)) = applicable.first() else {
-                return Err(ProcedureSummaryBindingError::MissingBinding {
-                    summary_id: summary.id.clone(),
-                });
-            };
-            let receiver = summary
-                .target
-                .has_receiver
-                .then_some(ExactProcedureSummaryReceiver);
-            let parameters = (0..summary.target.parameter_count)
-                .map(ExactProcedureSummaryParameter::new)
-                .collect();
-            let formal_locator = first_binding.formal_locator().clone();
-            let summary_locator =
-                ExternalSummaryTarget::internal_summary_locator(&formal_locator, &summary.model_id)
-                    .ok_or_else(|| ProcedureSummaryBindingError::TargetMismatch {
-                        summary_id: summary.id.clone(),
-                    })?;
-            let summary_target =
-                ExternalSummaryTarget::from_locator(&summary_locator).ok_or_else(|| {
-                    ProcedureSummaryBindingError::TargetMismatch {
-                        summary_id: summary.id.clone(),
-                    }
-                })?;
-            bindings.push(ExactProcedureSummaryTargetBinding::new(
-                summary.id.clone(),
-                summary.target.clone(),
-                target.provenance_artifact_key(root_artifact),
-                summary_locator,
-                ExactProcedureSummaryBoundary::new(receiver, parameters),
-            ));
-            let retained = bindings_by_summary_target
-                .entry(summary_target)
-                .or_default();
-            for (_, binding) in applicable {
-                debug_assert_eq!(binding.formal_locator(), &formal_locator);
-                retained.push(binding);
-            }
-        }
-        let set = bind_compiled_procedure_summaries(&summaries, bindings, compatibility)?;
-        for (summary_target, summary) in set.entries() {
-            let bindings = bindings_by_summary_target
-                .get(summary_target)
-                .ok_or_else(|| ProcedureSummaryBindingError::ActiveModelSelection {
-                    detail: format!(
-                        "lowered procedure summary at `{}:{:?}` lacks resolver-owned target aliases",
-                        summary_target.path().as_str(),
-                        summary_target.declaration()
-                    ),
-                })?;
-            aliases.extend(
-                bindings
-                    .iter()
-                    .cloned()
-                    .map(|binding| (binding, summary.clone())),
-            );
+        for lowered in lower_unmaterialized_summary_family_by_formal_locator(
+            &payload,
+            family.root_ids.iter().map(String::as_str),
+            &family.shard,
+            &family.admitted,
+            root_artifact,
+            compatibility,
+        )? {
+            aliases.extend(lowered.authorizations);
+            unmaterialized_summaries.push(lowered.summary);
         }
     }
 
-    let chains = targets
+    let chains = occurrences
         .iter()
+        .map(|occurrence| &occurrence.target)
         .filter_map(|target| {
             target
                 .receiver_adjustment_call
@@ -529,8 +732,9 @@ fn bind_unmaterialized_summary_matches(
     if aliases.is_empty() && implicit.is_empty() {
         return Ok(None);
     }
-    ExternalSemanticSummarySet::try_new_with_unmaterialized_call_shape_bindings(
+    ExternalSemanticSummarySet::try_new_with_call_authorized_unmaterialized_bindings(
         implicit,
+        unmaterialized_summaries,
         aliases,
         compatibility,
     )
@@ -546,7 +750,7 @@ fn select_unmaterialized_flow_summary(
     ProcedureSummaryBindingError,
 > {
     if matched.applicability
-        == brokk_bifrost_analysis::analyzer::semantic_model::ProcedureSummaryApplicability::Incomplete
+        != brokk_bifrost_analysis::analyzer::semantic_model::ProcedureSummaryApplicability::Complete
     {
         // Keep the unresolved call boundary and any partial findings. An
         // existing model with incomplete applicability cannot close it.
@@ -562,7 +766,7 @@ fn select_unmaterialized_flow_summary(
             })
         }
         SemanticModelMatchDisposition::Unique => match matched.records.as_slice() {
-            [selected] => Ok(Some(selected)),
+            [selected] => Ok(brokk_bifrost_analysis::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&selected.record, selected.actual_to_formal.as_deref()).then_some(selected)),
             _ => Err(ProcedureSummaryBindingError::ActiveModelSelection {
                 detail: "unique procedure-summary lookup returned a non-unique record set"
                     .to_owned(),
@@ -579,22 +783,11 @@ fn select_unmaterialized_flow_summary(
                     detail: "conflicting procedure-summary lookup returned one record".to_owned(),
                 });
             }
-            Ok(conflicting_flow_candidates_agree(
-                &first.record,
-                rest.iter().map(|other| other.record.as_ref()),
-            )
-            .then_some(first))
+            Ok((brokk_bifrost_analysis::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&first.record, first.actual_to_formal.as_deref())
+                && rest.iter().all(|other| brokk_bifrost_analysis::analyzer::semantic_model::compiled_summary_supports_flow_mapping(&other.record, other.actual_to_formal.as_deref()) && activated_procedure_summary_flow_claims_agree(other, first)))
+                .then_some(first))
         }
     }
-}
-
-fn conflicting_flow_candidates_agree<'a>(
-    first: &CompiledProcedureSummary,
-    others: impl IntoIterator<Item = &'a CompiledProcedureSummary>,
-) -> bool {
-    others
-        .into_iter()
-        .all(|other| compiled_flow_claims_agree(other, first))
 }
 
 /// Bind one already-selected compiled summary family to exact mounted procedures.
@@ -625,24 +818,52 @@ pub fn bind_compiled_procedure_summaries<T: std::borrow::Borrow<CompiledProcedur
         });
     }
 
-    let index_by_id = records
+    let binding_by_id = bindings
         .iter()
-        .enumerate()
-        .map(|(index, summary)| (summary.id.as_str(), index))
+        .map(|binding| (binding.summary_id(), binding))
         .collect::<HashMap<_, _>>();
+    let mut nodes = Vec::with_capacity(records.len());
+    for summary in &records {
+        let binding = binding_by_id
+            .get(summary.id.as_str())
+            .copied()
+            .ok_or_else(|| ProcedureSummaryBindingError::MissingBinding {
+                summary_id: summary.id.clone(),
+            })?;
+        nodes.push((*summary, binding.clone()));
+    }
     for binding in &bindings {
-        if !index_by_id.contains_key(binding.summary_id()) {
+        if records
+            .binary_search_by(|record| record.id.as_str().cmp(binding.summary_id()))
+            .is_err()
+        {
             return Err(ProcedureSummaryBindingError::UnknownBinding {
                 summary_id: binding.summary_id().to_owned(),
             });
         }
     }
-    let binding_by_id = bindings
-        .iter()
-        .map(|binding| (binding.summary_id(), binding))
-        .collect::<HashMap<_, _>>();
+    lower_bound_nodes(&nodes, compatibility)
+}
 
-    let mut exact_targets = bindings.iter().collect::<Vec<_>>();
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BOUND_NODE_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn lower_bound_nodes(
+    nodes: &[(
+        &CompiledProcedureSummary,
+        ExactProcedureSummaryTargetBinding,
+    )],
+    compatibility: ExternalSummaryCompatibilityKey,
+) -> Result<ExternalSemanticSummarySet, ProcedureSummaryBindingError> {
+    let records = nodes.iter().map(|(record, _)| *record).collect::<Vec<_>>();
+    let bindings = nodes.iter().map(|(_, binding)| binding).collect::<Vec<_>>();
+    let mut index_by_id = HashMap::default();
+    for (index, record) in records.iter().enumerate() {
+        index_by_id.entry(record.id.as_str()).or_insert(index);
+    }
+    let mut exact_targets = bindings.clone();
     exact_targets.sort_unstable_by(|left, right| {
         left.artifact
             .mount()
@@ -665,16 +886,9 @@ pub fn bind_compiled_procedure_summaries<T: std::borrow::Borrow<CompiledProcedur
             summary_id: pair[1].summary_id().to_owned(),
         });
     }
-
-    let mut identities = Vec::with_capacity(records.len());
-    let mut origins = Vec::with_capacity(records.len());
-    for summary in &records {
-        let binding = binding_by_id
-            .get(summary.id.as_str())
-            .copied()
-            .ok_or_else(|| ProcedureSummaryBindingError::MissingBinding {
-                summary_id: summary.id.clone(),
-            })?;
+    let mut identities = Vec::with_capacity(nodes.len());
+    let mut origins = Vec::with_capacity(nodes.len());
+    for (summary, binding) in nodes {
         verify_target(summary, binding, compatibility)?;
         let origin = external_origin(summary)?;
         identities.push(ProcedureSummaryIdentity::new(
@@ -688,14 +902,17 @@ pub fn bind_compiled_procedure_summaries<T: std::borrow::Borrow<CompiledProcedur
         ));
         origins.push(origin);
     }
-
     let graph = resolve_dependency_graph(&records, &index_by_id)?;
     let cancellation = CancellationToken::new();
     let mut budget = CfgAlgorithmBudget::default();
     let mut request = CfgAlgorithmRequest::new(&mut budget, &cancellation);
+    #[cfg(test)]
+    BOUND_NODE_COUNTS.with(|counts| {
+        let (graphs, bodies) = counts.get();
+        counts.set((graphs + 1, bodies));
+    });
     let sccs = strongly_connected_components(&graph, &mut request)
         .map_err(|_| ProcedureSummaryBindingError::InvalidRecursion)?;
-
     build_summary_set(
         &records,
         &bindings,
@@ -703,6 +920,7 @@ pub fn bind_compiled_procedure_summaries<T: std::borrow::Borrow<CompiledProcedur
         &origins,
         &graph,
         &sccs.components,
+        &index_by_id,
         compatibility,
     )
 }
@@ -807,26 +1025,12 @@ fn resolve_dependency_graph(
 ) -> Result<ProcedureDependencyGraph, ProcedureSummaryBindingError> {
     let mut dependencies = vec![Vec::new(); records.len()];
     for (caller, summary) in records.iter().enumerate() {
-        for effect in &summary.effects {
-            match effect {
-                CompiledSummaryEffect::Call { callee, .. } => {
-                    dependencies[caller].push(resolve_callee_index(summary, callee, index_by_id)?)
-                }
-                CompiledSummaryEffect::AmbiguousCall { candidates, .. } => {
-                    for callee in candidates {
-                        dependencies[caller].push(resolve_callee_index(
-                            summary,
-                            callee,
-                            index_by_id,
-                        )?);
-                    }
-                }
-                CompiledSummaryEffect::Allocation { .. }
-                | CompiledSummaryEffect::Escape { .. }
-                | CompiledSummaryEffect::UnknownCall { .. }
-                | CompiledSummaryEffect::UnknownCallBoundary { .. }
-                | CompiledSummaryEffect::Sanitize { .. } => {}
-            }
+        for callee in compiled_summary_callee_ids(summary) {
+            dependencies[caller].push(if callee == summary.id {
+                caller
+            } else {
+                resolve_callee_index(summary, callee, index_by_id)?
+            });
         }
         dependencies[caller].sort_unstable();
         dependencies[caller].dedup();
@@ -851,17 +1055,14 @@ fn resolve_callee_index(
 #[allow(clippy::too_many_arguments)]
 fn build_summary_set(
     records: &[&CompiledProcedureSummary],
-    bindings: &[ExactProcedureSummaryTargetBinding],
+    bindings: &[&ExactProcedureSummaryTargetBinding],
     identities: &[ProcedureSummaryIdentity],
     origins: &[ExternalSummaryOrigin],
     graph: &ProcedureDependencyGraph,
     components: &[Box<[usize]>],
+    index_by_id: &HashMap<&str, usize>,
     compatibility: ExternalSummaryCompatibilityKey,
 ) -> Result<ExternalSemanticSummarySet, ProcedureSummaryBindingError> {
-    let binding_by_id = bindings
-        .iter()
-        .map(|binding| (binding.summary_id(), binding))
-        .collect::<HashMap<_, _>>();
     let component_order = ProcedureDependencyComponentOrder::new(graph, components, records.len())
         .ok_or(ProcedureSummaryBindingError::InvalidRecursion)?;
     let component_by_node = &component_order.component_by_node;
@@ -937,7 +1138,7 @@ fn build_summary_set(
 
         for &member in &members {
             let summary = records[member];
-            let binding = binding_by_id[summary.id.as_str()];
+            let binding = bindings[member];
             let dependencies = dependency_keys(
                 member,
                 component,
@@ -965,7 +1166,8 @@ fn build_summary_set(
                         &evidence,
                         &dependencies,
                         &key_by_node,
-                        records,
+                        member,
+                        index_by_id,
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()?;
@@ -1004,6 +1206,11 @@ fn build_summary_set(
                 SummaryDimensionClaim::new(SummaryDimension::Effect, coverage_status)
                     .map_err(|source| invalid_summary(summary, source))?,
             ];
+            #[cfg(test)]
+            BOUND_NODE_COUNTS.with(|counts| {
+                let (graphs, bodies) = counts.get();
+                counts.set((graphs, bodies + 1));
+            });
             let lowered = SemanticProcedureSummary::try_new_with_coverage(
                 key_by_node[member]
                     .clone()
@@ -1143,7 +1350,8 @@ fn lower_effect(
     evidence: &SummaryEvidence,
     dependencies: &[SummaryDependencyKey],
     key_by_node: &[Option<ProcedureSummaryKey>],
-    records: &[&CompiledProcedureSummary],
+    caller: usize,
+    index_by_id: &HashMap<&str, usize>,
 ) -> Result<SummaryEffect, ProcedureSummaryBindingError> {
     // A sanitize effect carries ports and labels, not an event. It removes the
     // named labels as the tainted value crosses the matching modeled transfer
@@ -1185,7 +1393,8 @@ fn lower_effect(
                 callee,
                 dependencies,
                 key_by_node,
-                records,
+                caller,
+                index_by_id,
             )?),
             witness: None,
         },
@@ -1209,7 +1418,16 @@ fn lower_effect(
         } => {
             let candidates = candidates
                 .iter()
-                .map(|callee| find_dependency(summary, callee, dependencies, key_by_node, records))
+                .map(|callee| {
+                    find_dependency(
+                        summary,
+                        callee,
+                        dependencies,
+                        key_by_node,
+                        caller,
+                        index_by_id,
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             SummaryEffectKey::ambiguous_call(
                 event,
@@ -1476,14 +1694,14 @@ fn find_dependency(
     callee_id: &str,
     dependencies: &[SummaryDependencyKey],
     key_by_node: &[Option<ProcedureSummaryKey>],
-    records: &[&CompiledProcedureSummary],
+    caller: usize,
+    index_by_id: &HashMap<&str, usize>,
 ) -> Result<SummaryDependencyKey, ProcedureSummaryBindingError> {
-    let callee = records
-        .binary_search_by(|record| record.id.as_str().cmp(callee_id))
-        .map_err(|_| ProcedureSummaryBindingError::UnboundCallee {
-            summary_id: summary.id.clone(),
-            callee_id: callee_id.to_owned(),
-        })?;
+    let callee = if callee_id == summary.id {
+        caller
+    } else {
+        resolve_callee_index(summary, callee_id, index_by_id)?
+    };
     let identity = key_by_node[callee]
         .as_ref()
         .expect("callee key created before effect lowering")
@@ -1620,6 +1838,118 @@ mod external_flow_selection_tests {
     use super::*;
     use brokk_bifrost_test_macros::hardwon;
 
+    #[test]
+    #[hardwon("#22120: reuse external summary selection across identical call shapes")]
+    fn issue_22120_selection_is_memoized_per_full_target() {
+        use brokk_bifrost_analysis::analyzer::semantic::{SemanticLanguage, StableDigest};
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            CatalogPackSourceKind, CompilerOptions, SemanticModelActivationEvidence, SourceFormat,
+            compile_source, test_snapshot_from_compiled_pack_with_evidences,
+        };
+        use brokk_bifrost_core::analyzer::model::Language;
+        use serde_json::json;
+        let summaries = ["fetch", "other"].map(|name| json!({"id":format!("s.{name}"),"target":{"path":"fixture.go","symbol":format!("test.Owner.{name}(value)"),"has_receiver":false,"parameter_count":1},"completeness":"complete","transfers":[{"input":{"kind":"parameter","ordinal":0},"exit_kind":"normal","output":{"kind":"normal_return"}}],"effects":[]}));
+        let source = json!({"schema_version":16,"pack_id":"test.22120.memo","version":"1.0.0","producer":{"name":"test","version":"1.0.0"},"language":"go","ecosystem":"go","compatibility":{"toolchains":[]},"provenance":{"source":"test"},"license":"NOASSERTION","completeness":"complete","safety":{"generated_code_only":false,"review_required":false},"shards":[{"id":"s","activation":[{}],"payload":{"kind":"procedure_summaries","summaries":summaries}}]});
+        let pack = compile_source(
+            SourceFormat::Json,
+            &serde_json::to_vec(&source).unwrap(),
+            &CompilerOptions::default(),
+        )
+        .unwrap();
+        let snapshot = test_snapshot_from_compiled_pack_with_evidences(
+            pack,
+            vec![SemanticModelActivationEvidence {
+                authored_block: None,
+                language: "go".into(),
+                ecosystem: "go".into(),
+                package: None,
+                module: None,
+                toolchain: None,
+                target: None,
+                configuration: None,
+                production_input_digest: None,
+                verified_raw_artifacts: Vec::new(),
+            }],
+            CatalogPackSourceKind::EphemeralWorkspace,
+        );
+        let target = |name| {
+            UnmaterializedExternalTarget::new_modeled(
+                "test.Owner",
+                name,
+                SemanticLanguage::Standard(Language::Go),
+                1,
+                false,
+            )
+            .unwrap()
+        };
+        let fetch = target("fetch");
+        let missing = target("missing");
+        let other = target("other");
+        let mut occurrences = Vec::new();
+        let call = |i: usize| {
+            ExternalSummaryCallIdentity::from_digest(StableDigest::sha256(
+                format!("call-{i}").as_bytes(),
+            ))
+        };
+        for (range, target) in [(0..5, &fetch), (5..8, &missing), (8..10, &other)] {
+            for i in range {
+                occurrences.push(UnmaterializedExternalCallOccurrence::for_identity(
+                    call(i),
+                    ExternalSummaryCallSlot::Declared,
+                    target.clone(),
+                ));
+            }
+        }
+        occurrences.push(UnmaterializedExternalCallOccurrence::for_identity(
+            call(0),
+            ExternalSummaryCallSlot::Declared,
+            fetch.clone().with_target_identity_only(),
+        ));
+        let mut visits = HashMap::<UnmaterializedExternalTarget, usize>::default();
+        let families = select_admitted_unmaterialized_summary_families(
+            snapshot.active_models(),
+            &occurrences,
+            |target| {
+                *visits.entry(target.clone()).or_default() += 1;
+                snapshot.procedure_summaries_for_external_target(target)
+            },
+        )
+        .unwrap();
+        assert_eq!(visits.len(), 4, "{visits:?}");
+        assert!(visits.values().all(|count| *count == 1), "{visits:?}");
+        let admitted = families
+            .iter()
+            .flat_map(|family| &family.admitted)
+            .map(|entry| entry.0)
+            .collect::<std::collections::BTreeSet<_>>();
+        let expected = (1..5)
+            .chain(8..10)
+            .map(call)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(admitted, expected);
+        assert_eq!(
+            families
+                .iter()
+                .map(|family| family.admitted.len())
+                .sum::<usize>(),
+            6
+        );
+        let error = select_admitted_unmaterialized_summary_families(
+            snapshot.active_models(),
+            &occurrences[..1],
+            |_| {
+                let mut malformed =
+                    brokk_bifrost_analysis::analyzer::semantic_model::empty_procedure_match();
+                malformed.disposition = SemanticModelMatchDisposition::Unique;
+                malformed
+            },
+        );
+        assert!(matches!(
+            error,
+            Err(ProcedureSummaryBindingError::ActiveModelSelection { .. })
+        ));
+    }
+
     fn summary() -> CompiledProcedureSummary {
         CompiledProcedureSummary {
             id: "same-record".to_owned(),
@@ -1670,7 +2000,11 @@ mod external_flow_selection_tests {
         candidate.normal_continuation_absent = true;
 
         assert_eq!(candidate.target, first.target);
-        assert!(!conflicting_flow_candidates_agree(&first, [&candidate]));
+        assert!(
+            !brokk_bifrost_analysis::analyzer::semantic_model::compiled_flow_claims_agree(
+                &first, &candidate
+            )
+        );
     }
 }
 

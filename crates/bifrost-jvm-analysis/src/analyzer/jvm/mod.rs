@@ -538,11 +538,26 @@ pub(crate) fn failed_with_diagnostics(
 /// dependency-discovery build files and the toolchain declaration.
 pub(crate) fn is_jvm_configuration_input_path(path: &std::path::Path) -> bool {
     dependency_discovery::is_jvm_dependency_input_path(path)
-        || path == std::path::Path::new(".bifrost/jvm-toolchains.json")
+        || path == std::path::Path::new(toolchains_document::DOCUMENT_PATH)
         || dependency_evidence::is_jvm_runtime_pin(path)
         || path
             .file_name()
             .is_some_and(|name| name == "build.sbt" || name == "build.sbt.lock")
+}
+
+pub(crate) fn jvm_configuration_input_max_bytes(rel_path: &std::path::Path) -> Option<usize> {
+    if rel_path.components().any(
+        |component| matches!(component, std::path::Component::Normal(name) if name == "buildSrc"),
+    ) {
+        return None;
+    }
+    if rel_path == std::path::Path::new(toolchains_document::DOCUMENT_PATH) {
+        return Some(toolchains_document::MAX_DOCUMENT_BYTES);
+    }
+    if is_jvm_configuration_input_path(rel_path) {
+        return Some(4 * 1024 * 1024);
+    }
+    None
 }
 
 /// Classify a peeked `OnceLock<JvmExternalDeclarationIndex>` cell for the

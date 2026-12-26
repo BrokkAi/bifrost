@@ -151,6 +151,9 @@ pub(super) fn call_shape_expansions_for_input(
     bindings: &mut CallBindingCache,
     selected_python_callees: Option<&Arc<[Range]>>,
     isolated_rust_refinement: bool,
+    rust_scalar_session: Option<
+        &mut crate::analyzer::usages::call_relations::CallTargetScalarSession<'_>,
+    >,
     receiver_facts: &mut HashMap<ProjectFile, Arc<FileFacts>>,
     budget: &mut CodeQueryExecutionBudget,
     limits: CodeQueryExecutionLimits,
@@ -307,9 +310,21 @@ pub(super) fn call_shape_expansions_for_input(
         && needs_rust_provenance_refinement(&report.outcome)
         && let Some(callee_range) = report.outcome.callee_range
         && let Some(lookup) = if isolated_rust_refinement {
-            bindings.resolved_call_target_with_exact_shared_batch(analyzer, file, callee_range, cancellation)
+            bindings.resolved_call_target_with_exact_shared_batch_in_session(
+                analyzer,
+                file,
+                callee_range,
+                cancellation,
+                rust_scalar_session,
+            )
         } else {
-            bindings.resolved_call_target(analyzer, file, callee_range, cancellation)
+            bindings.resolved_call_target_in_session(
+                analyzer,
+                file,
+                callee_range,
+                cancellation,
+                rust_scalar_session,
+            )
         }
         && lookup.outcome.status == DefinitionLookupStatus::Resolved
         && lookup.outcome.diagnostics.is_empty()
@@ -381,22 +396,24 @@ pub(super) fn call_shape_expansions_for_input(
 }
 
 /// Resolve, in one resolver batch per file, the callees that the Python rows
-/// of one `call_shape` step are about to ask for.
+/// of one `call_shape` or `exact_external_callee` step are about to ask for.
 ///
 /// [`call_shape_expansions_for_input`] resolves a Python call's callee to tell
-/// a constructor from a function call. Asked one row at a time, every call
-/// opens its own resolver operation, and an operation derives data whose size
-/// follows the file (the module's initialization order, its parse tree). A
-/// step over every call of a file then costs calls times file size: 1,179
-/// calls in one 3,000-line test file took minutes (#14721). A batch pays that
-/// setup once per file.
+/// a constructor from a function call, and [`exact_external_callee_expansions`]
+/// reads the same resolution for the callee's external identity. When both
+/// steps ask for the same calls, the second reuses the first one's batch.
+/// Asked one row at a time, every call opens its own resolver operation, and
+/// an operation derives data whose size follows the file (the module's
+/// initialization order, its parse tree). A step over every call of a file then
+/// costs calls times file size: 1,179 calls in one 3,000-line test file took
+/// minutes (#14721). A batch pays that setup once per file.
 ///
-/// Only a row whose own match is a call node is batched, so this pass costs
-/// one step per row. A row that needs a facts lookup or a search for its
-/// enclosing call, and any late miss, still resolves on demand. `limit` is the
-/// number of rows the step can still emit, under its own output limit and the
-/// query's remaining row budget; each input row yields at most one shape, so
-/// rows past it are left to that on-demand path as well.
+/// Only a call shape, or a row whose own match is a call node, is batched, so
+/// this pass costs one step per row. A row that needs a facts lookup or a
+/// search for its enclosing call, and any late miss, still resolves on demand.
+/// `limit` is the number of rows the step can still emit, under its own output
+/// limit and the query's remaining row budget; each input row yields at most one
+/// shape, so rows past it are left to that on-demand path as well.
 pub(super) fn prefetch_python_callees(
     analyzer: &dyn IAnalyzer,
     rows: &[PipelineRow],
@@ -410,26 +427,32 @@ pub(super) fn prefetch_python_callees(
         if cancellation.is_some_and(CancellationToken::is_cancelled) {
             return HashMap::default();
         }
-        let PipelineValue::StructuralMatch(seed) = &row.value else {
-            continue;
+        let is_python = |file| crate::analyzer::common::language_for_file(file) == Language::Python;
+        let (file, callee) = match &row.value {
+            PipelineValue::StructuralMatch(seed) if is_python(&seed.file) => {
+                let node = seed.fact_match.node;
+                if !seed.facts.node(node).kind.satisfies(NormalizedKind::Call) {
+                    continue;
+                }
+                let callee = crate::analyzer::usages::call_shape::call_site_callee_range(
+                    &seed.facts,
+                    spawn_operand_call(&seed.facts, node).unwrap_or(node),
+                );
+                (&seed.file, callee)
+            }
+            PipelineValue::CallShape(value) if is_python(&value.report.outcome.file) => (
+                &value.report.outcome.file,
+                value.report.outcome.callee_range,
+            ),
+            _ => continue,
         };
-        if crate::analyzer::common::language_for_file(&seed.file) != Language::Python {
-            continue;
-        }
-        let node = seed.fact_match.node;
-        if !seed.facts.node(node).kind.satisfies(NormalizedKind::Call) {
-            continue;
-        }
-        let Some(callee) = crate::analyzer::usages::call_shape::call_site_callee_range(
-            &seed.facts,
-            spawn_operand_call(&seed.facts, node).unwrap_or(node),
-        ) else {
+        let Some(callee) = callee else {
             continue;
         };
         let next = files.len();
-        let index = *indices.entry(&seed.file).or_insert(next);
+        let index = *indices.entry(file).or_insert(next);
         if index == next {
-            files.push((&seed.file, Vec::new()));
+            files.push((file, Vec::new()));
         }
         files[index].1.push(callee);
     }
@@ -530,6 +553,7 @@ pub(super) fn exact_external_callee_expansions(
     value: &CallShapeValue,
     target: Option<&HashSet<String>>,
     target_identity: Option<&crate::query::CallIdentity>,
+    selected_python_callees: Option<&Arc<[Range]>>,
     cancellation: Option<&CancellationToken>,
 ) -> Vec<PipelineExpansion> {
     let outcome = &value.report.outcome;
@@ -540,12 +564,16 @@ pub(super) fn exact_external_callee_expansions(
     let mut proven_different = false;
     let resolved_external_callee = match crate::analyzer::common::language_for_file(&outcome.file) {
         Language::Python => outcome.callee_range.and_then(|callee_range| {
-            bindings.resolved_exact_external_callee(
-                analyzer,
-                &outcome.file,
-                callee_range,
-                cancellation,
-            )
+            bindings
+                .resolved_selected_call_target(
+                    analyzer,
+                    &outcome.file,
+                    callee_range,
+                    selected_python_callees,
+                    cancellation,
+                )?
+                .exact_external_call
+                .map(|proof| proof.canonical_callee().to_owned())
         }),
         Language::Rust => {
             let macro_call = matches!(

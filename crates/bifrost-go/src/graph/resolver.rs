@@ -623,16 +623,18 @@ fn import_bindings_from_imports(
         packages.dedup();
         if packages.is_empty() {
             // No workspace package answers this path. The local name it binds
-            // comes from the alias, then from the package clause an exact API
-            // pack records, then from the binding name the Go import parser
-            // already derived. That is exactly the precedence `get_definition`
-            // applies in `go_import_paths`, so a diagnostic and a definition
-            // cannot disagree about which package a qualifier names.
+            // is the alias verbatim, then the package clause an exact API pack
+            // records, then the name `default_go_import_local_name` presumes
+            // from the path. A presumed name is not proof of the package
+            // clause. Because Go forbids two imports binding one name, one
+            // wrong presumption leaves the source's real qualifier unbound or
+            // ambiguous; only two wrong presumptions in one file can swap
+            // packages, as the last-element rule always could.
             match alias {
                 Some(".") => bindings.dot_external.push(path),
                 _ => {
                     let local = match alias {
-                        Some(explicit) => Some(default_go_import_local_name(explicit)),
+                        Some(explicit) => Some(explicit.to_owned()),
                         None => declared_package_name(&path)
                             .or_else(|| Some(default_go_import_local_name(&path))),
                     };
@@ -648,7 +650,7 @@ fn import_bindings_from_imports(
             Some(".") => bindings.dot_workspace.extend(canonicals()),
             Some(explicit) => bindings
                 .workspace
-                .entry(default_go_import_local_name(explicit))
+                .entry(explicit.to_owned())
                 .or_default()
                 .extend(canonicals()),
             None => {
@@ -873,6 +875,71 @@ mod tests {
             Some(&vec![
                 "github.com/gohugoio/hugo/tpl/internal/go_templates/ordinarysuffix".to_owned()
             ])
+        );
+    }
+
+    #[test]
+    #[hardwon("#23017: unaliased Go v2+ module imports bound their `/vN` suffix, not the package")]
+    fn go_import_bindings_presume_major_version_parents_but_keep_aliases_and_clauses() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().canonicalize().unwrap();
+        let files = [
+            ("go.mod", "module example.test/m\n"),
+            ("consumer.go", "package main\n"),
+            ("thing/v2/thing.go", "package v2\n\nvar Thing int\n"),
+        ];
+        for (path, source) in files {
+            let file = root.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let project = TestProject::new(root.clone(), Language::Go);
+        let package_clauses = |file: &ProjectFile| match rel_path_string(file).as_str() {
+            "consumer.go" => Some("main".to_owned()),
+            "thing/v2/thing.go" => Some("v2".to_owned()),
+            _ => None,
+        };
+        let workspace_paths = GoWorkspacePathIndex::build(
+            &project,
+            &package_clauses,
+            &brokk_bifrost_core::hash::HashSet::default(),
+            Vec::new,
+        );
+        let all_files = project.all_files().unwrap();
+        let consumer = ProjectFile::new(root.clone(), "consumer.go");
+        let dir_index = build_parent_dir_index(all_files.iter());
+        let imports = vec![
+            import_info("github.com/Azure/sdk/compute/armcompute/v5", None),
+            import_info("k8s.io/api/core/v1", None),
+            import_info("example.com/client/v3", Some("v3")),
+            import_info("example.test/m/thing/v2", None),
+        ];
+
+        let bindings = import_bindings_from_imports(
+            &consumer,
+            &imports,
+            &dir_index,
+            &workspace_paths,
+            package_clauses,
+            |_| None,
+        );
+        let mut external: Vec<_> = bindings.external.into_iter().collect();
+        external.sort();
+        assert_eq!(
+            external,
+            vec![
+                (
+                    "armcompute".to_owned(),
+                    vec!["github.com/Azure/sdk/compute/armcompute/v5".to_owned()],
+                ),
+                ("v1".to_owned(), vec!["k8s.io/api/core/v1".to_owned()]),
+                ("v3".to_owned(), vec!["example.com/client/v3".to_owned()]),
+            ]
+        );
+        let workspace: Vec<_> = bindings.workspace.into_iter().collect();
+        assert_eq!(
+            workspace,
+            vec![("v2".to_owned(), vec!["example.test/m/thing/v2".to_owned()])]
         );
     }
 

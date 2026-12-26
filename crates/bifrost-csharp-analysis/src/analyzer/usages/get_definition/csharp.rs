@@ -1371,6 +1371,7 @@ fn csharp_external_member_evidence(
         authority: DefinitionResolutionAuthority::Incumbent,
         selection_callable: false,
         binding_external_call: None,
+        member_value_unproven: false,
     }
 }
 
@@ -4789,6 +4790,7 @@ fn csharp_external_constructor_evidence(
         authority: DefinitionResolutionAuthority::Incumbent,
         selection_callable: false,
         binding_external_call: None,
+        member_value_unproven: false,
     }
 }
 

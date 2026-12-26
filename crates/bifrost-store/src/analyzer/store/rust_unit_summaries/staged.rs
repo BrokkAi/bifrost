@@ -254,7 +254,7 @@ pub(in crate::analyzer::store) const RELATIONS: &[(&str, &str)] = &[
     ),
     (
         "trait_impls",
-        "subject_declaration_blob_id INTEGER, subject_declaration_site INTEGER, subject_rel_path TEXT, trait_declaration_blob_id INTEGER, trait_declaration_site INTEGER, trait_rel_path TEXT, impl_blob_id INTEGER, impl_site INTEGER, impl_rel_path TEXT, impl_declaration_id INTEGER, subject_declaring_crate_key BLOB, subject_declaring_module_path TEXT, subject_declaring_name TEXT, trait_declaring_crate_key BLOB, trait_declaring_module_path TEXT, trait_declaring_name TEXT",
+        "subject_declaration_blob_id INTEGER, subject_declaration_site INTEGER, subject_rel_path TEXT, trait_declaration_blob_id INTEGER, trait_declaration_site INTEGER, trait_rel_path TEXT, impl_blob_id INTEGER, impl_site INTEGER, impl_rel_path TEXT, impl_declaration_id INTEGER, subject_declaring_crate_key BLOB, subject_declaring_module_path TEXT, subject_declaring_name TEXT, trait_declaring_crate_key BLOB, trait_declaring_module_path TEXT, trait_declaring_name TEXT, owner_module_path TEXT",
     ),
     (
         "inherent_impls",

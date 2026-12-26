@@ -9,6 +9,7 @@ use brokk_bifrost_core::analyzer::RelationalDefinitionFrontier;
 use brokk_bifrost_core::analyzer::java_facts::{JavaSourceTypeId, JavaTypeSyntaxShape};
 use brokk_bifrost_core::analyzer::memo_attribution::{ReplayingMemo, ReplayingMemoEntry};
 use brokk_bifrost_core::analyzer::model::{CodeUnit, ProjectFile, Range};
+use brokk_bifrost_core::analyzer::prepared_syntax::{PreparedSyntaxSource, PreparedSyntaxTree};
 use brokk_bifrost_core::analyzer::project_reads::{OpaqueReadReceipt, ReadCapability};
 use brokk_bifrost_core::analyzer::query_token::QueryToken;
 use brokk_bifrost_core::analyzer::usages::common::node_text;
@@ -513,7 +514,7 @@ fn java_declared_source_type_fqn(
                     components,
                 ) {
                     LexicalTypeResolution::Resolved(unit) => return Some(unit.fq_name()),
-                    LexicalTypeResolution::Blocked => return None,
+                    LexicalTypeResolution::Blocked | LexicalTypeResolution::Stopped => return None,
                     LexicalTypeResolution::NotFound => {}
                 }
                 return resolve_java_declared_type_components(
@@ -525,10 +526,12 @@ fn java_declared_source_type_fqn(
                     components,
                 );
             }
-            JavaTypeSyntaxShape::Generic { base, .. }
-            | JavaTypeSyntaxShape::Array { element: base, .. }
-            | JavaTypeSyntaxShape::Annotated(base) => *base,
-            JavaTypeSyntaxShape::NonNominal | JavaTypeSyntaxShape::Unknown => return None,
+            JavaTypeSyntaxShape::Generic { base, .. } | JavaTypeSyntaxShape::Annotated(base) => {
+                *base
+            }
+            JavaTypeSyntaxShape::Array { .. }
+            | JavaTypeSyntaxShape::NonNominal
+            | JavaTypeSyntaxShape::Unknown => return None,
         };
     }
 }
@@ -556,7 +559,7 @@ fn resolve_java_declared_type_components(
 ) -> Option<String> {
     match java_lexical_type_from_declaration(java, token, declaration, components) {
         LexicalTypeResolution::Resolved(unit) => Some(unit.fq_name()),
-        LexicalTypeResolution::Blocked => None,
+        LexicalTypeResolution::Blocked | LexicalTypeResolution::Stopped => None,
         LexicalTypeResolution::NotFound => {
             resolve_java_usage_type_components_in(java, token, definitions, file, components)
                 .map(|unit| unit.fq_name())
@@ -629,6 +632,174 @@ pub enum LexicalTypeResolution {
     Resolved(CodeUnit),
     NotFound,
     Blocked,
+    Stopped,
+}
+
+fn java_direct_children_in_file<'a>(
+    java: &'a dyn JavaSource,
+    prepared: Option<&'a PreparedSyntaxTree>,
+    owner: &CodeUnit,
+) -> std::borrow::Cow<'a, [CodeUnit]> {
+    if let Some(prepared) =
+        prepared.filter(|tree| matches!(tree.backing(), PreparedSyntaxSource::Indexed(_)))
+    {
+        std::borrow::Cow::Borrowed(prepared.direct_children(owner))
+    } else {
+        std::borrow::Cow::Owned(java.direct_children_in_file(owner))
+    }
+}
+
+/// A doubt about the annotation owner's written type, before trusting the
+/// graph's lexical and import lookup. General graph type lookup remains #22282.
+pub(super) fn annotation_owner_doubt(
+    java: &dyn JavaSource,
+    graph: &JavaGraphSource<'_>,
+    file: &ProjectFile,
+    name: Node<'_>,
+    head: &str,
+    local_binding: bool,
+    step: &dyn Fn() -> bool,
+) -> Option<String> {
+    let token = graph.token;
+    let index = graph.index;
+    let hierarchy = graph.hierarchy;
+    let mut prepared: Option<Option<Arc<PreparedSyntaxTree>>> = None;
+    let mut child = name;
+    let mut enclosing = name.parent();
+    while let Some(node) = enclosing {
+        enclosing = node.parent();
+        let reference = child;
+        child = node;
+        if node.kind() == "object_creation_expression"
+            || (node.kind() == "enum_constant"
+                && node
+                    .child_by_field_name("body")
+                    .is_some_and(|body| body.byte_range().contains(&name.start_byte())))
+        {
+            return Some("anonymous class annotation member-type proof unavailable".into());
+        }
+        if !matches!(
+            node.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "enum_declaration"
+                | "record_declaration"
+                | "annotation_type_declaration"
+        ) {
+            continue;
+        }
+        if !step() {
+            return Some(
+                "annotation proof stopped before inherited member types were proven".into(),
+            );
+        }
+        if crate::java::declarations::source_reference_is_in_type_header(reference) {
+            continue;
+        }
+        let Some(body) = node.child_by_field_name("body") else {
+            continue;
+        };
+        let Some(hierarchy) = hierarchy else {
+            return Some(
+                "Java type hierarchy unavailable for inherited annotation member types".into(),
+            );
+        };
+        let Some(owner) = index
+            .enclosing_code_unit(
+                file,
+                &brokk_bifrost_core::analyzer::tree_walk::node_range(body),
+            )
+            .filter(CodeUnit::is_class)
+        else {
+            return Some("enclosing class declaration identity unavailable".into());
+        };
+        if local_binding {
+            let prepared = prepared.get_or_insert_with(|| java.prepared_syntax(token, file));
+            for candidate in java_direct_children_in_file(java, prepared.as_deref(), &owner).iter()
+            {
+                if !step() {
+                    return Some(
+                        "annotation proof stopped before inherited member types were proven".into(),
+                    );
+                }
+                if candidate.is_class() && candidate.identifier() == head {
+                    return Some(format!(
+                        "local and member types overlap for annotation name {head}"
+                    ));
+                }
+            }
+        }
+        // Bound proof work even when its caller has no cancellation or budget.
+        const INHERITED_ANNOTATION_VISIT_CAP: usize = 64;
+        let mut seen = brokk_bifrost_core::hash::HashSet::default();
+        let mut pending = vec![owner.clone()];
+        let mut visits = 0;
+        while let Some(current) = pending.pop() {
+            if !seen.insert(current.clone()) {
+                continue;
+            }
+            if !step() {
+                return Some(
+                    "annotation proof stopped before inherited member types were proven".into(),
+                );
+            }
+            visits += 1;
+            if visits > INHERITED_ANNOTATION_VISIT_CAP {
+                return Some(
+                    "inherited annotation member types exceed the proof's visit cap".into(),
+                );
+            }
+            if current != owner {
+                let children = if current.source() == file {
+                    let prepared =
+                        prepared.get_or_insert_with(|| java.prepared_syntax(token, file));
+                    java_direct_children_in_file(java, prepared.as_deref(), &current)
+                } else {
+                    std::borrow::Cow::Owned(index.get_direct_children(&current))
+                };
+                for shadow in children.iter() {
+                    if !step() {
+                        return Some(
+                            "annotation proof stopped before inherited member types were proven"
+                                .into(),
+                        );
+                    }
+                    if shadow.is_class() && shadow.identifier() == head {
+                        return Some(format!(
+                            "inherited member types {:?} shadow annotation name {head}",
+                            [shadow.fq_name()]
+                        ));
+                    }
+                }
+            }
+            let written = java.raw_supertypes_of(&current);
+            let ancestors = hierarchy.get_direct_ancestors(&current);
+            if !ancestors.is_complete() || ancestors.edges.len() != written.len() {
+                return Some(format!(
+                    "inherited annotation member types of {} are unproven: supertypes {written:?} resolve only to workspace types {:?}",
+                    current.fq_name(),
+                    ancestors
+                        .edges
+                        .iter()
+                        .map(CodeUnit::fq_name)
+                        .collect::<Vec<_>>()
+                ));
+            }
+            pending.extend(ancestors.edges);
+        }
+    }
+    None
+}
+
+pub(super) fn java_enclosing_declaration_for_node(
+    index: &dyn brokk_bifrost_core::analyzer::CodeUnitIndex,
+    file: &ProjectFile,
+    node: Node<'_>,
+) -> Option<CodeUnit> {
+    index.enclosing_code_unit(
+        file,
+        &brokk_bifrost_core::analyzer::tree_walk::node_range(node),
+    )
 }
 
 pub fn java_lexical_type_from_node(
@@ -642,28 +813,77 @@ pub fn java_lexical_type_from_node(
     let Some(components) = java_type_name_components(node, source) else {
         return LexicalTypeResolution::Blocked;
     };
-    let range = Range {
-        start_byte: node.start_byte(),
-        end_byte: node.end_byte(),
-        start_line: node.start_position().row,
-        end_line: node.end_position().row,
-    };
-    let Some(declaration) = graph.index.enclosing_code_unit(file, &range) else {
+    let Some(declaration) = java_enclosing_declaration_for_node(graph.index, file, node) else {
         return LexicalTypeResolution::NotFound;
     };
-    match java_local_type_from_node(java, file, node, &declaration, &components) {
-        LexicalTypeResolution::NotFound => {}
-        resolution => return resolution,
+    match java_local_type_from_node(java, token, file, node, &declaration, &components, &|| true) {
+        LexicalTypeResolution::NotFound => {
+            java_non_local_type_from_node(java, token, graph, file, node, declaration, &components)
+        }
+        LexicalTypeResolution::Stopped => LexicalTypeResolution::Blocked,
+        resolution => resolution,
     }
-    java_lexical_type_from_declaration(java, token, &declaration, &components)
 }
 
-fn java_local_type_from_node(
+pub(super) fn java_non_local_type_from_node(
     java: &dyn JavaSource,
+    token: QueryToken<'_>,
+    graph: &JavaGraphSource<'_>,
+    file: &ProjectFile,
+    node: Node<'_>,
+    declaration: CodeUnit,
+    components: &[String],
+) -> LexicalTypeResolution {
+    if crate::java::declarations::source_reference_is_in_type_header(node) {
+        let owner =
+            std::iter::successors(node.parent(), |ancestor| ancestor.parent()).find(|ancestor| {
+                crate::java::declarations::is_class_like_declaration_kind(ancestor.kind())
+            });
+        let header_unit = owner
+            .and_then(|owner| owner.child_by_field_name("body"))
+            .and_then(|body| {
+                graph.index.enclosing_code_unit(
+                    file,
+                    &brokk_bifrost_core::analyzer::tree_walk::node_range(body),
+                )
+            });
+        if header_unit.as_ref() == Some(&declaration) {
+            if components
+                .first()
+                .is_some_and(|head| head == declaration.identifier())
+            {
+                if components.len() == 1 {
+                    return LexicalTypeResolution::Resolved(declaration);
+                }
+                let fqn = format!("{}.{}", declaration.fq_name(), components[1..].join("."));
+                return match unique_java_class_by_fqn_in_file(
+                    java,
+                    token,
+                    &fqn,
+                    declaration.source(),
+                ) {
+                    Ok(Some(unit)) => LexicalTypeResolution::Resolved(unit),
+                    Ok(None) | Err(()) => LexicalTypeResolution::Blocked,
+                };
+            }
+            return java
+                .parent_of(&declaration)
+                .map_or(LexicalTypeResolution::NotFound, |parent| {
+                    java_lexical_type_from_declaration(java, token, &parent, components)
+                });
+        }
+    }
+    java_lexical_type_from_declaration(java, token, &declaration, components)
+}
+
+pub(super) fn java_local_type_from_node(
+    java: &dyn JavaSource,
+    token: QueryToken<'_>,
     file: &ProjectFile,
     node: Node<'_>,
     declaration: &CodeUnit,
     components: &[String],
+    step: &dyn Fn() -> bool,
 ) -> LexicalTypeResolution {
     let Some(first_component) = components.first() else {
         return LexicalTypeResolution::NotFound;
@@ -672,10 +892,14 @@ fn java_local_type_from_node(
     while let Some(parent) = root.parent() {
         root = parent;
     }
+    let mut prepared: Option<Option<Arc<PreparedSyntaxTree>>> = None;
 
     let mut scope = Some(declaration.clone());
     let mut visited = brokk_bifrost_core::hash::HashSet::default();
     while let Some(owner) = scope {
+        if !step() {
+            return LexicalTypeResolution::Stopped;
+        }
         if !visited.insert(owner.clone()) {
             return LexicalTypeResolution::Blocked;
         }
@@ -687,41 +911,48 @@ fn java_local_type_from_node(
             continue;
         }
 
-        let candidates = java
-            .direct_children_in_file(&owner)
-            .into_iter()
-            .filter(|candidate| {
-                candidate.is_class()
-                    && candidate.identifier() == first_component
-                    && candidate.source() == file
-                    && java_local_type_visible_at(java, candidate, root, node.start_byte())
-            })
-            .collect::<Vec<_>>();
-        let mut candidates = candidates.into_iter();
-        let Some(mut binding) = candidates.next() else {
-            continue;
-        };
-        if candidates.next().is_some() {
-            return LexicalTypeResolution::Blocked;
-        }
-
-        for component in &components[1..] {
-            let nested = java
-                .direct_children_in_file(&binding)
-                .into_iter()
-                .filter(|candidate| {
-                    candidate.is_class()
-                        && candidate.identifier() == component
-                        && candidate.source() == file
-                })
-                .collect::<Vec<_>>();
-            let mut nested = nested.into_iter();
-            let Some(next) = nested.next() else {
-                return LexicalTypeResolution::Blocked;
-            };
-            if nested.next().is_some() {
+        let prepared = prepared.get_or_insert_with(|| java.prepared_syntax(token, file));
+        let children = java_direct_children_in_file(java, prepared.as_deref(), &owner);
+        let mut binding = None;
+        for candidate in children.iter() {
+            if !step() {
+                return LexicalTypeResolution::Stopped;
+            }
+            if !candidate.is_class()
+                || candidate.identifier() != first_component
+                || candidate.source() != file
+                || !java_local_type_visible_at(java, candidate, root, node.start_byte())
+            {
+                continue;
+            }
+            if binding.replace(candidate.clone()).is_some() {
                 return LexicalTypeResolution::Blocked;
             }
+        }
+        let Some(mut binding) = binding else {
+            continue;
+        };
+
+        for component in &components[1..] {
+            let children = java_direct_children_in_file(java, prepared.as_deref(), &binding);
+            let mut next = None;
+            for candidate in children.iter() {
+                if !step() {
+                    return LexicalTypeResolution::Stopped;
+                }
+                if !candidate.is_class()
+                    || candidate.identifier() != component
+                    || candidate.source() != file
+                {
+                    continue;
+                }
+                if next.replace(candidate.clone()).is_some() {
+                    return LexicalTypeResolution::Blocked;
+                }
+            }
+            let Some(next) = next else {
+                return LexicalTypeResolution::Blocked;
+            };
             binding = next;
         }
         return LexicalTypeResolution::Resolved(binding);
@@ -940,12 +1171,42 @@ fn unique_java_class_by_fqn_in_file(
     }
 }
 
+pub fn java_method_result_declaration(node: Node<'_>) -> bool {
+    matches!(
+        node.kind(),
+        "method_declaration" | "annotation_type_element_declaration"
+    )
+}
+
+// Only annotations can wrap the outer declared type. Generic argument arrays do
+// not make the receiver itself an array.
+pub fn java_type_node_is_array(ty: Node<'_>) -> bool {
+    let mut pending = vec![ty];
+    while let Some(node) = pending.pop() {
+        if matches!(node.kind(), "array_type" | "dimensions") {
+            return true;
+        }
+        if node.kind() == "annotated_type" {
+            pending.extend(node.named_children(&mut node.walk()));
+        }
+    }
+    false
+}
+
+pub fn java_scalar_method_return_type(declaration: Node<'_>) -> Option<Node<'_>> {
+    if !java_method_result_declaration(declaration)
+        || declaration.child_by_field_name("dimensions").is_some()
+    {
+        return None;
+    }
+    let type_node = declaration.child_by_field_name("type")?;
+    (!java_type_node_is_array(type_node)).then_some(type_node)
+}
+
 fn java_return_type_node_covering<'tree>(root: Node<'tree>, range: &Range) -> Option<Node<'tree>> {
     let mut result = None;
     visit_covering_method_declarations(root, range, |method| {
-        if let Some(type_node) = method.child_by_field_name("type") {
-            result = Some(type_node);
-        }
+        result = java_scalar_method_return_type(method);
         true
     });
     result
@@ -970,7 +1231,7 @@ fn visit_covering_method_declarations<'tree>(
         if node.start_byte() > range.start_byte || node.end_byte() < range.end_byte {
             continue;
         }
-        if node.kind() == "method_declaration" && !visit(node) {
+        if java_method_result_declaration(node) && !visit(node) {
             return;
         }
         brokk_bifrost_core::analyzer::tree_walk::push_named_children_reversed(node, &mut stack);

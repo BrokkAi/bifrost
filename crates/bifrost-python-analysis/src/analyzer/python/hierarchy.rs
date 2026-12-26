@@ -181,6 +181,29 @@ fn operational_hierarchy_stop() -> QueryReadIncomplete {
     }
 }
 
+/// The selection the walk read is no longer the request's current one.
+fn stale_hierarchy_stop() -> QueryReadIncomplete {
+    QueryReadIncomplete::ProofStopped {
+        stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot(
+            "python_hierarchy_request_stopped",
+        ),
+        scope: QueryReadIncomplete::GLOBAL_STOP,
+    }
+}
+
+/// What a walk with no selected request to read from answers for every class.
+fn stopped_hierarchy_read(cancellation: &CancellationToken) -> PythonHierarchyRead {
+    use brokk_bifrost_analysis::analyzer::resolution::{HierarchyStop, cancelled_completion};
+    PythonHierarchyRead::Stopped {
+        stop: if cancellation.is_cancelled() {
+            HierarchyStop::Cancelled(cancelled_completion())
+        } else {
+            HierarchyStop::Provider(ResolutionCompletion::Complete)
+        },
+        hierarchy: None,
+    }
+}
+
 fn hierarchy_stop_reason(
     stop: &brokk_bifrost_analysis::analyzer::resolution::HierarchyStop,
 ) -> QueryReadIncomplete {
@@ -268,6 +291,11 @@ impl PythonAnalyzer {
     #[cfg(any(test, feature = "test-support"))]
     pub fn direct_ancestor_memo_entries_for_test(&self) -> u64 {
         self.memos().direct_ancestors.region().stats().entries as u64
+    }
+
+    #[cfg(test)]
+    fn ancestor_walk_memo_entries_for_test(&self) -> u64 {
+        self.memos().ancestor_walks.region().stats().entries as u64
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1468,9 +1496,18 @@ impl PartialWalk {
     }
 }
 
+/// One whole ancestor walk: the answer it reached and how it got there. The
+/// memo retains only a walk that recorded no incomplete read, so every retained
+/// walk is ready.
+#[derive(Debug)]
+pub(crate) struct AncestorWalk {
+    answer: HierarchyAnswer,
+    capture: WalkCapture,
+}
+
 // Any operational stop truncates the walk. Otherwise any partial owner makes
 // the walk partial; only a walk of exclusively ready owners is ready.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct WalkCapture {
     direct_by_owner: HashMap<CodeUnit, DirectAncestors>,
     partial: bool,
@@ -1758,14 +1795,16 @@ impl TypeHierarchyProvider for CapturingHierarchyProvider<'_> {
                     Ok(SelectedResolutionOperationOutcome::Cancelled(_)) => {
                         capture.stop = Some(QueryReadIncomplete::Cancelled)
                     }
+                    // The operation's own stop is evidence even after an
+                    // owner's read already stopped the walk.
                     Ok(SelectedResolutionOperationOutcome::Unavailable(_)) => {
+                        self.python
+                            .record_query_incomplete(operational_hierarchy_stop());
                         capture.stop.get_or_insert_with(operational_hierarchy_stop);
                     }
                     Ok(SelectedResolutionOperationOutcome::Stale(_)) => {
-                        capture.stop.get_or_insert(QueryReadIncomplete::ProofStopped {
-                            stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot("python_hierarchy_request_stopped"),
-                            scope: QueryReadIncomplete::GLOBAL_STOP,
-                        });
+                        self.python.record_query_incomplete(stale_hierarchy_stop());
+                        capture.stop.get_or_insert_with(stale_hierarchy_stop);
                     }
                     Err(error) => {
                         self.python.record_query_failure(error);
@@ -1782,7 +1821,7 @@ impl TypeHierarchyProvider for CapturingHierarchyProvider<'_> {
                     run(&mut CapturingHierarchyQuery {
                         inner: PythonHierarchyQuery {
                             python: self.python,
-                            read: &mut |_| Ok(PythonHierarchyRead::Unavailable),
+                            read: &mut |_| Ok(stopped_hierarchy_read(&cancellation)),
                         },
                         capture: &mut capture,
                         index_stopped: self.index_stopped.clone(),
@@ -1801,7 +1840,7 @@ impl TypeHierarchyProvider for CapturingHierarchyProvider<'_> {
                 run(&mut CapturingHierarchyQuery {
                     inner: PythonHierarchyQuery {
                         python: self.python,
-                        read: &mut |_| Ok(PythonHierarchyRead::Unavailable),
+                        read: &mut |_| Ok(stopped_hierarchy_read(&cancellation)),
                     },
                     capture: &mut capture,
                     index_stopped: self.index_stopped.clone(),
@@ -1832,21 +1871,57 @@ pub(crate) fn weight_direct_ancestors(_key: &AncestorKey, value: &Arc<DirectRead
         DirectRead::Partial(value) => &value.answer,
         DirectRead::Truncated(_) => return size_of::<DirectRead>() as u32,
     };
-    let units = |units: &[CodeUnit]| {
-        units
-            .iter()
-            .map(|item| item.fq_name().len() + size_of::<CodeUnit>())
-            .sum::<usize>()
-    };
-    let size = units(&value.edges)
-        + value
-            .ambiguous
-            .iter()
-            .map(|group| units(group))
-            .sum::<usize>()
-        + value.open.len() * size_of::<HierarchyOpenReason>()
-        + size_of::<DirectAncestors>();
+    let size = ancestor_answer_bytes(&value.edges, &value.ambiguous, &value.open);
     size.min(u32::MAX as usize) as u32
+}
+
+fn weight_ancestor_walk(_key: &AncestorKey, walk: &Arc<AncestorWalk>) -> u32 {
+    let answer = &walk.answer;
+    let size = ancestor_answer_bytes(&answer.edges, &answer.ambiguous, &answer.open)
+        + walk
+            .capture
+            .direct_by_owner
+            .iter()
+            .map(|(owner, direct)| {
+                unit_bytes(owner)
+                    + ancestor_answer_bytes(&direct.edges, &direct.ambiguous, &direct.open)
+            })
+            .sum::<usize>()
+        + size_of::<WalkCapture>();
+    size.min(u32::MAX as usize) as u32
+}
+
+fn unit_bytes(unit: &CodeUnit) -> usize {
+    unit.fq_name().len() + size_of::<CodeUnit>()
+}
+
+fn ancestor_answer_bytes(
+    edges: &[CodeUnit],
+    ambiguous: &[Vec<CodeUnit>],
+    open: &[HierarchyOpenReason],
+) -> usize {
+    edges
+        .iter()
+        .chain(ambiguous.iter().flatten())
+        .map(unit_bytes)
+        .sum::<usize>()
+        + open.iter().map(open_reason_bytes).sum::<usize>()
+        + size_of::<DirectAncestors>()
+}
+
+fn open_reason_bytes(reason: &HierarchyOpenReason) -> usize {
+    let owned = match reason {
+        HierarchyOpenReason::MemberFamily(_)
+        | HierarchyOpenReason::DescendantIndexUnavailable
+        | HierarchyOpenReason::ForwardSatisfactionIncomplete => 0,
+        HierarchyOpenReason::UnreadAncestor(ancestor) => ancestor.name.len(),
+        HierarchyOpenReason::OpenAncestorCandidates(units) => units.iter().map(unit_bytes).sum(),
+        HierarchyOpenReason::ExternalUnindexedAncestor {
+            name, declared_by, ..
+        } => name.len() + unit_bytes(declared_by),
+        HierarchyOpenReason::SupertypesUnread { declared_by } => unit_bytes(declared_by),
+    };
+    size_of::<HierarchyOpenReason>() + owned
 }
 
 impl PythonAnalyzer {
@@ -1890,20 +1965,68 @@ impl PythonAnalyzer {
     }
 
     pub(crate) fn validated_ancestors(&self, unit: &CodeUnit) -> WalkRead {
+        self.with_ancestor_walk(unit, |walk| match &walk.capture.stop {
+            Some(stop) => WalkRead::Truncated(stop.clone()),
+            None if walk.capture.partial => WalkRead::Partial(PartialWalk {
+                answer: walk.answer.clone(),
+            }),
+            None => WalkRead::Ready {
+                answer: walk.answer.clone(),
+                direct_by_owner: walk.capture.direct_by_owner.clone(),
+            },
+        })
+    }
+
+    /// Read the class's whole ancestor walk, from the memo when one completed.
+    /// A request that is already cancelled, or that has no nameable model view,
+    /// walks without the memo.
+    fn with_ancestor_walk<T>(&self, unit: &CodeUnit, read: impl FnOnce(&AncestorWalk) -> T) -> T {
+        // The epoch first, then the models, pinned for the fill (#14951).
+        let memos = self.memos();
+        let cancelled = self
+            .inner
+            .active_query_cancellation()
+            .is_some_and(|token| token.is_cancelled());
+        let view = brokk_bifrost_analysis::analyzer::i_analyzer::pin_request_model_view(self);
+        // An injected stop replaces a read below the memo, so the walk must run.
+        #[cfg(test)]
+        if WALK_TEST_MODE.with(|mode| mode.get()).is_some() {
+            memos.ancestor_walks.invalidate_all();
+        }
+        match view {
+            Ok(view) if !cancelled => read(&super::cache::read_budgeted_memo(
+                self,
+                &memos.ancestor_walks,
+                self.ancestor_key(unit, &view),
+                || Arc::new(self.walk_ancestors(unit)),
+                weight_ancestor_walk,
+            )),
+            _ => read(&self.walk_ancestors(unit)),
+        }
+    }
+
+    fn ancestor_key(
+        &self,
+        unit: &CodeUnit,
+        view: &brokk_bifrost_analysis::analyzer::i_analyzer::RequestModelView<'_>,
+    ) -> AncestorKey {
+        (
+            unit.clone(),
+            view.identity(),
+            self.inner.project().analysis_generation(),
+        )
+    }
+
+    fn walk_ancestors(&self, unit: &CodeUnit) -> AncestorWalk {
         let provider = CapturingHierarchyProvider {
             python: self,
             capture: std::sync::Mutex::new(WalkCapture::default()),
             index_stopped: None,
         };
         let answer = provider.get_ancestors(unit);
-        let capture = provider.capture.into_inner().expect("walk capture lock");
-        match capture.stop {
-            Some(stop) => WalkRead::Truncated(stop),
-            None if capture.partial => WalkRead::Partial(PartialWalk { answer }),
-            None => WalkRead::Ready {
-                answer,
-                direct_by_owner: capture.direct_by_owner,
-            },
+        AncestorWalk {
+            answer,
+            capture: provider.capture.into_inner().expect("walk capture lock"),
         }
     }
 
@@ -2194,6 +2317,37 @@ impl PythonAnalyzer {
         }
     }
 
+    /// Whether creating `class` is proven to bind its declared name to a class
+    /// with the declared members (#10484). `@dataclass(slots=True)` returns a
+    /// new class, but one built from this declaration. A header the store does
+    /// not decide, such as one with a metaclass, is unproven.
+    pub(crate) fn class_creation_proven_in(
+        &self,
+        request: &mut PythonNativeRequest<'_>,
+        class: &CodeUnit,
+        cancellation: &CancellationToken,
+    ) -> bool {
+        let session = Self::hierarchy_session(cancellation);
+        let hierarchy = self.hierarchy_in(
+            request,
+            class,
+            cancellation,
+            &session,
+            |operation, environment, definition, session| {
+                operation.python_direct_bases(environment, definition, session)
+            },
+        );
+        brokk_bifrost_analysis::analyzer::i_analyzer::join_session_verdict(self, &session);
+        match hierarchy {
+            NativeHierarchy::Ready(hierarchy) => hierarchy.root_creation_proven,
+            NativeHierarchy::Unavailable(_) if self.proven_index_type_alias(class) => false,
+            NativeHierarchy::Unavailable(_) | NativeHierarchy::Stopped(_) => {
+                self.record_hierarchy_stop(operational_hierarchy_stop());
+                false
+            }
+        }
+    }
+
     fn direct_ancestors_in_session(
         &self,
         request: &mut PythonNativeRequest<'_>,
@@ -2419,21 +2573,7 @@ impl TypeHierarchyProvider for PythonAnalyzer {
             // No selected request: every ancestor read is a stopped read.
             return run(&mut PythonHierarchyQuery {
                 python: self,
-                read: &mut |_| {
-                    Ok(PythonHierarchyRead::Stopped {
-                        stop: if cancellation.is_cancelled() {
-                            brokk_bifrost_analysis::analyzer::resolution::HierarchyStop::Cancelled(
-                                brokk_bifrost_analysis::analyzer::resolution::cancelled_completion(
-                                ),
-                            )
-                        } else {
-                            brokk_bifrost_analysis::analyzer::resolution::HierarchyStop::Provider(
-                                ResolutionCompletion::Complete,
-                            )
-                        },
-                        hierarchy: None,
-                    })
-                },
+                read: &mut |_| Ok(stopped_hierarchy_read(&cancellation)),
             });
         };
         match (&mut *request.operation as &mut dyn PythonSelectedOperation<'_>)
@@ -2451,15 +2591,16 @@ impl TypeHierarchyProvider for PythonAnalyzer {
                 SelectedResolutionOperationOutcome::Stale(_)
                 | SelectedResolutionOperationOutcome::Unavailable(_),
             ) => {
-                self.record_query_incomplete(QueryReadIncomplete::ProofStopped {
-                    stop: brokk_bifrost_core::analyzer::query_read_incomplete::ProofStop::Snapshot(
-                        "python_hierarchy_request_stopped",
-                    ),
-                    scope: QueryReadIncomplete::GLOBAL_STOP,
-                });
+                self.record_query_incomplete(stale_hierarchy_stop());
             }
             Err(error) => self.record_query_failure(error),
         }
+    }
+
+    /// The definite edges a stopped walk already read stay in the answer; its
+    /// stop is recorded.
+    fn get_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
+        self.with_ancestor_walk(code_unit, |walk| walk.answer.clone())
     }
 
     fn get_direct_ancestors(&self, code_unit: &CodeUnit) -> HierarchyAnswer {
@@ -2473,11 +2614,7 @@ impl TypeHierarchyProvider for PythonAnalyzer {
         let ancestors = super::cache::read_budgeted_memo(
             self,
             &memos.direct_ancestors,
-            (
-                code_unit.clone(),
-                view.identity(),
-                self.inner.project().analysis_generation(),
-            ),
+            self.ancestor_key(code_unit, &view),
             || Arc::new(self.native_direct_ancestors(code_unit)),
             weight_direct_ancestors,
         );
@@ -3140,10 +3277,6 @@ mod secondary_stop_tests {
             .iter()
             .find(|unit| unit.short_name() == "Child")
             .unwrap();
-        let WalkRead::Ready { answer, .. } = python.validated_ancestors(child) else {
-            panic!("control must be ready");
-        };
-        assert_eq!(answer.edges.len(), 1);
         for (mode, cancelled) in [("pre-cancel", true), ("pre-error", false)] {
             WALK_TEST_MODE.with(|slot| slot.set(Some(mode)));
             WALK_TEST_HITS.with(|slot| slot.set(0));
@@ -3156,6 +3289,10 @@ mod secondary_stop_tests {
                 _ => panic!("refusal must discard the walk"),
             }
         }
+        let WalkRead::Ready { answer, .. } = python.validated_ancestors(child) else {
+            panic!("control must be ready");
+        };
+        assert_eq!(answer.edges.len(), 1);
     }
 
     #[test]
@@ -3176,10 +3313,6 @@ mod secondary_stop_tests {
             .iter()
             .find(|unit| unit.short_name() == "Child")
             .unwrap();
-        assert!(matches!(
-            python.validated_ancestors(child),
-            WalkRead::Ready { .. }
-        ));
         python.set_hierarchy_stop_for_test(Some(("Base".into(), None)));
         WALK_TEST_DIRECT_READS.with(|count| count.set(0));
         assert!(matches!(
@@ -3191,6 +3324,11 @@ mod secondary_stop_tests {
             2,
             "first and second owners must be read"
         );
+        python.set_hierarchy_stop_for_test(None);
+        assert!(matches!(
+            python.validated_ancestors(child),
+            WalkRead::Ready { .. }
+        ));
     }
 
     #[test]
@@ -3235,7 +3373,7 @@ mod secondary_stop_tests {
     }
 
     #[test]
-    fn direct_answers_are_reused_for_every_owner_in_cold_and_warm_walks() {
+    fn a_completed_walk_reads_each_owner_once_for_every_entry_point() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
             temp.path().join("model.py"),
@@ -3246,13 +3384,14 @@ mod secondary_stop_tests {
         python
             .prepare_native_environment_for_test(&CancellationToken::new())
             .unwrap();
+        python.isolate_input_epoch_for_test();
         let units = python.get_all_declarations();
         let child = units
             .iter()
             .find(|unit| unit.short_name() == "Child")
             .unwrap();
+        WALK_TEST_DIRECT_READS.with(|count| count.set(0));
         for _ in 0..2 {
-            WALK_TEST_DIRECT_READS.with(|count| count.set(0));
             let WalkRead::Ready {
                 answer,
                 direct_by_owner,
@@ -3261,16 +3400,83 @@ mod secondary_stop_tests {
                 panic!("control must be ready");
             };
             assert_eq!(answer.edges.len(), 2);
-            assert_eq!(WALK_TEST_DIRECT_READS.with(|count| count.get()), 3);
             for owner in std::iter::once(child).chain(answer.edges.iter()) {
                 assert!(direct_by_owner.contains_key(owner));
             }
-            assert_eq!(
-                WALK_TEST_DIRECT_READS.with(|count| count.get()),
-                3,
-                "reconciliation must not read native bases again"
-            );
+            assert_eq!(python.get_ancestors(child), answer);
+            assert_eq!(WALK_TEST_DIRECT_READS.with(|count| count.get()), 3);
         }
+    }
+
+    /// Both entry points share one walk. A walk that stopped after it read its
+    /// owners keeps its edges for `get_ancestors`, reports every stop, and is
+    /// never served to a later request.
+    #[test]
+    fn a_stopped_walk_reports_every_stop_and_is_never_retained() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("model.py"),
+            "class Root: pass\nclass Base(Root): pass\nclass Child(Base): pass\n",
+        )
+        .unwrap();
+        let mut python =
+            PythonAnalyzer::from_project(TestProject::new(temp.path(), Language::Python));
+        python
+            .prepare_native_environment_for_test(&CancellationToken::new())
+            .unwrap();
+        python.isolate_input_epoch_for_test();
+        let units = python.get_all_declarations();
+        let child = units
+            .iter()
+            .find(|unit| unit.short_name() == "Child")
+            .unwrap();
+        // Run one stopped walk through each entry point; return the edges
+        // `get_ancestors` answered and the reasons both recorded.
+        let stopped = |python: &PythonAnalyzer, mode: &'static str| {
+            WALK_TEST_MODE.with(|slot| slot.set(Some(mode)));
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(python);
+            assert!(
+                matches!(python.validated_ancestors(child), WalkRead::Truncated(_)),
+                "{mode}"
+            );
+            let validated = scope.captured_read_incompleteness();
+            drop(scope);
+            let scope = AnalyzerQueryScope::capturing_read_incompleteness(python);
+            let edges = python.get_ancestors(child).edges.len();
+            let plain = scope.captured_read_incompleteness();
+            drop(scope);
+            WALK_TEST_MODE.with(|slot| slot.set(None));
+            assert_eq!(validated, plain, "{mode}");
+            assert_eq!(python.ancestor_walk_memo_entries_for_test(), 0, "{mode}");
+            (edges, plain)
+        };
+        for (mode, edges, reason) in [
+            ("pre-error", 0, operational_hierarchy_stop()),
+            ("post-error", 2, operational_hierarchy_stop()),
+            ("post-unavailable", 2, operational_hierarchy_stop()),
+            ("post-stale", 2, stale_hierarchy_stop()),
+            ("post-cancel", 2, QueryReadIncomplete::Cancelled),
+        ] {
+            let (read, reasons) = stopped(&python, mode);
+            assert_eq!(read, edges, "{mode}");
+            assert!(reasons.contains(&reason), "{mode}: {reasons:?}");
+        }
+        // The owner's stop does not hide the operation's later one.
+        python.set_hierarchy_stop_for_test(Some(("Base".into(), None)));
+        let (read, reasons) = stopped(&python, "post-stale");
+        python.set_hierarchy_stop_for_test(None);
+        assert_eq!(read, 1);
+        assert!(
+            reasons.contains(&operational_hierarchy_stop())
+                && reasons.contains(&stale_hierarchy_stop()),
+            "{reasons:?}"
+        );
+        assert_eq!(python.get_ancestors(child).edges.len(), 2);
+        assert_eq!(python.ancestor_walk_memo_entries_for_test(), 1);
+        assert!(matches!(
+            python.validated_ancestors(child),
+            WalkRead::Ready { .. }
+        ));
     }
 
     #[test]
@@ -3895,28 +4101,35 @@ mod edited_source_tests {
         let answer = |workspace: &WorkspaceAnalyzer| {
             crate::prepare_python_workspace_for_test(workspace);
             let python = resolve_analyzer::<PythonAnalyzer>(workspace.analyzer()).unwrap();
-            let base = python
-                .get_all_declarations()
-                .into_iter()
-                .find(|unit| unit.short_name() == "Base")
-                .unwrap();
-            let answer = python.get_direct_descendants(&base);
-            let edges: Vec<_> = answer
-                .edges
-                .iter()
-                .map(|unit| unit.short_name().to_owned())
-                .collect();
-            (answer.is_complete(), edges)
+            let class = |name: &str| {
+                python
+                    .get_all_declarations()
+                    .into_iter()
+                    .find(|unit| unit.short_name() == name)
+                    .unwrap()
+            };
+            let names = |answer: HierarchyAnswer| -> Vec<_> {
+                assert!(answer.is_complete());
+                answer
+                    .edges
+                    .iter()
+                    .map(|unit| unit.short_name().to_owned())
+                    .collect()
+            };
+            (
+                names(python.get_direct_descendants(&class("Base"))),
+                names(python.get_ancestors(&class("Child"))),
+            )
         };
-        let before = (true, vec!["Child".to_owned()]);
+        let before = (vec!["Child".to_owned()], vec!["Base".to_owned()]);
         assert_eq!(answer(&workspace), before);
         let file = fixture.file("model.py");
         file.write("class Base:\n    pass\n\n\nclass Other:\n    pass\n\n\nclass Child(Other):\n    pass\n")
             .unwrap();
         let updated = workspace.update(&BTreeSet::from([file]));
-        assert_ne!(
+        assert_eq!(
             answer(&updated),
-            before,
+            (Vec::new(), vec!["Other".to_owned()]),
             "the edited analyzer answered the previous generation's edge"
         );
     }

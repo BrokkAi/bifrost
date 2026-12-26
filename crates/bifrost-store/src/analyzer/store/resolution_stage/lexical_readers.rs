@@ -16,6 +16,7 @@ use crate::analyzer::store::{Result, StoreError};
 use crate::hash::HashMap;
 use brokk_bifrost_core::analyzer::resolution_facts::ResolutionScopeId;
 use rusqlite::{Connection, Row};
+use std::path::Path;
 
 // Every seek binds the selected host as well as the full runtime identity.
 // Producer-local dense keys are never interpreted as ordinary host keys.
@@ -2218,13 +2219,27 @@ pub(in crate::analyzer::store) fn reference_inventory_completion_sql() -> String
     )
 }
 
+/// Every selected reference, in windows of at most `maximum_window_size`.
+///
+/// A consumer decides some answers from one window at a time, so the windows
+/// must not depend on which other files a request selects. Each window holds
+/// references of one file, and files follow `ProjectFile` order. The mount
+/// ordinal cannot stand in for the path: ordinals follow path bytes, which put
+/// `a.rs` before `a/b.rs`, and `ProjectFile` compares path components, which
+/// put it after.
+///
+/// One authored span can publish several references, one for each namespace or
+/// receiver alternative, and a proven alternative settles the others. A window
+/// ends before such a span rather than inside it. Only a span with more
+/// references than one window holds is split.
 #[expect(clippy::disallowed_methods, reason = "#12820: unmigrated answer read")]
-pub(in crate::analyzer::store) fn reference_inventory(
+pub(in crate::analyzer::store) fn reference_inventory_windows(
     selection: &SelectedResolutionMountInventory<'_>,
     fragments: Option<&crate::hash::HashSet<BindingFragmentId>>,
+    maximum_window_size: usize,
     cancellation: &CancellationToken,
 ) -> Result<(
-    Vec<crate::analyzer::resolution::ResolutionQuery>,
+    Vec<Vec<crate::analyzer::resolution::ResolutionQuery>>,
     crate::analyzer::resolution::ResolutionCompletion,
     bool,
 )> {
@@ -2238,7 +2253,7 @@ pub(in crate::analyzer::store) fn reference_inventory(
     let fragments = fragment_ordinals_json(fragments);
     let wanted_hosts = wanted_hosts_cte("?1");
     let sql = format!(
-        "WITH {wanted_hosts}, producers AS (SELECT producer.producer_id,producer.host_ordinal FROM wanted_hosts host CROSS JOIN temp.selected_resolution_stage_producers producer INDEXED BY selected_resolution_stage_capsule ON producer.host_ordinal=host.mount_ordinal AND producer.admission_id IS NOT NULL UNION ALL SELECT producer.producer_id,producer.host_ordinal FROM wanted_hosts host CROSS JOIN temp.selected_resolution_stage_producers producer INDEXED BY selected_resolution_stage_bridge ON producer.host_ordinal=host.mount_ordinal AND producer.bridge_identity IS NOT NULL) SELECT 0,mount.mount_ordinal,?2+(mount.mount_ordinal<<32)+site.site,NULL FROM wanted_hosts host CROSS JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=host.mount_ordinal CROSS JOIN main.resolution_sites site ON site.blob_id=mount.blob_id AND site.role=0 UNION ALL SELECT 1,producer.host_ordinal,node.kind_semantic_key,node.kind_shared_id FROM producers producer CROSS JOIN temp.selected_resolution_stage_node_owners owner ON owner.producer_id=producer.producer_id CROSS JOIN temp.selected_resolution_stage_nodes node ON node.node=owner.node WHERE node.kind=8"
+        "WITH {wanted_hosts}, producers AS (SELECT producer.producer_id,producer.host_ordinal FROM wanted_hosts host CROSS JOIN temp.selected_resolution_stage_producers producer INDEXED BY selected_resolution_stage_capsule ON producer.host_ordinal=host.mount_ordinal AND producer.admission_id IS NOT NULL UNION ALL SELECT producer.producer_id,producer.host_ordinal FROM wanted_hosts host CROSS JOIN temp.selected_resolution_stage_producers producer INDEXED BY selected_resolution_stage_bridge ON producer.host_ordinal=host.mount_ordinal AND producer.bridge_identity IS NOT NULL) SELECT mount.mount_ordinal,?2+(mount.mount_ordinal<<32)+site.site,NULL,site.start_byte,site.end_byte FROM wanted_hosts host CROSS JOIN temp.selected_resolution_mounts mount ON mount.mount_ordinal=host.mount_ordinal CROSS JOIN main.resolution_sites site ON site.blob_id=mount.blob_id AND site.role=0 UNION ALL SELECT producer.host_ordinal,node.kind_semantic_key,node.kind_shared_id,site.start_byte,site.end_byte FROM producers producer CROSS JOIN temp.selected_resolution_stage_node_owners owner ON owner.producer_id=producer.producer_id CROSS JOIN temp.selected_resolution_stage_nodes node ON node.node=owner.node LEFT JOIN temp.selected_resolution_stage_semantics site INDEXED BY selected_resolution_stage_semantics_node ON site.node=node.node AND site.host_ordinal=producer.host_ordinal AND site.producer_id=producer.producer_id AND site.semantic_key IS node.kind_semantic_key AND site.semantic_shared IS node.kind_shared_id AND site.role=0 WHERE node.kind=8"
     );
     let mut references = Vec::new();
     let result =
@@ -2252,9 +2267,10 @@ pub(in crate::analyzer::store) fn reference_inventory(
             ])?;
             while let Some(row) = rows.next()? {
                 references.push((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, u32>(1)?,
-                    semantic_from_cells(row.get(2)?, row.get(3)?),
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, Option<u32>>(3)?
+                        .zip(row.get::<_, Option<u32>>(4)?),
+                    semantic_from_cells(row.get(1)?, row.get(2)?),
                 ));
                 if cancellation.is_cancelled() {
                     return Ok(());
@@ -2271,15 +2287,42 @@ pub(in crate::analyzer::store) fn reference_inventory(
     if cancelled {
         references.clear();
     }
-    references.sort_unstable();
-    let mut seen = crate::hash::HashSet::default();
-    let queries = references
+    let mut files = references
+        .iter()
+        .map(|&(host, _, _)| host)
+        .collect::<crate::hash::HashSet<_>>()
         .into_iter()
-        .filter_map(|(_, _, semantic)| {
-            seen.insert(semantic)
-                .then_some(ResolutionQuery::new(semantic))
-        })
-        .collect();
+        .map(|host| selection.mount_record_by_ordinal(SelectedResolutionMountOrdinal::new(host)))
+        .collect::<Result<Vec<_>>>()?;
+    files.sort_unstable_by(|left, right| {
+        Path::new(left.persisted_relative_path())
+            .cmp(Path::new(right.persisted_relative_path()))
+            .then_with(|| left.ordinal().cmp(&right.ordinal()))
+    });
+    let file_ranks = files
+        .iter()
+        .enumerate()
+        .map(|(rank, mount)| (mount.ordinal().get(), rank))
+        .collect::<HashMap<_, _>>();
+    references.sort_unstable_by_key(|&(host, span, semantic)| (file_ranks[&host], span, semantic));
+    let mut seen = crate::hash::HashSet::default();
+    references.retain(|&(_, _, semantic)| seen.insert(semantic));
+    let mut windows = Vec::new();
+    for file in references.chunk_by(|left, right| left.0 == right.0) {
+        let mut window = Vec::new();
+        for site in file.chunk_by(|left, right| left.1.is_some() && left.1 == right.1) {
+            if !window.is_empty() && window.len() + site.len() > maximum_window_size {
+                windows.push(std::mem::take(&mut window));
+            }
+            for &(_, _, semantic) in site {
+                if window.len() == maximum_window_size {
+                    windows.push(std::mem::take(&mut window));
+                }
+                window.push(ResolutionQuery::new(semantic));
+            }
+        }
+        windows.push(window);
+    }
     let completion = if cancelled {
         completion.combine(&ResolutionCompletion::incomplete([
             ResolutionIncompleteReason::Cancelled,
@@ -2287,7 +2330,7 @@ pub(in crate::analyzer::store) fn reference_inventory(
     } else {
         completion
     };
-    Ok((queries, completion, cancelled))
+    Ok((windows, completion, cancelled))
 }
 
 fn fragment_ordinals_json(

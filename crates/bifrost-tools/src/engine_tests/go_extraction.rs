@@ -1102,7 +1102,7 @@ func caller() {
     _, _ = factory().Open("book.xlsx")
 }
 "#;
-            let fixture = AnalyzerFixture::new_for_language(Language::Go, &[("main.go", source)]);
+            let fixture = AnalyzerFixture::new(&[("main.go", source)]);
             let (shape, text) = go_shape(&fixture, source, "embedded.Open(\"book.xlsx\")");
             let lookup = modeled_lookup(
                 &fixture,
@@ -1147,13 +1147,67 @@ func caller() {
             );
         }
         #[test]
+        #[hardwon(
+            "#8046: an open Go receiver selection became a proven external call, even for a package the workspace may contain"
+        )]
+        fn an_undeclared_go_receiver_type_is_external_only_when_its_package_is_absent() {
+            use brokk_bifrost_analysis::analyzer::QueryScope as _;
+            use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerQueryScope;
+            use brokk_bifrost_analysis::analyzer::usages::call_relations::CallRelationService;
+
+            let source = r#"package main
+import "embed"
+type Embeds struct { embed.FS }
+func direct(files embed.FS) { files.Open("a") }
+func promoted(files Embeds) { files.Open("b") }
+"#;
+            let files = [("go.mod", "module example.test/app\n"), ("main.go", source)];
+            // Only the first fixture has a listing that can prove absence.
+            for (fixture, absence_proved) in [
+                (AnalyzerFixture::new(&files), true),
+                (
+                    AnalyzerFixture::new_for_language(Language::Go, &files),
+                    false,
+                ),
+            ] {
+                for (call, external) in [
+                    ("files.Open(\"a\")", absence_proved),
+                    ("files.Open(\"b\")", false),
+                ] {
+                    // Also prepares the fixture's resolution data.
+                    let (shape, text) = go_shape(&fixture, source, call);
+                    let scope = AnalyzerQueryScope::new(fixture.analyzer.analyzer());
+                    let lookup = CallRelationService::dispatch_session_retained_across_calls(
+                        ProjectFile::new(fixture.project_root(), "main.go"),
+                        text,
+                    )
+                    .dispatch_at_bounded(
+                        fixture.analyzer.analyzer(),
+                        scope.token(),
+                        &shape.outcome.range,
+                        100,
+                        None,
+                    );
+                    assert!(lookup.targets.is_empty(), "{call}: {lookup:#?}");
+                    assert!(!lookup.boundaries.is_empty(), "{call}: {lookup:#?}");
+                    assert_eq!(
+                        lookup.boundaries.iter().any(|boundary| matches!(
+                            boundary,
+                            CallDispatchBoundaryKind::External { .. }
+                        )),
+                        external,
+                        "{call} with absence_proved={absence_proved}: {lookup:#?}"
+                    );
+                }
+            }
+        }
+        #[test]
         fn lightweight_modeled_targets_preserve_go_aliases_and_typed_gaps() {
             let alias_source = r#"package main
 import files "os"
 func caller() { _, _ = files.Open("book.xlsx") }
 "#;
-            let alias_fixture =
-                AnalyzerFixture::new_for_language(Language::Go, &[("main.go", alias_source)]);
+            let alias_fixture = AnalyzerFixture::new(&[("main.go", alias_source)]);
             let (alias_shape, alias_text) =
                 go_shape(&alias_fixture, alias_source, "files.Open(\"book.xlsx\")");
             let limits = CallRelationLimits {
@@ -1178,8 +1232,7 @@ func caller() { _, _ = files.Open("book.xlsx") }
 import . "os"
 func caller() { _, _ = Open("book.xlsx") }
 "#;
-            let dot_fixture =
-                AnalyzerFixture::new_for_language(Language::Go, &[("main.go", dot_source)]);
+            let dot_fixture = AnalyzerFixture::new(&[("main.go", dot_source)]);
             let (dot_shape, dot_text) = go_shape(&dot_fixture, dot_source, "Open(\"book.xlsx\")");
             let dot = modeled_lookup(&dot_fixture, &dot_shape, dot_text, limits, None);
             assert_eq!(dot.coverage, ModeledCallTargetCoverage::Open, "{dot:#?}");
@@ -1674,7 +1727,11 @@ func caller() {
         use brokk_bifrost_analysis::test_support::AnalyzerFixture;
 
         fn prepared_fixture(language: Language, files: &[(&str, &str)]) -> AnalyzerFixture {
-            let fixture = AnalyzerFixture::new_for_language(language, files);
+            let fixture = if language == Language::Go {
+                AnalyzerFixture::new(files)
+            } else {
+                AnalyzerFixture::new_for_language(language, files)
+            };
             crate::engine_tests::ensure_test_analyzer_resolution(fixture.analyzer.analyzer());
             fixture
         }
@@ -7440,9 +7497,10 @@ type Item struct{ Decoy bool }
             );
             // Untouched merge base 834d62a4ea0: the indexed named import
             // settled in 12 rounds with 432 scope nodes and 232 statements.
+            // #21396 memoizes production mount admission: 232 -> 231 statements, with rounds and scope unchanged.
             assert_eq!(measurement.work.resolution_rounds, 12);
             assert_eq!(measurement.work.scope_nodes, 432);
-            assert_eq!(measurement.search.statement_count(), 232);
+            assert_eq!(measurement.search.statement_count(), 231);
         }
 
         #[test]
@@ -7682,8 +7740,8 @@ type Item struct{ Decoy bool }
                 // 0427 alone leaves the search unchanged; Definition's scope
                 // step adds no SQL, and #12735 does not move these pins.
                 let (cold_search, warm_open, warm_search) = match kind {
-                    ProductionGoPointKind::Definition => ((163, 147), (6, 5), (131, 100)),
-                    ProductionGoPointKind::Type => ((184, 147), (6, 5), (152, 100)),
+                    ProductionGoPointKind::Definition => ((162, 146), (6, 5), (131, 100)),
+                    ProductionGoPointKind::Type => ((183, 146), (6, 5), (152, 100)),
                 };
                 let production_schema = cold
                     .open
@@ -8329,7 +8387,7 @@ type Item struct{ Decoy bool }
             assert!(
                 cost.statements
                     .iter()
-                    .any(|sql| sql.trim() == go_same_package::CALLER_PACKAGE.trim()),
+                    .any(|sql| sql.trim() == go_same_package::production_mount_package_sql().trim()),
                 "package selection ran: {cost:?}"
             );
             assert!(
@@ -8851,6 +8909,12 @@ type Item struct{ Decoy bool }
                     false,
                 ),
                 (
+                    "variable",
+                    "package consumer; import remote \"example.test/root/provider\"; var Probe remote.Item",
+                    false,
+                    false,
+                ),
+                (
                     "unknown",
                     "package consumer; import remote \"example.test/root/provider\"; var Probe remote.Item",
                     false,
@@ -8904,7 +8968,7 @@ type Item struct{ Decoy bool }
                 })];
                 for name in if case == "ambiguous" {
                     vec!["First", "Second"]
-                } else if case == "unknown" {
+                } else if matches!(case, "unknown" | "variable") {
                     Vec::new()
                 } else {
                     vec!["Item"]
@@ -8933,6 +8997,9 @@ type Item struct{ Decoy bool }
                         "visibility":"public", "locator":locator}));
                 }
                 let mut members = Vec::new();
+                if case == "variable" {
+                    types.push(json!({"id":"scope", "name":"example.test/root/provider._module_", "type_kind":"module", "visibility":"public", "locator":locator}));
+                }
                 if case == "embedding" {
                     members.push(json!({"id":"item.other", "owner":"item", "name":"Other", "member_kind":"field", "visibility":"public", "is_static":false,
                         "signature":{"parameters":[], "returns":{"kind":"named", "name":"example.test/root/provider.hidden"}}, "locator":locator}));
@@ -8971,6 +9038,10 @@ type Item struct{ Decoy bool }
                                 "locator":{"kind":"artifact", "path":"fixture.go", "symbol":"Item.Missing"},
                             }));
                             members
+                        } else if case == "variable" {
+                            vec![json!({"id":"scope.item", "owner":"scope", "name":"Item", "member_kind":"field",
+                                "visibility":"public", "is_static":true,
+                                "signature":{"parameters":[], "returns":{"kind":"named", "name":"int"}}, "locator":locator})]
                         } else { Vec::new() }}}],
                 })).unwrap();
                 let compiled = compile_pack(&authored, &CompilerOptions::default()).unwrap();
@@ -9086,14 +9157,37 @@ verified_raw_artifacts: Vec::new(),
                         panic!("{case}: native type result")
                     };
                     let frontiers = answer.answer.projected_frontiers();
-                    assert_eq!(
-                        frontiers.iter().any(|frontier| frontier
-                            .possible_values()
-                            .iter()
-                            .any(|value| value.ty().identity().shared_name_id().is_some())),
-                        expected_owner,
-                        "{case}: {frontiers:#?}"
-                    );
+                    let owners = frontiers
+                        .iter()
+                        .flat_map(|frontier| frontier.possible_values())
+                        .filter_map(|value| {
+                            operation
+                                .ready
+                                .context_identities
+                                .external_owner_identity(value.ty().identity())
+                        })
+                        .collect::<Vec<_>>();
+                    if expected_owner {
+                        assert!(
+                            !owners.is_empty()
+                                && owners.iter().all(|owner| owner.is_provider_declared()),
+                            "{case}: {owners:#?}"
+                        );
+                    } else {
+                        // Only a name that every pack leaves undeclared gets an
+                        // unindexed owner. Packs that disagree name none.
+                        use brokk_bifrost_analysis::analyzer::resolution::ExternalOwnerIdentity;
+                        use std::collections::BTreeSet;
+                        let expected = (case == "unknown").then(|| ExternalOwnerIdentity {
+                            provider_id: ExternalOwnerIdentity::UNINDEXED_IMPORT_PROVIDER.into(),
+                            owner_fqn: "example.test/root/provider.Item".into(),
+                        });
+                        assert_eq!(
+                            owners.iter().collect::<BTreeSet<_>>(),
+                            expected.iter().collect::<BTreeSet<_>>(),
+                            "{case}: {frontiers:#?}"
+                        );
+                    }
                     let mut minted_identity = None;
                     if expected_owner {
                         let brokk_bifrost_store::analyzer::store::resolution_operation::SelectedNativeTypes::Ready { external_owners, .. } = &answer.value_types else { panic!("external type projection") };
@@ -10308,7 +10402,9 @@ func use() { provider.Rewrites.ReadFile() }
                                 )
                             },
                         )
-                        .unwrap();
+                        .unwrap()
+                        .continue_value()
+                        .expect("Go forward admission");
                     assert_eq!(
                         answer.binding().completion() == &ResolutionCompletion::Complete,
                         has_definition || complete,
@@ -10324,6 +10420,336 @@ func use() { provider.Rewrites.ReadFile() }
                 }
             }
         }
+        #[test]
+        #[hardwon(
+            "#21396: selection cancellation after a delivered Go batch keeps exact staged counts"
+        )]
+        fn go_staged_batch_selected_read_cancellation_preserves_counts() {
+            use brokk_bifrost_analysis::analyzer::resolution::ResolutionIncompleteReason;
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                "package consumer\nimport \"example.test/root/provider\"\nvar Use = provider.Item{}\n",
+                "package provider\ntype Item struct{}\n",
+                GO_ROOT_DECOY_SOURCE,
+            ]);
+            let context_id =
+                publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            let opening = CancellationToken::new();
+            let operation = fixture.open_ready(&opening);
+            let caller = CancellationToken::new();
+            let GoPreparedImportContextOutcome::Ready(prepared) = operation
+                .go_file_import_context(context_id, GO_ROOT_CONSUMER_PATH, &caller)
+                .unwrap()
+            else {
+                panic!("Go file context is available");
+            };
+            let SelectedResolutionContextValidationOutcome::Ready(context) = operation
+                .prepare_context(prepared.context, &caller, &SelectedResolutionContextMetrics)
+                .unwrap()
+            else {
+                panic!("Go context validates");
+            };
+            let brokk_bifrost_store::analyzer::store::resolution_operation::ConcreteFactOperationBlueprintConstruction::Ready(blueprint) = operation.ready.collect_blueprint(context, &caller).unwrap() else { panic!("Go blueprint is available"); };
+            let lexical = operation.ready.lexical_source();
+            let typed = operation.ready.typed_source();
+            let session = ResolutionSession::unbounded();
+            let selected = operation.go_selected_read_cancellation_for_test();
+            let mut delivered_batches = 0usize;
+            let mut delivered_references = 0usize;
+            let summary = operation
+                .stage_go_reference_batches(
+                    GoForwardOperationContext {
+                        blueprint: &blueprint,
+                        demand: prepared.demand,
+                        caller_path: GO_ROOT_CONSUMER_PATH,
+                        lexical: &lexical,
+                        typed: &typed,
+                        cancellation: &caller,
+                        session: &session,
+                    },
+                    1,
+                    &mut |batch| {
+                        delivered_batches += 1;
+                        delivered_references += batch.answers().len();
+                        selected.cancel();
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(delivered_batches >= 1 && delivered_references >= 1);
+            assert!(!caller.is_cancelled());
+            assert_eq!(summary.batch_count, delivered_batches);
+            assert_eq!(summary.reference_count, delivered_references);
+            assert!(
+                summary
+                    .completion
+                    .contains_reason(ResolutionIncompleteReason::Cancelled)
+            );
+            assert!(
+                summary
+                    .reference_enumeration_completion
+                    .contains_reason(ResolutionIncompleteReason::Cancelled)
+            );
+        }
+
+        #[test]
+        #[hardwon(
+            "#21396: selected-token cancellation after point SQL must not become a missing anchor"
+        )]
+        fn go_point_post_read_selected_cancellation_is_not_absence() {
+            use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoPointPostReadCancelProbe;
+            for kind in 0..4 {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer\ntype Box struct{}\nfunc Use() {}\n",
+                    "package provider\ntype Item struct{}\n",
+                    GO_ROOT_DECOY_SOURCE,
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                let opening = CancellationToken::new();
+                let operation = fixture.open_ready(&opening);
+                let caller = CancellationToken::new();
+                let probe = GoPointPostReadCancelProbe::arm();
+                let result = match kind {
+                    0 => operation
+                        .go_point_callable_result_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            SemanticId::local(0, 0),
+                            &caller,
+                        )
+                        .map(|v| v.is_none()),
+                    1 => operation
+                        .go_point_receiver_type_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            0,
+                            "Missing",
+                            "field",
+                            "Run",
+                            &caller,
+                        )
+                        .map(|v| v.is_none()),
+                    2 => operation
+                        .go_point_binding_type_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            0,
+                            0,
+                            "Run",
+                            &caller,
+                        )
+                        .map(|v| v.is_none()),
+                    _ => operation
+                        .go_point_package_with_unselected_source(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            &caller,
+                        )
+                        .map(|v| v.is_none()),
+                };
+                assert!(probe.fired(), "reader {kind} did not reach SQL");
+                assert!(
+                    result.is_err_and(|error| error.is_cancelled()),
+                    "reader {kind}"
+                );
+                assert!(!caller.is_cancelled());
+                drop(probe);
+                let operation = fixture.open_ready(&CancellationToken::new());
+                let missing = match kind {
+                    0 => operation
+                        .go_point_callable_result_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            SemanticId::local(0, 0),
+                            &caller,
+                        )
+                        .map(|v| v.is_none()),
+                    1 => operation
+                        .go_point_receiver_type_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            0,
+                            "Missing",
+                            "field",
+                            "Run",
+                            &caller,
+                        )
+                        .map(|v| v.is_none()),
+                    2 => operation
+                        .go_point_binding_type_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            0,
+                            0,
+                            "Run",
+                            &caller,
+                        )
+                        .map(|v| v.is_none()),
+                    _ => operation
+                        .go_point_package_with_unselected_source(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            &caller,
+                        )
+                        .map(|_| true),
+                }
+                .unwrap();
+                assert!(missing, "ordinary missing reader {kind}");
+            }
+        }
+
+        #[test]
+        #[hardwon(
+            "#21396: present Go anchors stop before uniqueness or lexical reads on selection cancellation"
+        )]
+        fn go_point_present_row_and_lexical_selected_cancellation_stop_before_next_step() {
+            use brokk_bifrost_store::analyzer::store::resolution_operation::go_hierarchy::GoPointPostReadCancelProbe;
+            const SOURCE: &str = "package consumer\ntype Box struct { Field int }\nfunc Make() Box { return Box{} }\nfunc Use() { var b Box = Make(); _ = b }\n";
+            let fixture = GoRootResolutionOperationFixture::with_sources([
+                SOURCE,
+                "package consumer\ntype Peer struct { Field int }\n",
+                GO_ROOT_DECOY_SOURCE,
+            ]);
+            let context = publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                let consumer: i64 = conn
+                    .query_row(
+                        "SELECT package_id FROM go_package_files WHERE rel_path=?1",
+                        [GO_ROOT_CONSUMER_PATH],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                conn.execute(
+                    "UPDATE go_package_files SET package_id=?1 WHERE rel_path=?2",
+                    rusqlite::params![consumer, GO_ROOT_PROVIDER_PATH],
+                )
+                .unwrap();
+            });
+            let call_start = SOURCE.rfind("Make()").unwrap();
+            let binding_start = SOURCE.find("b Box").unwrap();
+            for mode in 0..5 {
+                let opening = CancellationToken::new();
+                let caller = CancellationToken::new();
+                let operation = fixture.open_ready(&opening);
+                let reference = operation
+                    .go_point_call_reference_at(
+                        GO_ROOT_CONSUMER_PATH,
+                        call_start,
+                        call_start + 4,
+                        &caller,
+                    )
+                    .unwrap()
+                    .expect("real Make call reference");
+                let read = |kind| match kind {
+                    0 => operation
+                        .go_point_callable_result_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            reference,
+                            &caller,
+                        )
+                        .map(|v| v.is_some()),
+                    1 => operation
+                        .go_point_receiver_type_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            0,
+                            "Peer",
+                            "Field",
+                            "Run",
+                            &caller,
+                        )
+                        .map(|v| v.is_some()),
+                    _ => operation
+                        .go_point_binding_type_anchor(
+                            context,
+                            GO_ROOT_CONSUMER_PATH,
+                            binding_start,
+                            binding_start + 1,
+                            "Run",
+                            &caller,
+                        )
+                        .map(|v| v.is_some()),
+                };
+                if mode == 0 {
+                    for kind in 0..3 {
+                        assert!(
+                            read(kind).unwrap(),
+                            "baseline reader {kind} must have a row"
+                        );
+                    }
+                    continue;
+                }
+                let probe = if mode == 4 {
+                    GoPointPostReadCancelProbe::arm_nth(2)
+                } else {
+                    GoPointPostReadCancelProbe::arm()
+                };
+                let result = read(if mode == 4 { 0 } else { mode - 1 });
+                assert!(probe.fired(), "reader {mode} did not reach its probe");
+                assert_eq!(probe.uniqueness_steps_after_stop(), 0);
+                assert!(
+                    result.is_err_and(|error| error.is_cancelled()),
+                    "reader {mode}"
+                );
+                assert!(!caller.is_cancelled());
+            }
+        }
+
+        #[test]
+        #[hardwon("#21396: cancelling an anchor read must preserve ordinary ambiguous results")]
+        fn go_point_receiver_anchor_keeps_ambiguous_results_open() {
+            for duplicate in [false, true] {
+                let fixture = GoRootResolutionOperationFixture::with_sources([
+                    "package consumer\nfunc Use() {}\n",
+                    "package consumer\ntype Holder struct { Field int }\n",
+                    "package consumer\n// second source\ntype Holder struct { Field int }\n",
+                ]);
+                let context =
+                    publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+                fixture.store.conn.execute(move |conn| {
+                    let consumer: i64 = conn
+                        .query_row(
+                            "SELECT package_id FROM go_package_files WHERE rel_path=?1",
+                            [GO_ROOT_CONSUMER_PATH],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    conn.execute(
+                        "UPDATE go_package_files SET package_id=?1 WHERE rel_path=?2",
+                        rusqlite::params![consumer, GO_ROOT_PROVIDER_PATH],
+                    )
+                    .unwrap();
+                    if duplicate {
+                        conn.execute(
+                            "UPDATE go_package_files SET package_id=?1 WHERE rel_path=?2",
+                            rusqlite::params![consumer, GO_ROOT_DECOY_PATH],
+                        )
+                        .unwrap();
+                    }
+                });
+                let cancellation = CancellationToken::new();
+                let operation = fixture.open_ready(&cancellation);
+                let result = operation
+                    .go_point_receiver_type_anchor(
+                        context,
+                        GO_ROOT_CONSUMER_PATH,
+                        0,
+                        "Holder",
+                        "Field",
+                        "Run",
+                        &cancellation,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    result.is_none(),
+                    duplicate,
+                    "duplicate={duplicate}, {result:?}"
+                );
+            }
+        }
+
         #[test]
         fn selected_go_demand_qualified_imports_match_the_eager_oracle_in_targets_and_completion() {
             let mut saw_complete_eager_answer = false;
@@ -10519,7 +10945,9 @@ func use() { provider.Rewrites.ReadFile() }
                             )
                         },
                     )
-                    .unwrap();
+                    .unwrap()
+                    .continue_value()
+                    .expect("Go forward admission");
                 // #9009: PR #11909 made the native demand path retain an
                 // unresolved import's gap on a qualified reference. The eager
                 // oracle is the historical compiler and still answers
@@ -15579,6 +16007,7 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
         use brokk_bifrost_analysis::analyzer::resolution::model::SemanticId;
 
         use brokk_bifrost_analysis::analyzer::resolution::model::TypeTransferRule;
+        use brokk_bifrost_core::analyzer::type_layers::{LayerChange, TypeLayers};
 
         use brokk_bifrost_analysis::analyzer::resolution::model::TypeTransferValueTransform;
 
@@ -15700,11 +16129,10 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
                     LoweredTypeTransfer::new(
                         borrowed_operand,
                         ResolutionTypeTransferKind::AddressOf,
-                        TypeTransferRule::new_with_reference_indirection(
+                        TypeTransferRule::new(
                             SemanticId::context_local(5029),
                             write,
-                            1,
-                            1,
+                            LayerChange::push(TypeLayers::SHARED_REFERENCE),
                             TypeTransferValueTransform::ToRuntime { addressable: false },
                             ResolutionCompletion::Complete,
                         ),
@@ -15715,7 +16143,7 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
                         TypeTransferRule::new(
                             SemanticId::context_local(5019),
                             initializer,
-                            0,
+                            LayerChange::NONE,
                             TypeTransferValueTransform::ToRuntime { addressable: true },
                             ResolutionCompletion::Complete,
                         ),
@@ -15726,7 +16154,7 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
                         TypeTransferRule::new(
                             SemanticId::context_local(5028),
                             initializer_assignment,
-                            0,
+                            LayerChange::NONE,
                             TypeTransferValueTransform::Preserve,
                             ResolutionCompletion::Complete,
                         ),
@@ -15737,7 +16165,7 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
                         TypeTransferRule::new(
                             SemanticId::context_local(5020),
                             joined,
-                            0,
+                            LayerChange::NONE,
                             TypeTransferValueTransform::Preserve,
                             ResolutionCompletion::Complete,
                         ),
@@ -15748,7 +16176,7 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
                         TypeTransferRule::new(
                             SemanticId::context_local(5021),
                             joined,
-                            0,
+                            LayerChange::NONE,
                             TypeTransferValueTransform::Preserve,
                             completion.clone(),
                         ),
@@ -15759,7 +16187,7 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
                         TypeTransferRule::new(
                             SemanticId::context_local(5022),
                             assignment,
-                            0,
+                            LayerChange::NONE,
                             TypeTransferValueTransform::Preserve,
                             ResolutionCompletion::Complete,
                         ),
@@ -15862,7 +16290,7 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
                         TypeTransferRule::new(
                             SemanticId::context_local(5023),
                             target,
-                            0,
+                            LayerChange::NONE,
                             TypeTransferValueTransform::Preserve,
                             ResolutionCompletion::Complete,
                         ),
@@ -15883,11 +16311,10 @@ verified_raw_artifacts: (Some(artifact_a)).into_iter().map(|sha256: String| brok
                         LoweredTypeTransfer::new(
                             transfer.source_slot(),
                             transfer.kind(),
-                            TypeTransferRule::new_with_reference_indirection(
+                            TypeTransferRule::new(
                                 transfer.rule().semantic(),
                                 transfer.rule().target_slot(),
-                                1,
-                                1,
+                                LayerChange::push(TypeLayers::SHARED_REFERENCE),
                                 TypeTransferValueTransform::RuntimeOnly,
                                 transfer.rule().completion().clone(),
                             ),
@@ -16743,6 +17170,349 @@ func caller() {
                 Language::Go,
                 "call.go",
                 "package sample\nfunc caller() { defer func() {}() }\n",
+            );
+        }
+    }
+    mod go_intrinsic_aliases {
+        use super::go_move_11::{
+            GO_ROOT_CONSUMER_PATH, GO_ROOT_PROVIDER_PATH, GoRootResolutionOperationFixture,
+            publish_go_root_fixture_context,
+        };
+        use crate::inline_project::InlineTestProject;
+        use brokk_bifrost_analysis::AnalyzerConfig;
+        use brokk_bifrost_analysis::analyzer::resolution::fact_source::SelectedTypedFactSource;
+        use brokk_bifrost_analysis::analyzer::resolution::local_identity::SelectedSemanticLocator;
+        use brokk_bifrost_analysis::analyzer::resolution::{
+            GoMemberDeclarationKind, TypedFactPageVisitor, TypedFactRequest,
+        };
+        use brokk_bifrost_analysis::analyzer::semantic_model::{
+            HostActivationContext, SEMANTIC_MODEL_SCHEMA_VERSION, SemanticModelActivationEvidence,
+            SemanticModelActivationRequest, SemanticModelRuntimeLimits,
+        };
+        use brokk_bifrost_analysis::analyzer::store::resolution_operation::resolution_operation_tests_go_support::operation_fixture_support::{
+            open_ready_operation, selected_operation_input,
+        };
+        use brokk_bifrost_analysis::analyzer::tree_sitter_analyzer::tree_sitter_resolution_producer_tests_go_support::go_extraction_support_0::native_type_projection;
+        use brokk_bifrost_analysis::analyzer::usages::test_support::activate_semantic_pack;
+        use brokk_bifrost_core::analyzer::model::Language;
+        use brokk_bifrost_core::analyzer::resolution_facts::IntrinsicTypeKind;
+        use brokk_bifrost_core::analyzer::usages::receiver_analysis::ReceiverAnalysisBudget;
+        use brokk_bifrost_core::analyzer::usages::resolution_session::BoundedResolution;
+        use brokk_bifrost_core::cancellation::CancellationToken;
+        use brokk_bifrost_go_analysis::analyzer::go::adapter::GoAdapter;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::go_named::GoPreparedImportContextOutcome;
+        use brokk_bifrost_store::analyzer::store::resolution_operation::{
+            SelectedModelAuthority, SelectedNativeTypes, SelectedResolutionContextMetrics,
+            SelectedResolutionLocated, SelectedResolutionOperationOutcome,
+        };
+        use brokk_bifrost_test_macros::hardwon;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        #[test]
+        #[hardwon("#22624: byte and rune descriptors contradicted uint8 and int32 on one identity")]
+        fn source_aliases_read_one_canonical_descriptor() {
+            const MIXED: &str = "var r rune; var n int32; var b byte; var u uint8; func f() { c := 'a'; _, _, _, _, _ = c, r, n, b, u; ";
+            for (prefix, value, expected) in [
+                // No source spelling of int32: only the literal's default type.
+                ("func f() { c := 'a'; ", "c", "int32"),
+                (MIXED, "c", "int32"),
+                (MIXED, "r", "int32"),
+                (MIXED, "n", "int32"),
+                (MIXED, "b", "uint8"),
+                (MIXED, "u", "uint8"),
+            ] {
+                let source = format!("package sample; {prefix}target := {value}; _ = target }}");
+                let fixture = InlineTestProject::with_language(Language::Go)
+                    .file("go.mod", "module example.test/types\n\ngo 1.22\n")
+                    .file("source.go", &source)
+                    .build();
+                let answer =
+                    native_type_projection(&fixture, GoAdapter::default(), "source.go", &source);
+                let SelectedNativeTypes::Ready { intrinsic, .. } = answer.value_types else {
+                    panic!("{source}: a predeclared type must project");
+                };
+                let [descriptor] = &*intrinsic else {
+                    panic!("{source}: one intrinsic type, got {intrinsic:?}");
+                };
+                assert_eq!(descriptor.kind(), IntrinsicTypeKind::Primitive, "{source}");
+                assert_eq!(descriptor.spelling(), expected, "{source}");
+            }
+        }
+
+        /// A model type names its predeclared types with the alias spelling
+        /// while the source uses the canonical one. Both reach one identity.
+        #[test]
+        #[hardwon("#22624: byte and rune descriptors contradicted uint8 and int32 on one identity")]
+        fn model_aliases_agree_with_source_and_keep_the_embedded_field_name() {
+            let source = "package consumer; import remote \"example.test/root/provider\"; func Use(probe *remote.Item) { c := 'a'; _ = c; probe.Letter(); probe.Octet(); probe.Level() }; var Probe remote.Item";
+            let fixture = GoRootResolutionOperationFixture::with_consumer(source);
+            let context_id =
+                publish_go_root_fixture_context(&fixture, "example.test/root/provider");
+            fixture.store.conn.execute(move |conn| {
+                conn.execute_batch(&format!(
+                    "UPDATE go_context_publications SET complete=1 WHERE context_id={context_id};
+                     UPDATE go_package_instances SET complete=1 WHERE context_id={context_id};
+                     DELETE FROM go_package_files WHERE rel_path='{GO_ROOT_PROVIDER_PATH}';
+                     UPDATE go_package_instances SET package_name='' WHERE tool_import_path='example.test/root/provider';"
+                ))
+                .unwrap();
+            });
+
+            let named = |name: &str| json!({"kind": "named", "name": name});
+            let locator = json!({"kind": "artifact", "path": "fixture.go", "symbol": "fixture"});
+            let member = |name: &str, kind: &str, returns: serde_json::Value| {
+                let mut member = json!({
+                    "id": format!("item.{}", name.to_ascii_lowercase()), "owner": "item",
+                    "name": name, "member_kind": kind, "visibility": "public",
+                    "is_static": false, "locator": locator,
+                    "signature": {"parameters": [], "returns": returns},
+                });
+                if kind == "method" {
+                    member["receiver"] = json!({"pointer": true});
+                }
+                member
+            };
+            let pack = json!({
+                "schema_version": SEMANTIC_MODEL_SCHEMA_VERSION,
+                "language": "go", "ecosystem": "go-module",
+                "pack_id": "test.go-model-aliases", "version": "1.0.0",
+                "compatibility": {}, "license": "MIT",
+                "safety": {"generated_code_only": false, "review_required": false},
+                "producer": {"name": "test-only", "version": "1.0.0"},
+                "provenance": {"source": "Synthetic engine fixture for Go alias spellings"},
+                "completeness": "complete",
+                "shards": [{"id": "declarations", "activation": [{}], "payload": {
+                    "kind": "declaration_facts",
+                    "types": [
+                        {"id": "package", "name": "example.test/root/provider",
+                         "type_kind": "module", "aliases": ["provider"],
+                         "visibility": "public", "locator": locator},
+                        {"id": "item", "name": "example.test/root/provider.Item",
+                         "type_kind": "struct", "visibility": "public", "locator": locator,
+                         "embedded_types": [{"target": named("byte")}]},
+                    ],
+                    "members": [
+                        member("byte", "field", named("byte")),
+                        member("Size", "field", named("uint8")),
+                        member("Data", "field", json!({"kind": "slice", "element": named("byte")})),
+                        member("Letter", "method", named("rune")),
+                        member("Octet", "method", named("byte")),
+                        member("Level", "method", named("uint8")),
+                    ],
+                }}],
+            });
+            let project = InlineTestProject::with_language(Language::Go)
+                .file("probe.go", "package probe\n")
+                .build();
+            let workspace = project.workspace_analyzer(AnalyzerConfig::default());
+            activate_semantic_pack(
+                workspace.analyzer(),
+                "test:go-model-aliases",
+                &serde_json::to_vec(&pack).unwrap(),
+                &SemanticModelActivationRequest {
+                    release_selection: Default::default(),
+                    host_activation: HostActivationContext::library_none(),
+                    approximate_standard_libraries: Vec::new(),
+                    bifrost_version: semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap(),
+                    evidence: vec![SemanticModelActivationEvidence {
+                        authored_block: None,
+                        language: "go".into(),
+                        ecosystem: "go-module".into(),
+                        package: None,
+                        module: None,
+                        toolchain: None,
+                        target: None,
+                        configuration: None,
+                        production_input_digest: None,
+                        verified_raw_artifacts: Vec::new(),
+                    }],
+                    controls: Vec::new(),
+                    limits: SemanticModelRuntimeLimits::default(),
+                },
+            );
+            let overlay = workspace
+                .analyzer()
+                .semantic_model_overlay_read()
+                .published()
+                .expect("the model overlay is published");
+
+            let cancellation = CancellationToken::new();
+            let input = selected_operation_input(
+                &fixture.project,
+                &fixture.workspace_id,
+                &fixture.snapshots,
+                &fixture.languages,
+                &[],
+                Vec::new(),
+            )
+            .with_model_authority(Some(
+                overlay as Arc<dyn SelectedModelAuthority + Send + Sync>,
+            ));
+            let mut operation = open_ready_operation(&fixture.store, input, &cancellation);
+            let mut value_types = |at: usize, name: &str| {
+                let GoPreparedImportContextOutcome::Ready(prepared) = operation
+                    .go_file_import_context(context_id, GO_ROOT_CONSUMER_PATH, &cancellation)
+                    .unwrap()
+                else {
+                    panic!("prepared modeled import")
+                };
+                let BoundedResolution::Complete {
+                    value:
+                        SelectedResolutionOperationOutcome::Native(SelectedResolutionLocated::Found(
+                            answer,
+                        )),
+                    ..
+                } = operation
+                    .resolve_native_reference_types_bounded_for_go_request(
+                        *prepared,
+                        None,
+                        None,
+                        &SelectedSemanticLocator::for_reference_range(
+                            "go",
+                            GO_ROOT_CONSUMER_PATH,
+                            at,
+                            at + name.len(),
+                        ),
+                        None,
+                        ReceiverAnalysisBudget::default(),
+                        &cancellation,
+                        &mut SelectedResolutionContextMetrics,
+                        &mut Default::default(),
+                        &mut Default::default(),
+                    )
+                    .unwrap()
+                else {
+                    panic!("{name} must resolve")
+                };
+                answer.value_types
+            };
+            for (method, expected) in [("Letter", "int32"), ("Octet", "uint8"), ("Level", "uint8")]
+            {
+                let types = value_types(source.find(method).unwrap(), method);
+                let SelectedNativeTypes::Ready { intrinsic, .. } = &types else {
+                    panic!("{method}: the result type must project")
+                };
+                let spellings = intrinsic
+                    .iter()
+                    .filter(|descriptor| descriptor.kind() == IntrinsicTypeKind::Primitive)
+                    .map(|descriptor| descriptor.spelling())
+                    .collect::<Vec<_>>();
+                assert_eq!(spellings, [expected], "{method}: {intrinsic:#?}");
+            }
+
+            let item = value_types(source.rfind("Item").unwrap(), "Item");
+            let SelectedNativeTypes::Ready {
+                external_owners, ..
+            } = &item
+            else {
+                panic!("the modeled type must project")
+            };
+            let [(item, owner)] = &**external_owners else {
+                panic!("one modeled owner, got {external_owners:?}")
+            };
+            let typed = operation.ready.typed_source();
+            let metadata = typed
+                .go_model_owner_declarations(*item, owner, &cancellation)
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let GoMemberDeclarationKind::Struct { fields } = metadata.declaration.kind else {
+                panic!("a modeled struct")
+            };
+            let field = |name: &str| {
+                let lookup = operation.go_static_member_lookup(name);
+                fields
+                    .iter()
+                    .find(|field| field.callable_lookup == lookup)
+                    .unwrap_or_else(|| panic!("the model has the field {name}: {fields:#?}"))
+            };
+            // `byte` and `Size` both have the embedded type. Only the field with
+            // the embedded type's source name, `byte`, is the embedded field.
+            assert_eq!(fields.len(), 3, "{fields:#?}");
+            assert!(field("byte").embedded, "{fields:#?}");
+            assert!(!field("Size").embedded, "{fields:#?}");
+            assert!(!field("Data").embedded, "{fields:#?}");
+            let [embedded, size, data] =
+                ["byte", "Size", "Data"].map(|name| field(name).value_type.unwrap());
+            let mut elements = Vec::new();
+            let read = typed
+                .visit_type_component_pages_for_containers(
+                    TypedFactRequest::new(&[data]),
+                    &cancellation,
+                    &mut TypedFactPageVisitor::new(&mut |page| {
+                        elements.extend(page.iter().map(|component| component.row().component()));
+                        Ok(true)
+                    }),
+                )
+                .unwrap();
+            assert!(read.is_exhausted());
+            let [element] = elements.as_slice() else {
+                panic!("a slice has one element type, got {elements:?}")
+            };
+            let mut slots = vec![embedded, size, *element];
+            slots.sort_unstable();
+            let mut spellings = Vec::new();
+            let read = typed
+                .visit_intrinsic_seed_pages_for_slots(
+                    TypedFactRequest::new(&slots),
+                    &cancellation,
+                    &mut TypedFactPageVisitor::new(&mut |page| {
+                        spellings.extend(page.iter().map(|seed| seed.row().spelling().to_owned()));
+                        Ok(true)
+                    }),
+                )
+                .unwrap();
+            assert!(read.is_exhausted());
+            assert_eq!(spellings, ["uint8", "uint8", "uint8"]);
+        }
+
+        /// A predeclared Go name names no declaration that a model could own,
+        /// whichever spelling its type identity uses.
+        #[test]
+        #[hardwon("#22624: byte and rune claimed uint8 and int32 as external declarations")]
+        fn predeclared_names_claim_no_external_declaration() {
+            use crate::searchtools::{
+                DefinitionReferenceQuery, GetDefinitionParams, get_definitions_by_location,
+            };
+            const NAMES: [&str; 6] = ["byte", "uint8", "rune", "int32", "string", "len"];
+            let mut source = "package sample\n".to_owned();
+            for (index, name) in NAMES.iter().enumerate() {
+                source.push_str(&format!("var _ = {name}(value{index})\n"));
+            }
+            let fixture = InlineTestProject::with_language(Language::Go)
+                .file("go.mod", "module example.test/types\n\ngo 1.22\n")
+                .file("source.go", &source)
+                .build();
+            let workspace = fixture.workspace_analyzer(AnalyzerConfig::default());
+            crate::engine_tests::ensure_test_analyzer_resolution(workspace.analyzer());
+            let result = get_definitions_by_location(
+                workspace.analyzer(),
+                GetDefinitionParams {
+                    references: (0..NAMES.len())
+                        .map(|index| DefinitionReferenceQuery {
+                            path: "source.go".into(),
+                            line: Some(index + 2),
+                            column: Some("var _ = ".len() + 1),
+                        })
+                        .collect(),
+                },
+            );
+            assert_eq!(result.results.len(), NAMES.len(), "{result:#?}");
+            let claims: Vec<_> = NAMES
+                .iter()
+                .zip(&result.results)
+                .map(|(name, answer)| {
+                    let [diagnostic] = answer.diagnostics.as_slice() else {
+                        panic!("{name}: one diagnostic, got {answer:#?}");
+                    };
+                    assert_eq!(diagnostic.kind, "predeclared_symbol_reference", "{name}");
+                    (*name, diagnostic.claim.clone())
+                })
+                .collect();
+            assert!(
+                claims.iter().all(|(_, claim)| claim.is_none()),
+                "{claims:#?}"
             );
         }
     }

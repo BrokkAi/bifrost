@@ -447,7 +447,7 @@ impl SelectedInverseAdapter for PythonInverseAdapter {
             SelectedInverseFailure::Unavailable("selected Python analyzer unavailable".into())
         })?;
         match open_python_native_request(python, cancellation)
-            .map_err(|error| SelectedInverseFailure::StoreError(error.to_string()))?
+            .map_err(|error| SelectedInverseFailure::from_store_error(&error, cancellation))?
         {
             PythonNativeOpen::Ready(_) => {}
             other => return Err(open_failure(other)),
@@ -469,7 +469,7 @@ impl SelectedInverseAdapter for PythonInverseAdapter {
     ) -> std::result::Result<Option<EdgeDerivationResult>, SelectedInverseFailure> {
         let python = &self.python;
         let request = match open_python_native_request(python, cancellation)
-            .map_err(|error| SelectedInverseFailure::StoreError(error.to_string()))?
+            .map_err(|error| SelectedInverseFailure::from_store_error(&error, cancellation))?
         {
             PythonNativeOpen::Ready(request) => request,
             other => return Err(open_failure(other)),
@@ -483,7 +483,7 @@ impl SelectedInverseAdapter for PythonInverseAdapter {
                 &scope,
                 PythonReverseLimits::default(),
             )
-            .map_err(|error| SelectedInverseFailure::StoreError(error.to_string()))?;
+            .map_err(|error| SelectedInverseFailure::from_store_error(&error, cancellation))?;
         if cancellation.is_cancelled() {
             return Err(SelectedInverseFailure::Cancelled);
         }
@@ -491,7 +491,7 @@ impl SelectedInverseAdapter for PythonInverseAdapter {
             return Ok(None);
         }
         let projected = project_reverse(python, result, cancellation)
-            .map_err(|error| SelectedInverseFailure::StoreError(error.to_string()))?;
+            .map_err(|error| SelectedInverseFailure::from_store_error(&error, cancellation))?;
         Ok(projected.targets.into_iter().next().map(|(_, mut answer)| {
             for obligation in &projected.query_obligations {
                 let kind = obligation

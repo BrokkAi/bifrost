@@ -10,6 +10,8 @@ use crate::analyzer::semantic::{
     CandidateCoverage, ControlEdgeKind, LengthDelimitedDigest, SemanticCapability, SemanticEffect,
     SemanticGapDischarge, SemanticGapImpact, SemanticGapKind,
 };
+use crate::analyzer::usages::call_binding::is_written_keyword;
+use crate::analyzer::usages::call_shape::{CallShapeOutcome, call_shape_for_call};
 use crate::analyzer::usages::get_definition::{
     DefinitionLookupOutcome, DefinitionLookupRequest, DefinitionLookupStatus,
     resolve_definition_batch_with_source_and_cancellation,
@@ -19,11 +21,14 @@ use crate::analyzer::usages::python_class_hierarchy::{
     PythonOverrideOutcome,
 };
 use crate::cancellation::CancellationToken;
+use crate::structural::execution::plan::{PythonArgumentTest, PythonCallDemand};
 use brokk_bifrost_analysis::analyzer::semantic::type_flow::{
     ClassIdentity, MemberAccessKind, MemberLookup, type_flow_adapter,
 };
+use brokk_bifrost_core::analyzer::structural::callable::CallShapeCoverage;
 use brokk_bifrost_core::analyzer::structural::routes::CuratedExportSurface;
 use brokk_bifrost_core::analyzer::tree_walk::children_by_field_name;
+use brokk_bifrost_flow_api::flow_state::{FlowStateAxis, FlowStateAxisSet};
 use brokk_bifrost_flow_api::type_flow::result::ClassSetStatus;
 use brokk_bifrost_flow_api::type_flow::site::TypeFlowSitePurpose;
 use brokk_bifrost_python::declarations::{
@@ -53,6 +58,13 @@ const PYTHON_DOCUMENTATION_REASON: &str = "python_documentation_incomplete";
 const PYTHON_USELESS_CLASS_REASON: &str = "python_useless_class_incomplete";
 const PYTHON_COMPLEX_DELETE_REASON: &str = "python_overly_complex_delete_incomplete";
 const MAX_PYTHON_TUPLE_RETURN_ARITIES: usize = 32;
+/// The only flow axes that can open a binding-initialization answer. Leaving
+/// out the property axes skips property reaching.
+pub(super) const UNINITIALIZED_READ_AXES: &[FlowStateAxis] = &[
+    FlowStateAxis::BindingEvents,
+    FlowStateAxis::ReachingRelation,
+    FlowStateAxis::DominanceRelation,
+];
 
 #[derive(Debug, Clone)]
 pub(super) struct PythonRuleFactValue {
@@ -4124,11 +4136,22 @@ fn python_exception_is_subclass(
 /// assignment is intentional consumption, including `_ = value`; only a
 /// direct expression statement discards the result.
 pub(super) fn python_result_use_for_call_shape(
+    analyzer: &dyn IAnalyzer,
+    environment: &mut EnvironmentTraversalCache,
     shape: &CallShapeValue,
 ) -> Result<&'static str, &'static str> {
     let source = shape.source().ok_or("missing_call")?;
-    let call_span = shape.report.outcome.range.start_byte..shape.report.outcome.range.end_byte;
-    let tree = parse_python(source).ok_or("unsupported_syntax")?;
+    let outcome = &shape.report.outcome;
+    let python_source = environment.python_source_matching_text(analyzer, &outcome.file, source);
+    python_call_result_use(&python_source, outcome)
+}
+
+fn python_call_result_use(
+    python_source: &PythonSourceFile,
+    outcome: &CallShapeOutcome,
+) -> Result<&'static str, &'static str> {
+    let call_span = outcome.range.start_byte..outcome.range.end_byte;
+    let tree = python_source.tree().map_err(|_| "unsupported_syntax")?;
     if tree.root_node().has_error() {
         return Err("recovered_syntax");
     }
@@ -4144,6 +4167,91 @@ pub(super) fn python_result_use_for_call_shape(
             "consumed"
         },
     )
+}
+
+/// Drop the calls that cannot pass the later filters that produced `demands`.
+///
+/// The step stops after `allowance` outputs, so rows past the first
+/// `allowance + 1` kept ones are not examined and stay. `reservation` holds the
+/// bytes of every row and gives back those of the dropped ones.
+pub(super) fn retain_python_calls_meeting_demands(
+    analyzer: &dyn IAnalyzer,
+    environment: &mut EnvironmentTraversalCache,
+    rows: &mut Vec<PipelineRow>,
+    reservation: &mut MemoryReservation,
+    demands: &[PythonCallDemand],
+    allowance: usize,
+    cancellation: Option<&CancellationToken>,
+) {
+    let mut kept = 0;
+    let mut dropped_bytes = 0;
+    // Rows of one file share its facts, so its text is compared once.
+    let mut parsed: Option<(Arc<FileFacts>, Arc<PythonSourceFile>)> = None;
+    rows.retain(|row| {
+        let keep = kept > allowance
+            || cancellation.is_some_and(CancellationToken::is_cancelled)
+            || python_call_can_meet_demands(row, demands, |seed| {
+                if let Some((facts, python_source)) = &parsed
+                    && Arc::ptr_eq(facts, &seed.facts)
+                {
+                    return Arc::clone(python_source);
+                }
+                let python_source = environment.python_source_matching_text(
+                    analyzer,
+                    &seed.file,
+                    seed.facts.source(),
+                );
+                parsed = Some((Arc::clone(&seed.facts), Arc::clone(&python_source)));
+                python_source
+            });
+        if keep {
+            kept += 1;
+        } else {
+            dropped_bytes += row.tracked_bytes;
+        }
+        keep
+    });
+    // A row's charge includes its slot, so free the slots before the charge.
+    rows.shrink_to_fit();
+    reservation.release(dropped_bytes);
+}
+
+/// Whether the call this row selects could still meet every demand. Only an
+/// exact written Python call can be ruled out; every other row stays and
+/// reports its own shape gaps.
+fn python_call_can_meet_demands(
+    row: &PipelineRow,
+    demands: &[PythonCallDemand],
+    mut python_source: impl FnMut(&SeedMatch) -> Arc<PythonSourceFile>,
+) -> bool {
+    let PipelineValue::StructuralMatch(seed) = &row.value else {
+        return true;
+    };
+    let node = seed.fact_match.node;
+    if crate::analyzer::common::language_for_file(&seed.file) != crate::analyzer::Language::Python
+        || seed.facts.node(node).kind != NormalizedKind::Call
+    {
+        return true;
+    }
+    let Some(report) = call_shape_for_call(&seed.facts, &seed.file, node, None) else {
+        return true;
+    };
+    if report.outcome.coverage != CallShapeCoverage::Exact {
+        return true;
+    }
+    demands.iter().all(|demand| match demand {
+        PythonCallDemand::WrittenKeyword => report.arguments.iter().any(is_written_keyword),
+        PythonCallDemand::DiscardedResult => {
+            python_call_result_use(&python_source(seed), &report.outcome) != Ok("consumed")
+        }
+        PythonCallDemand::Argument(tests) => report.arguments.iter().any(|argument| {
+            tests.iter().all(|test| match test {
+                PythonArgumentTest::Named(name) => argument.name.as_ref() == Some(name),
+                PythonArgumentTest::Unnamed => argument.name.is_none(),
+                PythonArgumentTest::Index(index) => argument.argument_index as u64 == *index,
+            })
+        }),
+    })
 }
 
 fn find_callable<'tree>(
@@ -5459,11 +5567,12 @@ pub(super) fn uninitialized_variable_expansions<'a>(
         );
         return Vec::new();
     };
-    let state = flow_state_cache.for_materialized_procedure(
+    let state = flow_state_cache.for_materialized_procedure_axes(
         workspace,
         &row.file,
         outcome,
         &procedure.handle,
+        FlowStateAxisSet::of(UNINITIALIZED_READ_AXES),
         cancellation,
     );
     let Some(derivation) = state
@@ -6366,7 +6475,7 @@ pub(super) fn call_result_use_expansions(
         .as_deref()
         .expect("public call-shape rows retain their exact source snapshot");
     let call_span = shape.report.outcome.range.start_byte..shape.report.outcome.range.end_byte;
-    let result_use = python_result_use_for_call_shape(shape).ok();
+    let result_use = python_result_use_for_call_shape(analyzer, traversal, shape).ok();
     let file = &shape.report.outcome.file;
     let public_range = SourceLines::of_facts(facts).row_range(call_span.clone());
     let mut value = make_row(

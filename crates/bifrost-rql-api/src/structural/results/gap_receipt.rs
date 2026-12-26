@@ -614,6 +614,118 @@ mod tests {
     use super::*;
 
     #[test]
+    #[brokk_bifrost_test_macros::hardwon(
+        "#22034: candidate certificates are scoped, bounded and poisoned by unrelated gaps"
+    )]
+    fn open_candidate_certificate_requires_exclusive_events() {
+        use super::super::{
+            CodeQueryDiagnostic, CodeQueryDiagnosticCode as Code, CodeQueryRange,
+            CodeQuerySourceSpan, Incompleteness,
+        };
+        let mut template = super::super::incomplete_diagnostic(
+            Code::ResolutionTraceIncomplete,
+            Incompleteness::Content,
+            "python",
+            brokk_bifrost_core::bounded_output::BoundedProse::fixed("selection"),
+            Vec::new(),
+        );
+        template.source = Some(CodeQuerySourceSpan {
+            path: "a.py".into(),
+            range: CodeQueryRange {
+                start_line: 1,
+                start_column: 1,
+                end_line: 1,
+                end_column: 2,
+            },
+            start_byte: 0,
+            end_byte: 1,
+        });
+        let path = WorkspaceRelativePath::new("a.py").unwrap();
+        {
+            let capture = GapCapture::enter(true);
+            let proof =
+                GapCapture::open_candidate_selection_proof(path.clone(), vec![(0, 1, "x".into())]);
+            let diagnostic = CodeQueryDiagnostic::new(template.clone());
+            GapCapture::report_unknown();
+            drop(proof);
+            let evidence = capture.evidence();
+            assert_eq!(
+                evidence
+                    .certified_open_candidate_sites(std::slice::from_ref(&diagnostic))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert!(
+                evidence
+                    .clone()
+                    .forget_file_attribution_preserving_open_candidates()
+                    .certified_open_candidate_sites(std::slice::from_ref(&diagnostic))
+                    .is_some()
+            );
+            assert!(
+                GapEvidence::from_replayed(&GapReceipt::NoGap, &[])
+                    .certified_open_candidate_sites(std::slice::from_ref(&diagnostic))
+                    .is_none()
+            );
+            GapCapture::report_unknown();
+            assert!(
+                capture
+                    .evidence()
+                    .certified_open_candidate_sites(&[diagnostic])
+                    .is_none()
+            );
+        }
+        {
+            let capture = GapCapture::enter(true);
+            let proof =
+                GapCapture::open_candidate_selection_proof(path.clone(), vec![(0, 1, "x".into())]);
+            let diagnostic = CodeQueryDiagnostic::new(template.clone());
+            drop(proof);
+            let _other = CodeQueryDiagnostic::new(template.clone());
+            assert!(
+                capture
+                    .evidence()
+                    .certified_open_candidate_sites(&[diagnostic])
+                    .is_none()
+            );
+        }
+        {
+            let capture = GapCapture::enter(true);
+            let proof = GapCapture::open_candidate_selection_proof(
+                path.clone(),
+                (0..257).map(|n| (n, n + 1, "x".into())).collect(),
+            );
+            let diagnostic = CodeQueryDiagnostic::new(template);
+            drop(proof);
+            assert!(
+                capture
+                    .evidence()
+                    .certified_open_candidate_sites(&[diagnostic])
+                    .is_none()
+            );
+        }
+        let mut evidence = GapEvidence::default();
+        evidence.files.insert(path);
+        evidence.open_candidate_sites = Some(
+            [(
+                std::sync::Arc::new(WorkspaceRelativePath::new("a.py").unwrap()),
+                0,
+                1,
+                "x".into(),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        assert!(
+            evidence
+                .forget_file_attribution()
+                .open_candidate_sites
+                .is_none()
+        );
+    }
+
+    #[test]
     fn typed_cause_union_forget_and_json_fail_closed() {
         let path = WorkspaceRelativePath::new("a.rs").unwrap();
         let environment = GapReceipt::Gap(GapAttribution::FilesWithCauses {
@@ -1476,10 +1588,12 @@ mod tests {
 
 // Capture is local to one synchronous producer. Nested operators return their
 // evidence as a value; a scheduler worker never writes to its caller's stack.
+type OpenCandidateProofState = Option<(WorkspaceRelativePath, Vec<(usize, usize, Box<str>)>, bool)>;
 thread_local! {
     static CAPTURES: std::cell::RefCell<Vec<std::rc::Rc<std::cell::RefCell<GapEvents>>>> = const { std::cell::RefCell::new(Vec::new()) };
     static SITE_CAPTURES: std::cell::RefCell<Vec<std::rc::Rc<std::cell::RefCell<super::GapSiteAccumulator<super::CodeQueryDiagnosticCode>>>>> = const { std::cell::RefCell::new(Vec::new()) };
     static LOCAL_DIAGNOSTIC_PROOFS: std::cell::RefCell<Vec<(super::CodeQueryDiagnosticCode, Option<WorkspaceRelativePath>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static OPEN_CANDIDATE_PROOF: std::cell::RefCell<OpenCandidateProofState> = const { std::cell::RefCell::new(None) };
     static DISPATCH_PROOF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TERMINAL_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DECLARED_SUBSET_OMISSIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1552,6 +1666,7 @@ struct GapEvents {
         GapSiteMemoKey,
         std::sync::Arc<super::GapSiteAccumulator<super::CodeQueryDiagnosticCode>>,
     >,
+    open_candidate_sites: Option<OpenCandidateSites>,
     dispatch_counts: Option<DispatchCounts>,
     terminal_counts: Option<(usize, usize)>,
     files: BTreeSet<WorkspaceRelativePath>,
@@ -1586,6 +1701,7 @@ impl OwnerCapture {
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct GapEvidence {
+    open_candidate_sites: Option<OpenCandidateSites>,
     dispatch_counts: Option<DispatchCounts>,
     terminal_counts: Option<(usize, usize)>,
     files: BTreeSet<WorkspaceRelativePath>,
@@ -1598,6 +1714,7 @@ pub struct GapEvidence {
 impl Default for GapEvidence {
     fn default() -> Self {
         Self {
+            open_candidate_sites: Some(BTreeSet::new()),
             dispatch_counts: Some(DispatchCounts::default()),
             terminal_counts: Some((0, 0)),
             files: BTreeSet::new(),
@@ -1766,7 +1883,48 @@ fn terminal_diagnostics_match(
         })
 }
 
+fn open_candidate_diagnostic(d: &super::CodeQueryDiagnostic) -> bool {
+    d.code == super::CodeQueryDiagnosticCode::ResolutionTraceIncomplete
+        && d.impact == super::CodeQueryDiagnosticImpact::Incomplete
+        && d.language == "python"
+        && d.source.is_some()
+        && d.cause_codes.is_empty()
+        && d.exhausted_roots.is_empty()
+        && !d.has_non_utf8_refusal
+        && d.incompleteness_inventory().all(|c| {
+            matches!(
+                c,
+                super::Incompleteness::Content
+                    | super::Incompleteness::Operational(super::DiagnosticExecutionCause::Provider)
+            )
+        })
+}
+
 impl GapEvidence {
+    pub fn certified_open_candidate_sites(
+        &self,
+        diagnostics: &[super::CodeQueryDiagnostic],
+    ) -> Option<&OpenCandidateSites> {
+        let sites = self
+            .open_candidate_sites
+            .as_ref()
+            .filter(|sites| !sites.is_empty())?;
+        let mut found = false;
+        for d in diagnostics {
+            match d.impact {
+                super::CodeQueryDiagnosticImpact::Invalid
+                | super::CodeQueryDiagnosticImpact::DeclaredNonExhaustive => return None,
+                super::CodeQueryDiagnosticImpact::Incomplete => {
+                    if !open_candidate_diagnostic(d) {
+                        return None;
+                    }
+                    found = true;
+                }
+                _ => {}
+            }
+        }
+        found.then_some(sites)
+    }
     /// Check the producing node before its events join other nodes.
     pub fn reconcile_dispatch_diagnostics(
         &mut self,
@@ -1919,6 +2077,7 @@ impl GapEvidence {
             ),
         });
         let evidence = Self {
+            open_candidate_sites: None,
             dispatch_counts: None,
             terminal_counts: None,
             files,
@@ -1944,6 +2103,7 @@ impl GapEvidence {
 
     pub fn unknown() -> Self {
         Self {
+            open_candidate_sites: None,
             dispatch_counts: None,
             unknown: true,
             causes: [GapCause::Unclassified].into_iter().collect(),
@@ -1957,6 +2117,7 @@ impl GapEvidence {
         let mut evidence = Self::from_replayed_inner(receipt, diagnostics);
         evidence.terminal_counts = None;
         evidence.dispatch_counts = None;
+        evidence.open_candidate_sites = None;
         evidence
     }
 
@@ -2044,6 +2205,7 @@ impl GapEvidence {
     }
 
     pub fn union(mut self, other: Self) -> Self {
+        join_open_candidate_sites(&mut self.open_candidate_sites, other.open_candidate_sites);
         join_dispatch_counts(&mut self.dispatch_counts, other.dispatch_counts);
         join_terminal_counts(&mut self.terminal_counts, other.terminal_counts);
         if self.unknown || other.unknown {
@@ -2083,6 +2245,27 @@ impl GapEvidence {
     }
 
     pub fn forget_file_attribution(mut self) -> Self {
+        self.open_candidate_sites = None;
+        self.forget_file_attribution_preserving_open_candidates()
+    }
+
+    /// Start a new selection certificate only after its input is proved gap-free.
+    pub fn begin_open_candidate_sites(&mut self) {
+        self.open_candidate_sites = (!self.unknown
+            && self.files.is_empty()
+            && self.file_causes.is_empty()
+            && self.causes.is_empty())
+        .then(BTreeSet::new);
+    }
+
+    pub fn clear_open_candidate_sites(&mut self) {
+        self.open_candidate_sites = None;
+    }
+
+    pub fn forget_file_attribution_preserving_open_candidates(mut self) -> Self {
+        if !self.files.is_empty() {
+            self.open_candidate_sites = None;
+        }
         if !self.files.is_empty() || self.unknown {
             self.terminal_counts = None;
         }
@@ -2101,6 +2284,30 @@ impl GapEvidence {
 
 // A public scope reports at most 256 paths. Keep one extra path so it can
 // signal truncation; any larger set is equivalent to a run-wide gap.
+pub const MAX_OPEN_CANDIDATE_SITES: usize = 256;
+type OpenCandidateSites = BTreeSet<(
+    std::sync::Arc<WorkspaceRelativePath>,
+    usize,
+    usize,
+    Box<str>,
+)>;
+fn join_open_candidate_sites(
+    into: &mut Option<OpenCandidateSites>,
+    other: Option<OpenCandidateSites>,
+) {
+    match (into.take(), other) {
+        (Some(mut left), Some(right)) => {
+            for site in right {
+                if !left.contains(&site) && left.len() >= MAX_OPEN_CANDIDATE_SITES {
+                    return;
+                }
+                left.insert(site);
+            }
+            *into = Some(left);
+        }
+        _ => *into = None,
+    }
+}
 const MAX_CAPTURED_FILES: usize = 257;
 // Pending qualifying sites can be discharged by a union. Bound their file and
 // site inventories before applying the public cap. Beyond either pending
@@ -2215,6 +2422,7 @@ fn insert_evidence_path(
 
 impl GapEvents {
     fn forget_paths(&mut self) {
+        self.open_candidate_sites = None;
         self.terminal_counts = None;
         self.causes.extend(
             self.file_causes
@@ -2227,6 +2435,7 @@ impl GapEvents {
         self.qualifying_sites.clear();
     }
     fn widen(&mut self) {
+        self.open_candidate_sites = None;
         self.terminal_counts = None;
         self.causes.extend(
             self.file_causes
@@ -2241,6 +2450,10 @@ impl GapEvents {
     }
 
     fn absorb(&mut self, evidence: GapEvidence) {
+        join_open_candidate_sites(
+            &mut self.open_candidate_sites,
+            evidence.open_candidate_sites,
+        );
         join_dispatch_counts(&mut self.dispatch_counts, evidence.dispatch_counts);
         join_terminal_counts(&mut self.terminal_counts, evidence.terminal_counts);
         self.local_seed |= evidence.unknown || !evidence.files.is_empty();
@@ -2293,6 +2506,18 @@ pub struct LocalDiagnosticProof(
         Option<WorkspaceRelativePath>,
     ),
 );
+
+pub struct OpenCandidateSelectionProof;
+impl Drop for OpenCandidateSelectionProof {
+    fn drop(&mut self) {
+        OPEN_CANDIDATE_PROOF.with(|proof| {
+            assert!(
+                proof.borrow_mut().take().is_some(),
+                "open candidate proof scopes balance"
+            )
+        });
+    }
+}
 
 /// Covers exactly one audited call-binding diagnostic and its retained push.
 #[doc(hidden)]
@@ -2513,6 +2738,7 @@ impl GapCapture {
         });
         let events = std::rc::Rc::new(std::cell::RefCell::new(GapEvents {
             local_seed,
+            open_candidate_sites: Some(BTreeSet::new()),
             dispatch_counts: Some(DispatchCounts::default()),
             terminal_counts: Some((0, 0)),
             owner_capture,
@@ -2527,6 +2753,7 @@ impl GapCapture {
     pub fn enter_with_owner_limit(local_seed: bool, owner_limit: usize) -> Self {
         let events = std::rc::Rc::new(std::cell::RefCell::new(GapEvents {
             local_seed,
+            open_candidate_sites: Some(BTreeSet::new()),
             dispatch_counts: Some(DispatchCounts::default()),
             terminal_counts: Some((0, 0)),
             owner_capture: Some(std::rc::Rc::new(std::cell::RefCell::new(OwnerCapture {
@@ -2545,6 +2772,7 @@ impl GapCapture {
     pub fn enter_isolated(local_seed: bool) -> Self {
         let events = std::rc::Rc::new(std::cell::RefCell::new(GapEvents {
             local_seed,
+            open_candidate_sites: Some(BTreeSet::new()),
             dispatch_counts: Some(DispatchCounts::default()),
             terminal_counts: Some((0, 0)),
             ..GapEvents::default()
@@ -2839,6 +3067,7 @@ impl GapCapture {
     pub fn evidence(&self) -> GapEvidence {
         let events = self.0.borrow();
         GapEvidence {
+            open_candidate_sites: events.open_candidate_sites.clone(),
             dispatch_counts: events.dispatch_counts,
             terminal_counts: events.terminal_counts,
             files: events.files.clone(),
@@ -2857,6 +3086,7 @@ impl GapCapture {
                 .map_or_else(GapEvidence::unknown, |events| {
                     let events = events.borrow();
                     GapEvidence {
+                        open_candidate_sites: events.open_candidate_sites.clone(),
                         dispatch_counts: events.dispatch_counts,
                         terminal_counts: events.terminal_counts,
                         files: events.files.clone(),
@@ -2924,7 +3154,34 @@ impl GapCapture {
     /// Record a producer or boundary without an exhaustive file proof.
     pub fn report_unknown() {
         Self::forget_identical_body_owners();
-        record_unknown_gap();
+        let preserve =
+            OPEN_CANDIDATE_PROOF.with(|p| p.borrow().as_ref().is_some_and(|(_, _, used)| *used));
+        if preserve {
+            CAPTURES.with(|captures| {
+                if let Some(events) = captures.borrow().last() {
+                    let mut events = events.borrow_mut();
+                    let sites = events.open_candidate_sites.take();
+                    events.dispatch_counts = None;
+                    events.widen();
+                    events.open_candidate_sites = sites;
+                }
+            });
+        } else {
+            record_unknown_gap();
+        }
+    }
+
+    pub fn open_candidate_selection_proof(
+        path: WorkspaceRelativePath,
+        spans: Vec<(usize, usize, Box<str>)>,
+    ) -> OpenCandidateSelectionProof {
+        OPEN_CANDIDATE_PROOF.with(|proof| {
+            assert!(
+                proof.borrow_mut().replace((path, spans, false)).is_none(),
+                "open candidate proofs do not nest"
+            )
+        });
+        OpenCandidateSelectionProof
     }
 
     /// Scope an audited synchronous producer while it emits diagnostics.
@@ -3145,6 +3402,39 @@ fn record_unknown_gap_without_owner_poison() {
 }
 
 pub(super) fn record_diagnostic_gap(diagnostic: &super::CodeQueryDiagnostic) {
+    let certified = OPEN_CANDIDATE_PROOF.with(|proof| {
+        let mut proof = proof.borrow_mut();
+        let (path, spans, used) = proof.as_mut()?;
+        if *used
+            || spans.is_empty()
+            || !open_candidate_diagnostic(diagnostic)
+            || diagnostic
+                .source
+                .as_ref()
+                .is_none_or(|s| s.path != path.as_str())
+        {
+            return None;
+        }
+        *used = true;
+        let path = std::sync::Arc::new(path.clone());
+        Some(
+            spans
+                .iter()
+                .map(|(start, end, spelling)| (path.clone(), *start, *end, spelling.clone()))
+                .collect::<OpenCandidateSites>(),
+        )
+    });
+    CAPTURES.with(|captures| {
+        if let Some(events) = captures.borrow().last() {
+            let mut events = events.borrow_mut();
+            match &certified {
+                Some(sites) => {
+                    join_open_candidate_sites(&mut events.open_candidate_sites, Some(sites.clone()))
+                }
+                None => events.open_candidate_sites = None,
+            }
+        }
+    });
     if !matches!(
         diagnostic.code,
         super::CodeQueryDiagnosticCode::BranchRelationDerivationIncomplete
@@ -3312,6 +3602,17 @@ pub(super) fn record_diagnostic_gap(diagnostic: &super::CodeQueryDiagnostic) {
         {
             // Final presentation replays these already authenticated events.
             record_unknown_gap_without_owner_poison();
+        } else if certified.is_some() {
+            GapCapture::forget_identical_body_owners();
+            CAPTURES.with(|captures| {
+                if let Some(events) = captures.borrow().last() {
+                    let mut events = events.borrow_mut();
+                    let sites = events.open_candidate_sites.take();
+                    events.dispatch_counts = None;
+                    events.widen();
+                    events.open_candidate_sites = sites;
+                }
+            });
         } else {
             record_unknown_gap();
         }
@@ -3333,6 +3634,7 @@ pub(super) fn record_file_gap(
     CAPTURES.with(|captures| {
         if let Some(events) = captures.borrow().last() {
             let mut events = events.borrow_mut();
+            events.open_candidate_sites = None;
             events.dispatch_counts = None;
             if code == super::CodeQueryDiagnosticCode::CallBindingSelectorRejected
                 && TERMINAL_PROOFS.with(|depth| depth.get() > 0)

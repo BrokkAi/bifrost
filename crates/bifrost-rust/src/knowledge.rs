@@ -10,6 +10,10 @@ use brokk_bifrost_core::analyzer::structural::spec::StructuralSpec;
 pub struct RustKnowledge;
 
 impl LanguageKnowledge for RustKnowledge {
+    fn method_receiver_may_be_updated_in_place(&self) -> bool {
+        true
+    }
+
     fn canonical_identifier<'s>(&self, spelling: &'s str) -> &'s str {
         brokk_bifrost_core::analyzer::symbol_path::strip_raw_identifier_prefix(spelling)
     }

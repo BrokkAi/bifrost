@@ -101,6 +101,12 @@ forward_store_api! { StoreDeclarationIndexApi {
         entries: &[(String, BlobKey)],
         generations: &HashMap<String, GenerationId>,
     ) -> Result<Vec<(String, PathSymbolRow)>>;
+    fn withheld_file_identifiers_for_paths(
+        &self,
+        snapshot: &WorkspaceSnapshotId,
+        paths: &[String],
+        visit: &mut dyn FnMut(&str, bool, Option<&str>),
+    ) -> Result<()>;
     fn path_symbol_unit_needs_inventory(
         &self,
         workspace_id: &WorkspaceId,
@@ -110,6 +116,7 @@ forward_store_api! { StoreDeclarationIndexApi {
         path_symbol_replacement: Option<(&str, &PathSymbolRow)>,
         package_files: &[WorkspacePackageFileRow],
         package_edges: &[WorkspacePackageEdgeRow],
+        withheld_identity: bool,
         anchors: &[WorkspaceAnchorRow],
     ) -> Result<bool>;
     fn workspace_content_package_facts(
@@ -391,12 +398,6 @@ forward_store_api! { RustStoreApi {
         question: &LookupQuestion,
         cancellation: &brokk_bifrost_core::CancellationToken,
     ) -> Result<RustMacroInvocationsAnswer>;
-    fn has_live_partial_non_rs_crate_probes(&self, snapshot: &WorkspaceSnapshotId) -> Result<bool>;
-    fn has_rust_crate_path_probe(
-        &self,
-        snapshot: &WorkspaceSnapshotId,
-        probe_key: &str,
-    ) -> Result<bool>;
 } }
 
 forward_store_api! { GoStoreApi {

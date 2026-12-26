@@ -881,6 +881,20 @@ impl DerivationKind for RustUnitConfiguration {
                                 Err(_) if inventory.selected_read_cancellation().is_cancelled() => return Err("cancelled".to_owned()),
                                 Err(error) => return Err(error),
                             };
+                            let unavailable = match inventory
+                                .rust_unavailable_configuration_inputs(&snapshot)
+                            {
+                                Ok(unavailable) => unavailable,
+                                Err(error)
+                                    if error.is_cancelled()
+                                        || inventory
+                                            .selected_read_cancellation()
+                                            .is_cancelled() =>
+                                {
+                                    return Err("cancelled".to_owned());
+                                }
+                                Err(error) => return Err(error.to_string()),
+                            };
                             let prepared = (|| {
                                 let (manifests, failed_workspace_manifests) =
                                     selected_manifests_with_check(&inputs, &mut || {
@@ -890,6 +904,23 @@ impl DerivationKind for RustUnitConfiguration {
                                             Ok(())
                                         }
                                     })?;
+                                for entry in &unavailable {
+                                    // An unreadable Cargo.toml has unknown contents and may
+                                    // declare path dependencies reaching any sibling crate, so it
+                                    // fails closed like an unparseable manifest rather than
+                                    // joining `failed_workspace_manifests`.
+                                    let path = Path::new(&entry.rel_path);
+                                    if super::file_dependency_evidence::cargo_input(path) {
+                                        return Err(format!(
+                                            concat!(
+                                                "selected Cargo configuration input '{}' ",
+                                                "is unavailable ({})"
+                                            ),
+                                            entry.rel_path,
+                                            entry.cause.as_str(),
+                                        ));
+                                    }
+                                }
                                 let reads = configuration_input_reads(&inputs)?;
                                 let direct = direct_configuration_with_check(&inputs, &mut || {
                                     if inventory.selected_read_cancellation().is_cancelled() {
@@ -7068,39 +7099,6 @@ mod tests {
             FactSubject, LookupKind, LookupQuestion, ReadKey, WorkspaceFactFamily,
         };
         use brokk_bifrost_core::analyzer::model::ProjectFile;
-        use brokk_bifrost_core::analyzer::project::{Project, TestProject};
-        use std::collections::BTreeSet;
-        use std::sync::Arc;
-
-        struct DifferentManifest(TestProject);
-        impl Project for DifferentManifest {
-            fn root(&self) -> &Path {
-                self.0.root()
-            }
-            fn analyzer_languages(&self) -> BTreeSet<Language> {
-                self.0.analyzer_languages()
-            }
-            fn all_files(&self) -> std::io::Result<BTreeSet<ProjectFile>> {
-                self.0.all_files()
-            }
-            fn analyzable_files(
-                &self,
-                language: Language,
-            ) -> std::io::Result<BTreeSet<ProjectFile>> {
-                self.0.analyzable_files(language)
-            }
-            fn file_by_rel_path(&self, path: &Path) -> Option<ProjectFile> {
-                self.0.file_by_rel_path(path)
-            }
-            fn read_source(&self, file: &ProjectFile) -> std::io::Result<String> {
-                if file.rel_path() == Path::new("Cargo.toml") {
-                    Ok("[package]\nname='changed'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nnew_dep='1'\n".into())
-                } else {
-                    self.0.read_source(file)
-                }
-            }
-        }
-
         let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
             .file(
                 "Cargo.toml",
@@ -7122,20 +7120,17 @@ mod tests {
             assert!(digest.is_some());
             (evidence, digest, snapshots)
         };
-        let alternate = DifferentManifest(TestProject::new(
-            project.root().to_path_buf(),
-            Language::Rust,
-        ));
-        let cloned = workspace.clone_with_project(Arc::new(alternate));
-        let rust = resolve_analyzer::<super::super::RustAnalyzer>(cloned.analyzer()).unwrap();
-        let _scope = AnalyzerQueryScope::new(rust);
+        let cloned = workspace
+            .pin_current_view(&CancellationToken::new())
+            .unwrap();
         let manifest = ProjectFile::new(project.root().to_path_buf(), "Cargo.toml");
-        assert!(
-            rust.project()
-                .read_source(&manifest)
-                .unwrap()
-                .contains("new_dep")
-        );
+        manifest.write("[package]\nname='changed'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nnew_dep='1'\n").unwrap();
+        let raw = project.project_dyn();
+        raw.invalidate_cached_file_listing();
+        assert!(raw.read_source(&manifest).unwrap().contains("new_dep"));
+        let rust =
+            resolve_analyzer::<super::super::RustAnalyzer>(cloned.analyzer().analyzer()).unwrap();
+        let _scope = AnalyzerQueryScope::new(rust);
         let snapshots = rust.inner.selected_workspace_snapshots();
         assert_eq!(snapshots.as_ref(), original_snapshots.as_ref());
         assert_eq!(rust.dependency_file_evidence().unwrap(), original_evidence);
@@ -7157,7 +7152,7 @@ mod tests {
         let cancellation = CancellationToken::default();
         assert!(
             brokk_bifrost_analysis::analyzer::derivation_host::verify_query_receipt_for_test(
-                Some(&cloned),
+                Some(cloned.analyzer()),
                 rust,
                 &receipt,
                 &cancellation,
@@ -8064,6 +8059,294 @@ mod tests {
             conditional_out_of_line_mod,
             RustGlobNameAbsence::ClosedAbsent,
             "conditional out-of-line module must never be dropped to ClosedAbsent"
+        );
+    }
+
+    struct RustUnavailableOptIn;
+    impl brokk_bifrost_store::analyzer::store::StoreLanguageSupport for RustUnavailableOptIn {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            true
+        }
+
+        fn is_configuration_input_path(&self, path: &Path) -> bool {
+            super::super::file_dependency_evidence::cargo_input(path)
+                || super::super::toolchain_evidence::rust_toolchain_input(path)
+        }
+    }
+
+    struct RustUnavailableOptOut;
+    impl brokk_bifrost_store::analyzer::store::StoreLanguageSupport for RustUnavailableOptOut {
+        fn captures_unavailable_configuration_inputs(&self) -> bool {
+            false
+        }
+
+        fn is_configuration_input_path(&self, path: &Path) -> bool {
+            RustUnavailableOptIn.is_configuration_input_path(path)
+        }
+    }
+
+    type SelectedConfigurationAndUnavailable = (
+        Vec<(String, String, Vec<u8>)>,
+        Vec<brokk_bifrost_store::analyzer::store::UnavailableConfigurationInput>,
+    );
+
+    fn selected_configuration_and_unavailable(
+        analyzer: &super::super::RustAnalyzer,
+    ) -> SelectedConfigurationAndUnavailable {
+        let snapshot = analyzer
+            .inner
+            .selected_workspace_snapshots()
+            .get("rust")
+            .cloned()
+            .unwrap();
+        analyzer
+            .with_rust_route_inventory_cancellable(
+                snapshot.clone(),
+                &CancellationToken::default(),
+                |inventory| {
+                    let inputs = inventory
+                        .rust_configuration_inputs(&snapshot)
+                        .map_err(|_| UnavailableCause::StoreFailure)?;
+                    let unavailable = inventory
+                        .rust_unavailable_configuration_inputs(&snapshot)
+                        .map_err(|_| UnavailableCause::StoreFailure)?;
+                    Ok((inputs, unavailable))
+                },
+            )
+            .unwrap()
+    }
+
+    fn seed_unavailable_configuration(analyzer: &super::super::RustAnalyzer, path: Option<&str>) {
+        const HIDDEN_OFFSET: i64 = 1 << 40;
+        let snapshot = analyzer
+            .inner
+            .selected_workspace_snapshots()
+            .get("rust")
+            .cloned()
+            .unwrap();
+        let path = path.map(str::to_owned);
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .conn
+        .execute(move |connection| {
+            // Hidden rows sit at a `valid_from` with no revision row, so the
+            // revision foreign key is off while the rows are moved.
+            connection.pragma_update(None, "foreign_keys", false)?;
+            connection.execute(
+                "DELETE FROM workspace_unavailable_configuration_inputs
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2",
+                rusqlite::params![snapshot.workspace_id.as_str(), snapshot.generation.get()],
+            )?;
+            connection.execute(
+                // A row is hidden by moving `valid_from` past the pinned
+                // revision (the schema forbids `valid_until <= valid_from`).
+                "UPDATE workspace_file_versions
+                 SET valid_from=valid_from-?3
+                 WHERE workspace_id=?1 AND lang='rust' AND generation=?2
+                   AND input_kind='configuration' AND valid_from>=?3",
+                rusqlite::params![
+                    snapshot.workspace_id.as_str(),
+                    snapshot.generation.get(),
+                    HIDDEN_OFFSET
+                ],
+            )?;
+            if let Some(path) = path {
+                let hidden = connection.execute(
+                    "UPDATE workspace_file_versions
+                     SET valid_from=valid_from+?4
+                     WHERE workspace_id=?1 AND lang='rust' AND generation=?2
+                       AND input_kind='configuration' AND rel_path=?3
+                       AND valid_until IS NULL AND valid_from<=?5",
+                    rusqlite::params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        &path,
+                        HIDDEN_OFFSET,
+                        snapshot.revision
+                    ],
+                )?;
+                assert_eq!(hidden, 1, "expected one selected row to omit for {path}");
+                connection.execute(
+                    "INSERT INTO workspace_unavailable_configuration_inputs(
+                        workspace_id,lang,generation,rel_path,cause,valid_from)
+                     VALUES(?1,'rust',?2,?3,'refused',?4)",
+                    rusqlite::params![
+                        snapshot.workspace_id.as_str(),
+                        snapshot.generation.get(),
+                        &path,
+                        snapshot.revision
+                    ],
+                )?;
+            }
+            connection.pragma_update(None, "foreign_keys", true)?;
+            Ok::<(), brokk_bifrost_analysis::analyzer::store::StoreError>(())
+        })
+        .unwrap();
+    }
+
+    fn unavailable_configuration_answer(
+        analyzer: &super::super::RustAnalyzer,
+        manifest_path: &str,
+        target_name: &str,
+    ) -> Demanded<RustUnitConfigurationFacts> {
+        let host = analyzer.inner.derivations().unwrap();
+        let key = RustUnitConfigurationKey {
+            manifest_path: manifest_path.to_owned(),
+            target_kind: "lib".to_owned(),
+            target_name: target_name.to_owned(),
+        };
+        super::super::native_graph::with_rust_graph_operation(
+            analyzer,
+            &CancellationToken::default(),
+            |operation| {
+                let _frame = analyzer
+                    .retained_operation_read_frame(&*operation)
+                    .expect("selected operation read frame");
+                Ok(host.demand_in_operation::<RustUnitConfiguration>(analyzer, &*operation, &key))
+            },
+        )
+        .unwrap()
+        .unwrap_or_else(|_| panic!("selected Rust graph operation unavailable"))
+    }
+
+    fn configuration_answer_summary(answer: &Demanded<RustUnitConfigurationFacts>) -> String {
+        match answer {
+            Demanded::Available {
+                value, complete, ..
+            } => format!("available:{complete}:{:?}:{:?}", value.0, value.1),
+            Demanded::Unavailable(UnavailableCause::Failed(error)) => {
+                format!("failed:{error}")
+            }
+            Demanded::Unavailable(_) => "unavailable".to_owned(),
+        }
+    }
+
+    #[test]
+    #[hardwon("#22308: Rust selected configuration ignored unavailable captured inputs")]
+    fn unavailable_configuration_fails_closed_for_siblings_and_preserves_empty_reads() {
+        let project = crate::inline_project::InlineTestProject::with_language(Language::Rust)
+            .file(
+                "a/Cargo.toml",
+                "[workspace]\n[package]\nname='a'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("a/src/lib.rs", "pub fn a() {}")
+            .file(
+                "b/Cargo.toml",
+                "[workspace]\n[package]\nname='b'\nversion='0.1.0'\nedition='2021'\n",
+            )
+            .file("b/src/lib.rs", "pub fn b() {}")
+            .file("Cargo.lock", "version = 3\n")
+            .file(".cargo/config.toml", "[build]\n")
+            .file("rust-toolchain.toml", "[toolchain]\nchannel = '1.80.0'\n")
+            .build();
+        let workspace = project.certified_workspace_analyzer(Default::default());
+        crate::analyzer::rust::test_support::prepare_rust_workspace_for_test(&workspace);
+        let analyzer =
+            resolve_analyzer::<super::super::RustAnalyzer>(workspace.analyzer()).unwrap();
+        let _scope = brokk_bifrost_analysis::analyzer::AnalyzerQueryScope::new(analyzer);
+
+        let (inputs, unavailable) = selected_configuration_and_unavailable(analyzer);
+        assert!(unavailable.is_empty());
+        let baseline_reads = configuration_input_reads(&inputs).unwrap();
+        let baseline = configuration_answer_summary(&unavailable_configuration_answer(
+            analyzer,
+            "a/Cargo.toml",
+            "a",
+        ));
+
+        use brokk_bifrost_store::analyzer::store::language_support::neutral_fixture;
+        let _rules =
+            neutral_fixture::demand_installer_fixture(Language::Rust, &RustUnavailableOptIn);
+        for path in ["a/Cargo.toml", "Cargo.lock", ".cargo/config.toml"] {
+            seed_unavailable_configuration(analyzer, Some(path));
+            for (manifest, target) in [("a/Cargo.toml", "a"), ("b/Cargo.toml", "b")] {
+                let answer = unavailable_configuration_answer(analyzer, manifest, target);
+                let detail = configuration_answer_summary(&answer);
+                assert!(
+                    matches!(answer, Demanded::Unavailable(_))
+                        && detail.contains("is unavailable (refused)"),
+                    "{path} -> {manifest}: {detail}"
+                );
+            }
+        }
+
+        // Non-Cargo unavailable inputs (such as a toolchain file) do not
+        // invalidate Cargo configuration derivation.
+        seed_unavailable_configuration(analyzer, Some("rust-toolchain.toml"));
+        for (manifest, target) in [("a/Cargo.toml", "a"), ("b/Cargo.toml", "b")] {
+            let answer = unavailable_configuration_answer(analyzer, manifest, target);
+            assert!(
+                matches!(answer, Demanded::Available { ref value, .. } if value.0.complete),
+                "rust-toolchain.toml affected {manifest}: {}",
+                configuration_answer_summary(&answer)
+            );
+        }
+
+        // Mid-scan cancellation stops the unavailable-configuration read.
+        struct CancelOnUnavailableSql(CancellationToken);
+        impl brokk_bifrost_core::attribution::StatementObserver for CancelOnUnavailableSql {
+            fn statement(&self, sql: &str) {
+                if sql.contains("workspace_unavailable_configuration_inputs") {
+                    self.0.cancel();
+                }
+            }
+        }
+        let snapshot = analyzer
+            .inner
+            .selected_workspace_snapshots()
+            .get("rust")
+            .cloned()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let _observer = brokk_bifrost_core::attribution::observe_statements(std::sync::Arc::new(
+            CancelOnUnavailableSql(cancel.clone()),
+        ));
+        let cancelled_read = analyzer.with_rust_route_inventory_cancellable(
+            snapshot.clone(),
+            &cancel,
+            |inventory| {
+                let error = inventory
+                    .rust_unavailable_configuration_inputs(&snapshot)
+                    .unwrap_err();
+                assert!(
+                    error.is_cancelled(),
+                    "expected cancelled error, got {error:?}"
+                );
+                Ok(())
+            },
+        );
+        drop(_observer);
+        assert!(cancelled_read.is_ok(), "{cancelled_read:?}");
+
+        seed_unavailable_configuration(analyzer, None);
+        assert_eq!(
+            baseline,
+            configuration_answer_summary(&unavailable_configuration_answer(
+                analyzer,
+                "a/Cargo.toml",
+                "a",
+            ))
+        );
+        let (inputs, unavailable) = selected_configuration_and_unavailable(analyzer);
+        assert!(unavailable.is_empty());
+        assert_eq!(baseline_reads, configuration_input_reads(&inputs).unwrap());
+        drop(_rules);
+        let _opt_out =
+            neutral_fixture::demand_installer_fixture(Language::Rust, &RustUnavailableOptOut);
+
+        brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
+            analyzer.analyzer_store().as_ref(),
+        )
+        .conn
+        .execute(|connection| {
+            connection.execute("DROP TABLE workspace_unavailable_configuration_inputs", [])
+        })
+        .unwrap();
+        let (_, unavailable) = selected_configuration_and_unavailable(analyzer);
+        assert!(
+            unavailable.is_empty(),
+            "opted-out Rust queried the dropped unavailable table"
         );
     }
 }

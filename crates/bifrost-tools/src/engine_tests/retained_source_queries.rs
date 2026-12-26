@@ -1,4 +1,4 @@
-use brokk_bifrost_analysis::analyzer::i_analyzer::AnalyzerStreamingFileScope;
+use brokk_bifrost_analysis::analyzer::i_analyzer::{AnalyzerStreamingFileScope, IAnalyzer};
 use brokk_bifrost_analysis::analyzer::read_verification::WorkspaceFactIndex;
 use brokk_bifrost_analysis::analyzer::source_admission::SourceAdmissionRefusal;
 use brokk_bifrost_analysis::analyzer::store::{ConcreteAnalyzerStore, StoreLanguageAdapter};
@@ -296,13 +296,15 @@ fn stale_generation_publication_retains_terminal_live_declarations() {
         .build();
     let analyzer = TreeSitterAnalyzer::new(fixture.project_dyn(), JavaAdapter);
     let file = fixture.file("Stale.java");
+    let source = "class After {}\n";
+    file.write(source).unwrap();
+    let analyzer = analyzer.update(&std::collections::BTreeSet::from([file.clone()]));
     brokk_bifrost_analysis::analyzer::store::concrete_store_for_test(
         analyzer.analyzer_store().as_ref(),
     )
     .ensure_language_epoch_value("java", "different-parser-generation")
     .unwrap();
-    let source = "class After {}\n";
-    file.write(source).unwrap();
+
     analyzer.prepare_canonical_source_facts(&file, source.to_owned());
     let dirty = analyzer.state.dirty_snapshot();
     let (key, retained) = dirty
@@ -467,7 +469,8 @@ fn indexed_filesystem_identity_revalidates_after_an_unannounced_edit() {
             .validated_oid_for_path(&file),
         None
     );
-    assert_eq!(analyzer.resolve_live_oid_for_file(&file), Some(expected));
+    // #22364: a selected path retains its generation identity until update.
+    assert_eq!(analyzer.resolve_live_oid_for_file(&file), Some(original));
 }
 
 struct CancellablePython {

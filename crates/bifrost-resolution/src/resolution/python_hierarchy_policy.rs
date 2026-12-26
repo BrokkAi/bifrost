@@ -98,7 +98,9 @@ impl HierarchyEdgeProvider for PythonHierarchy {
             && inputs.written_inventory_complete;
         let completion = guard
             .as_ref()
-            .map_or(inputs.completion, |guard| guard.completion.clone());
+            .map_or(inputs.completion.combine(&inputs.decorators), |guard| {
+                guard.completion.clone()
+            });
         let provider = HierarchyProviderKey::source(
             owner,
             owner,

@@ -55,7 +55,7 @@ impl FactEvaluation<'_, '_> {
             let source = operand
                 .filter(|state| state.completion() == &ResolutionCompletion::Complete)
                 .and_then(|state| exact_singleton_runtime_type(state))
-                .filter(|ty| ty.indirection() == 0 && ty.reference_indirection() == 0);
+                .filter(|ty| ty.layers().is_empty());
             let mut proven = false;
             if let (Some(rules), Some(source)) = (rules, source) {
                 if gate.kind() == ResolutionTypeTransferKind::IndexOperand {
@@ -89,8 +89,7 @@ impl FactEvaluation<'_, '_> {
                                 completion = completion.combine(target.completion());
                                 if target.completion() == &ResolutionCompletion::Complete
                                     && let Some(target) = singleton_type_ref(target)
-                                    && target.indirection() == 0
-                                    && target.reference_indirection() == 0
+                                    && target.layers().is_empty()
                                 {
                                     // Nominal IDs cannot establish equality of applied
                                     // types. Preserve their structured completion and
@@ -458,8 +457,7 @@ impl FactEvaluation<'_, '_> {
                         && let Some(state) = states.get(&slot)
                         && state.completion() == &ResolutionCompletion::Complete
                         && let Some(element) = singleton_type_ref(state)
-                        && element.indirection() == 0
-                        && element.reference_indirection() == 0
+                        && element.layers().is_empty()
                     {
                         data.elements.insert(identity, element.identity());
                         pending.push(element.identity());
@@ -492,7 +490,7 @@ impl FactEvaluation<'_, '_> {
                 FactProjectedTypeNode {
                     slot: identity,
                     identity,
-                    indirection: 0,
+                    layers: TypeLayers::NONE,
                     form: FactProjectedTypeNodeForm::Leaf,
                 },
             );
@@ -700,7 +698,7 @@ mod tests {
                                 FactProjectedTypeNode {
                                     slot: identity,
                                     identity,
-                                    indirection: 0,
+                                    layers: TypeLayers::NONE,
                                     form: FactProjectedTypeNodeForm::Leaf,
                                 },
                             )

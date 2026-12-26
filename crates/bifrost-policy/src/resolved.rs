@@ -56,6 +56,8 @@ pub enum ResolvedPolicySelectorKind {
         schema_resolution: SchemaVersionResolution,
         query: CodeQuery,
         authored_query: CodeQuery,
+        /// The query before locator binding named any semantic-model record.
+        pre_binding_query: CodeQuery,
     },
 }
 
@@ -99,6 +101,31 @@ impl ResolvedPolicySelector {
         origin: SelectorOrigin,
         resolved_locators: Vec<ResolvedPolicyLocator>,
     ) -> Result<Self, LoadedModelError> {
+        let pre_binding_query = query.clone();
+        Self::try_new_with_pre_binding(
+            path,
+            schema_resolution,
+            query,
+            pre_binding_query,
+            origin,
+            resolved_locators,
+        )
+    }
+
+    /// Load a selector whose locators may already be bound, and keep the query
+    /// as it was before binding.
+    pub(crate) fn try_new_with_pre_binding(
+        path: PolicySelectorPath,
+        schema_resolution: SchemaVersionResolution,
+        query: CodeQuery,
+        pre_binding_query: CodeQuery,
+        origin: SelectorOrigin,
+        resolved_locators: Vec<ResolvedPolicyLocator>,
+    ) -> Result<Self, LoadedModelError> {
+        assert_eq!(
+            pre_binding_query.schema_version, query.schema_version,
+            "locator binding keeps the selector schema version"
+        );
         if query.plan.contains_join() {
             return Err(LoadedModelError::JoinNotSupportedInPolicy { path });
         }
@@ -118,6 +145,7 @@ impl ResolvedPolicySelector {
                 schema_resolution,
                 query: effective_query,
                 authored_query: query,
+                pre_binding_query,
             },
             semantic_hash,
             origin,
@@ -132,6 +160,21 @@ impl ResolvedPolicySelector {
                 authored_query,
                 ..
             } => (schema_resolution, authored_query),
+        }
+    }
+
+    /// The query before locator binding.
+    ///
+    /// Binding names records of the active semantic-model packs, so it changes
+    /// with the pack version and with exact or approximate activation. Finding
+    /// identities hash this form; keys for cached answers hash the bound one.
+    pub(crate) fn as_pre_binding_query(&self) -> (&SchemaVersionResolution, &CodeQuery) {
+        match &self.kind {
+            ResolvedPolicySelectorKind::Query {
+                schema_resolution,
+                pre_binding_query,
+                ..
+            } => (schema_resolution, pre_binding_query),
         }
     }
 
@@ -1339,6 +1382,7 @@ fn validate_loaded_policy_model(
                 schema_resolution,
                 query,
                 authored_query,
+                ..
             } => {
                 if query.to_canonical_query_plan_json()
                     != authored_query
@@ -3771,6 +3815,7 @@ mod tests {
         selector.kind = ResolvedPolicySelectorKind::Query {
             schema_resolution: schema,
             authored_query: query.clone(),
+            pre_binding_query: query.clone(),
             query,
         };
         let (definition, _, _) = match_policy_parts(source);

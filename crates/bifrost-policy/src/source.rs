@@ -1065,7 +1065,33 @@ fn policy_document_required_schema_version(document: &RqlpDocument) -> u32 {
         RqlpDocument::EndpointSet { definition } => taint_has_port(&definition.spec, projected),
         RqlpDocument::DeclarationSelection { .. } => false,
     };
-    if matches!(document, RqlpDocument::Policy { definition } if matches!(&definition.analysis, PolicyAnalysis::Assertion { spec } if spec.relational.as_ref().is_some_and(|plan| plan.assertions.iter().any(|assertion| assertion.declared_inconclusive.is_some()))))
+    let assumes_guard_operand = |guards: &PolicyGuardConfiguration| {
+        guards
+            .barriers
+            .iter()
+            .any(|guard| guard.assume_operand.is_some())
+    };
+    let taint_assumes_guard_operand = |spec: &TaintPolicySpec| {
+        assumes_guard_operand(&spec.guards)
+            || spec
+                .without_flow
+                .iter()
+                .any(|filter| assumes_guard_operand(&filter.guards))
+    };
+    let has_guard_operand_assumption = match document {
+        RqlpDocument::Policy { definition } => match &definition.analysis {
+            PolicyAnalysis::Match { spec } => assumes_guard_operand(&spec.guards),
+            PolicyAnalysis::Taint { spec } | PolicyAnalysis::Flow { spec } => {
+                taint_assumes_guard_operand(spec)
+            }
+            PolicyAnalysis::Typestate { .. } | PolicyAnalysis::Assertion { .. } => false,
+        },
+        RqlpDocument::EndpointSet { definition } => taint_assumes_guard_operand(&definition.spec),
+        RqlpDocument::Endpoint { .. } | RqlpDocument::DeclarationSelection { .. } => false,
+    };
+    if has_guard_operand_assumption {
+        super::schema::GUARD_OPERAND_ASSUMPTION_SCHEMA_VERSION
+    } else if matches!(document, RqlpDocument::Policy { definition } if matches!(&definition.analysis, PolicyAnalysis::Assertion { spec } if spec.relational.as_ref().is_some_and(|plan| plan.assertions.iter().any(|assertion| assertion.declared_inconclusive.is_some()))))
     {
         8
     } else if has_field {
@@ -1200,6 +1226,20 @@ impl Decoder {
                 ));
             }
             self.selector_required_schema = self.selector_required_schema.max(required);
+        }
+        let guard_operand_schema = super::schema::GUARD_OPERAND_ASSUMPTION_SCHEMA_VERSION;
+        if policy_document_required_schema_version(&document) >= guard_operand_schema
+            && schema_resolution.origin == SchemaVersionOrigin::Explicit
+            && schema_resolution.version < guard_operand_schema
+        {
+            return Err(source_error(
+                "guard-operand-assumption-schema-version",
+                expr.range.clone(),
+                format!(
+                    "assume-operand requires policy schema {guard_operand_schema} or newer; document is pinned to {}",
+                    schema_resolution.version
+                ),
+            ));
         }
         if policy_document_required_schema_version(&document) >= 8
             && schema_resolution.origin == SchemaVersionOrigin::Explicit
@@ -2814,6 +2854,23 @@ impl Decoder {
             guards.push(TaintGuardBarrierSpec {
                 id,
                 predicate,
+                assume_operand: fields
+                    .get("assume-operand")
+                    .map(|value| {
+                        match expect_atom(
+                            value,
+                            AtomDomain::GuardOperandAssumption,
+                            "guard operand assumption",
+                        )? {
+                            PolicyAtomValue::GuardOperandText => {
+                                Ok(TaintGuardOperandAssumption::Text)
+                            }
+                            value => {
+                                unreachable!("GuardOperandAssumption registry returned {value:?}")
+                            }
+                        }
+                    })
+                    .transpose()?,
                 clean_when: decode_boolean(
                     fields.required("clean-when"),
                     "accepting guard Boolean",
@@ -8972,6 +9029,30 @@ mod tests {
 
     fn parse(source: &str) -> Result<ParsedRqlpDocument, PolicySourceError> {
         parse_rqlp_source(source, PolicySourceIdentity::new("test.rqlp"))
+    }
+
+    #[test]
+    fn guard_operand_assumption_requires_its_schema() {
+        let base = r#"(policy :id "test.text" :name "Test" :message "M" :severity warning
+          :analysis (analysis :type match
+            :selector (rql (language python (call :callee (name "open"))))
+            :guard-barriers [(guard-barrier :id eq
+              :predicate (comparison-guard :relation equality :operand either)
+              ASSUME :clean-when true :removes [unguarded])]))"#;
+        let assumed = base.replace("ASSUME", ":assume-operand text");
+        assert_eq!(parse(&assumed).unwrap().schema_resolution().version, 9);
+        assert_eq!(
+            parse(&base.replace("ASSUME", ""))
+                .unwrap()
+                .schema_resolution()
+                .version,
+            1
+        );
+        let pinned = assumed.replacen("(policy", "(policy :schema-version 8", 1);
+        assert_eq!(
+            parse(&pinned).unwrap_err().diagnostic.code,
+            "guard-operand-assumption-schema-version"
+        );
     }
 
     #[test]

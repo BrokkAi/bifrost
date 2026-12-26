@@ -89,12 +89,155 @@ pub trait AnalyzerStoreApi:
         paths: &[String],
         cancellation: &CancellationToken,
     ) -> Result<Vec<SelectedPlacement>>;
+    /// Enumerate selected configuration paths and their recorded presence.
+    fn selected_configuration_input_paths(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<(String, Option<bool>)>>;
     fn selected_configuration_inputs_at_paths(
         &self,
         snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
         paths: &[String],
         cancellation: &CancellationToken,
     ) -> Result<Vec<brokk_bifrost_store_api::snapshot::PinnedWorkspaceInputRow>>;
+    /// The configuration inputs a language that opts in to
+    /// `captures_unavailable_configuration_inputs` could neither capture nor
+    /// prove absent at `snapshot`, in path order. Empty, with no store read,
+    /// for a language that does not opt in.
+    fn selected_unavailable_configuration_inputs(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<crate::workspace_inputs::UnavailableConfigurationInput>>;
+    /// The cause `rel_path` is unavailable with at `snapshot`, by a point seek
+    /// that reads no other path's row. `None`, with no store read, for a path
+    /// that is not unavailable and for a language that does not opt in.
+    fn selected_unavailable_configuration_input_at_path(
+        &self,
+        _snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        _rel_path: &str,
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<crate::workspace_inputs::UnavailableConfigurationCause>> {
+        Ok(None)
+    }
+    /// [`Self::selected_configuration_source`] that first checks, in one pinned
+    /// read, whether the selected revision holds the path as unavailable. The
+    /// default composes the two reads; a store answers both from one revision.
+    fn selected_configuration_source_or_unavailable(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<crate::workspace_inputs::SelectedConfigurationLookup<Vec<u8>>> {
+        use crate::workspace_inputs::SelectedConfigurationLookup as Lookup;
+        if let Some(cause) = self.selected_unavailable_configuration_input_at_path(
+            snapshot,
+            relative_path,
+            &CancellationToken::new(),
+        )? {
+            return Ok(Lookup::Unavailable(cause));
+        }
+        self.selected_configuration_source(snapshot, relative_path)
+            .map(Lookup::Selected)
+    }
+    /// The length sibling of [`Self::selected_configuration_source_or_unavailable`].
+    fn selected_configuration_source_length_or_unavailable(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<crate::workspace_inputs::SelectedConfigurationLookup<u64>> {
+        use crate::workspace_inputs::SelectedConfigurationLookup as Lookup;
+        if let Some(cause) = self.selected_unavailable_configuration_input_at_path(
+            snapshot,
+            relative_path,
+            &CancellationToken::new(),
+        )? {
+            return Ok(Lookup::Unavailable(cause));
+        }
+        self.selected_configuration_source_length(snapshot, relative_path)
+            .map(Lookup::Selected)
+    }
+    /// The selected bytes when they fit `max_bytes`, decided on the stored
+    /// length before any body is fetched, with the same unavailable check.
+    fn selected_configuration_source_bounded_or_unavailable(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<crate::workspace_inputs::SelectedConfigurationBoundedRead> {
+        use crate::workspace_inputs::{
+            SelectedConfigurationBoundedRead as Read, SelectedConfigurationLookup as Lookup,
+        };
+        let max = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        match self.selected_configuration_source_length_or_unavailable(snapshot, relative_path)? {
+            Lookup::Unavailable(cause) => Ok(Read::Unavailable(cause)),
+            Lookup::Selected(None) => Ok(Read::Selected(None)),
+            Lookup::Selected(Some(length)) if length > max => Ok(Read::TooLarge(length)),
+            Lookup::Selected(Some(_)) => self
+                .selected_configuration_source(snapshot, relative_path)
+                .map(Read::Selected),
+        }
+    }
+    /// Whether capture of the storage language `lang` records unavailable
+    /// configuration inputs. A language that does not holds none, so a reader
+    /// need not load or retain a map for it.
+    #[doc(hidden)]
+    fn tracks_unavailable_configuration(&self, _lang: &str) -> bool {
+        true
+    }
+    /// Load all unavailable inputs, or decline the map and use point probes.
+    #[doc(hidden)]
+    fn selected_unavailable_configuration_map(
+        &self,
+        _snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        _cancellation: &brokk_bifrost_core::CancellationToken,
+    ) -> Result<
+        Option<
+            brokk_bifrost_core::hash::HashMap<
+                String,
+                crate::workspace_inputs::UnavailableConfigurationCause,
+            >,
+        >,
+    > {
+        Ok(None)
+    }
+    /// [`Self::selected_configuration_source`] for a caller that already holds
+    /// the snapshot's unavailable map.
+    #[doc(hidden)]
+    fn selected_configuration_source_for_revision(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<Vec<u8>>> {
+        self.selected_configuration_source(snapshot, relative_path)
+    }
+    /// The length sibling of [`Self::selected_configuration_source_for_revision`].
+    #[doc(hidden)]
+    fn selected_configuration_source_length_for_revision(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        relative_path: &str,
+    ) -> Result<Option<u64>> {
+        self.selected_configuration_source_length(snapshot, relative_path)
+    }
+    /// The bounded sibling of [`Self::selected_configuration_source_for_revision`].
+    #[doc(hidden)]
+    fn selected_configuration_source_bounded_for_revision(
+        &self,
+        snapshot: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshotId,
+        relative_path: &str,
+        max_bytes: usize,
+    ) -> Result<crate::workspace_inputs::SelectedConfigurationBoundedRead> {
+        use crate::workspace_inputs::SelectedConfigurationBoundedRead as Read;
+        let max = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        match self.selected_configuration_source_length_for_revision(snapshot, relative_path)? {
+            None => Ok(Read::Selected(None)),
+            Some(length) if length > max => Ok(Read::TooLarge(length)),
+            Some(_) => self
+                .selected_configuration_source_for_revision(snapshot, relative_path)
+                .map(Read::Selected),
+        }
+    }
     #[doc(hidden)]
     fn as_store_any(&self) -> Option<&dyn std::any::Any> {
         None
@@ -207,6 +350,25 @@ pub trait AnalyzerStoreApi:
         >,
         input: crate::workspace_inputs::WorkspaceConfigurationInput,
         rust_listing: Option<&brokk_bifrost_store_api::workspace_inputs::RustListingInput>,
+    ) -> brokk_bifrost_store_api::error::Result<(
+        brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
+        brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest,
+    )>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn replace_configuration_input_with_acquired(
+        &self,
+        workspace_id: &brokk_bifrost_store_api::snapshot::WorkspaceId,
+        base_snapshots: &brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
+        base_incarnations: &brokk_bifrost_store_api::snapshot::WorkspaceProjectionIncarnations,
+        storage_langs: &[String],
+        generations: &brokk_bifrost_core::hash::HashMap<
+            String,
+            brokk_bifrost_store_api::snapshot::GenerationId,
+        >,
+        input: crate::workspace_inputs::WorkspaceConfigurationInput,
+        rust_listing: Option<&brokk_bifrost_store_api::workspace_inputs::RustListingInput>,
+        acquired: Option<&brokk_bifrost_rust::cargo_config::acquired::RustCargoAcquiredConfigView>,
     ) -> brokk_bifrost_store_api::error::Result<(
         brokk_bifrost_store_api::snapshot::WorkspaceSnapshots,
         brokk_bifrost_semantic::analyzer::semantic::ids::StableDigest,

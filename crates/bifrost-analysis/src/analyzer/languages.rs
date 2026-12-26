@@ -1333,6 +1333,12 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         Ok(Vec::new())
     }
 
+    /// Names the external declaration that a finished lookup proves its
+    /// reference binds, as a claim on one of the outcome's diagnostics. Only
+    /// navigation asks: a language whose other consumers read these claims
+    /// keeps the definition outcome itself unchanged.
+    fn attach_navigation_claim(&self, _outcome: &mut DefinitionLookupOutcome) {}
+
     /// The one overlay symbol a source reference spelling `qualified_name` may
     /// name, applying the language's crate-root visibility rules. Languages
     /// without such an index answer `None`.
@@ -1486,14 +1492,15 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         None
     }
 
-    /// Canonicalize a returned field using the language's structured syntax.
-    fn canonical_returned_field_member(
+    /// Whether exact syntax proves that `procedure` returns the struct that
+    /// declares `field`, both in the file whose text is `source`.
+    fn returns_field_owner(
         &self,
         _source: &str,
         _procedure: &SemanticLocator,
         _field: &SemanticLocator,
-    ) -> Option<SemanticLocator> {
-        None
+    ) -> bool {
+        false
     }
 
     /// Scalar types that exact syntax establishes for a procedure's bindings,
@@ -2590,6 +2597,8 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
 
     /// Prove that workspace writes and escapes cannot replace a module member.
     /// None means the bounded query did not complete or has no language proof.
+    /// `keep_going` is a free stop check and must not charge work; the scan
+    /// bounds its own work by its own selected inventory and `max_nodes`.
     fn workspace_module_member_mutation_free(
         &self,
         _analyzer: &dyn IAnalyzer,
@@ -2643,6 +2652,22 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         _gap: &super::semantic::SemanticGap,
     ) -> bool {
         false
+    }
+
+    /// For each global location `procedure` names, whether no call with an
+    /// unseen body can put caller data into it (#21675). An unmodeled call is
+    /// assumed to write every other global, so the default proves nothing.
+    ///
+    /// A positive answer needs both halves: no reachable writer replaces the
+    /// slot, and the value it holds cannot carry data written through it.
+    fn call_unwritable_globals(
+        &self,
+        _workspace: &super::WorkspaceAnalyzer,
+        _procedure: &super::semantic::ProcedureHandle,
+        locations: &[&super::semantic::AbstractLocation],
+        _cancellation: &CancellationToken,
+    ) -> Vec<bool> {
+        vec![false; locations.len()]
     }
 
     /// Whether a focused syntax node declares a name instead of referring to one.
@@ -4151,6 +4176,7 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
         &self,
         _analyzer: &dyn IAnalyzer,
         _candidates: &[CodeUnit],
+        _file_cap: usize,
     ) -> brokk_bifrost_store_api::error::Result<DeadCodeCoverage> {
         Ok(DeadCodeCoverage::default())
     }
@@ -4506,10 +4532,11 @@ pub trait LanguageSupport: crate::analyzer::store::StoreLanguageSupport + Send +
     }
 
     /// Attach language-owned source scope to declarations emitted by semantic-model rules.
-    /// The default leaves generated symbols unchanged.
+    /// A scope the analyzer cannot name is recorded on the current query, which
+    /// refuses the overlay build. The default leaves generated symbols unchanged.
     fn bind_generated_symbols(
         &self,
-        _project: &dyn crate::analyzer::Project,
+        _analyzer: &dyn crate::analyzer::IAnalyzer,
         _file: &ProjectFile,
         _source: &str,
         _symbols: &mut [crate::analyzer::semantic_model::SemanticModelSymbol],
@@ -4733,8 +4760,79 @@ pub enum NativeMethodOverride {
     },
 }
 
+/// Why one site on a selected line has no proven answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[doc(hidden)]
+pub enum SelectedLineOpenReason {
+    /// Nothing proves which function the call runs.
+    UnprovenCallTarget,
+    /// The reference may name a declaration that no row states.
+    UnresolvedReference,
+    /// The parser could not read this source, so a call here may be missing.
+    SyntaxError,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct SelectedLineOpenSite {
+    pub file: ProjectFile,
+    /// `None` for a stored reference without a source position.
+    pub range: Option<Range>,
+    pub reason: SelectedLineOpenReason,
+}
+
+/// The references that start on selected lines, projected without resolving
+/// any other reference of their files.
+#[doc(hidden)]
+pub struct SelectedLineCallEdges {
+    /// The projection's nodes and edges, reference count, skipped callers and
+    /// input failures. Its forward completeness also counts references whose
+    /// exact target lies outside the workspace; `open_sites` does not.
+    pub graph: crate::analyzer::usages::workspace_graph::canonical_workspace_graph::SelectedWorkspaceUsageGraphProjection,
+    /// The same edges, one row for each reference site.
+    pub rows: Vec<structural::reference_edges::ReferenceEdgeRow>,
+    pub open_sites: Vec<SelectedLineOpenSite>,
+    /// False when the workspace listing omits sources of this language.
+    pub source_listing_complete: bool,
+}
+
+#[doc(hidden)]
+pub enum SelectedLineCallEdgesOutcome {
+    Projected(Box<SelectedLineCallEdges>),
+    Cancelled,
+    Stale,
+    Unavailable(String),
+}
+
 #[doc(hidden)]
 pub trait NativeWorkspaceGraphProvider: Send + Sync {
+    /// The references that start on the selected one-based lines, with every
+    /// selected call whose target is not proven named as an open site.
+    ///
+    /// `None` when this provider has no selected-line projection; the consumer
+    /// then resolves the lines another way.
+    fn selected_line_call_edges(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _selected: &std::collections::BTreeMap<ProjectFile, std::collections::BTreeSet<usize>>,
+        _cancellation: &CancellationToken,
+    ) -> Option<brokk_bifrost_store_api::error::Result<SelectedLineCallEdgesOutcome>> {
+        None
+    }
+
+    /// Publish what [`Self::selected_line_call_edges`] reads and nothing more.
+    ///
+    /// `None` when the full resolution preparation is what it reads.
+    fn ensure_selected_lines(
+        &self,
+        _analyzer: &dyn IAnalyzer,
+        _build: &CancellationToken,
+        _wait: &CancellationToken,
+    ) -> Option<brokk_bifrost_store_api::error::Result<crate::analyzer::ResolutionEnsureOutcome>>
+    {
+        None
+    }
+
     fn method_override(
         &self,
         _analyzer: &dyn IAnalyzer,
@@ -4891,6 +4989,8 @@ pub struct EdgeSiteScanCtx<'a> {
 pub struct EdgeWeightScanCtx<'a> {
     /// Kinds retained from the graph's indexed declaration inventory.
     pub declaration_kinds: &'a DeclarationKinds,
+    /// Indexed units that supplied the graph's declaration inventory.
+    pub declaration_units: &'a [&'a CodeUnit],
     #[doc(hidden)]
     pub analyzer: &'a dyn IAnalyzer,
     #[doc(hidden)]
@@ -5062,6 +5162,11 @@ pub struct DeadCodeSupport {
 pub struct DeadCodeCoverage {
     pub note: Option<String>,
     pub vetoes: HashMap<brokk_bifrost_core::analyzer::model::DeclarationId, String>,
+    /// Candidate-specific, shared sets of additional precise caller files.
+    pub name_reach: HashMap<
+        brokk_bifrost_core::analyzer::model::DeclarationId,
+        std::sync::Arc<HashSet<ProjectFile>>,
+    >,
 }
 
 /// One language family's whole-workspace dead-code proof.
@@ -5191,7 +5296,12 @@ pub fn build_fqn_bulk_edges(
     analyzer: &dyn IAnalyzer,
     language: Language,
     candidates: &[CodeUnit],
-    build_edges: impl FnOnce(&dyn IAnalyzer, &HashSet<String>, &DeclarationKinds) -> Option<UsageEdges>,
+    build_edges: impl FnOnce(
+        &dyn IAnalyzer,
+        &HashSet<String>,
+        &DeclarationKinds,
+        &[CodeUnit],
+    ) -> Option<UsageEdges>,
 ) -> Option<DeadCodeBulkEdges> {
     let declarations = fqn_bulk_declarations(
         analyzer,
@@ -5201,7 +5311,8 @@ pub fn build_fqn_bulk_edges(
     );
     let nodes = declarations.iter().map(CodeUnit::fq_name).collect();
     let kinds = declaration_kind_index(&declarations);
-    build_edges(analyzer, &nodes, &kinds).map(|edges| DeadCodeBulkEdges::Fqn(Arc::new(edges)))
+    build_edges(analyzer, &nodes, &kinds, &declarations)
+        .map(|edges| DeadCodeBulkEdges::Fqn(Arc::new(edges)))
 }
 
 #[doc(hidden)]

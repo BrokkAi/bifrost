@@ -26,7 +26,8 @@ use brokk_bifrost_analysis::analyzer::usages::traits::GraphUsageAnalyzer;
 
 use brokk_bifrost_core::analyzer::usages::model::UsageAnalysisDiagnostic;
 
-use brokk_bifrost_core::analyzer::model::CodeUnit;
+use brokk_bifrost_core::analyzer::model::{CodeUnit, DispatchExtensibility};
+use brokk_bifrost_core::path_utils::rel_path_string;
 
 use brokk_bifrost_analysis::analyzer::i_analyzer::IAnalyzer;
 
@@ -178,6 +179,30 @@ impl GoNativeUsageStrategy {
                 ));
             }
             let edges = answer.edges;
+            // Candidate files come from imports, but a file can use the target
+            // through an interface without importing the target's package. The
+            // answer cannot list that site, so it must not look complete. A
+            // caller that named its files asked about those files only.
+            if scan_scope.explicit_candidate_files().is_none()
+                && let Some(site) = edges
+                    .iter()
+                    .filter(|edge| {
+                        edge.dispatch_extensibility == Some(DispatchExtensibility::Open)
+                            && !scan_scope.allows(&edge.site.file)
+                    })
+                    .map(|edge| &edge.site)
+                    .min_by_key(|site| (&site.file, site.range.start_byte))
+            {
+                pending.diagnostics.push(DIAGNOSTICS.diagnostic(
+                    target,
+                    "native_reference_inventory_incomplete",
+                    format!(
+                        "an interface method use at {}:{} may run this method, but this search does not list that file",
+                        rel_path_string(&site.file),
+                        site.range.start_line
+                    ),
+                ));
+            }
             if let ControlFlow::Break(()) = pending.queue_target_edges::<GoUsageProjection<'_>>(
                 target_index,
                 edges,
