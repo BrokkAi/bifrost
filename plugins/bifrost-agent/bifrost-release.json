@@ -3,10 +3,10 @@
   "minimumBinaryVersion": "0.17.0",
   "allowPrerelease": false,
   "archiveSha256": {
-    "aarch64-pc-windows-msvc": "6180cf8e82fb11a91cb0d72d946122d72b6d9a4ec3dbe81a83c4fa0a194ae4a6",
-    "aarch64-unknown-linux-gnu": "ca4861a1926fa3774436939e26672d0d6600cd47aeb61336c5e0192bc81a1f43",
-    "universal-apple-darwin": "8a7aa04cc50e2a126ff5b4002ad803c83f95c48ae2597105c967fbed5ff21dfc",
-    "x86_64-pc-windows-msvc": "20b08a69c7ae572bd641c7ab8080cf8a9d5baf66a5b543ffe121ec9cdf6f7dcf",
-    "x86_64-unknown-linux-gnu": "55ef448c9cb7aa17cfeae9dadd44f19d0295730a9ee6271101c74999efea1abb"
+    "aarch64-pc-windows-msvc": "b9c1b13fab794618dabda1c46142c8b8617dd090994d5b8ad82f6327640345d0",
+    "aarch64-unknown-linux-gnu": "d8fcedad915e35d91893f45a373216190ed3b4d6bc81e0217a64441dc74b5ff3",
+    "universal-apple-darwin": "e04f09696fce4ea29a93242f6b1ee68b8bcfed3d8e3d331e1baa9941275954ad",
+    "x86_64-pc-windows-msvc": "96fd6a89c1426e81a50b6ac544a1bff2b4c69de8e3bc71baa3b3eb0c62cdf374",
+    "x86_64-unknown-linux-gnu": "5d4819f88d26f9ff56dd8d7e2cb4501435fd92cdc4bbdae606aaeddb72cf1d9b"
   }
 }
